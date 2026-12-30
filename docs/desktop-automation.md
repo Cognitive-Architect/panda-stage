@@ -1061,6 +1061,8 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 `series.delivery` 的 `list-source` 读取已保存工程的精确修订、序列和包装规格；`preview` 展开目录、文件名、先后顺序、画幅、帧率、编码、时长和同名风险；`submit` 把多个工程各自冻结并提交同一个队列。不覆写既有文件，准备时工程变化则停下这一项。规则支持 `{order}`、`{episode}`、`{sequence}`、`{preset}`，同 UUID 和同输入不会重复入队。状态保留原工程版本、序列、资源版本、目标位置和已冻结媒体指纹；调序、暂停、恢复和取消沿用已有出片队列。
 
+明确以 `--episode-worker` 启动的会话，可在 `session.info` 的 `editorReady: false` 时使用相同的 `series.delivery`（明确的已保存来源和目标），以及 `export.queue` / `job.status` 查看、恢复和取消原队列任务。单独 `preview` 不提交；正式 `submit` 仍沿用冻结版和原队列的隐藏渲染器、编码及实际文件核验。启动普通编辑器、关闭或前台取图时仍让路；已冻结交付与当前编辑会话分开。此入口不替代需要活动工程的编辑命令，也不会打开完整编辑器。
+
 `series.delivery.retarget` 只处理单个暂停、失败或需处理的任务。新目标必须安全且不存在。 `mode:"frozen"` 保留原修订、素材和规格，即使源项目已有新编辑；若原来未冻结成功或冻结数据不可用，需以 `mode:"reprepare"` 和明确的 `expectedSavedAt` 选择保存版本。用同一 `operationId` 查询或重放不会再次投递，回执区别原冻结稿与重新准备，并保留原输出文件。取消的任务不得复活。
 
 ### OpenTimelineIO 交换

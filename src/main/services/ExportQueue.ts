@@ -37,6 +37,14 @@ export async function claimQueueProfile(profile: string) {
   return () => { void release(); };
 }
 
+/** Only the explicitly launched episode worker may admit a saved delivery
+ * without an editor. The ordinary startup/close and capture holds remain. */
+export function exportQueueForegroundBlocked({ editorAvailable, episodeWorker, captureActive, quitting }: {
+  editorAvailable: boolean; episodeWorker: boolean; captureActive: boolean; quitting: boolean;
+}) {
+  return quitting || captureActive || (!editorAvailable && !episodeWorker);
+}
+
 export class QueueCommandError extends Error {}
 
 function failure(error: unknown) {

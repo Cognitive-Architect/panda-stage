@@ -533,6 +533,7 @@ export async function startDesktopAutomation(options: {
   cliLauncherFile?: string;
   thumbnailGenerator?: ThumbnailGenerator;
   seriesDelivery?: import('../services/SeriesDeliveryService').SeriesDeliveryService;
+  allowWindowlessSeriesDelivery?: () => boolean;
   seriesContinuity?: ReturnType<typeof createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   episodeProduction?: import('../services/EpisodeProductionService').EpisodeProductionService;
@@ -3062,15 +3063,19 @@ export async function startDesktopAutomation(options: {
             availability: options.episodeProduction ? { status: 'conditional', reason: 'AUTHORIZED_SHEET_AND_DESTINATION_REQUIRED' }
               : { status: 'blocked', reason: 'EPISODE_PRODUCTION_UNAVAILABLE' },
           };
-          // These local saved-project routes require a ready window but do not
-          // use its open Project, paused edit state or active revision.
-          if (name === 'series.production' || name === 'series.delivery') return {
-            name, category: name === 'series.production' ? 'edit' : 'export', requiresProject: false, requiresEditor: true, registered: true,
-            availability: !(name === 'series.production' ? options.seriesProduction : options.seriesDelivery)
-              ? { status: 'blocked', reason: 'SERVICE_UNAVAILABLE' }
-              : !readyWindow ? { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' }
-                : { status: 'conditional', reason: 'EXPLICIT_LOCAL_SCOPE_REQUIRED' },
-          };
+          // Saved delivery uses the original queue in explicit episode worker
+          // mode as well as from a ready editor. No active Project is required.
+          if (name === 'series.production' || name === 'series.delivery') {
+            const windowless = name === 'series.delivery' && options.allowWindowlessSeriesDelivery?.() === true;
+            return {
+              name, category: name === 'series.production' ? 'edit' : 'export', requiresProject: false,
+              requiresEditor: name !== 'series.delivery', registered: true,
+              availability: !(name === 'series.production' ? options.seriesProduction : options.seriesDelivery)
+                ? { status: 'blocked', reason: 'SERVICE_UNAVAILABLE' }
+                : !readyWindow && !windowless ? { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' }
+                  : { status: 'conditional', reason: 'EXPLICIT_LOCAL_SCOPE_REQUIRED' },
+            };
+          }
           return describeCommand(name, context, flaAvailable(name), available(name));
         };
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
@@ -3131,6 +3136,19 @@ export async function startDesktopAutomation(options: {
             publish();
           }, publish);
         } else publish();
+        return;
+      }
+      if (command.name === 'series.delivery') {
+        if (!readyWindow && !options.allowWindowlessSeriesDelivery?.()) {
+          reply(failure('UNAVAILABLE', 'The desktop editor window is unavailable.')); return;
+        }
+        if (!options.seriesDelivery) { reply(failure('UNAVAILABLE', 'Series delivery is unavailable.')); return; }
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
+        void options.seriesDelivery.command(command.action).then(data => {
+          if (!socket.destroyed) reply({ ok: true, data });
+        }, error => {
+          if (!socket.destroyed) reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)));
+        });
         return;
       }
       if (!readyWindow) {
@@ -3356,16 +3374,6 @@ export async function startDesktopAutomation(options: {
         if (!frames) reply(failure('UNAVAILABLE', 'Formal frame observation is unavailable.'));
         else authorizeProject(readyWindow, command.session, command.expectedRevision, root =>
           options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
-        return;
-      }
-      if (command.name === 'series.delivery') {
-        if (!options.seriesDelivery) { reply(failure('UNAVAILABLE', 'Series delivery is unavailable.')); return; }
-        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', 'Read the current desktop session.')); return; }
-        void options.seriesDelivery.command(command.action).then(data => {
-          if (!socket.destroyed) reply({ ok: true, data });
-        }, error => {
-          if (!socket.destroyed) reply(failure('COMMAND_FAILED', (error instanceof Error ? error.message : String(error)).slice(0, 1200)));
-        });
         return;
       }
       if (command.name === 'series.production') {

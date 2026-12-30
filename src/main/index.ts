@@ -128,7 +128,7 @@ import { registerAutoRigIpcHandlers } from './ipc/register-autorig-ipc-handlers'
 import { AutoRigJobService } from './services/autorig/AutoRigJobService';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './services/ExportPreparationService';
 import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
-import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
+import { claimQueueProfile, ExportQueue, exportQueueForegroundBlocked } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
 import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
 import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from './services/ArsenalForegroundActivity';
@@ -767,7 +767,8 @@ async function initialize(): Promise<void> {
       if (quitting) return;
       const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
       const queue = new ExportQueue(store, exporter,
-        () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
+        () => exportQueueForegroundBlocked({ editorAvailable: Boolean(mainWindow && !mainWindow.isDestroyed()),
+          episodeWorker, captureActive: Boolean(frameObservationJobs?.hasActiveCapture()), quitting }),
         output => formalOutputNameSeries.recordCompletedOutput(output), recordForegroundInteraction,
         deliveryProcessor(files, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter),
         active => arsenalForeground.setDeliveryQueueActive(active));
@@ -1541,6 +1542,7 @@ async function initialize(): Promise<void> {
       seriesContinuity,
       queueReady,
       get seriesDelivery() { return seriesDelivery; },
+      allowWindowlessSeriesDelivery: () => episodeWorker && !quitting,
       readLiveProjectSnapshot: projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
       projectChangeEvents: true,
       readStill: (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request)
