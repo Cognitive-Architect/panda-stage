@@ -661,6 +661,32 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     expect(onRequestReimport).toHaveBeenCalledTimes(1);
   });
 
+  it('creates one actor with the checked occurrences as native actions, independent of focus', async () => {
+    const create = vi.fn().mockImplementationOnce(({ onActionCommitted }) => {
+      onActionCommitted('part-graphic1', 'anim-1');
+      return { ok: false, kind: 'definition-commit-failed', message: '第二个动作保存失败' };
+    }).mockResolvedValue({ ok: true, characterId: 'actor', partCount: 2 });
+    const created = vi.fn();
+    await renderWorkbench({ onCreateCharacterFromGraphic: create, onCharacterCreated: created });
+    await act(async () => click('fla-c03-select-current-results'));
+    await act(async () => click('fla-graphic-instance-create-character'));
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      unitId: 'part-graphic1',
+      actionUnits: [
+        expect.objectContaining({ unitId: 'part-graphic1', name: 'MyGraphic' }),
+        expect.objectContaining({ unitId: 'part-graphic2', name: 'MyGraphic' }),
+      ],
+    }));
+    expect(created).not.toHaveBeenCalled();
+    await act(async () => click('fla-graphic-instance-create-character'));
+    expect(create.mock.calls[1]?.[0].actionUnits).toMatchObject([
+      { unitId: 'part-graphic1', reusedAnimationId: 'anim-1' },
+      { unitId: 'part-graphic2', reusedAnimationId: undefined },
+    ]);
+    expect(created).toHaveBeenCalledTimes(1);
+  });
+
   it('creates an adaptive character from the selected Graphic without altering 导入此元件 (#1203 V1-B)', async () => {
     const pendingCreate = deferred<{
       ok: true;

@@ -59,6 +59,7 @@ import { NameSchema } from '../models/common';
 import { evaluateShotAtTime, hasFlaGraphicTemporalPlayback } from '../evaluate-shot-at-time';
 import { isTalkingAnimationPlaybackInRange } from '../selectors/animationSourceTimeline';
 import { resolveCharacterFaceSource } from '../selectors/characterFaceSource';
+import { adaptiveCharacterSourceAnchor } from '../selectors/visualParts';
 import {
   scanCharacterReferences,
   scanCharacterActionReferences,
@@ -146,6 +147,7 @@ export interface CreateCompositeCharacterInput
 
 export interface CreateAdaptivePartsCharacterInput {
   name: string;
+  graphicActions?: readonly Pick<CharacterActionDraft, 'name' | 'animationId'>[];
   sourceRootTransform?: CharacterPartTransform;
   parts: readonly CharacterPart[];
   defaultScale?: number;
@@ -537,6 +539,26 @@ export class CharacterService {
       sourceRootTransform: input.sourceRootTransform,
       parts: input.parts,
     });
+    if (input.graphicActions?.length) {
+      const base = character.parts[0]?.visualSource;
+      const baseCanvas = base?.kind === 'fla-graphic'
+        ? project.animations.find(row => row.id === base.animationId)?.source.canvas : undefined;
+      if (!baseCanvas) throw new Error('找不到装配底稿的原始元件。');
+      const center = adaptiveCharacterSourceAnchor(project, character);
+      // The assembly pivots around visible bounds. Native actions pivot around
+      // the canvas center. Align the canvases at their bottom center so that a
+      // shorter seated pose does not float above the standing pose's baseline.
+      character.actions = input.graphicActions.map(({ name, animationId }) => {
+        const animation = project.animations.find(row => row.id === animationId);
+        if (!animation || !isFlaGraphicDefinition(animation)) throw new Error('找不到动作的原始元件。');
+        const placement = {
+          offsetX: baseCanvas.width / 2 - center.x,
+          offsetY: baseCanvas.height - animation.source.canvas.height / 2 - center.y,
+          scale: 1,
+        };
+        return { id: this.createId(), name, animationId, placement };
+      });
+    }
     return this.finish(project, {
       ...project,
       characters: [...project.characters, character],

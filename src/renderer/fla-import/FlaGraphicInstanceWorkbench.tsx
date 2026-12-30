@@ -168,8 +168,10 @@ export function FlaGraphicInstanceWorkbench({
     (!previewFailure || previewFailure.kind === 'import'),
   );
   const canCommit = canWrite && Boolean(selectedCandidate?.selectable);
-  const canCreateCharacter = checked.size === 0 && Boolean(
-    enabled && sessionId && preview && previewContext === context && targetRenderTargetId && selectedCandidate?.selectable &&
+  const batchCandidates = candidates.filter(candidate => candidate.checked && candidate.selectable);
+  const characterCandidate = checked.size ? batchCandidates[0] : selectedCandidate;
+  const canCreateCharacter = Boolean(
+    enabled && sessionId && preview && previewContext === context && targetRenderTargetId && characterCandidate?.selectable &&
     !importDisabledReason && onCreateCharacterFromGraphic && !importing && !importLocked && !planInvalidated &&
     (!previewFailure || previewFailure.kind === 'import'),
   );
@@ -431,7 +433,7 @@ export function FlaGraphicInstanceWorkbench({
       importingRef.current ||
       !canCreateCharacter ||
       !preview ||
-      !selectedCandidate ||
+      !characterCandidate ||
       !onCreateCharacterFromGraphic
     ) return;
     if (onImportingChange?.(true) === false) return;
@@ -443,21 +445,31 @@ export function FlaGraphicInstanceWorkbench({
     setPreviewFailure(null);
     setStatusMessage('正在创建角色…');
     try {
-      const rawName = selectedCandidate.provenance.sourceSymbolId ?? selectedCandidate.displayLabel;
-      const characterName = rawName.split(/[\\/]/u).pop()?.trim() || undefined;
+      const nameOf = (candidate: GraphicCandidate) =>
+        (candidate.provenance.sourceSymbolId ?? candidate.displayLabel).split(/[\\/]/u).pop()?.trim() || candidate.displayLabel;
+      const characterName = nameOf(characterCandidate);
+      const multi = batchCandidates.length > 1;
       const result = await onCreateCharacterFromGraphic({
         preview,
-        unitId: selectedCandidate.operation.unitId,
-        ...(characterName ? { characterName } : {}),
+        unitId: characterCandidate.operation.unitId,
+        characterName,
         poseFrameOrdinal: 0,
-        reusedAnimationId: committedCharacterAnimationIdsRef.current.get(
-          selectedCandidate.identityKey,
-        ),
+        reusedAnimationId: committedCharacterAnimationIdsRef.current.get(characterCandidate.identityKey),
+        ...(multi ? {
+          actionUnits: batchCandidates.map(candidate => ({
+            unitId: candidate.operation.unitId, name: nameOf(candidate),
+            reusedAnimationId: committedCharacterAnimationIdsRef.current.get(candidate.identityKey),
+          })),
+          onActionCommitted: (unitId: string, animationId: string) => {
+            const candidate = batchCandidates.find(item => item.operation.unitId === unitId);
+            if (candidate) committedCharacterAnimationIdsRef.current.set(candidate.identityKey, animationId);
+          },
+        } : {}),
       });
       if (!result.ok) {
-        if (result.animationId) {
+        if (!multi && result.animationId) {
           committedCharacterAnimationIdsRef.current.set(
-            selectedCandidate.identityKey,
+            characterCandidate.identityKey,
             result.animationId,
           );
         }
@@ -476,7 +488,9 @@ export function FlaGraphicInstanceWorkbench({
         if (recoveryRequired) onRecoveryRequired?.();
         return;
       }
-      committedCharacterAnimationIdsRef.current.delete(selectedCandidate.identityKey);
+      for (const item of multi ? batchCandidates : [characterCandidate]) {
+        committedCharacterAnimationIdsRef.current.delete(item.identityKey);
+      }
       createdResult = result;
       setStatusMessage('');
     } catch (error) {
@@ -494,7 +508,6 @@ export function FlaGraphicInstanceWorkbench({
   };
 
 
-  const batchCandidates = candidates.filter(candidate => candidate.checked && candidate.selectable);
   const checkCandidates = (items: readonly FlaWorkbenchCandidate[], selected = true): void => {
     if (importLocked || importing || !enabled) return;
     setChecked(previous => {
@@ -650,7 +663,7 @@ export function FlaGraphicInstanceWorkbench({
           onClick={() => void createCharacterFromSelected()}
           type="button"
         >
-          创建为角色
+          {batchCandidates.length > 1 ? `创建角色（${batchCandidates.length} 个动作）` : '创建为角色'}
         </button>
       ) : undefined}
       stopAfterCurrentAvailable={false}

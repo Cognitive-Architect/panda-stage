@@ -4,6 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterService,
+  LayerService,
+  evaluateShotAtTime,
+  resolveLayerVisualParts,
   FlaGraphicDefinitionSchema,
   buildAdaptivePartsFromFlaGraphicSubtrees,
   collectFlaGraphicSubtreeSelections,
@@ -519,6 +522,82 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       },
     };
   }
+
+  it('retains distinct native actions and plays the second source at its original frame times', async () => {
+    const { project, definition } = makeRichGraphicProject([
+      makeSubtreeGroupNode('head', '头', 0, 0, 0),
+      makeSubtreeGroupNode('body', '衣服', 1, 0, 10),
+    ]);
+    const secondId = crypto.randomUUID();
+    const frame = definition.frames[0]!;
+    const second = FlaGraphicDefinitionSchema.parse({
+      ...definition, id: secondId, name: '走路', durationMs: frame.durationMs * 2,
+      source: { ...definition.source, endFrameIndex: 1, sourceLibraryItemName: 'Lib/Walk', canvas: { width: 400, height: 450 } },
+      frames: [0, 1].map(ordinal => ({
+        ...frame, ordinal, sourceFrameIndex: ordinal, startMs: frame.durationMs * ordinal, assetId: crypto.randomUUID(),
+      })),
+      structure: { ...definition.structure, frames: [
+        definition.structure!.frames[0],
+        { ordinal: 1, layers: [{ name: 'main', nodes: [makeSubtreeGroupNode('head-1', '头', 0, 35, 0)] }] },
+      ] },
+    });
+    const store = new EditorProjectStore();
+    store.open('D:/Temp/Batch', project);
+    const commitGraphicInstance = vi.fn(async (request: FlaGraphicInstanceCommitRequest): Promise<FlaGraphicInstanceCommitResponse> => {
+      const current = store.getSnapshot()!;
+      const owner = project.assets.find(asset => asset.id === FRAME0_ASSET_ID)!;
+      return {
+        ok: true, status: 'completed', requestId: request.requestId,
+        projectRoot: current.projectRoot, projectId: project.id, openInstanceId: store.getProjectInstanceId()!,
+        baseRevision: current.revision, savedRevision: current.revision + 1, projectChanged: true,
+        project: {
+          ...project, animations: [...project.animations, second],
+          assets: [...project.assets, ...second.frames.map(({ assetId, ordinal }) => ({
+            ...owner, id: assetId!, relativePath: `assets/walk-${ordinal}.svg`,
+            flaGraphicFrame: { definitionId: secondId, ordinal },
+          }))],
+        },
+        animationId: secondId, layerId: null,
+      };
+    });
+    const preview = makeGraphicPreview(crypto.randomUUID());
+    const unitId = preview.partPreviews[0]!.unitId;
+    const result = await createAdaptiveCharacterFromFlaGraphic({
+      preview, unitId, reusedAnimationId: GRAPHIC_ID,
+      actionUnits: [
+        { unitId, name: '动作', reusedAnimationId: GRAPHIC_ID },
+        { unitId: 'part-002-graphic0002', name: '动作' },
+      ],
+      api: { commitGraphicInstance }, store, characters: new CharacterStore(store, new CharacterService()),
+    });
+    expect(result.ok).toBe(true);
+    expect(commitGraphicInstance).toHaveBeenCalledTimes(1);
+    const updated = store.getSnapshot()!.project;
+    const actor = updated.characters.at(-1)!;
+    expect(actor.actions).toMatchObject([
+      { animationId: GRAPHIC_ID, name: '动作' }, { animationId: secondId, name: '动作 (2)' },
+    ]);
+    const staged = new LayerService().createFromAdaptiveCharacter(updated, IDS.shot, actor.id, { x: 400, y: 200 }).project;
+    const shot = staged.shots[0]!;
+    shot.timelineEvents.push({
+      id: crypto.randomUUID(), type: 'character-action', layerId: shot.layers.at(-1)!.id,
+      actionId: actor.actions![1]!.id, startMs: 200, endMs: 500,
+    });
+    const sample = (timeMs: number) => resolveLayerVisualParts(
+      staged, shot, evaluateShotAtTime(shot, timeMs, staged).layers.at(-1)!,
+    );
+    const rest = sample(0);
+    expect(rest.parts).toHaveLength(2);
+    const action = sample(240);
+    // The native canvas uses its center, while assembly parts use their top-left.
+    expect(action.ownerTransform.x - second.source.canvas.width / 2)
+      .toBeCloseTo(rest.ownerTransform.x + rest.parts[0]!.imageTransform!.tx);
+    expect(action.ownerTransform.y + second.source.canvas.height / 2)
+      .toBeCloseTo(rest.ownerTransform.y + rest.parts[0]!.imageTransform!.ty + definition.source.canvas.height);
+    expect(sample(240).parts).toHaveLength(1);
+    expect(sample(240).flaGraphic?.frameOrdinal).toBe(0);
+    expect(sample(245).flaGraphic?.frameOrdinal).toBe(1);
+  });
 
   it('commits Definition without shotId, survives character creation failure, and reuses Definition on retry', async () => {
     const store = new EditorProjectStore();
