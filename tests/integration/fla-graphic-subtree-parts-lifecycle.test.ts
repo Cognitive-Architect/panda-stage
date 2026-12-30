@@ -24,6 +24,7 @@ import {
   resolveLayerVisualParts,
   selectFlaGraphicSubtreeVisual,
   type AdaptivePartsCharacter,
+  type EvaluatedFlaGraphicNode,
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
@@ -952,13 +953,44 @@ describe('FLA Graphic Subtree Adaptive Parts lifecycle persistence (#1192 V2-C)'
       char1.id,
       { x: 960, y: 540 },
     ).project;
-    await projectService.save(projectRoot, withCharShot, store.getSnapshot()!.revision);
+    const inspect = (project: Project) => {
+      const shot = project.shots.find(s => s.id === IDS.shot)!;
+      const evaluated = evaluateShotAtTime(shot, 0, project);
+      return resolveLayerVisualParts(project, shot, evaluated.layers.at(-1)!).parts;
+    };
+    const original = inspect(withCharShot);
+    const selected = char1.parts[4]!;
+    const service = new CharacterService();
+    const hidden = service.updateAdaptivePart(withCharShot, char1.id, selected.partId, { visible: false });
+    expect(inspect(hidden).filter(part => part.visible !== false)).toEqual(original.filter((_, i) => i !== 4));
+    const rest = selected.restTransform;
+    const moved = service.updateAdaptivePart(hidden, char1.id, selected.partId, {
+      visible: true, restTransform: { ...rest, tx: rest.tx + 20, ty: rest.ty - 12 },
+    });
+    const shifted = inspect(moved);
+    expect(shifted[4]!.imageTransform!.tx).toBeCloseTo(original[4]!.imageTransform!.tx + 20);
+    expect(shifted[4]!.imageTransform!.ty).toBeCloseTo(original[4]!.imageTransform!.ty - 12);
+    expect(shifted.filter((_, i) => i !== 4)).toEqual(original.filter((_, i) => i !== 4));
+    const restored = service.updateAdaptivePart(moved, char1.id, selected.partId, { restTransform: rest });
+    await projectService.save(projectRoot, restored, store.getSnapshot()!.revision);
     const reopened = await projectService.open(projectRoot);
     const reopenedChar1 = reopened.project.characters.find((c) => c.id === char1.id) as AdaptivePartsCharacter;
     expect(reopenedChar1.parts).toHaveLength(28);
-    const reopenedShot = reopened.project.shots.find((s) => s.id === IDS.shot)!;
-    const evaluated = evaluateShotAtTime(reopenedShot, 0, reopened.project);
-    const visual = resolveLayerVisualParts(reopened.project, reopenedShot, evaluated.layers.at(-1)!);
-    expect(visual.parts).toHaveLength(28);
+    expect(reopenedChar1.parts[4]!.partId).toBe(selected.partId);
+    const parts = inspect(reopened.project);
+    expect(parts).toHaveLength(28);
+    expect(parts).toEqual(original);
+    // Compare all drawn leaves in painter order. A duplicated sibling or whole-frame fallback
+    // would change this sequence even if the number of editable parts stayed the same.
+    const leaves = (node: EvaluatedFlaGraphicNode): EvaluatedFlaGraphicNode[] =>
+      node.children.length ? node.children.flatMap(leaves) : [node];
+    const definition = reopened.project.animations.find(isFlaGraphicDefinition)!;
+    const source = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' })!;
+    const native = source.layers!.flatMap(layer => layer.nodes.flatMap(leaves));
+    expect(native).toHaveLength(28);
+    expect(parts.flatMap(part => part.flaGraphic!.layers!.flatMap(layer => layer.nodes.flatMap(leaves))))
+      .toEqual(native);
+    const reselected = service.updateAdaptivePart(reopened.project, char1.id, selected.partId, { visible: false });
+    expect(inspect(reselected).filter(part => part.visible !== false)).toHaveLength(27);
   }, 60_000);
 });
