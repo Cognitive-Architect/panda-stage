@@ -23,7 +23,9 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   const live = () => canCommit() && Date.now() < request.deadlineMs && editorProjectStore.getSnapshot() === snapshot &&
     snapshot?.project.id === command.session.projectId && snapshot.revision === command.expectedRevision &&
     command.session.instanceId === editorProjectStore.getProjectInstanceId() && command.session.sessionId === request.sessionId;
-  const changed = (): DesktopAutomationResult => ({ ok: false, code: 'REVISION_CONFLICT', message: '制作单或编辑状态已改变，请重新预览。' });
+  const changed = (): DesktopAutomationResult => Date.now() >= request.deadlineMs
+    ? { ok: false, code: 'TIMEOUT', message: '制作单已超时，未写入镜头。' }
+    : { ok: false, code: 'REVISION_CONFLICT', message: '制作单或编辑状态已改变，请重新预览。' };
   if (!snapshot || !live()) return changed();
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
@@ -33,6 +35,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
     const unavailable = (): DesktopAutomationResult => ({ ok: false, code: 'INVALID_REQUEST',
       message: '无法使用录音 ' + assetId + '，请检查素材文件、许可和时长。' });
     if (asset?.kind !== 'audio' || !asset.durationMs || recordingPermission(snapshot.project, asset) === 'restricted') return unavailable();
+    if (!asset.sha256) return { ok: false, code: 'INVALID_REQUEST', message: '录音 ' + assetId + ' 缺少文件版本，请刷新素材后重试。' };
     try {
       const query = { projectRoot: snapshot.projectRoot, assetId, sha256: asset.sha256 };
       const info = await assets.getAudioInfo(query);
