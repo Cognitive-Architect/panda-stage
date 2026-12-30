@@ -206,7 +206,7 @@ const BATCH_ROW_COST = 256;
 const retainedBatchRowCost = (row: Pick<BatchRow, 'gridRow'>) =>
   BATCH_ROW_COST + (row.gridRow ? JSON.stringify(row.gridRow).length * 2 : 0);
 let boundProject: Command['session'] | undefined;
-let batchTurn: ReturnType<typeof setTimeout> | undefined;
+let batchTurnPending = false;
 let lastRunBatchId: string | undefined;
 const AUTO_BATCH_TURN_MS = 24;
 const AUTO_BATCH_ITEMS_PER_TURN = 2;
@@ -220,9 +220,12 @@ const SEQUENCE_OPERATIONS = new Set<Variant['operations'][number]['name']>([
 ]);
 
 function scheduleRehearsalBatchTurn() {
-  if (batchTurn !== undefined || ![...sets.values()].some(set => set.batch?.runner || set.sequence?.runner)) return;
-  batchTurn = setTimeout(() => {
-    batchTurn = undefined;
+  if (batchTurnPending) return;
+  const pending = [...sets.values()].filter(set => set.batch?.runner || set.sequence?.runner);
+  if (!pending.length) return;
+  batchTurnPending = true;
+  const turn = () => {
+    batchTurnPending = false;
     const active = [...sets.values()].filter(set => set.batch?.runner || set.sequence?.runner);
     if (!active.length) return;
     const previous = active.findIndex(set => set.id === lastRunBatchId);
@@ -287,7 +290,22 @@ function scheduleRehearsalBatchTurn() {
     } finally {
       scheduleRehearsalBatchTurn();
     }
-  }, AUTO_BATCH_TURN_MS);
+  };
+  // An inactive editor can throttle chained timers by minutes. Yield between
+  // bounded live-review slices via the event queue, keeping foreground edits
+  // and the per-turn project/session checks in the same renderer.
+  if (pending.some(set => set.sequence?.liveReview && set.sequence.runner) &&
+      typeof window !== 'undefined' && typeof window.MessageChannel === 'function') {
+    const { port1, port2 } = new window.MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      port2.close();
+      turn();
+    };
+    port2.postMessage(null);
+  } else {
+    setTimeout(turn, AUTO_BATCH_TURN_MS);
+  }
 }
 
 function sequenceDeclarationError(project: Project, { shotIds, variant }: RetainedRehearsalSequence['plan']): string | undefined {
