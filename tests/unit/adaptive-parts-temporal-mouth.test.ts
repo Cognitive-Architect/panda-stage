@@ -281,7 +281,7 @@ it('keeps a body action and mouth cue through an instance appearance fade (#1386
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
 
-it('replaces one independent mouth or the bound face group, while preserving foreground order', () => {
+it.each([false, true])('replaces one independent mouth or the bound face group, preserving foreground order (keepBase=%s)', (keepBase) => {
   const fixture = buildPhaseBProject({ includeMouth: false });
   const mouthPartId = 'c2000000-0000-4000-8000-000000000003';
   const hairPartId = 'c2000000-0000-4000-8000-000000000004';
@@ -297,7 +297,7 @@ it('replaces one independent mouth or the bound face group, while preserving for
           makeWholePart(mouthPartId, '嘴', MOUTH_OPEN_ASSET, 100, 100, 2, -10, -30),
           makeWholePart(hairPartId, '刘海', EXPR_SMILE_ASSET, 100, 100, 3, -20, -90),
         ],
-        faceBinding: { ...character.faceBinding, replacePartIds: [mouthPartId] },
+        faceBinding: { ...character.faceBinding, replacePartIds: [mouthPartId], keepBase },
         mouthPoseSet: {
           poses: [
             { id: independent, name: '独立嘴', target: { kind: 'mouth', partId: mouthPartId },
@@ -320,6 +320,10 @@ it('replaces one independent mouth or the bound face group, while preserving for
   const before = visualAt(299);
   const during = visualAt(300);
   expect(before.activeFace).toMatchObject({ source: 'mouth', assetId: MOUTH_OPEN_ASSET });
+  expect(before.parts.filter(part => part.visible && part.source.kind === 'adaptive-part' &&
+    part.source.characterPartId === mouthPartId)).toHaveLength(1);
+  expect(before.parts).toHaveLength(keepBase ? 5 : 4);
+  expect(during.parts).toHaveLength(keepBase ? 5 : 4);
   expect(during.activeFace).toMatchObject({ source: 'mouth', visualSource: faceSource(1) });
   expect(before.parts.some(part => part.source.kind === 'adaptive-part' && part.source.characterPartId === PART_FACE_ID)).toBe(true);
   expect(during.parts.some(part => part.visible && part.source.kind === 'adaptive-part' && part.source.characterPartId === mouthPartId)).toBe(false);

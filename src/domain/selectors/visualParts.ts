@@ -1095,6 +1095,12 @@ function projectAdaptivePartsFaceVisual(input: {
     return part;
   });
 
+  if (!independentTarget && faceBinding?.keepBase) {
+    // Keep both drawings at the original stack position. The source Part still
+    // drives head motion and selection, but each visual needs its own raster.
+    nextParts.splice(targetPartIndex, 0, { ...targetVisual, partId: `${targetVisual.partId}:base` });
+  }
+
   const activeFace: ActiveCharacterFace = {
     currentExpressionId: expression?.id ?? '',
     ...(chosenSource.kind === 'fla-graphic' ? { visualSource: chosenSource } : {}),

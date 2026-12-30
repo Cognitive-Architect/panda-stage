@@ -467,6 +467,18 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       zIndex: layer.zIndex,
     });
     const pngVisual = pngFrame(project);
+    const layered = service.setAdaptivePartsFaceBinding(project, characterId, {
+      targetPartId: PART_FACE, replacePartIds: [PART_EYE_EXTRA], keepBase: true,
+    });
+    const layeredFrame = pngFrame(ProjectSchema.parse(layered));
+    expect(layeredFrame.parts.map(part => part.assetId)).toEqual([
+      BACK_HAIR_ASSET_ID, BODY_ASSET_ID, HEAD_ASSET_ID, FACE_PART_ASSET_ID,
+      SMILE_PNG_ID, EYE_EXTRA_ASSET_ID, FRONT_HAIR_ASSET_ID,
+    ]);
+    expect(layeredFrame.parts[5]?.visible).toBe(false);
+    expect(layeredFrame.parts[4]?.imageTransform).toEqual(pngVisual.parts[3]?.imageTransform);
+    expect(new Set(layeredFrame.parts.map(part => part.partId)).size).toBe(7);
+    expect(layeredFrame.parts[3]?.imageTransform).toEqual(baseVisual.parts[3]?.imageTransform);
     const mirrored = pngFrame(service.setExpressionFlipX(project, characterId, smileExpr.id, true));
     const determinant = (visual: typeof pngVisual) => {
       const matrix = visual.parts[3]!.imageTransform!;
@@ -729,6 +741,10 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       '[data-testid="adaptive-parts-face-placement-button"]',
     ) as HTMLButtonElement;
     act(() => alignBtn.click());
+    const keepBase = container.querySelector<HTMLInputElement>('[data-testid="adaptive-face-keep-base"]')!;
+    expect(keepBase.checked).toBe(false);
+    act(() => keepBase.click());
+    expect(keepBase.checked).toBe(true);
     const offsetXInput = container.querySelector(
       '[data-testid="adaptive-face-offset-x"]',
     ) as HTMLInputElement;
@@ -751,6 +767,7 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       .getSnapshot()!
       .project.characters.find((c) => c.id === characterId) as AdaptivePartsCharacter;
     expect(liveChar.faceBinding?.placement.offsetX).toBe(12);
+    expect(liveChar.faceBinding?.keepBase).toBe(true);
 
     // Undo / Redo reverts and restores placement + expression cleanly
     act(() => {
@@ -760,6 +777,7 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       .getSnapshot()!
       .project.characters.find((c) => c.id === characterId) as AdaptivePartsCharacter;
     expect(liveChar.faceBinding?.placement.offsetX).toBe(0);
+    expect(liveChar.faceBinding?.keepBase).toBeFalsy();
 
     act(() => {
       editorProjectStore.history.redo();

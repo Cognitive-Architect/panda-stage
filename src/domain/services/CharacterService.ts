@@ -983,6 +983,7 @@ export class CharacterService {
     input: {
       readonly targetPartId: string;
       readonly replacePartIds?: readonly string[];
+      readonly keepBase?: boolean;
       readonly placement?: Partial<FacePlacement>;
       /** Measured on the original bitmap, never on the substituted expression. */
       readonly visibleBoundsByAssetId?: ReadonlyMap<string, CharacterPartSourceBounds>;
@@ -1035,8 +1036,10 @@ export class CharacterService {
       ...(sameParts ? current.placement : {}),
       ...(input.placement ?? {}),
     });
+    const keepBase = input.keepBase ?? (current?.targetPartId === input.targetPartId && current.keepBase);
     const faceBinding = AdaptivePartsFaceBindingSchema.parse({
       targetPartId: input.targetPartId,
+      ...(keepBase ? { keepBase: true } : {}),
       replacePartIds,
       anchorRect,
       placement,

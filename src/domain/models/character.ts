@@ -493,6 +493,8 @@ const AdaptivePartsFaceBindingV24Schema = z
   .object({
     targetPartId: IdSchema,
     replacePartIds: z.array(IdSchema).max(64).default([]),
+    /** Overlay transparent features on the original blank face. Older bindings replace it. */
+    keepBase: z.boolean().optional(),
     anchorRect: AdaptivePartsFaceAnchorRectV24Schema,
     placement: FacePlacementV22Schema.default({
       offsetX: 0,
@@ -1665,6 +1667,7 @@ export function cloneAdaptivePartsFaceBinding(
   return {
     targetPartId: binding.targetPartId,
     replacePartIds: [...binding.replacePartIds],
+    ...(binding.keepBase ? { keepBase: true } : {}),
     anchorRect: { ...binding.anchorRect },
     placement: { ...binding.placement },
   };

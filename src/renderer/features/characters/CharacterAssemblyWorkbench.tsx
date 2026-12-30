@@ -1811,7 +1811,7 @@ function AdaptivePartsAssemblyWorkbench({
     const currentSelection = activeHandle()?.getSnapshot()?.selectedPartIds ?? [];
     if (currentSelection.length > 1) changeHeadMotionParts(currentSelection, operation);
   };
-  const updateFacePlacementDraft = (patch: Partial<FacePlacement>): void => {
+  const updateFacePlacementDraft = ({ keepBase, ...patch }: Partial<FacePlacement> & { keepBase?: boolean }): void => {
     setDefinition((definition) => {
       const currentBinding =
         definition.faceBinding ??
@@ -1823,6 +1823,7 @@ function AdaptivePartsAssemblyWorkbench({
         ...definition,
         faceBinding: {
           ...currentBinding,
+          ...(keepBase === undefined ? {} : { keepBase }),
           placement: {
             ...currentBinding.placement,
             ...patch,
@@ -1884,7 +1885,7 @@ function AdaptivePartsAssemblyWorkbench({
       }
       const dataUrl = renderAdaptivePartsAssemblyGraphicDataUrl(rendered);
       if (rendered && dataUrl) {
-        result.set(characterPartId, {
+        result.set(part.partId, {
           rect: rendered.rect,
           dataUrl,
           canvasWidth: part.flaGraphic.canvas.width,
@@ -1900,7 +1901,7 @@ function AdaptivePartsAssemblyWorkbench({
     for (const part of visual?.parts ?? []) {
       if (part.visible === false) continue;
       if (part.flaGraphic) {
-        const raster = graphicPartRasters.get(adaptiveCharacterPartIdOf(part) ?? '');
+        const raster = graphicPartRasters.get(part.partId);
         if (!raster) continue;
         surfaces.set(part.partId, {
           rect: {
@@ -2863,12 +2864,12 @@ function AdaptivePartsAssemblyWorkbench({
                 const isFaceReplacedRow = Boolean(
                   visual?.activeFace && part.partId === activeFaceBinding?.targetPartId,
                 );
-                const graphicRaster = isFaceReplacedRow
-                  ? undefined
-                  : graphicPartRasters.get(part.partId);
                 const visualPart = (visual?.parts ?? []).find(
                   (candidate) => adaptiveCharacterPartIdOf(candidate) === part.partId,
                 );
+                const graphicRaster = !isFaceReplacedRow && visualPart
+                  ? graphicPartRasters.get(visualPart.partId)
+                  : undefined;
                 const fallbackImageId =
                   !isFaceReplacedRow &&
                   visualSource.kind === 'fla-graphic' &&
@@ -3423,7 +3424,7 @@ function AdaptivePartsAssemblyWorkbench({
               if (!partId || !imageTransform) return null;
               const image = part.assetId ? imageState.images.get(part.assetId) : undefined;
               const graphicRaster = part.flaGraphic
-                ? graphicPartRasters.get(partId)
+                ? graphicPartRasters.get(part.partId)
                 : undefined;
               if (part.flaGraphic ? !graphicRaster : !image) return null;
               const selected = selectedPartIds.has(partId);
@@ -3499,7 +3500,7 @@ function AdaptivePartsAssemblyWorkbench({
             // The existing Graphic leaf geometry can still draw a list-selected
             // outline when alpha cannot be sampled. Marquee uses painted bounds only.
             const graphicRect = part.flaGraphic && hitSurfaces.get(part.partId)?.alpha.mode === 'list-only'
-              ? graphicPartRasters.get(partId)?.visibleRect
+              ? graphicPartRasters.get(part.partId)?.visibleRect
               : null;
             const rect = partVisibleRects.get(part.partId) ?? (graphicRect && part.flaGraphic
               ? {
@@ -3835,6 +3836,15 @@ function AdaptivePartsAssemblyWorkbench({
                   type="number"
                   value={activeFaceBinding.placement.rotationDeg}
                 />
+              </label>
+              <label className="adaptive-character-management-flip">
+                <input
+                  checked={activeFaceBinding.keepBase ?? false}
+                  data-testid="adaptive-face-keep-base"
+                  onChange={(event) => updateFacePlacementDraft({ keepBase: event.currentTarget.checked })}
+                  type="checkbox"
+                />
+                <span>保留脸底</span>
               </label>
               <label className="adaptive-character-management-flip">
                 <input

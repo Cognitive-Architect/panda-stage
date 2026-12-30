@@ -768,7 +768,8 @@ const characterDefinitionEditStep = z.strictObject({ name: z.literal('character.
       z.strictObject({ kind: z.literal('part.remove'), partId: z.uuid() }),
       z.strictObject({ kind: z.literal('part.adjust'), partId: z.uuid(), adjustment: CharacterPartSchema.shape.staticAdjustment.unwrap() }),
       z.strictObject({ kind: z.literal('face.binding'), binding: z.strictObject({
-        targetPartId: z.uuid(), replacePartIds: z.array(z.uuid()).optional(), placement: FacePlacementSchema.optional(),
+        targetPartId: z.uuid(), replacePartIds: z.array(z.uuid()).optional(), keepBase: z.boolean().optional(),
+        placement: FacePlacementSchema.optional(),
       }).nullable() }),
       z.strictObject({ kind: z.literal('head.binding'), partIds: z.array(z.uuid()).nullable() }),
       z.strictObject({ kind: z.literal('skin.create'), partId: z.uuid(), boneIds: z.tuple([z.uuid(), z.uuid()]) }),
