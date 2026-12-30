@@ -2323,9 +2323,14 @@ export async function startDesktopAutomation(options: {
             if (!exact.ok) return exact;
             // Do not mix the symbol identity receipt with image-ranking scores.
             // The existing visual owner performs every permission and budget check.
-            const similar = await visualSearch.search({ name: 'library.visual', roots: original.roots,
-              search: original.pathFilter, ...semantic }, controller.signal, undefined, undefined, libraryShelf)
-              .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
+            // The visual owner browses sibling pictures by directory, not by
+            // exact FLA/ZIP file. Do not widen the caller's explicit source
+            // selection; the scoped exact candidates remain usable.
+            const similar = original.file
+              ? failure('UNAVAILABLE', 'File-scoped visual discovery is unavailable; select exact candidates for inspection or explicitly search a directory.')
+              : await visualSearch.search({ name: 'library.visual', roots: original.roots,
+                search: original.pathFilter, ...semantic }, controller.signal, undefined, undefined, libraryShelf)
+                .catch(() => failure(controller.signal.aborted ? 'TIMEOUT' : 'COMMAND_FAILED', 'Visual search did not complete.'));
             return { ok: true, data: { ...exact.data, ...(deferred.read && { coverage: deferred.read() }), exactBasis: original.search?.trim() ? 'name-or-code' : 'not-requested', similar } };
           }
           if (command.name === 'library.cast') return castDesktopLibrary({ ...command, roots: await libraryShelf.orderRoots(command.roots) }, controller.signal, libraryDirectoryIndex, libraryShelf, undefined, seriesContinuity, jobs);

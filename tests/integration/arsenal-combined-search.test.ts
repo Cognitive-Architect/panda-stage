@@ -69,6 +69,14 @@ it('returns exact original symbols and separately ranked pictures under the same
     expect(result.similar.data.candidates.map((row: { relativePath: string }) => row.relativePath).sort()).toEqual(['机甲/甲.png', '机甲/相似.png'].sort());
     expect((await run('library.search', { ...query, search: '甲/背面' })).data.candidates)
       .toMatchObject([{ matchBasis: 'exact-library-name', relativePath: '机甲/甲.fla' }]);
+    // An explicit file/ZIP is a narrower scope than the selected root.
+    // Combined search must never silently broaden it into a sibling image scan.
+    const scopedVisual = vi.spyOn(visual, 'search');
+    const scoped = (await run('library.search', { ...query, file: '机甲/甲.fla' })).data;
+    expect(scoped.candidates).toMatchObject([{ relativePath: '机甲/甲.fla' }]);
+    expect(scoped.similar).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(scopedVisual).not.toHaveBeenCalled();
+    scopedVisual.mockRestore();
     const absent = (await run('library.search', { ...query, search: '没有这个原名', semantic: { text: '相似' } })).data;
     expect(absent.candidates).toEqual([]);
     expect(absent.similar).toMatchObject({ ok: true, data: { method: 'filename', visualCoverage: 0 } });

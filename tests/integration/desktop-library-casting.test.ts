@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -264,4 +264,55 @@ it('keeps ordered authored performance name and orientation evidence distinct fr
     expect(group('丁/演员 红衣')).toMatchObject({ status: 'partial' });
     expect(group('戊/演员')).toMatchObject({ continuity: 'unverified', performance: { nameConditions: 'complete', distinctNamedCandidates: 1 } });
   } finally { index.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+it('keeps identical action names in selected directory and ZIP members distinct through manual correction and reopen', async () => {
+  const parent = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-flashcut-a01-')));
+  const root = path.join(parent, 'selected');
+  await mkdir(root);
+  const index = createDesktopLibraryDirectoryIndex(parent);
+  let shelf = createArsenalShelf(parent, async () => Buffer.from([2]));
+  let browser = createFlaSymbolBrowser(() => undefined, undefined, index, { shelf });
+  const action = '角色/小渔 皱眉';
+  const same = await stage([action]);
+  const pack = new JSZip();
+  pack.file('甲/动作.fla', same);
+  pack.file('乙/动作.fla', same);
+  try {
+    await writeFile(path.join(parent, 'unselected.fla'), same);
+    await writeFile(path.join(root, 'directory.fla'), same);
+    await writeFile(path.join(root, 'pack.zip'), await pack.generateAsync({ type: 'nodebuffer' }));
+    await writeFile(path.join(root, 'broken.zip'), 'corrupt archive');
+    const result = await castDesktopLibrary({ name: 'library.cast', roots: [root], roles: [{ id: 'actor', must: ['小渔'] }], limit: 12 },
+      new AbortController().signal, index, shelf);
+    expect(result).toMatchObject({ ok: true, data: { diagnostics: [expect.objectContaining({ relativePath: 'broken.zip', code: 'ZIP_UNAVAILABLE' })],
+      roles: [{ groupCount: 3 }] } });
+    const page = await browser.read(root, { kind: 'search', search: '小渔', file: 'pack.zip' });
+    if (page?.kind !== 'page') throw Error('Expected scoped search page');
+    expect(page.items).toHaveLength(2);
+    expect(new Set(page.items.map(row => row.archiveEntry))).toEqual(new Set(['甲/动作.fla', '乙/动作.fla']));
+    expect(new Set(page.items.map(row => row.code)).size).toBe(2);
+    const [first, second] = page.items;
+    const sourceDigest = createHash('sha256').update(same).digest('hex');
+    const ids: string[] = [];
+    for (const row of [first!, second!]) {
+      const kept = await shelf.run(root, { type: 'keep', jobId: randomUUID(), previewId: randomUUID() }, 'director', () => ({
+        ...row, sourcePath: path.join(root, 'pack.zip'), sourceDigest, frameCount: 1, frameIndex: 0,
+        originalSize: { width: 4, height: 4 }, pngBase64: 'AAAA',
+      }));
+      if (kept.kind !== 'shelf') throw Error('Expected retained candidate');
+      ids.push(kept.items.find(card => card.candidate.archiveEntry === row.archiveEntry)!.id);
+    }
+    await shelf.run(root, { type: 'batch', edits: ids.map(id => ({ id, change: { actor: '小渔' } })) }, 'director');
+    await shelf.run(root, { type: 'edit', id: ids[1]!, change: { actor: '另一演员' } }, 'director');
+    browser.close(); shelf.close();
+    shelf = createArsenalShelf(parent, async () => Buffer.from([2]));
+    browser = createFlaSymbolBrowser(() => undefined, undefined, index, { shelf });
+    for (const [row, label] of [[first!, '小渔'], [second!, '另一演员']] as const) {
+      const { code, relativePath, sourceVersion, libraryItemName, archiveEntry } = row;
+      expect(await browser.read(root, { kind: 'profile', code, relativePath, sourceVersion, libraryItemName, archiveEntry }))
+        .toMatchObject({ label, total: 1, selectedAssignmentVerified: true,
+          items: [{ code, relativePath, sourceVersion, libraryItemName, archiveEntry }] });
+    }
+  } finally { browser.close(); shelf.close(); index.close(); await rm(parent, { recursive: true, force: true }); }
 });
