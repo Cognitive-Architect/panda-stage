@@ -419,6 +419,11 @@ export const ExportEncodedVideoBatchSegmentSchema = z
     totalFrames: z.number().int().positive(),
     uniqueFrames: z.number().int().positive(),
     paintedFrames: z.number().int().positive(),
+    // Optional work from the rejected P-Skip pass; never count it towards
+    // the pictures that reached the delivered segment.
+    discardedPass: z.strictObject({
+      paintedFrames: z.number().int().positive(), paintMs: z.number().nonnegative(), encodeMs: z.number().nonnegative(),
+    }).optional(),
     chunks: z.instanceof(Uint8Array).refine(
       (b) => b.byteLength > 0 && b.byteLength <= 128 * 1024 * 1024,
       'Encoded video batch segment exceeds byte budget.',

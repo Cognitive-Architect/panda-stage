@@ -96,7 +96,7 @@ it('keeps camera movement and rejects unproven single-frame images', () => {
   expect(reuse(input).keyFor(IDS.shot, 200)).toBeUndefined();
 });
 
-it('drops one-use pixels without extending the lifetime of older drawings', () => {
+it('drops one-use pixels without displacing older drawings', () => {
   const input = frozen(buildProject());
   const job = prepareFrozenVisualReuse(input, input.candidate.project.shots, 'rgba', true,
     new ExportVisualCache(), undefined, undefined, { memoryBytes: 32, writable: true });
@@ -113,5 +113,5 @@ it('drops one-use pixels without extending the lifetime of older drawings', () =
   job.retain(first, new Uint8Array(16));
   expect(job.read(first)).toBeUndefined();
   job.retain(job.keyFor(IDS.shot, 80)!, new Uint8Array(16));
-  expect(job.read(opening)).toBeUndefined();
+  expect(job.read(opening)).toBe(bytes);
 });

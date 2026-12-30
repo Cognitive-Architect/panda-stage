@@ -2727,8 +2727,11 @@ export class ExportService {
               Object.assign(intervals, directResult.intervals);
               closedStarts = directResult.closedStarts;
               renderedFrames = directResult.paintedFrames;
+              discardedCaptures += directResult.discardedPaintedFrames;
               if (renderedByShot) for (const [id, drawn] of directResult.renderedByShot) renderedByShot.set(id, drawn);
-              encoderInputFrames = directResult.uniqueFrames;
+              // The run count alone is not an encoder submission count: a
+              // failed P-Skip capability check uses the normal CFR input.
+              encoderInputFrames = directResult.totalFrames - directResult.encodedFramesReused - directResult.pskipFrames;
               record.completedFrames = record.totalFrames;
               if (idle && order.layout[0]?.shotId) {
                 firstSegment = {
@@ -2743,6 +2746,9 @@ export class ExportService {
                 elapsedMs: Math.round(performance.now() - batchStartedAt),
                 encodedSegmentsReused: directResult.encodedSegmentsReused,
                 encodedFramesReused: directResult.encodedFramesReused,
+                // Pixel reuse includes skipped adjacent runs and cached
+                // non-adjacent pictures; P-Skip is a subset, not additional output.
+                reusedVisualFrames: directResult.totalFrames - directResult.encodedFramesReused - directResult.paintedFrames,
                 repeatedSegmentFrames: directResult.pskipFrames,
                 segmentEvidence: directResult.segmentEvidence,
                 segmentRecoveryRanges: directResult.segmentRecoveryRanges,

@@ -62,6 +62,91 @@ it('encodes a lone PNG and shares a repeated frame only within a multi-frame chu
     .toMatchObject({ type: 'png-chunk-done', paintedFrames: 1, frameIndices: [4, 5], frameUniqueMap: [0, 0] });
 });
 
+it.each([[640, 640, 641], [640, 641, 640], [640, 640.0004, 641]])(
+  'keeps exact direct-paint camera inputs and submits the original picture order (%s→%s→%s)',
+  async (first, second, third) => {
+    vi.resetModules();
+    let painted = 0, tick = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => tick);
+    const submitted: { mark: number; timestamp: number }[] = [];
+    const scope = {
+      postMessage: noop as (value: unknown) => void,
+      onmessage: noop as (event: { data: DirectBatchWorkerInMessage }) => void,
+    };
+    vi.stubGlobal('self', scope);
+    vi.stubGlobal('OffscreenCanvas', class {
+      mark = 0;
+      getContext(kind: string) {
+        return kind === '2d' ? { ...frameTarget().ctx, rect: noop, fillRect: noop,
+          clearRect: () => { this.mark = ++painted; tick += 2; } } : null;
+      }
+    });
+    vi.stubGlobal('createImageBitmap', async () => bitmap());
+    vi.stubGlobal('VideoFrame', class {
+      readonly mark: number;
+      readonly timestamp: number;
+      constructor(source: { mark: number }, init: { timestamp: number }) {
+        this.mark = source.mark; this.timestamp = init.timestamp;
+      }
+      close() {}
+    });
+    vi.stubGlobal('VideoEncoder', class {
+      state = 'configured'; encodeQueueSize = 0;
+      constructor(private callbacks: VideoEncoderInit) {}
+      configure() {}
+      encode(frame: { mark: number; timestamp: number }, options: { keyFrame: boolean }) {
+        submitted.push({ mark: frame.mark, timestamp: frame.timestamp });
+        tick += 3;
+        // An unsupported AVC decoder configuration forces the normal frame
+        // submission path rather than manufacturing P-Skip chunks.
+        this.callbacks.output({
+          timestamp: frame.timestamp, byteLength: 1,
+          type: options.keyFrame ? 'key' : 'delta',
+          copyTo: (dest: Uint8Array) => { dest[0] = frame.mark; },
+        } as unknown as EncodedVideoChunk, { decoderConfig: { codec: 'avc1', description: new Uint8Array([0]) } });
+      }
+      async flush() { tick += 5; }
+      close() { this.state = 'closed'; }
+    });
+    await import('../../src/export-renderer/direct-batch.worker');
+    const send = (data: DirectBatchWorkerInMessage) => new Promise(resolve => {
+      scope.postMessage = resolve;
+      scope.onmessage({ data });
+    });
+    const project = buildProject(), jobId = crypto.randomUUID(), shot = project.shots[0]!;
+    shot.layers = shot.layers.filter(layer => layer.id === IDS.layerAsset);
+    shot.backgroundLayerId = null;
+    shot.camera = { mode: 'manual', keys: [first, second, third].map((centerX, index) => ({
+      timeMs: Math.round(index * 1000 / 24), centerX, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step',
+    })) };
+    expect(await send({ type: 'init', jobId, project, cameraMode: 'static',
+      media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: new Uint8Array([1]) },
+        { assetId: IDS.assetChar, mimeType: 'image/png', bytes: new Uint8Array([1]) }],
+      encoderConfig: { codec: 'avc1.42001f', width: 128, height: 128, fps: 24, bitrateKbps: 100,
+        hardwareAcceleration: 'prefer-software', hardwareAccelerated: false },
+      renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 128, height: 128 } })).toMatchObject({ type: 'ready' });
+    const frames = [0, 41, 83].map((timeMs, frameIndex) => ({ frameIndex, timeMs, shotId: shot.id, shotLocalTimeMs: timeMs }));
+    const result = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 0, frames } })
+      .finally(() => clock.mockRestore());
+    const distinct = new Set([first, second, third]).size;
+    if ((result as { type: string }).type === "segment-failed") throw new Error(JSON.stringify(result));
+    expect(result).toMatchObject({ type: 'segment-done', totalFrames: 3, paintedFrames: distinct,
+      chunkRepeatCounts: [1, 1, 1] });
+    const retry = first === second;
+    expect(painted).toBe(distinct * (retry ? 2 : 1));
+    expect(submitted).toHaveLength(retry ? 5 : 3);
+    expect(result).toMatchObject({
+      paintMs: painted * 2, encodeMs: submitted.length * 3 + (retry ? 10 : 5),
+      ...(retry && { discardedPass: { paintedFrames: 2, paintMs: 4, encodeMs: 11 } }),
+    });
+    if (!retry) expect(result).not.toHaveProperty('discardedPass');
+    const final = submitted.slice(-3);
+    expect(final.map(frame => frame.timestamp)).toEqual([0, 41_667, 83_333]);
+    expect(final[0]!.mark === final[1]!.mark).toBe(first === second);
+    expect(final[0]!.mark === final[2]!.mark).toBe(first === third);
+    expect(final[1]!.mark === final[2]!.mark).toBe(second === third);
+  });
+
 it('continues a frozen delivery only on the workers that acknowledged its preceding batch', async () => {
   const { DirectBatchCoordinator } = await import('../../src/export-renderer/direct-batch-coordinator');
   vi.stubGlobal('VideoEncoder', { isConfigSupported: async () => ({ supported: true }) });
@@ -78,7 +163,7 @@ it('continues a frozen delivery only on the workers that acknowledged its preced
         this.onmessage?.({ data: { type: 'ready', jobId } });
       } else if (message.type === 'encode-segment') {
         this.onmessage?.({ data: { type: 'segment-done', jobId, segmentIndex: message.segment.segmentIndex,
-          paintMs: 1, encodeMs: 1 } });
+          paintMs: 8, encodeMs: 25, discardedPass: { paintedFrames: 2, paintMs: 4, encodeMs: 11 } } });
       } else if ('chunkId' in message) {
         this.onmessage?.({ data: { type: 'png-chunk-done', jobId, chunkId: message.chunkId,
           frameIndices: [0], frameUniqueMap: [0], uniquePngs: new Uint8Array(16),
@@ -94,6 +179,8 @@ it('continues a frozen delivery only on the workers that acknowledged its preced
     const result = await pool.encodeBatch({ ...batch, requestId: crypto.randomUUID(), previousRequestId,
       bitrateKbps: 4800, segments: [{ segmentIndex: 0, frames }] });
     expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ paintMs: 8, encodeMs: 25,
+      segments: [{ discardedPass: { paintedFrames: 2, paintMs: 4, encodeMs: 11 } }] });
     return result.requestId;
   };
   try {
