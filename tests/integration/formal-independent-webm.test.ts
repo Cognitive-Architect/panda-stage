@@ -280,3 +280,63 @@ it('retains closed transparent WebM frames across exact retry, tail edit, damage
     } finally { idle.stop(); release?.(); vi.unstubAllEnvs(); }
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 120_000);
+
+it('publishes the real parallel transparent WebM drawing total without inventing per-shot measurements', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-parallel-alpha-counts-'));
+  try {
+    const executable = process.env.PANDA_STAGE_FFMPEG_PATH ?? (onWindows
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+    const ffmpegPath = path.isAbsolute(executable) ? executable : (await run('which', [executable], { timeout: 5000 })).stdout.trim();
+    const ffprobePath = process.env.PANDA_STAGE_FFPROBE_PATH ?? (onWindows
+      ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe');
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const fs = new FileSystemService(path.join(root, 'work'), {
+      inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
+    });
+    const base = buildProject();
+    const project = ProjectSchema.parse({ ...base, shots: [0, 1].map(index => ({
+      ...base.shots[0]!, id: randomUUID(), name: '镜头' + index, durationMs: 1500,
+      layers: [], backgroundLayerId: null, dialogues: [], timelineEvents: [], audioClips: [],
+    })) });
+    const width = 16, height = 16, fps = 24, frameCount = 72;
+    const settings = configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+      width, height, fps, audio: false, transparent: true }, 'webm');
+    const acceptedFrames: number[] = [];
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw Error('formal only'); },
+      loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
+      renderFrame: async () => { throw Error('parallel route did not run'); },
+      // Same PNG-worker response contract: only a total drawing count and
+      // transported deduplicated PNGs, not per-shot drawing telemetry.
+      encodeDirectPngBatch: async request => {
+        const pngs = request.frames.map(frame => {
+          acceptedFrames.push(frame.frameIndex);
+          const data = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+            [frame.frameIndex, 80, 120, i < width * 4 ? 0 : 255][i % 4]!);
+          return encodeRgbaPng({ width, height, data });
+        });
+        return { requestId: randomUUID(), jobId: request.jobId, ok: true, workerCount: 1,
+          paintedFrames: pngs.length, paintMs: 1, encodeMs: 1,
+          frameIndices: request.frames.map(frame => frame.frameIndex),
+          frameUniqueMap: pngs.map((_, index) => index),
+          uniquePngs: Uint8Array.from(Buffer.concat(pngs)), uniquePngSizes: pngs.map(png => png.byteLength) };
+      },
+      cancelJob: () => true,
+    };
+    const service = new ExportService(renderer, fs, adapter);
+    const outputPath = path.join(root, 'parallel.webm');
+    const input = { media: [], candidate: {
+      project, projectId: project.id, projectRoot: root, openInstanceId: 1, revision: 0, dirtyAtCapture: false,
+      cameraMode: 'static', mediaManifest: [], outputIntent: { targetPath: outputPath,
+        fileName: path.basename(outputPath), selectionId: randomUUID(), overwriteApproved: false },
+      renderSettings: settings,
+    } } as unknown as FrozenExportInput;
+    const job = service.startFormalExport(input, async () => {});
+    const result = await job.completion;
+    expect(result.probe).toMatchObject({ codecName: 'vp9', frameCount, hasAudio: false });
+    expect(service.getJob(job.jobId)?.diagnostics?.join('；')).toContain('透明 WebM 并行 GOP 编码');
+    expect(acceptedFrames).toEqual(Array.from({ length: frameCount }, (_, i) => i));
+    expect(result.exportStats).toMatchObject({ renderedFrames: frameCount, encoderInputFrames: frameCount });
+    expect(result.exportStats).not.toHaveProperty('renderedByShot');
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);

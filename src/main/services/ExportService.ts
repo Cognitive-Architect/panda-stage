@@ -3311,7 +3311,10 @@ export class ExportService {
         ...(render.captureWork ? { captureWork: render.captureWork } : renderedFrames === 0 ? { captureWork: { acceptedCaptures: 0, stages: {} } } : {}), route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
         ...(render.timing && { frameWork: render.timing }),
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
-        ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
+        // Parallel WebM supplies only an aggregate paint count. Do not
+        // publish the initialized zero map (or any partially attributed draw).
+        ...(renderedByShot && [...renderedByShot.values()].reduce((sum, count) => sum + count, 0) === renderedFrames &&
+          { renderedByShot: Object.fromEntries(renderedByShot) }),
         visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
         ...(render.rasterDecisions && { rasterDecisions: render.rasterDecisions }),
         encodedReuseFrames,

@@ -327,6 +327,26 @@ it('persists actual segment recovery reasons through the formal queue receipt af
   } });
 });
 
+it.each([0, 24])('retains a real zero drawing total but omits contradictory per-shot detail (%i draws)', async renderedFrames => {
+  const q = queueHarness(), job = order();
+  const shotDrawCounts = q.snapshot.project.shots.map(shot => ({ shotId: shot.id, shotName: shot.name, paintedFrames: 0 }));
+  q.setStats({ elapsedMs: 410, intervals: {}, renderedFrames, discardedCaptures: 0, visualReuseFrames: 0,
+    checkpointFrames: 0, encodedReuseFrames: 72 - renderedFrames, repeatedSegmentFrames: 0,
+    encoderInputFrames: renderedFrames, encoderInputBytes: 0, route: 'segments', avMux: 'not-needed',
+    checkpoint: 'track-only', fallbacks: [],
+    renderedByShot: Object.fromEntries(shotDrawCounts.map(row => [row.shotId, row.paintedFrames])),
+  });
+  await q.submit(job);
+  await tick();
+  q.finish();
+  await tick();
+  await q.reopen();
+  const stats = (await q.page()).items[0]?.stats;
+  expect(stats).toMatchObject({ renderedFrames });
+  if (renderedFrames === 0) expect(stats?.shotDrawCounts).toEqual(shotDrawCounts);
+  else expect(stats).not.toHaveProperty('shotDrawCounts');
+});
+
 function seriesOrder(batchId: string, priority: number): QueueSubmission {
   const job = order();
   return { ...job, series: {

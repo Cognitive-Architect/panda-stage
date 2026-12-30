@@ -993,7 +993,8 @@ export class ExportQueue {
           const shotCounts = renderedByShot && Object.entries(renderedByShot);
           // These are accepted drawing counts, not output-frame totals. Keep
           // the frozen source names; an omitted map is not a measured zero.
-          const shotDrawCounts = shotCounts && shotCounts.length <= 64 ? shotCounts.map(([shotId, paintedFrames]) => {
+          const shotDrawCounts = shotCounts && shotCounts.length <= 64 &&
+            shotCounts.reduce((sum, [, count]) => sum + count, 0) === summary.renderedFrames ? shotCounts.map(([shotId, paintedFrames]) => {
             const shotName = input.candidate.project.shots.find(shot => shot.id === shotId)?.name;
             return { shotId, ...(shotName !== undefined && { shotName }), paintedFrames };
           }) : undefined;
