@@ -15,6 +15,18 @@ type ResolvedFace = {
   rasterFrame?: AnimationFrame;
 };
 
+/** A two-state cue can drive a separate mouth without a whole-face open image. */
+export function independentMouthPair(character: Character) {
+  const set = character.mouthPoseSet;
+  if (character.mode !== 'adaptive-parts' || !character.faceBinding?.keepBase || set?.driveMode !== 'mouth-poses') return;
+  const rest = set.poses.find(pose => pose.id === set.restPoseId);
+  const open = set.poses.find(pose => pose.id === set.analyzerMapping.open);
+  if (rest?.target.kind === 'mouth' && open?.target.kind === 'mouth' && open.id !== rest.id &&
+      rest.target.partId !== character.faceBinding.targetPartId && open.target.partId === rest.target.partId) {
+    return { rest, open };
+  }
+}
+
 export function findTalkingAnimation(project: Project, animationId: string | undefined): ProjectAnimationDefinition | undefined {
   return findAnimationById(project.animations, animationId);
 }

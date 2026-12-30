@@ -1,5 +1,5 @@
 import { resolveEffectiveMouthCue } from '../evaluate-shot-at-time';
-import { listCharacterTalkingSources } from '../selectors/characterFaceSource';
+import { independentMouthPair, listCharacterTalkingSources } from '../selectors/characterFaceSource';
 import { ProjectSchema, type Character, type Project, type Shot } from '../models';
 import {
   TimelineEventSchema,
@@ -45,7 +45,7 @@ export function characterHasMouthOpenVisual(
   if (!character || (character.mode === 'adaptive-parts' && !character.faceBinding)) {
     return false;
   }
-  if (character.mouthOpenVisualSource) return true;
+  if (character.mouthOpenVisualSource || independentMouthPair(character)) return true;
   if (!character.mouthOpenAssetId) return false;
   return project.assets.some(
     (asset) => asset.id === character.mouthOpenAssetId && asset.kind === 'image',

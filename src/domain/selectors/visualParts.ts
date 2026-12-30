@@ -930,13 +930,20 @@ function projectAdaptivePartsFaceVisual(input: {
   const faceBinding = character.faceBinding;
   const poseSource = input.expressionOnly ? undefined : evaluated.mouthPose?.source;
   const resolvedPose = poseSource ? resolveCharacterFaceSourceOrNull(project, poseSource) : null;
-  const poseAsset = resolvedPose?.assetId && isImageUnavailable?.(resolvedPose.assetId) ? null : resolvedPose;
-  const independentTarget = evaluated.mouthPose?.target.kind === 'mouth' &&
-    isResolvedFaceRenderable(poseAsset, validImageAssetIds)
+  const poseUnavailable = isImageUnavailable && (
+    (resolvedPose?.assetId && isImageUnavailable(resolvedPose.assetId)) ||
+    resolvedPose?.flaGraphic?.resourceAssetIds.some(isImageUnavailable)
+  );
+  const poseAsset = poseUnavailable ? null : resolvedPose;
+  const independentTarget = !input.expressionOnly && evaluated.mouthPose?.target.kind === 'mouth'
     ? evaluated.mouthPose.target.partId : undefined;
-  const expressionProjection = independentTarget && independentTarget !== faceBinding?.targetPartId &&
-    inputParts.some((part) => adaptivePartIdOfSource(part.source) === independentTarget)
+  const expressionProjection = independentTarget && independentTarget !== faceBinding?.targetPartId
     ? projectAdaptivePartsFaceVisual({ ...input, expressionOnly: true, preservePartId: independentTarget }) : undefined;
+  // Never fit an expression to a missing mouth slot, or a mouth to the entire face.
+  if (expressionProjection && (!isResolvedFaceRenderable(poseAsset, validImageAssetIds) ||
+      !expressionProjection.parts.some(part => adaptivePartIdOfSource(part.source) === independentTarget && part.visible !== false))) {
+    return expressionProjection;
+  }
   const parts = expressionProjection?.parts ?? inputParts;
   const fallbackAssetIds = new Set(expressionProjection?.fallbackAssetIds);
   const targetPartId = independentTarget ?? faceBinding?.targetPartId;
@@ -1011,6 +1018,23 @@ function projectAdaptivePartsFaceVisual(input: {
   }
   const replaceSet = new Set(independentTarget ? [] : faceBinding?.replacePartIds ?? []);
   if (input.preservePartId) replaceSet.delete(input.preservePartId);
+  if (!independentTarget && faceBinding?.keepBase && character.mouthPoseSet) {
+    // A source explicitly registered as a whole face already carries its own mouth.
+    const wholeFace = chosenKind === 'mouth' || character.mouthPoseSet.poses.some(({ source, target }) =>
+      target.kind === 'face' && (source.kind === 'image'
+        ? chosenSource?.kind === 'image' && source.assetId === chosenSource.assetId
+        : chosenSource?.kind === 'fla-graphic' && source.animationId === chosenSource.animationId &&
+          source.firstFrame === chosenSource.firstFrame && !source.internalTimeMs));
+    for (const { target } of character.mouthPoseSet.poses) {
+      if (target.kind !== 'mouth') continue;
+      if (wholeFace || (input.preservePartId && target.partId !== input.preservePartId)) replaceSet.add(target.partId);
+      // Preview can clear a missing pose and request its original Part directly.
+      else if (!evaluated.mouthPose && evaluated.assetId && parts.some(part =>
+        adaptivePartIdOfSource(part.source) === target.partId && part.assetId === evaluated.assetId)) {
+        replaceSet.delete(target.partId);
+      }
+    }
+  }
   for (const part of parts) {
     const partCharId = adaptivePartIdOfSource(part.source);
     if (partCharId === targetPartId || (partCharId !== undefined && replaceSet.has(partCharId))) {
@@ -1120,7 +1144,7 @@ function projectAdaptivePartsFaceVisual(input: {
       : {}),
     fallbackAssetId:
       chosenKind === 'mouth'
-        ? (expressionAsset?.assetId ?? null)
+        ? (independentTarget ? targetVisual.assetId : undefined) ?? expressionAsset?.assetId ?? null
         : (targetVisual.assetId ?? null),
   };
 

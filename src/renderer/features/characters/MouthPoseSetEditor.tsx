@@ -74,7 +74,7 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
     initialMouth.characterId === character.id
     ? character.parts.find((part) => part.partId === initialMouth.partId)
     : undefined;
-  const partSource = needsMouthTarget && mouthPart ? resolveCharacterPartVisualSource(mouthPart) : undefined;
+  const partSource = !pose && mouthPart ? resolveCharacterPartVisualSource(mouthPart) : undefined;
   const scopedGraphic = partSource?.kind === 'fla-graphic' && (
     partSource.nodePath || partSource.regionRef || partSource.regionVector || partSource.instanceTransformOverrides
   ) ? partSource.animationId : undefined;
@@ -139,7 +139,7 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
         graphic ? { kind: 'fla-graphic' as const, animationId: graphic.id, firstFrame: 0 } : null);
     if (!source) { setError('请先导入一张嘴部或表情图片，或一个 Graphic 元件。'); return; }
     const id = crypto.randomUUID();
-    const target = pose?.target ?? (needsMouthTarget && mouthPart
+    const target = pose?.target ?? (mouthPart
       ? { kind: 'mouth' as const, partId: mouthPart.partId } : { kind: 'face' as const });
     const newPose: MouthPose = { id, name: set ? `姿态 ${set.poses.length + 1}` : '静止', source, target };
     save(set ? { ...set, poses: [...set.poses, newPose] } : {
@@ -162,12 +162,12 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
     poses.splice(nextIndex, 0, pose);
     save({ ...set, poses });
   }
-  const targetPicker = character.mode === 'adaptive-parts' && (needsMouthTarget || pose) ? (
-    <label>替换目标 <select value={pose?.target.kind === 'face' ? 'face' : pose?.target.partId ?? mouthPart?.partId ?? ''}
+  const targetPicker = character.mode === 'adaptive-parts' ? (
+    <label>替换目标 <select value={pose?.target.kind === 'face' ? 'face' : pose?.target.partId ?? mouthPart?.partId ?? (needsMouthTarget ? '' : 'face')}
       onChange={(event) => {
         const partId = event.currentTarget.value;
         if (pose) changePose({ target: partId === 'face' ? { kind: 'face' } : { kind: 'mouth', partId } });
-        else setInitialMouth({ projectRoot: snapshot.projectRoot, characterId: character.id, partId });
+        else setInitialMouth(partId === 'face' ? undefined : { projectRoot: snapshot.projectRoot, characterId: character.id, partId });
       }}>
       {needsMouthTarget ? <option value="" disabled>请选择嘴部零件</option> : <option value="face" disabled={!character.faceBinding}>整脸</option>}
       {character.parts.map((part) => <option key={part.partId} value={part.partId}>{part.displayName ?? '独立部件'}</option>)}
@@ -213,7 +213,7 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
         save({ ...set, driveMode: event.currentTarget.value as MouthPoseSet['driveMode'] })}>
         <option value="mouth-poses">口型帧</option><option value="asset-loop">素材循环</option>
       </select></label> : null}
-      {needsMouthTarget ? targetPicker : null}
+      {!pose ? targetPicker : null}
       {needsExplicitSource ? <>
         <p>请在下方选择一张独立的嘴部图片，或选择只包含嘴部的元件及对应帧。</p>
         {sourcePicker}

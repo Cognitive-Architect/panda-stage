@@ -8,7 +8,7 @@ import type {
 } from '../evaluate-shot-at-time';
 import { audioClipSourceTimeMs } from '../audio-contract';
 import { resolveMouthPoseEvent } from '../services/mouthPoses';
-import { isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
+import { independentMouthPair, isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
 import type { AudioClip, CharacterPartVisualSource, FlaGraphicDefinition, ImageAsset, Layer, Project, Shot } from '../models';
 import { selectDialoguePerformanceBySpeakerLayer } from './dialogue-speaker';
 import { isFlaGraphicDefinition } from '../models/animation';
@@ -251,9 +251,10 @@ export function listShotRuntimeImageAssets(
     const set = character.mouthPoseSet;
     if (!characterIds.has(character.id) || !set) continue;
     const events = eventsByCharacter.get(character.id);
+    const openId = independentMouthPair(character)?.open.id;
     for (const pose of set.poses) {
       const used = set.driveMode === 'mouth-poses'
-        ? pose.id === set.restPoseId || events?.has(pose.id)
+        ? pose.id === set.restPoseId || pose.id === openId || events?.has(pose.id)
         : events?.get(pose.id) === true;
       if (!used) continue;
       const face = resolveCharacterFaceSourceOrNull(project, pose.source);
@@ -437,7 +438,7 @@ function projectResolvedMouth(
     const character = project.characters.find(({ id }) => id === line.characterId);
     if ((timeMs - startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
-      (!character.mouthOpenAssetId && !character.mouthOpenVisualSource)) continue;
+      (!character.mouthOpenAssetId && !character.mouthOpenVisualSource && !independentMouthPair(character))) continue;
     fallbackOpenLayers.add(layerId);
   }
   const talkingCharacters = new Set(project.characters.filter((character) =>
@@ -500,6 +501,11 @@ function projectResolvedMouth(
       return layer;
     }
 
+    const independent = independentMouthPair(layerCharacter);
+    if (cue !== 'none' && independent) {
+      changed = true;
+      return { ...layer, mouthPose: independent[cue] };
+    }
     const expressionId = layer.currentExpressionId ?? layerCharacter.defaultExpressionId;
     const talking = talkingClips.get(layer.id);
     const dedicated = expressionId ? layerCharacter.expressionTalkingSources?.[expressionId] : undefined;

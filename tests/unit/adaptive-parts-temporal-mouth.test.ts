@@ -3,7 +3,7 @@ import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildEditorTemporalCanvasModel } from '../../src/renderer/features/canvas/editorTemporalCanvasModel';
-import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
+import { applyProductPreviewMouthFallback, projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
 import { resolveTalkingAnimationFace } from '../../src/domain/selectors/characterFaceSource';
 import { editorialMixClips } from '../../src/domain/selectors/editorialMix';
 import { mapProjectTime } from '../../src/domain/selectors/projectTime';
@@ -281,7 +281,7 @@ it('keeps a body action and mouth cue through an instance appearance fade (#1386
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
 
-it.each([false, true])('replaces one independent mouth or the bound face group, preserving foreground order (keepBase=%s)', (keepBase) => {
+it.each([[false, true], [true, true], [true, false]])('replaces one independent mouth or the bound face group, preserving foreground order (keepBase=%s, grouped=%s)', (keepBase, grouped) => {
   const fixture = buildPhaseBProject({ includeMouth: false });
   const mouthPartId = 'c2000000-0000-4000-8000-000000000003';
   const hairPartId = 'c2000000-0000-4000-8000-000000000004';
@@ -297,7 +297,7 @@ it.each([false, true])('replaces one independent mouth or the bound face group, 
           makeWholePart(mouthPartId, '嘴', MOUTH_OPEN_ASSET, 100, 100, 2, -10, -30),
           makeWholePart(hairPartId, '刘海', EXPR_SMILE_ASSET, 100, 100, 3, -20, -90),
         ],
-        faceBinding: { ...character.faceBinding, replacePartIds: [mouthPartId], keepBase },
+        faceBinding: { ...character.faceBinding, replacePartIds: grouped ? [mouthPartId] : [], keepBase },
         mouthPoseSet: {
           poses: [
             { id: independent, name: '独立嘴', target: { kind: 'mouth', partId: mouthPartId },
@@ -331,6 +331,61 @@ it.each([false, true])('replaces one independent mouth or the bound face group, 
   expect(visualAt(650)).toEqual(before);
 });
 
+it('uses one independent mouth for open/rest cues without a full-face open image, including preview and export', () => {
+  const { project, shotId, layerId, characterId, angryExprId, smileExprId } = buildPhaseBProject({ includeMouth: false });
+  const mouthId = crypto.randomUUID(), closedAsset = crypto.randomUUID();
+  const open = crypto.randomUUID(), rest = crypto.randomUUID();
+  const target = { kind: 'mouth', partId: mouthId };
+  let edited = ProjectSchema.parse({
+    ...project, assets: [...project.assets, imageAsset(closedAsset, '闭嘴', 100, 100)],
+    characters: project.characters.map(character => character.id === characterId && character.mode === 'adaptive-parts'
+      ? { ...character, faceBinding: { ...character.faceBinding, keepBase: true, replacePartIds: [mouthId] },
+        parts: [...character.parts, makeWholePart(mouthId, '嘴', closedAsset, 100, 100, 2, -10, -30)],
+        mouthPoseSet: {
+          poses: [
+            { id: rest, name: '闭嘴', target, source: { kind: 'image', assetId: closedAsset } },
+            { id: open, name: '开口', target, source: { kind: 'image', assetId: MOUTH_OPEN_ASSET } },
+            { id: crypto.randomUUID(), name: '整脸', target: { kind: 'face' }, source: faceSource(1) },
+          ],
+          driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open, wide: open, closed: rest, round: open },
+        } } : character),
+  });
+  edited = upsertMouthCueEventAtTime(edited, shotId, layerId, 'open', 250);
+  edited = upsertMouthCueEventAtTime(edited, shotId, layerId, 'rest', 750);
+  edited = upsertExpressionEventAtTime(edited, shotId, layerId, angryExprId, 500);
+  edited = upsertExpressionEventAtTime(edited, shotId, layerId, smileExprId, 625);
+  const shot = edited.shots[0]!;
+  const readyAssetIds = new Set(edited.assets.map(asset => asset.id));
+  const inspect = (time: number, missing?: string) => {
+    const frames = [
+      buildEditorTemporalCanvasModel({ project: edited, shot, currentTimeMs: time, readyAssetIds, previousVisuals: new Map() }).evaluatedShot,
+      projectProductPreviewDialogue(edited, shot, evaluateShotAtTime(shot, time, edited)),
+      evaluateExportShotAtTime(edited, shot, time),
+    ];
+    const parts = frames.map(frame => resolveLayerVisualParts(edited, shot,
+      frame.layers.find(layer => layer.id === layerId)!, time, id => id === missing).parts.filter(part => part.visible));
+    expect(parts[0]).toEqual(parts[1]);
+    expect(parts[0]).toEqual(parts[2]);
+    return parts[0]!.map(part => part.assetId);
+  };
+  const features = [PART_BODY_ASSET, PART_FACE_ASSET, EXPR_SMILE_ASSET];
+  expect(inspect(0)).toEqual([...features, closedAsset]);
+  expect(inspect(250)).toEqual([...features, MOUTH_OPEN_ASSET]);
+  expect(inspect(250, MOUTH_OPEN_ASSET)).toEqual([...features, closedAsset]);
+  expect(inspect(500)).toHaveLength(3);
+  expect(inspect(625)).toEqual([...features, MOUTH_OPEN_ASSET]);
+  expect(inspect(750)).toEqual([...features, closedAsset]);
+  expect(collectExportPreparationMedia(edited).some(entry => entry.asset.id === MOUTH_OPEN_ASSET)).toBe(true);
+  const frame = projectProductPreviewDialogue(edited, shot, evaluateShotAtTime(shot, 250, edited));
+  const missing = new Set([MOUTH_OPEN_ASSET]);
+  const preview = applyProductPreviewMouthFallback(edited, shot, frame, missing);
+  const fallback = resolveLayerVisualParts(edited, shot, preview.layers.find(layer => layer.id === layerId)!, 250);
+  expect(fallback.parts.filter(part => part.visible).map(part => part.assetId)).toEqual([...features, closedAsset]);
+  readyAssetIds.delete(MOUTH_OPEN_ASSET);
+  const editor = resolveEditorTemporalAssetResolution(edited, shot, frame, readyAssetIds, new Map(), undefined, missing);
+  expect(editor.visualsByLayer.get(layerId)?.parts).toEqual(fallback.parts);
+});
+
 let mountedRoot: Root | null = null;
 let mountedContainer: HTMLDivElement | null = null;
 
@@ -348,8 +403,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it.each(['whole image', 'cropped image'])('preserves the first independent mouth from a %s', (sourceKind) => {
-  const setup = buildPhaseBProject({ bindFace: false });
+it.each(['whole image', 'cropped image', 'bound face'])('preserves the first independent mouth from a %s', (sourceKind) => {
+  const bound = sourceKind === 'bound face';
+  const setup = buildPhaseBProject({ bindFace: bound });
   const mouthId = 'c2000000-0000-4000-8000-000000000009';
   const mouth = makeWholePart(mouthId, '嘴', MOUTH_OPEN_ASSET, 100, 100, 2, -50, -25);
   if (sourceKind === 'cropped image') {
@@ -371,10 +427,10 @@ it.each(['whole image', 'cropped image'])('preserves the first independent mouth
   const details = mountedContainer.querySelector('details')!;
   const add = [...details.querySelectorAll('button')].find(button => button.textContent === '添加姿态')!;
   const target = details.querySelector('select')!;
-  expect(target.value).toBe('');
+  expect(target.value).toBe(bound ? 'face' : '');
   expect(target.options[1]?.value).toBe(PART_BODY_ID);
-  expect(add.disabled).toBe(true);
-  act(() => add.click());
+  expect(add.disabled).toBe(!bound);
+  if (!bound) act(() => add.click());
   expect(editorProjectStore.getSnapshot()).toBe(before);
   act(() => {
     target.value = mouthId;
@@ -385,7 +441,7 @@ it.each(['whole image', 'cropped image'])('preserves the first independent mouth
   act(() => add.click());
   const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
   const character = saved.characters.find(item => item.id === setup.characterId) as AdaptivePartsCharacter;
-  expect(character.faceBinding).toBeUndefined();
+  expect(Boolean(character.faceBinding)).toBe(bound);
   expect(character.mouthPoseSet?.poses[0]).toMatchObject({
     target: { kind: 'mouth', partId: mouthId }, source: { kind: 'image', assetId: MOUTH_OPEN_ASSET },
   });
