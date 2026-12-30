@@ -1018,6 +1018,11 @@ it.each(['recovery', 'result-chunks', 'single-job'] as const)('reopens the exact
       await wire.run('export.start', { jobId, session: wire.session() });
       // Drop the client before reading the final receipt. Completion is durable without polling.
       await jobs.whenExportSettled(jobId);
+      // The first read can still carry a previous attempt's warning while the retry settles.
+      const inspect = vi.spyOn(jobs, 'inspect').mockReturnValueOnce({ ok: true,
+        data: { jobId, status: 'completed', checkpointFailed: true } });
+      expect((await wire.run('job.status', { jobId })).data).not.toHaveProperty('checkpointFailed');
+      inspect.mockRestore();
       for (const receiptMode of ['brief', 'diagnostic']) {
         const { data } = await wire.run('job.status', { jobId, receiptMode });
         expect(data).toMatchObject({ pathWithheld: true, status: 'completed', completedFrames: 12 });

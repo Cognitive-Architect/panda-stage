@@ -2437,7 +2437,8 @@ export async function startDesktopAutomation(options: {
           if (single.requestTracked && result.ok && ['completed', 'failed', 'cancelled'].includes(String(result.data.status)) && !result.data.cancelling) {
             await single.whenExportSettled(jobId);
             const settled = single.inspect({ name: 'job.status', jobId });
-            if (settled.ok && settled.data.checkpointFailed) result = { ok: true, data: { ...result.data, checkpointFailed: true } };
+            if (settled.ok) result = command.name === 'job.cancel'
+              ? { ok: true, data: { ...settled.data, accepted: result.data.accepted } } : settled;
           }
           reply(liveJobReceipt('export', result, exportOwner(jobId), concise));
         } else if (prior) reply(prior.ok && command.name === 'job.cancel' ? { ok: true, data: { ...prior.data, accepted: false } } : prior);
