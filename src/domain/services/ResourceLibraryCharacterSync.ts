@@ -1,6 +1,9 @@
 import { resolveCharacterPartVisualSource, type Character, type CharacterPart, type CharacterPartVisualSource } from '../models/character';
 import { ResourceLibraryModeSchema, type ResourceLibraryMode } from '../models/importProvenance';
 import { ProjectSchema, type Project } from '../models/project';
+import { isFlaGraphicDefinition } from '../models/animation';
+import { stableReceiptJson } from '../scene/stable-receipt-json';
+import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 
 export function setResourceLibraryCharacterMode(project: Project, characterId: string, entryId: string,
   expectedVersionId: string, mode: ResourceLibraryMode): Project {
@@ -37,6 +40,24 @@ function bitmap(part: CharacterPart | undefined): Bitmap | undefined {
 function bitmapKey(project: Project, source: Bitmap) {
   const asset = project.assets.find(item => item.id === source.assetId);
   return asset?.kind === 'image' && asset.sha256 ? JSON.stringify([asset.sha256, source.imageMapping]) : null;
+}
+
+// A stable part reference does not prove that the approved Graphic content
+// (including nested raster assets) is unchanged. Use the same dependency
+// traversal as native resource import; metadata-only library edits need not
+// invalidate the visual source.
+function graphicContentKey(project: Project, animationId: string): string | null {
+  const closure = collectProjectResourceClosure(project, [{ kind: 'animation', id: animationId }]);
+  const definition = closure.animations.find(item => item.id === animationId);
+  if (!definition || !isFlaGraphicDefinition(definition) || closure.issues.length ||
+      closure.assets.some(asset => !asset.sha256)) return null;
+  return stableReceiptJson({
+    source: definition.source, durationMs: definition.durationMs, frames: definition.frames,
+    structure: definition.structure, overrides: definition.flaGraphicSharedShapeOverrides,
+    assets: closure.assets.map(asset => ({ id: asset.id, kind: asset.kind, sha256: asset.sha256,
+      ...(asset.kind === 'image' ? { width: asset.width, height: asset.height, mimeType: asset.mimeType } : {}) }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  });
 }
 
 function inferThreeWayStatus(current: string | null, baseline: string | null, next: string | null,
@@ -108,6 +129,14 @@ export function previewResourceLibraryCharacterSync(target: Project, characterId
   const sourcePartIds = new Set([...before.parts, ...after.parts].map(part => part.partId));
   for (const key of Object.keys(tracked.pendingSlots ?? {})) if (!key.includes(':') && key !== 'rig') sourcePartIds.add(key);
   const localParts = new Map(local.parts.map(part => [part.partId, part]));
+  const graphicKeys = new Map<Project, Map<string, string | null>>();
+  const graphicKey = (project: Project | undefined, animationId: string) => {
+    if (!project) return null;
+    const cache = graphicKeys.get(project) ?? new Map<string, string | null>();
+    graphicKeys.set(project, cache);
+    if (!cache.has(animationId)) cache.set(animationId, graphicContentKey(project, animationId));
+    return cache.get(animationId)!;
+  };
   let structuralChange = false;
   const changes: LibraryPartChange[] = [];
   for (const sourcePartId of sourcePartIds) {
@@ -131,6 +160,17 @@ export function previewResourceLibraryCharacterSync(target: Project, characterId
         localOverrides.has(previousPartId));
       changes.push({ sourcePartId, localPartId, name, status, baselineVersionId: origin.versionId,
         ...(status === 'conflict' ? { reason: '贴图缺少可验证的版本；保留本地内容。' } : {}) });
+    } else if (beforeVisual?.kind === 'fla-graphic' && afterVisual?.kind === 'fla-graphic') {
+      const baseline = graphicKey(origin.project, beforeVisual.animationId);
+      const available = graphicKey(next, afterVisual.animationId);
+      if (baseline === null || available === null || baseline !== available ||
+          stableReceiptJson(beforeVisual) !== stableReceiptJson(afterVisual)) {
+        structuralChange = true;
+        changes.push({ sourcePartId, localPartId, name, baselineVersionId: origin.versionId, status: 'conflict',
+          reason: baseline === null || available === null
+            ? 'Graphic 内容或依赖版本无法核实；保留本地矢量精修，需单独核对。'
+            : 'Graphic 内容或依赖版本已变化；保留本地矢量精修，需单独核对。' });
+      }
     } else if (JSON.stringify(beforeVisual) !== JSON.stringify(afterVisual)) {
       structuralChange = true;
       changes.push({ sourcePartId, localPartId, name, baselineVersionId: origin.versionId, status: 'conflict', reason: '非位图来源不同；保留本地内容。' });

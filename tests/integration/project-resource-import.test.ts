@@ -3881,6 +3881,78 @@ it('keeps a pending native character version out of default production until exp
   expect((await projects.openReadOnly(next.root)).project).toEqual(current);
 });
 
+it('discloses a same-id Graphic dependency revision on an exact old mirror without blocking independent artwork', async () => {
+  const { ResourceLibraryOperationSchema } = await import('../../src/shared/resource-library-api');
+  const directory = await makeTempDir('panda-vector-mirror-impact-');
+  const source = await createSourceFixture(directory);
+  const folder = path.join(directory, 'library');
+  await mkdir(folder);
+  const projects = new ProjectService();
+  const library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, directory);
+  const sourceActor = source.sourceProject.characters.find(row => row.id === source.characterId)!;
+  if (sourceActor.mode !== 'adaptive-parts') throw new Error('missing source actor');
+  const originalPart = sourceActor.parts[0]!;
+  const vectorPartId = randomUUID();
+  const vectorBitmap = source.sourceProject.assets.find(asset => asset.relativePath === 'assets/body.png')!;
+  const publish = async (incoming: boolean) => {
+    const imageMapping = { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 };
+    const character = { ...sourceActor, parts: [
+      { ...originalPart, visualSource: { kind: 'image', assetId: incoming ? source.bgAssetId : source.propAssetId, imageMapping } },
+      { ...originalPart, displayName: '矢量帽檐', partId: vectorPartId, drawOrder: 1,
+        source: { ...originalPart.source, sourceId: 'vector-brim' }, visualSource: { kind: 'fla-graphic', animationId: source.graphicId } },
+    ] };
+    // Keep Graphic and Part identities, changing actual dependency bytes only.
+    const vectorBytes = incoming ? TINY_PNG_B : TINY_PNG_A;
+    await writeFile(path.join(source.sourceRoot, vectorBitmap.relativePath), vectorBytes);
+    const saved = ProjectSchema.parse({ ...source.sourceProject, characters: [character],
+      assets: source.sourceProject.assets.map(asset => asset.id === vectorBitmap.id ? { ...asset, sha256: sha256(vectorBytes) } : asset) });
+    await projects.save(source.sourceRoot, saved);
+    return library.publishCharacter({ libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+      characterId: source.characterId, ...(incoming ? { pendingReview: true } : {}) });
+  };
+  const old = await publish(false);
+  const next = await publish(true);
+  await library.decideVersion(folder, old.entry.id, next.version.id, 'approved');
+  const host = await projects.create(path.join(directory, 'old.pandastage'), { name: '旧集' });
+  let snapshot = { projectRoot: host.projectRoot, project: host.project, baseRevision: 0, revision: 0, openInstanceId: 3 };
+  const read = () => structuredClone(snapshot);
+  const service = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: read });
+  const access = { library, resources: service, readSnapshot: read, readLibraryProject: async (root: string) => (await projects.openReadOnly(root)).project };
+  const picked = await runLibraryOperation(access, folder, { kind: 'select', entryId: old.entry.id, versionId: old.version.id }, snapshot);
+  if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('missing installed version');
+  const imported = await service.importResources({ projectRoot: snapshot.projectRoot, project: snapshot.project,
+    baseRevision: snapshot.baseRevision, openInstanceId: snapshot.openInstanceId, sourceToken: picked.selection.sourceToken,
+    resources: [{ kind: 'character', id: source.characterId }] });
+  const character = imported.project.characters[0]!;
+  const withShot = new ShotService().create(imported.project, { name: '待试旧镜', durationMs: 1000 });
+  const shot = withShot.shots.at(-1)!;
+  const active = new LayerService().createFromAdaptiveCharacter(withShot, shot.id, character.id, { x: 40, y: 30 });
+  const motion = createCharacterPartAnimationClip(active.project, shot.id, active.layer.id);
+  const withMotion = ProjectSchema.parse({ ...active.project, shots: active.project.shots.map(item => item.id !== shot.id ? item : {
+    ...item, layers: item.layers.map(layer => layer.id === active.layer.id ? { ...layer, shotMotion: motion } : layer),
+  }) });
+  const local = await resourcesTestImage(projects, host.projectRoot, withMotion);
+  await projects.save(host.projectRoot, local.project);
+  snapshot = { ...snapshot, project: (await projects.openReadOnly(host.projectRoot)).project };
+  const originals = await readFile(path.join(host.projectRoot, 'project.json'));
+  const scope = { kind: 'instance', shotId: shot.id, layerId: active.layer.id };
+  const inspect = (proposalPartId?: string) => runLibraryOperation(access, folder, ResourceLibraryOperationSchema.parse({
+    kind: 'sync', characterId: character.id, versionId: next.version.id, impactScope: scope, proposalPartId,
+  }), snapshot);
+  const result = await inspect();
+  expect(result.sync?.occurrenceImpact?.rows).toMatchObject([{ shotId: shot.id, layerId: active.layer.id, parts: [
+    { sourcePartId: originalPart.partId, status: 'available', artwork: { replacementAssetId: local.assetId } },
+    { sourcePartId: vectorPartId, status: 'blocked', reason: 'Graphic 内容或依赖版本已变化；保留本地矢量精修，需单独核对。' },
+  ] }]);
+  await expect(inspect(vectorPartId)).rejects.toThrow('没有经过认可版本核对');
+  expect((await inspect(originalPart.partId)).sync?.verifiedArtworkProposal).toBeDefined();
+  expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
+  const reopened = (await projects.openReadOnly(host.projectRoot)).project;
+  expect(reopened.animations).toEqual(local.project.animations);
+  expect(reopened.characters).toEqual(local.project.characters);
+  expect(reopened.shots).toEqual(local.project.shots);
+});
+
 it('reports exact approved-version reach on nominated old mirrors without offering a shared synchronization', async () => {
   const [{ ResourceLibraryOperationSchema, ResourceLibraryNativeResponseSchema }, { planShotArtworkReturn,
     planReadOnlyShotArtworkComparison }] = await Promise.all([
