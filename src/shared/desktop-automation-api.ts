@@ -839,17 +839,6 @@ const ProductionStep = z.discriminatedUnion('name', [
   characterBoneEditStep,
 ]);
 export type ProductionEdit = z.infer<typeof ProductionStep>;
-const BatchCharacterId = z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]);
-const BatchEditSchema = z.discriminatedUnion('name', [...EditSchema.options,
-  assetEditStep, layerKeyframeStep, characterPartInstanceEditStep, characterBoneEditStep,
-  characterCreateStep.extend({ as: LocalNameSchema.optional() }),
-  characterCompositeCreateStep.extend({ as: LocalNameSchema.optional() }),
-  characterPartsCreateStep.extend({ as: LocalNameSchema.optional() }),
-  characterDefinitionEditStep.extend({ characterId: BatchCharacterId }),
-  characterBoneCreateStep.extend({ characterId: BatchCharacterId }),
-  ShotCreateSchema.extend({ as: LocalNameSchema.optional() }),
-  ShotRenameSchema.extend({ shotId: z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]) }),
-]);
 const ReconcileProduction = z.strictObject({ name: z.literal('production.reconcile'),
   ...Scene, operationId: z.uuid(), generation: z.uuid().optional() });
 const audioPlaceStep = z.strictObject({ name: z.literal('audio.place'), shotId: z.uuid(), assetId: z.uuid(), role: z.enum(['bgm', 'sfx']),
@@ -1003,6 +992,56 @@ const dialogueCreateStep = z.strictObject({ name: z.literal('dialogue.create'), 
 const dialogueEditStep = z.strictObject({ name: z.literal('dialogue.edit'), shotId: z.uuid(), dialogueId: z.uuid(),
   edit: GuardedDialogueEditSchema.refine(edit => edit.kind !== 'voice.splice' && edit.kind !== 'voice.splice.restore',
     'Use the guarded dialogue.voice.splice.preview or dialogue.edit for local voice-splice material.') });
+const BatchTargetId = z.union([z.uuid(), z.strictObject({ ref: LocalNameSchema })]);
+const BatchLayerPlacement = z.discriminatedUnion('kind', [
+  LayerPlacementSchema.options[0], LayerPlacementSchema.options[1].extend({ characterId: BatchTargetId }),
+  LayerPlacementSchema.options[2], LayerPlacementSchema.options[3],
+]);
+const BatchDialogueSpeaker = z.discriminatedUnion('kind', [
+  dialogueCreateStep.shape.speaker.options[0],
+  dialogueCreateStep.shape.speaker.options[1].extend({ characterId: BatchTargetId }),
+]);
+const BatchDialogueEdit = z.discriminatedUnion('kind', [
+  GuardedDialogueEditSchema.options[0].extend({ speaker: z.discriminatedUnion('kind', [
+    GuardedDialogueEditSchema.options[0].shape.speaker.options[0],
+    GuardedDialogueEditSchema.options[0].shape.speaker.options[1].extend({
+      characterId: BatchTargetId, layerId: BatchTargetId.optional(),
+    }),
+  ]) }),
+  ...GuardedDialogueEditSchema.options.slice(1),
+]).refine(edit => edit.kind !== 'voice.splice' && edit.kind !== 'voice.splice.restore',
+  'Use the guarded voice-splice entry for local voice-splice material.');
+const BatchEditSchema = z.discriminatedUnion('name', [
+  DialogueEditSchema.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId }),
+  DialogueAnchorEditSchema.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId }),
+  DialogueTimingEditSchema.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId }),
+  PresetEditSchema, RecipeEditSchema,
+  assetEditStep, layerKeyframeStep.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
+  characterPartInstanceEditStep, characterBoneEditStep,
+  characterCreateStep.extend({ as: LocalNameSchema.optional() }),
+  characterCompositeCreateStep.extend({ as: LocalNameSchema.optional() }),
+  characterPartsCreateStep.extend({ as: LocalNameSchema.optional() }),
+  characterDefinitionEditStep.extend({ characterId: BatchTargetId }),
+  characterBoneCreateStep.extend({ characterId: BatchTargetId }),
+  ShotCreateSchema.extend({ as: LocalNameSchema.optional() }),
+  ShotRenameSchema.extend({ shotId: BatchTargetId }),
+  z.strictObject({ name: z.literal('layer.place'), shotId: BatchTargetId, source: BatchLayerPlacement,
+    as: LocalNameSchema.optional(),
+    position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
+    initialScale: z.number().finite().optional(), cameraSpace: z.enum(['world', 'screen']).optional(),
+    depth: z.strictObject({ side: z.enum(['behind', 'in-front-of']), layerId: BatchTargetId }).optional() }),
+  layerEditStep.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
+  layerTemporalEditStep.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
+  dialogueCreateStep.extend({ shotId: BatchTargetId, speaker: BatchDialogueSpeaker, as: LocalNameSchema.optional() }),
+  dialogueEditStep.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId, edit: BatchDialogueEdit }),
+  audioPlaceStep.extend({ shotId: BatchTargetId, as: LocalNameSchema.optional() }),
+  audioEditStep.extend({ shotId: BatchTargetId, clipId: BatchTargetId }),
+  cameraEditStep.extend({ shotId: BatchTargetId }),
+  z.strictObject({ name: z.literal('shot.edit'), shotId: BatchTargetId, edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('duration'), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) }),
+    z.strictObject({ kind: z.literal('move'), index: TimeMsSchema }),
+  ]) }),
+]);
 const footContactStep = z.strictObject({ name: z.literal('effects.marker.foot-contact'), shotId: z.uuid(), edit: FootContactEditSchema });
 const effectMarkerStep = z.strictObject({ name: z.literal('effects.marker.set'), shotId: z.uuid(),
   markerId: z.uuid().optional(), title: NameSchema, timeMs: TimeMsSchema });
