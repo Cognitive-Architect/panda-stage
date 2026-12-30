@@ -2541,7 +2541,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'episode.compile' && command.mode === 'create') {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', '请重新读取桌面会话。'));
         else if (!options.episodeProduction) reply(failure('NOT_FOUND', '当前会话没有整集制作服务。'));
-        else reply({ ok: true, data: options.episodeProduction.run(command, libraryShelf) });
+        else reply({ ok: true, data: await options.episodeProduction.runCompile(command, libraryShelf, recoveryStore.episodeCompile) });
         return;
       }
       if (command.name === 'episode.produce') {

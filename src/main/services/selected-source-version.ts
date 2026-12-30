@@ -123,7 +123,13 @@ async function withScopedSelectedSource(source: string, assertSourceAccess: (sou
     await assertOpened();
   } finally { await input.close(); }
   await assertSelected();
-  return assertSelected;
+  const assertCurrentSync = () => {
+    guard();
+    if (!matchesSelectedSourceSync(source, version, canonical) || !matchesSelectedSourceSync(canonical, version))
+      throw new SelectedSourceChangedError();
+    guard();
+  };
+  return { assertCurrent: assertSelected, assertCurrentSync };
 }
 
 /** The formal importer subsequently hashes/inspects only the owned copy. */
@@ -140,7 +146,7 @@ export async function copyScopedSelectedSource(source: string, destination: stri
     if (assertDestination || proof?.onOwnedFile) { owned = await output.stat({ bigint: true }); proof?.onOwnedFile?.(destination, owned); }
     const digest = proof?.expectedSha256 || assertDestination ? createHash('sha256') : undefined;
     let offset = 0;
-    const assertCurrent = await withScopedSelectedSource(source, assertSourceAccess, async chunk => {
+    const { assertCurrent } = await withScopedSelectedSource(source, assertSourceAccess, async chunk => {
       digest?.update(chunk);
       let written = 0;
       while (written < chunk.length) {
@@ -188,7 +194,7 @@ export async function copyScopedSelectedSource(source: string, destination: stri
     // again after its final handle closes. Only guarded publication pays
     // this one read; ordinary legacy import stays on the existing path.
     const verify = createHash('sha256');
-    const assertCurrent = await withScopedSelectedSource(destination, () => assertDestination(), async chunk => { verify.update(chunk); }, Number(live.size));
+    const { assertCurrent } = await withScopedSelectedSource(destination, () => assertDestination(), async chunk => { verify.update(chunk); }, Number(live.size));
     await assertCurrent();
     assertDestination();
     if (verify.digest('hex') !== expectedDestinationDigest || !matchesSelectedSourceSync(destination, version))
@@ -206,8 +212,16 @@ export async function copyScopedSelectedSource(source: string, destination: stri
 export async function readScopedSelectedSourceBytes(source: string, assertSourceAccess: (source: string, lexicalOnly: boolean) => void,
   maxBytes: number) {
   const chunks: Buffer[] = [];
-  const assertCurrent = await withScopedSelectedSource(source, assertSourceAccess, async chunk => {
+  const evidence = await withScopedSelectedSource(source, assertSourceAccess, async chunk => {
     chunks.push(Buffer.from(chunk));
   }, maxBytes);
-  return { bytes: Buffer.concat(chunks), assertCurrent };
+  return { bytes: Buffer.concat(chunks), ...evidence };
+}
+
+/** Selected local bytes are verified without retaining the audio in memory. */
+export async function verifyScopedSelectedSourceDigest(source: string, assertSourceAccess: (source: string, lexicalOnly: boolean) => void,
+  expectedSha256: string) {
+  const digest = createHash('sha256');
+  const evidence = await withScopedSelectedSource(source, assertSourceAccess, async chunk => { digest.update(chunk); });
+  return { matches: digest.digest('hex') === expectedSha256, ...evidence };
 }

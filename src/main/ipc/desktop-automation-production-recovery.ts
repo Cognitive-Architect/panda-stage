@@ -80,11 +80,43 @@ const checkpointKey = (file: string) => {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
 
+// An episode create has no existing project revision or renderer plan. Keep
+// its original admission in the same local production-recovery owner, without
+// retaining the source paths or making a persisted request executable.
+const episodeCompileCheckpointSchema = z.strictObject({
+  version: z.literal(1), operationId: z.uuid(), hash: z.string().regex(/^[0-9a-f]{64}$/u),
+  destination: z.string().min(1),
+});
+type EpisodeCompileCheckpoint = z.infer<typeof episodeCompileCheckpointSchema>;
+export interface EpisodeCompileRecoveryStore {
+  read(operationId: string): Promise<EpisodeCompileCheckpoint | null>;
+  reserve(checkpoint: EpisodeCompileCheckpoint): Promise<void>;
+}
+
 export function createProductionRecoveryStore(userData: string) {
   function file(operationId: string) {
     return path.join(userData, 'production-recovery', z.uuid().parse(operationId) + '.json');
   }
+  const compileFile = (operationId: string) => path.join(userData, 'production-recovery', 'episode-compile', z.uuid().parse(operationId) + '.json');
+  const episodeCompile: EpisodeCompileRecoveryStore = {
+    read: operationId => {
+      const target = compileFile(operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(target), async () => {
+        const record = await readBoundedJsonFile(target, maxBytes, episodeCompileCheckpointSchema, 'Episode compile checkpoint');
+        if (record && record.operationId !== operationId) throw Error('Episode compile checkpoint identity mismatch.');
+        return record;
+      });
+    },
+    reserve: checkpoint => {
+      const record = episodeCompileCheckpointSchema.parse(checkpoint);
+      const targetPath = compileFile(record.operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), () =>
+        writeDurableJsonFile(record, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+          maxBytes, label: 'Episode compile checkpoint', replaceExisting: false }));
+    },
+  };
   return {
+    episodeCompile,
     read: async (operationId: string) => {
       const targetPath = file(operationId);
       return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {

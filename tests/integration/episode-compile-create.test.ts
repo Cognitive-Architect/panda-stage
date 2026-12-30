@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { realpathSync, rmSync, symlinkSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,6 +9,7 @@ import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -71,13 +73,13 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
     const receipt = JSON.parse(await readFile(data.receiptPath, 'utf8'));
     expect(receipt).toMatchObject({ operationId, projectId: reopened.project.id, shots: [{ key: 'first', shotId: shot.id }] });
     expect(JSON.stringify(receipt)).not.toContain(source);
-    expect(await submit()).toMatchObject({ data: { status: 'running' } });
-    await vi.waitFor(async () => expect(await status()).toMatchObject({ data: { status: 'completed', projectId: reopened.project.id, phase: '复用' } }));
+    expect(await submit()).toMatchObject({ data: { status: 'completed', projectId: reopened.project.id, phase: '复用' } });
     expect(await readdir(output)).toEqual(['正式合成.pandastage']);
     const restarted = owner();
     const request = EpisodeCompileCreateCommand.parse({ name: 'episode.compile', ...command, action });
-    restarted.run(request, shelf);
-    await vi.waitFor(() => expect(restarted.run({ ...request, action: { kind: 'status' } }, shelf)).toMatchObject({
+    const compileRecovery = createProductionRecoveryStore(root).episodeCompile;
+    await restarted.runCompile(request, shelf, compileRecovery);
+    await vi.waitFor(async () => expect(await restarted.runCompile({ ...request, action: { kind: 'status' } }, shelf, compileRecovery)).toMatchObject({
       status: 'completed', phase: '复用', projectId: reopened.project.id }));
     expect(await run('help', { command: 'episode.compile' })).toMatchObject({ data: { headlessModes: ['create'], requiresEditor: false } });
 
@@ -423,3 +425,296 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
     expect(new Set(await readdir(output))).toEqual(beforeCancel);
   } finally { await stop(); shelf.close(); await rm(root, { recursive: true, force: true }); }
 }, 20000);
+
+type CompileFixtureResult = { status: string; projectRoot: string; projectId: string; receiptPath: string; gaps?: unknown };
+
+async function withCompileRecoveryFixture(check: (fixture: {
+  root: string; output: string; source: string; wave: Buffer;
+  action: Extract<ReturnType<typeof EpisodeCompileCreateCommand.parse>['action'], { kind: 'submit' }>;
+  submit: (operationId: string, action: Extract<ReturnType<typeof EpisodeCompileCreateCommand.parse>['action'], { kind: 'submit' }>) => Promise<CompileFixtureResult>;
+  status: (operationId: string) => Promise<CompileFixtureResult>;
+  settle: (operationId: string) => Promise<CompileFixtureResult>;
+  restart: () => Promise<void>;
+  call: (name: string, params: object) => Promise<CompileFixtureResult>;
+  shelf: ReturnType<typeof createArsenalShelf>;
+}) => Promise<void>) {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-compile-recovery-'));
+  const source = path.join(root, 'sources'), output = path.join(root, 'output');
+  await mkdir(source); await mkdir(output);
+  const background = path.join(source, '背景.png'), voice = path.join(source, '旁白.wav');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR/0AAAAASUVORK5CYII=', 'base64');
+  const wave = Buffer.alloc(44 + 8000);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8); wave.writeUInt32LE(16, 16);
+  wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22); wave.writeUInt32LE(8000, 24);
+  wave.writeUInt32LE(16000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+  wave.write('data', 36); wave.writeUInt32LE(wave.length - 44, 40);
+  await writeFile(background, png); await writeFile(voice, wave);
+  const shelf = createArsenalShelf(root);
+  const audioProbe = new FFmpegAdapter(process.platform === 'win32' ? { ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
+    ffprobePath: path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') } : { ffmpegPath: 'ffmpeg', ffprobePath: 'ffprobe' });
+  let stop: Awaited<ReturnType<typeof startDesktopAutomation>> | undefined;
+  let run: Awaited<ReturnType<typeof desktopAutomationSocket>>;
+  let sessionId: string;
+  const restart = async () => {
+    await stop?.();
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const service = new EpisodeProductionService({ audioProbe } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
+    stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
+      userData: root, appVersion: 'test', cliFile: 'test', libraryShelf: shelf, episodeProduction: service });
+    const descriptor = (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!;
+    run = await desktopAutomationSocket(path.join(root, descriptor));
+    sessionId = (await run('session.info')).data.sessionId;
+  };
+  try {
+    await shelf.setAgentAccess(source, { level: 4 }); await shelf.setAgentAccess(output, { level: 5 });
+    await restart();
+    const action = EpisodeCompileCreateCommand.parse({ name: 'episode.compile', mode: 'create', sessionId: sessionId!, operationId: randomUUID(),
+      action: { kind: 'submit', parentDirectory: output, name: '第一次', media: { bg: background, voice },
+        recordings: { '1': 'voice' }, sheet: { version: 2, source: { key: 'opening', version: '1' }, operation: 'create',
+          productionMode: 'strict', authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'first', fidelity: 'script-cast',
+            script: '镜头：开场\n时长：1800ms\n背景：背景\n对白：\n旁白：开始了。' }] } } }).action;
+    if (action.kind !== 'submit') throw new Error('missing fixture submission');
+    const submit = async (operationId: string, submission: typeof action) => (await run('episode.compile',
+      { mode: 'create', sessionId, operationId, action: submission })).data;
+    const status = async (operationId: string) => (await run('episode.compile',
+      { mode: 'create', sessionId, operationId, action: { kind: 'status' } })).data;
+    const settle = (operationId: string) => vi.waitFor(async () => {
+      const result = await status(operationId);
+      expect(result.status).not.toBe('running');
+      return result;
+    }, { timeout: 5000 });
+    const call = async (name: string, params: object) => (await run(name, { ...params, sessionId })).data;
+    await check({ root, output, source, wave, action, submit, status, settle, restart, call, shelf });
+  } finally { await stop?.(); shelf.close(); await rm(root, { recursive: true, force: true }); }
+}
+
+it('keeps a compile operation bound to its original delivery after a service restart', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {
+    const id = randomUUID();
+    expect(await submit(id, action)).toMatchObject({ status: 'running' });
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed' });
+    await restart();
+    expect(await submit(id, { ...action, name: '第二次' })).toMatchObject({ status: 'conflict' });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectRoot: original.projectRoot, projectId: original.projectId });
+    expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    await shelf.setAgentAccess(output, { level: 3 });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(JSON.stringify(await status(id))).not.toContain(original.projectRoot);
+    await shelf.setAgentAccess(output, { level: 5 });
+    await rename(original.projectRoot, path.join(output, '保留旧件'));
+    await restart();
+    expect(await submit(id, action)).toMatchObject({ status: 'unknown' });
+    expect(await readdir(output)).toEqual(['保留旧件']);
+  });
+});
+
+it('rechecks missing or replaced owned recording bytes without modifying the editable delivered project', async () => {
+  await withCompileRecoveryFixture(async ({ wave, action, submit, settle, status, restart }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed' });
+    const project = (await new ProjectService().openReadOnly(original.projectRoot)).project;
+    const shot = project.shots[0]!;
+    const line = shot.dialogues[0]!;
+    const asset = project.assets.find(asset => asset.id === shot.audioClips.find(clip => clip.id === line.audioClipId)?.assetId)!;
+    const file = path.join(original.projectRoot, asset.relativePath);
+    const before = await readFile(path.join(original.projectRoot, 'project.json'));
+    await rename(file, file + '.backup');
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: { missingRecordings: [1] } });
+    await restart();
+    expect(await submit(id, action)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [1], recordingIssues: [ { ordinal: 1, shotId: shot.id, dialogueId: line.id, audioAssetId: asset.id, reason: 'missing' } ] } });
+    const wrong = Buffer.from(wave); wrong[wrong.length - 1] = 1;
+    await writeFile(file, wrong);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [1], recordingIssues: [ { ordinal: 1, reason: 'changed-or-unavailable' } ] } });
+    await writeFile(file, wave);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    expect(await readFile(path.join(original.projectRoot, 'project.json'))).toEqual(before);
+  });
+});
+
+it('keeps usable draft media with exact key mapping when an authorized spare image is malformed', async () => {
+  await withCompileRecoveryFixture(async ({ source, output, action, submit, settle, restart, status }) => {
+    const invalid = path.join(source, '备用.png');
+    await writeFile(invalid, 'not a PNG');
+    const id = randomUUID();
+    const draftAction = { ...action, media: { bad: invalid, ...action.media },
+      sheet: { ...action.sheet, productionMode: 'draft' as const } };
+    await submit(id, draftAction);
+    const draft = await settle(id);
+    expect(draft, JSON.stringify(draft)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [], failedMedia: [{ key: 'bad', sourceName: '备用.png' }] } });
+    const project = (await new ProjectService().openReadOnly(draft.projectRoot)).project;
+    expect(project.shots[0]!.backgroundLayerId).toBeTruthy();
+    expect(project.shots[0]!.dialogues[0]!.audioClipId).toBeTruthy();
+    const receipt = JSON.parse(await readFile(draft.receiptPath, 'utf8'));
+    expect(receipt.media).toEqual(expect.arrayContaining([{ key: 'bad', sourceName: '备用.png', importStatus: 'rejected', code: expect.any(String) },
+      expect.objectContaining({ key: 'bg', kind: 'image' }), expect.objectContaining({ key: 'voice', kind: 'audio' })]));
+    await restart();
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: draft.gaps });
+    const strict = randomUUID();
+    await submit(strict, { ...draftAction, name: '严格', recordings: { '1': 'bad' }, sheet: { ...action.sheet, productionMode: 'strict' } });
+    expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: { missingRecordings: [1], failedMedia: [{ key: 'bad' }] } });
+    expect(await readdir(output)).not.toContain('严格.pandastage');
+  });
+});
+
+it('recovers an existing draft and its original missing recording ordinals with the exterior source offline', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, status, restart, shelf }) => {
+    const id = randomUUID();
+    const draft = { ...action, recordings: {}, sheet: { ...action.sheet, productionMode: 'draft' as const } };
+    await submit(id, draft);
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed', gaps: { missingRecordings: [1] } });
+    await rename(source, path.join(root, 'offline'));
+    await shelf.setAgentAccess(output, { level: 4 });
+    await restart();
+    expect(await submit(id, draft)).toMatchObject({ status: 'completed', projectId: original.projectId, gaps: { missingRecordings: [1] } });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId, gaps: { missingRecordings: [1] } });
+    await shelf.setAgentAccess(output, { level: 5 });
+    const newId = randomUUID();
+    await submit(newId, { ...draft, name: '新作' });
+    expect(await settle(newId)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+  });
+});
+
+it('never binds a compile admission to one alias target and writes to another', async () => {
+  await withCompileRecoveryFixture(async ({ root, output, action, submit, settle }) => {
+    const otherOutput = path.join(root, 'second-output'), alias = path.join(root, 'output-alias-at-admission');
+    await mkdir(otherOutput);
+    await symlink(output, alias, 'junction');
+    const id = randomUUID();
+    const actualNative = realpathSync.native;
+    let retargeted = false;
+    const resolve = vi.spyOn(realpathSync, 'native').mockImplementation((...args) => {
+      const result = actualNative(...args);
+      if (!retargeted && path.resolve(String(args[0])) === alias) {
+        retargeted = true;
+        rmSync(alias, { force: true });
+        symlinkSync(otherOutput, alias, 'junction');
+      }
+      return result;
+    });
+    try {
+      const response = await submit(id, { ...action, parentDirectory: alias });
+      const current = response.status === 'running' ? await settle(id) : response;
+      expect(retargeted).toBe(true);
+      expect(current).toMatchObject({ status: 'failed' });
+      expect(await readdir(output)).toEqual([]);
+      expect(await readdir(otherOutput)).toEqual([]);
+      expect(await createProductionRecoveryStore(root).episodeCompile.read(id)).toBeNull();
+    } finally { resolve.mockRestore(); await rm(alias, { force: true }); }
+  });
+});
+
+it('does not admit a competing legacy production while compile identity is being committed', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, call }) => {
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    const id = randomUUID();
+    const { link: actualLink, realpath: actualRealpath } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let linkEntered = false, releaseLink!: () => void, releaseLegacy!: () => void;
+    const linkGate = new Promise<void>(resolve => { releaseLink = resolve; });
+    const legacyGate = new Promise<void>(resolve => { releaseLegacy = resolve; });
+    const linkProbe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      if (String(args[1]).endsWith(path.join('episode-compile', id + '.json'))) {
+        linkEntered = true;
+        await linkGate;
+      }
+      return actualLink(...args);
+    });
+    // In the RED case the legacy owner attempts to start. Keep it at its
+    // original root read and never run a real external speech provider.
+    const legacyProbe = vi.spyOn(fsPromises, 'realpath').mockImplementation(async (...args) => {
+      if (String(args[0]) === legacyOutput) {
+        await legacyGate;
+        throw Error('legacy test intentionally stops before speech');
+      }
+      return actualRealpath(...args);
+    });
+    const pending = submit(id, action);
+    try {
+      await vi.waitFor(() => expect(linkEntered).toBe(true));
+      const legacyId = randomUUID();
+      const competing = await call('episode.produce', { operationId: legacyId, action: { kind: 'submit',
+        parentDirectory: legacyOutput, sheet: { version: 1, name: '其他工程', voice: '测试', faceLibraryPath: path.join(source, 'unused.fla'),
+          cast: [{ role: 'actor', name: '角色', sourcePath: path.join(source, 'unused.fla'), poses: { idle: 'idle' } }],
+          media: { bg: path.join(source, '背景.png') }, shots: [{ id: 'first', title: '镜头', text: '台词', speaker: 'actor',
+            voice: { rate: 0, pitch: 0 }, pauseMs: 0, background: 'bg', actors: [], camera: [{ at: 0, zoom: 1, x: 0, y: 0 }] }] } } });
+      releaseLink();
+      const admitted = await pending;
+      expect(competing).toMatchObject({ status: 'busy' });
+      expect(admitted).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+      expect(await readdir(legacyOutput)).toEqual([]);
+    } finally {
+      releaseLink(); releaseLegacy();
+      await pending.catch(() => undefined);
+      linkProbe.mockRestore(); legacyProbe.mockRestore();
+    }
+  });
+});
+
+it('keeps a known undispatched admission available for explicit same-operation retry after grant restoration', async () => {
+  await withCompileRecoveryFixture(async ({ output, root, action, submit, settle, status, shelf }) => {
+    const id = randomUUID();
+    const { link: actualLink } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let revoked = false;
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      await actualLink(...args);
+      if (!revoked && String(args[1]).endsWith(path.join('episode-compile', id + '.json'))) {
+        revoked = true;
+        await shelf.setAgentAccess(output, { level: 4 });
+      }
+    });
+    try {
+      expect(await submit(id, action)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L5' });
+      expect(revoked).toBe(true);
+      expect(await readdir(output)).toEqual([]);
+      expect(await createProductionRecoveryStore(root).episodeCompile.read(id)).toMatchObject({ operationId: id });
+      expect(await status(id)).toMatchObject({ status: 'failed' });
+      await shelf.setAgentAccess(output, { level: 5 });
+      expect(await submit(id, { ...action, name: '改名' })).toMatchObject({ status: 'conflict' });
+      expect(await submit(id, action)).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    } finally { probe.mockRestore(); }
+  });
+});
+
+it('retains the original parent pin through durable reservation and never redirects a retry', async () => {
+  await withCompileRecoveryFixture(async ({ root, output, action, submit, settle }) => {
+    const otherOutput = path.join(root, 'second-output'), alias = path.join(root, 'output-alias-before-dispatch');
+    await mkdir(otherOutput);
+    await symlink(output, alias, 'junction');
+    const id = randomUUID(), submission = { ...action, parentDirectory: alias };
+    const { link: actualLink } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let retargeted = false;
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      await actualLink(...args);
+      if (!retargeted && String(args[1]).endsWith(path.join('episode-compile', id + '.json'))) {
+        retargeted = true;
+        await rm(alias, { force: true });
+        await symlink(otherOutput, alias, 'junction');
+      }
+    });
+    try {
+      expect(await submit(id, submission)).toMatchObject({ status: 'failed' });
+      expect(retargeted).toBe(true);
+      expect(await readdir(output)).toEqual([]);
+      expect(await readdir(otherOutput)).toEqual([]);
+      expect(await submit(id, submission)).toMatchObject({ status: 'failed' });
+      expect(await readdir(otherOutput)).toEqual([]);
+      await rm(alias, { force: true });
+      await symlink(output, alias, 'junction');
+      expect(await submit(id, submission)).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+      expect(await readdir(otherOutput)).toEqual([]);
+    } finally { probe.mockRestore(); await rm(alias, { force: true }); }
+  });
+});

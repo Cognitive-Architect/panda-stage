@@ -10,9 +10,13 @@ import { planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
 import { parseScriptPerformanceInput } from '../../domain/scene/scriptPerformanceInput';
 import { ProjectService } from './ProjectService';
 import { AtomicWriteCommitRejectedError, ProjectFileSystemService } from './ProjectFileSystemService';
-import { SelectedSourceAccessDenied, SelectedSourceChangedError, copyScopedSelectedSource, readScopedSelectedSourceBytes } from './selected-source-version';
+import { SelectedSourceAccessDenied, SelectedSourceChangedError, copyScopedSelectedSource, readScopedSelectedSourceBytes, verifyScopedSelectedSourceDigest } from './selected-source-version';
 import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { AssetImportService } from './AssetImportService';
+import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
+import type { EpisodeCompileRecoveryStore } from '../ipc/desktop-automation-production-recovery';
+import { isInsideDirectory } from './project-asset-path';
+import { z } from 'zod';
 import type { AudioMetadataProbe } from './AssetMetadataService';
 import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor } from './episode-timeline';
@@ -21,7 +25,7 @@ type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService'
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
   receiptPath?: string; shotCount?: number; message?: string; operationId?: string;
   delivery?: 'editable-project' | 'editable-project-with-gaps'; saveStatus?: 'saved'; next?: string;
-  gaps?: { missingRecordings: number[]; shotKeys: string[] }; cleanupPending?: true };
+  gaps?: CompileGaps; cleanupPending?: true };
 class EpisodeCancelled extends Error {}
 class EpisodeCompileRejected extends Error {}
 type Access = {
@@ -33,6 +37,27 @@ class EpisodeAccessDenied extends Error {
 }
 
 const MAX_EPISODE_REUSE_JSON_BYTES = 64 * 1024 * 1024;
+
+const failedMediaSchema = z.object({ key: z.string(), sourceName: z.string(), code: z.string() });
+const recordingIssueSchema = z.object({ ordinal: z.int().positive(), shotId: z.uuid(), dialogueId: z.uuid(),
+  audioAssetId: z.uuid(), reason: z.enum(['missing', 'changed-or-unavailable']) });
+const compileGapsSchema = z.object({ missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
+  failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional() });
+type CompileGaps = z.infer<typeof compileGapsSchema>;
+type RecordingIssue = z.infer<typeof recordingIssueSchema>;
+
+const compileReceiptSchema = z.object({ version: z.literal(2), hash: z.string().regex(/^[0-9a-f]{64}$/u), operationId: z.uuid(),
+  projectId: z.uuid(), delivery: z.enum(['editable-project', 'editable-project-with-gaps']),
+  shots: z.array(z.object({ key: z.string(), shotId: z.uuid().nullish() })),
+  dialogues: z.array(z.object({ ordinal: z.int().positive(), shotId: z.uuid().nullish(), dialogueId: z.uuid().nullish(),
+    audioClipId: z.uuid().nullish(), audioAssetId: z.uuid().nullish() })),
+  media: z.array(z.union([
+    z.object({ assetId: z.uuid(), sha256: z.string().regex(/^[0-9a-f]{64}$/u) }),
+    failedMediaSchema.extend({ importStatus: z.literal('rejected') }),
+  ])),
+  gaps: compileGapsSchema.optional(),
+});
+
 
 type Submission = Extract<EpisodeProductionRequest['action'], { kind: 'submit' }>;
 type CompileSubmission = Extract<EpisodeCompileCreateRequest['action'], { kind: 'submit' }>;
@@ -89,6 +114,106 @@ function pinCompileScope(action: CompileSubmission, access: Access) {
 type CompileScope = ReturnType<typeof pinCompileScope>;
 
 
+function originalDestination(action: CompileSubmission, access: Access) {
+  const raw = path.resolve(action.parentDirectory, action.name + '.pandastage');
+  assertReadDestination(access, raw);
+  const rawParent = path.dirname(raw), parent = realpathSync.native(rawParent);
+  const destination = path.join(parent, path.basename(raw));
+  assertReadDestination(access, destination);
+  const pinnedParent = pinOwnedDirectory(parent);
+  const assertOriginal = () => {
+    assertReadDestination(access, raw); assertReadDestination(access, destination);
+    pinnedParent();
+    if (pathKey(realpathSync.native(rawParent)) !== pathKey(parent)) throw new OwnedDirectoryChangedError();
+  };
+  return { destination, assertOriginal };
+}
+
+function assertReadDestination(access: Access, destination: string) {
+  if (!path.isAbsolute(destination) || !destination.toLowerCase().endsWith('.pandastage') ||
+      !access.canOperateLexical(destination, 4, undefined, true)) throw new EpisodeAccessDenied(4);
+}
+
+/** Recovery reads only the allowed target and its own exact recording bytes.
+ * An offline source or loss of write permission cannot require rebuilding it. */
+async function recoverCompile(destination: string, hash: string, operationId: string, access: Access): Promise<{ progress: Progress; assertCurrent: () => void }> {
+  assertReadDestination(access, destination);
+  const assertOwned = pinOwnedDirectory(destination);
+  const assertTarget = () => { assertReadDestination(access, destination); assertOwned(); };
+  const assertSource = (file: string, lexicalOnly: boolean) => {
+    assertTarget();
+    if (!isInsideDirectory(destination, file)) throw new EpisodeAccessDenied(4);
+    if (lexicalOnly) assertLexicalEpisodeSource(access, file);
+    else if (!access.canOperate(file, 4)) throw new EpisodeAccessDenied(4);
+  };
+  const receiptPath = path.join(destination, 'episode-receipt.json');
+  const receipt = await readScopedSelectedSourceBytes(receiptPath, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
+  let prior: z.infer<typeof compileReceiptSchema>;
+  try { prior = compileReceiptSchema.parse(JSON.parse(receipt.bytes.toString('utf8'))); }
+  catch { throw new EpisodeCompileRejected('原制作单回执无法读取。'); }
+  if (prior.hash !== hash || prior.operationId !== operationId)
+    throw new EpisodeCompileRejected('目标工程已有其他制作单，请另存副本。');
+  const projectFile = await readScopedSelectedSourceBytes(path.join(destination, 'project.json'), assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
+  const saved = await new ProjectService().openReadOnly(destination, projectFile.bytes)
+    .catch(() => { throw new EpisodeCompileRejected('原工程无法读取。'); });
+  if (saved.project.id !== prior.projectId || prior.shots.some(row => row.shotId &&
+      !saved.project.shots.some(shot => shot.id === row.shotId))) throw new EpisodeCompileRejected('原工程或镜头身份已变更，请核对回执。');
+  if (prior.dialogues.some(row => {
+    if (!row.dialogueId) return false;
+    const shot = saved.project.shots.find(shot => shot.id === row.shotId);
+    const line = shot?.dialogues.find(line => line.id === row.dialogueId);
+    return !line || (row.audioClipId && (line.audioClipId !== row.audioClipId ||
+      shot?.audioClips.find(clip => clip.id === row.audioClipId)?.assetId !== row.audioAssetId));
+  }) || prior.media.some(row => 'assetId' in row && !saved.project.assets.some(asset =>
+    asset.id === row.assetId && asset.sha256 === row.sha256))) throw new EpisodeCompileRejected('原单的对白或素材身份已变更，保留现有工程。');
+
+  // Only original bound recordings are inspected. The native Project remains
+  // untouched; do not confuse a missing owned leaf with a missing source.
+  const verified = new Map<string, { reason?: RecordingIssue['reason']; assertCurrent?: () => void; authorize: () => void }>();
+  const recordingIssues: RecordingIssue[] = [];
+  const assetsRoot = path.join(destination, 'assets');
+  for (const row of prior.dialogues) {
+    if (!row.audioAssetId || !row.audioClipId || !row.dialogueId || !row.shotId) continue;
+    let evidence = verified.get(row.audioAssetId);
+    if (!evidence) {
+      const asset = saved.project.assets.find(asset => asset.id === row.audioAssetId);
+      if (asset?.kind !== 'audio' || !asset.sha256) throw new EpisodeCompileRejected('原录音身份无法核实，保留现有工程。');
+      const file = path.resolve(destination, asset.relativePath);
+      if (!isInsideDirectory(assetsRoot, file)) throw new EpisodeCompileRejected('原录音路径超出工程素材目录。');
+      const authorize = () => assertSource(file, true);
+      authorize();
+      try {
+        const stat = lstatSync(file);
+        if (!stat.isFile() || stat.isSymbolicLink()) evidence = { reason: 'changed-or-unavailable', authorize };
+        else {
+          const result = await verifyScopedSelectedSourceDigest(file, assertSource, asset.sha256);
+          evidence = result.matches ? { assertCurrent: result.assertCurrentSync, authorize } : { reason: 'changed-or-unavailable', authorize };
+        }
+      } catch (error) {
+        if (error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied || error instanceof OwnedDirectoryChangedError) throw error;
+        evidence = { reason: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'changed-or-unavailable', authorize };
+      }
+      verified.set(row.audioAssetId, evidence);
+    }
+    if (evidence.reason) recordingIssues.push({ ordinal: row.ordinal, shotId: row.shotId, dialogueId: row.dialogueId,
+      audioAssetId: row.audioAssetId, reason: evidence.reason });
+  }
+  const assertCurrent = () => {
+    for (const evidence of verified.values()) { evidence.authorize(); evidence.assertCurrent?.(); }
+    receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget();
+  };
+  assertCurrent();
+  const gaps = recordingIssues.length ? {
+    ...prior.gaps, missingRecordings: [...new Set([...(prior.gaps?.missingRecordings ?? []), ...recordingIssues.map(row => row.ordinal)])].sort((a, b) => a - b),
+    shotKeys: [...new Set([...(prior.gaps?.shotKeys ?? []), ...prior.shots.filter(row => recordingIssues.some(issue => row.shotId === issue.shotId)).map(row => row.key)])],
+    recordingIssues,
+  } : prior.gaps;
+  return { assertCurrent, progress: { status: 'completed', phase: '复用', operationId, projectId: saved.project.id, projectRoot: destination,
+    receiptPath, shotCount: saved.project.shots.length, saveStatus: 'saved',
+    delivery: recordingIssues.length ? 'editable-project-with-gaps' : prior.delivery, next: 'open-editor', ...(gaps && { gaps }) } };
+}
+
+
 // Keep every user-supplied string on stdin, outside the executable script.
 const speechScript = String.raw`$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Speech
@@ -139,7 +264,7 @@ async function speak(sheet: EpisodeSheet, directory: string) {
     recordings: requestOrdinals.map(ordinal => path.join(directory, ordinal + '.wav')) };
 }
 
-async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'media'>, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void, assertOwned?: () => void, ledger?: OwnedTreeLedger) {
+async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'media'>, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void, assertOwned?: () => void, ledger?: OwnedTreeLedger, allowInvalidMedia = false) {
   assertAccess();
   const inputGuards: (() => void)[] = [];
   const stagedVersions = new Map<string, string>();
@@ -193,8 +318,8 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
   // not by the order in which the user sees separate shot/dialogue identities.
   const uniqueRecordings = [...new Set(recordings)];
   const paths = [...uniqueRecordings, ...staged];
-  const ids: string[] = [];
-  const imports: { sourceName: string; status: string }[] = [];
+  const ids: Array<string | undefined> = [];
+  const imports: { sourceName: string; status: string; code: string | null }[] = [];
   for (let i = 0; i < paths.length; i += 100) {
     assertImportedRoot(); assertInputs(); assertAccess();
     const candidates = paths.slice(i, i + 100).map(sourcePath => ({
@@ -211,9 +336,14 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
     for (const [index, result] of batch.results.entries()) {
       if (result.inputIndex !== undefined && result.inputIndex !== index) throw Error('素材导入回执与对应输入不匹配。');
       const id = result.asset?.id ?? result.duplicateOfAssetId;
-      if (!id) throw Error('无法导入 ' + result.sourceName);
-      ids.push(id);
-      imports.push({ sourceName: result.sourceName, status: result.status });
+      // A formally inspected bad file can remain a named gap in an editable
+      // draft. Never downgrade a changed source, denied access, failed copy,
+      // save failure or unknown ownership to an ordinary missing asset.
+      if (!id && (!allowInvalidMedia || i + index < uniqueRecordings.length || result.status !== 'rejected' ||
+          !['ASSET_IMPORT_INVALID_CONTENT', 'ASSET_IMPORT_DECLARED_TYPE_MISMATCH', 'ASSET_IMPORT_UNSUPPORTED_TYPE'].includes(result.code ?? '')))
+        throw Error('无法导入 ' + result.sourceName);
+      ids.push(id ?? undefined);
+      imports.push({ sourceName: result.sourceName, status: result.status, code: result.code });
     }
   }
   // A large import may exhaust the shared preview probe budget. Finish measuring
@@ -226,7 +356,10 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
       asset.durationMs = Math.floor(timing.durationSeconds * 1000);
     }
   }
-  const media = new Map(Object.keys(sheet.media).map((key, i) => [key, ids[i + uniqueRecordings.length]!]));
+  const media = new Map(Object.keys(sheet.media).flatMap((key, i) => {
+    const id = ids[i + uniqueRecordings.length];
+    return id ? [[key, id] as const] : [];
+  }));
   const voiceIds = new Map(uniqueRecordings.map((file, index) => [file, ids[index]!]));
   const voices = recordings.map(file => voiceIds.get(file)!);
   return { projectRoot: created.projectRoot, project: active.project, voices, media, imports: imports.slice(uniqueRecordings.length), assertImportedRoot };
@@ -236,7 +369,82 @@ export class EpisodeProductionService {
   private jobs = new Map<string, { hash: string; progress: Progress; compile?: boolean; cancel?: boolean; scope?: CompileScope }>();
   constructor(private readonly services: Services) {}
 
-  run(request: EpisodeProductionRequest | EpisodeCompileCreateRequest, access: Access) {
+  private compileAdmission = new ProjectOperationCoordinator();
+  private compileAdmissionPending = false;
+
+  run(request: EpisodeProductionRequest, access: Access) {
+    // One native production owner: a legacy submit must not start while a
+    // compile request is acquiring its durable operation identity.
+    if (request.action.kind === 'submit' && this.compileAdmissionPending) return { status: 'busy' };
+    return this.runJob(request, access);
+  }
+
+  async runCompile(request: EpisodeCompileCreateRequest, access: Access, recovery: EpisodeCompileRecoveryStore) {
+    return this.compileAdmission.runExclusive('episode.compile', async () => {
+      const { operationId, action } = request;
+      const job = this.jobs.get(operationId);
+      if (job && !job.compile) return { status: 'conflict', message: '此编号已用于另一份制作单。' };
+      // Let the existing live owner handle cancellation, running status and
+      // known rollback. A completed query or resubmit checks the durable result.
+      if (job && job.progress.status !== 'completed') return this.runJob(request, access);
+      const hash = action.kind === 'submit' ? createHash('sha256').update(JSON.stringify(action)).digest('hex') : undefined;
+      let exclusiveAdmission = false;
+      let undispatched: Progress | undefined;
+      try {
+        const checkpoint = await recovery.read(operationId);
+        if (checkpoint) {
+          assertReadDestination(access, checkpoint.destination);
+          if (hash && checkpoint.hash !== hash) return { status: 'conflict', message: '此编号已用于另一份制作单。' };
+          if (action.kind === 'cancel' && !access.canOperateLexical(checkpoint.destination, 5, undefined, true)) throw new EpisodeAccessDenied(5);
+          // If the live owner still has the original root pin, retain it.
+          job?.scope?.assertCurrent();
+          if (!destinationExists(checkpoint.destination)) return { status: 'unknown', operationId, message: '原制作单结果待核对，不会自动重新建工程。' };
+          const { progress, assertCurrent } = await recoverCompile(checkpoint.destination, checkpoint.hash, operationId, access);
+          assertCurrent();
+          if (job?.progress.cleanupPending) progress.cleanupPending = true;
+          return action.kind === 'cancel' ? { ...progress, cancelAccepted: false } : progress;
+        }
+        if (job || action.kind !== 'submit' || hash === undefined) return { status: 'unknown', operationId };
+        if ([...this.jobs.values()].some(item => item.progress.status === 'running')) return { status: 'busy' };
+        exclusiveAdmission = this.compileAdmissionPending = true;
+        const { destination, assertOriginal } = originalDestination(action, access);
+        assertOriginal();
+        const record = { version: 1 as const, operationId, hash, destination };
+        if (destinationExists(destination)) {
+          // Exact legacy receipt first. Do not enrol an unrelated directory or
+          // reserve a different name on the basis of unverified prior content.
+          const { progress, assertCurrent } = await recoverCompile(destination, hash, operationId, access);
+          assertOriginal(); assertCurrent();
+          await recovery.reserve(record);
+          assertOriginal(); assertCurrent();
+          return progress;
+        }
+        const scope = pinCompileScope(action, access);
+        if (pathKey(scope.destination) !== pathKey(destination)) throw new OwnedDirectoryChangedError();
+        assertOriginal(); scope.assertCurrent();
+        // Exclusive durable admission settles operation identity before any
+        // local writes. A lost reply or restart cannot dispatch another name.
+        await recovery.reserve(record);
+        // This live owner knows nothing was dispatched yet. If permission or
+        // identity changes here, retain the same scope/hash for an explicit
+        // retry after restoration. A restarted process has no such witness.
+        undispatched = { status: 'failed', phase: '准备', operationId };
+        this.jobs.set(operationId, { hash, progress: undispatched, compile: true, cancel: false, scope });
+        scope.assertGrant(access, 4); scope.assertGrant(access, 5); assertOriginal(); scope.assertCurrent();
+        return this.runJob(request, access, scope);
+      } catch (error) {
+        const cause = error instanceof SelectedSourceAccessDenied ? error.cause : error;
+        const message = cause instanceof EpisodeAccessDenied || error instanceof EpisodeCompileRejected
+          ? (cause as Error).message : '原制作单身份或结果无法核对，不会自动重新建工程。';
+        if (undispatched) Object.assign(undispatched, { phase: cause instanceof EpisodeAccessDenied ? '权限暂停' : '准备', message });
+        return undispatched ? { ...undispatched } : { status: 'failed', operationId, message };
+      } finally {
+        if (exclusiveAdmission) this.compileAdmissionPending = false;
+      }
+    });
+  }
+
+  private runJob(request: EpisodeProductionRequest | EpisodeCompileCreateRequest, access: Access, preparedScope?: CompileScope) {
     const { operationId, action } = request;
     const compile = request.name === 'episode.compile';
     const job = this.jobs.get(operationId);
@@ -262,7 +470,7 @@ export class EpisodeProductionService {
     const progress: Progress = { status: 'running', phase: '准备', ...(compile ? { operationId } : {}) };
     let scope: CompileScope | undefined;
     if (request.name === 'episode.compile' && request.action.kind === 'submit') {
-      try { scope = job?.scope ?? pinCompileScope(request.action, access); scope.assertGrant(access, 4); scope.assertGrant(access, 5); scope.assertCurrent(); }
+      try { scope = job?.scope ?? preparedScope ?? pinCompileScope(request.action, access); scope.assertGrant(access, 4); scope.assertGrant(access, 5); scope.assertCurrent(); }
       catch (error) { return { status: 'failed', message: error instanceof EpisodeAccessDenied ? error.message : new OwnedDirectoryChangedError().message }; }
     }
     const admitted = { hash, progress, compile, cancel: false, scope };
@@ -282,7 +490,7 @@ export class EpisodeProductionService {
         error instanceof SelectedSourceChangedError ? '所选素材已变化或无法读取。' : '本地制作未完成，请核对素材和原操作。';
       else if (!compile) progress.message = error instanceof Error ? error.message.slice(0, 700) : '整集制作失败';
     });
-    return progress;
+    return { ...progress };
   }
 
   private async compileMixed(action: CompileSubmission, hash: string, operationId: string, progress: Progress, access: Access, scope: CompileScope, cancelled: () => boolean) {
@@ -305,32 +513,6 @@ export class EpisodeProductionService {
     };
     assertAccess();
     const receiptPath = path.join(dest, 'episode-receipt.json');
-    // Publication recovery is by the persisted original operation, not by a
-    // repeated name alone. Both leaves use the same guarded selected-file reader.
-    if (await stat(dest).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; return null; })) {
-      const receipt = await readScopedSelectedSourceBytes(receiptPath, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
-      let prior;
-      try { prior = JSON.parse(receipt.bytes.toString('utf8')); } catch { throw new EpisodeCompileRejected('原制作单回执无法读取。'); }
-      if (!prior || prior.version !== 2 || prior.hash !== hash || prior.operationId !== operationId ||
-          !Array.isArray(prior.shots) || !Array.isArray(prior.dialogues) || !Array.isArray(prior.media) ||
-          !['editable-project', 'editable-project-with-gaps'].includes(prior.delivery)) throw new EpisodeCompileRejected('目标工程已有其他制作单，请另存副本。');
-      const projectFile = await readScopedSelectedSourceBytes(path.join(dest, 'project.json'), assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
-      const saved = await new ProjectService().openReadOnly(dest, projectFile.bytes).catch(() => { throw new EpisodeCompileRejected('原工程无法读取。'); });
-      if (saved.project.id !== prior.projectId || prior.shots.some((row: { shotId?: string }) => row.shotId &&
-          !saved.project.shots.some(shot => shot.id === row.shotId))) throw new EpisodeCompileRejected('原工程或镜头身份已变更，请核对回执。');
-      if (prior.dialogues.some((row: { shotId?: string; dialogueId?: string; audioClipId?: string; audioAssetId?: string }) => {
-        if (!row.dialogueId) return false;
-        const shot = saved.project.shots.find(shot => shot.id === row.shotId);
-        const line = shot?.dialogues.find(line => line.id === row.dialogueId);
-        return !line || (row.audioClipId && (line.audioClipId !== row.audioClipId ||
-          shot?.audioClips.find(clip => clip.id === row.audioClipId)?.assetId !== row.audioAssetId));
-      }) || prior.media.some((row: { assetId?: string; sha256?: string }) => !saved.project.assets.some(asset =>
-        asset.id === row.assetId && asset.sha256 === row.sha256))) throw new EpisodeCompileRejected('原单的对白或素材身份已变更，保留现有工程。');
-      await receipt.assertCurrent(); await projectFile.assertCurrent(); assertAccess();
-      Object.assign(progress, { status: 'completed', phase: '复用', projectId: saved.project.id, projectRoot: dest,
-        receiptPath, shotCount: saved.project.shots.length, saveStatus: 'saved', delivery: prior.delivery, next: 'open-editor' });
-      return;
-    }
     assertAccess();
     const staging = mkdtempSync(path.join(parent, '.episode-'));
     reservation.assertStaging = pinOwnedDirectory(staging);
@@ -341,15 +523,21 @@ export class EpisodeProductionService {
     try {
       assertAccess();
       progress.phase = '导入和测量';
-      const prepared = await importMedia(staging, { name, media }, [], this.services.audioProbe, assertAccess, assertSource, assertOwned, stageLedger);
+      const prepared = await importMedia(staging, { name, media }, [], this.services.audioProbe, assertAccess, assertSource, assertOwned, stageLedger, true);
       assertAccess();
       const script = sheet.shots.map(row => row.script).join('\n---\n');
       const parsed = parseScriptPerformanceInput(script, prepared.project.characters);
       const ordinals = new Set(parsed.dialogues.map(row => row.ordinal));
+      const failedMedia = Object.keys(media).flatMap((key, index) => {
+        const result = prepared.imports[index]!;
+        return result.status === 'rejected' ? [{ key, sourceName: result.sourceName, code: result.code! }] : [];
+      });
       const audio: Record<number, string | null> = Object.fromEntries([...ordinals].map(ordinal => [ordinal, null]));
       for (const [ordinal, key] of Object.entries(recordings)) {
         const asset = prepared.project.assets.find(asset => asset.id === prepared.media.get(key));
-        if (!ordinals.has(Number(ordinal)) || asset?.kind !== 'audio' || !asset.durationMs) throw new EpisodeCompileRejected('录音绑定不匹配有效对白或实测音长。');
+        if (!ordinals.has(Number(ordinal))) throw new EpisodeCompileRejected('录音绑定不匹配有效对白或实测音长。');
+        if (!asset && failedMedia.some(item => item.key === key)) continue;
+        if (asset?.kind !== 'audio' || !asset.durationMs) throw new EpisodeCompileRejected('录音绑定不匹配有效对白或实测音长。');
         audio[Number(ordinal)] = asset.id;
       }
       progress.phase = '排镜';
@@ -365,17 +553,22 @@ export class EpisodeProductionService {
         const clip = creation.project.shots.find(shot => shot.id === row?.shotId)?.audioClips.find(clip => clip.id === row?.audioClipId);
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
-      const complete = plan.receipt.complete && !missingAudio;
-      if (!complete) progress.gaps = { missingRecordings, shotKeys: plan.receipt.shots.filter(row =>
+      const complete = plan.receipt.complete && !missingAudio && !failedMedia.length;
+      if (!complete) progress.gaps = { missingRecordings, ...(failedMedia.length && { failedMedia }), shotKeys: plan.receipt.shots.filter(row =>
         row.proposed !== 'add-candidate' || row.requirements.some(item => item.required) ||
         row.sceneBindings.some(item => item.binding !== 'candidate-bound') || row.references.some(item => item.binding !== 'candidate-bound') ||
         !!row.missingOrConflicts?.length || row.dialogues?.some(item => item.status !== 'scheduled')).map(row => row.key) };
       if (sheet.productionMode === 'strict' && !complete) throw new EpisodeCompileRejected('严格制作单有缺项，未发布新工程。');
       const delivery = complete ? 'editable-project' : 'editable-project-with-gaps';
       const receipt = { version: 2, hash, operationId, source: sheet.source, projectId: creation.project.id, delivery,
-        media: [...prepared.media].map(([key, id], index) => { const asset = prepared.project.assets.find(item => item.id === id)!;
+        media: Object.keys(media).map((key, index) => {
+          const result = prepared.imports[index]!;
+          const id = prepared.media.get(key);
+          if (!id) return { key, sourceName: result.sourceName, importStatus: result.status, code: result.code };
+          const asset = prepared.project.assets.find(item => item.id === id)!;
           return { key, assetId: id, sha256: asset.sha256, kind: asset.kind,
-            sourceName: prepared.imports[index]!.sourceName, importStatus: prepared.imports[index]!.status }; }),
+            sourceName: result.sourceName, importStatus: result.status };
+        }),
         shots: creation.shots, dialogues: creation.dialogues,
         issues: plan.receipt.shots.map(row => ({ key: row.key, proposed: row.proposed,
           materialAuthorization: row.materialAuthorization, sceneIssues: row.missingOrConflicts,
