@@ -749,11 +749,12 @@ function readableSkippedLabel(
   }
 }
 
-function canSplitContainer(node: EvaluatedFlaGraphicNode): boolean {
-  // Applying a group mask, tint or opacity to each isolated child can change
-  // the pixels where the children overlap. Keep that group intact.
-  return (node.source.type === 'group' || node.source.type === 'symbol') &&
-    node.children.length > 0 && !evaluateFlaGraphicNodeCompositePlan(node).needsComposite;
+// Neutral wrappers draw into the parent's canvas. Only a composited ancestor
+// starts a fresh backdrop and isolates a descendant blend from earlier siblings.
+function blendsWithBackdrop(node: EvaluatedFlaGraphicNode): boolean {
+  const plan = evaluateFlaGraphicNodeCompositePlan(node);
+  if (plan.needsComposite) return plan.blendMode !== 'normal';
+  return node.children.some(blendsWithBackdrop);
 }
 
 /**
@@ -805,6 +806,28 @@ export function collectFlaGraphicSubtreeSelections(
     }
     return sortedChildrenByDrawOrder(layer.nodes);
   });
+  const bounds = (node: EvaluatedFlaGraphicNode): GraphicWorldAabb | null => {
+    const rect = measureFlaGraphicSubtreeBounds(selectFlaGraphicSubtreeVisual(evaluated, node.path), input.assets);
+    return rect && { minX: rect.x, minY: rect.y, maxX: rect.x + rect.width, maxY: rect.y + rect.height };
+  };
+  const hasSiblingBlend = (nodes: readonly EvaluatedFlaGraphicNode[]) => nodes.some((node, index) => {
+    if (!index || !blendsWithBackdrop(node)) return false;
+    const top = bounds(node);
+    if (!top) return true;
+    return nodes.slice(0, index).some(previous => {
+      const bottom = bounds(previous);
+      return !bottom || aabbsOverlap(top, bottom);
+    });
+  });
+  const canSplitContainer = (node: EvaluatedFlaGraphicNode) =>
+    node.children.length > 0 && !evaluateFlaGraphicNodeCompositePlan(node).needsComposite &&
+    !hasSiblingBlend(sortedChildrenByDrawOrder(node.children));
+  if (hasSiblingBlend(roots)) {
+    // No enclosing subtree can reproduce the top-level composite. Leave this
+    // pose as its original Graphic rather than baking or dropping its backdrop.
+    return { selections: [], skipped: [], candidateCount: roots.length,
+      warnings: ['顶层混合效果依赖下方图层，当前姿势保留原元件。'] };
+  }
   // Follow neutral wrappers to the first actual set of editable siblings.
   while (roots.length === 1 && canSplitContainer(roots[0]!)) {
     roots = sortedChildrenByDrawOrder(roots[0]!.children);

@@ -382,6 +382,29 @@ describe('collectFlaGraphicSubtreeSelections (#1203 V1-A)', () => {
     expect(separate.selections.map(item => item.label)).toEqual(['后发', '前发']);
   });
 
+  it('retains the authored backdrop when a sibling blends across an otherwise neutral wrapper', () => {
+    const back = makeSubtreeGroupNode('back', '脸', 0, 0, 0);
+    const tint: FlaGraphicStructureNode = {
+      id: 'tint', type: 'symbol', symbolRef: '阴影', nestedDefinitionId: 'Sym/Head',
+      blendMode: 'multiply', drawOrder: 1, localTransform: matrix(10, 10),
+    };
+    const wrapper: FlaGraphicStructureNode = {
+      id: 'wrapper', type: 'group', groupId: '人物', drawOrder: 0, localTransform: matrix(),
+      children: [back, tint],
+    };
+    const collect = (nodes: FlaGraphicStructureNode[]) => {
+      const { project, definition } = makeRichGraphicProject(nodes);
+      return collectFlaGraphicSubtreeSelections({ definition, frameOrdinal: 0, assets: project.assets });
+    };
+    expect(collect([wrapper]).selections.map(s => s.nodePath)).toEqual([['wrapper']]);
+    expect(collect([wrapper, makeSubtreeGroupNode('hat', '帽子', 1, 0, 0)]).selections.map(s => s.label))
+      .toEqual(['人物', '帽子']);
+    const direct = collect([back, tint]);
+    expect(direct.selections).toHaveLength(0);
+    expect(direct.warnings.join('')).toContain('混合');
+    expect(collect([back, { ...tint, localTransform: matrix(200, 0) }]).selections).toHaveLength(2);
+  });
+
   it('does not auto-split a single Shape into multiple parts', () => {
     const singleShape: FlaGraphicStructureNode = {
       id: 'only-shape',
