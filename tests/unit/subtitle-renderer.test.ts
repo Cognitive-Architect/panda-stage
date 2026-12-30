@@ -4,6 +4,15 @@ import { SubtitleRenderer } from '../../src/renderer/features/subtitles/Subtitle
 import { DEFAULT_SUBTITLE_STYLE } from '../../src/shared/preview/subtitle-layout';
 
 describe('SubtitleRenderer hit authority', () => {
+  it.each(['第一行\n第二行', '心声'.repeat(20)])('keeps both caption rows visible and centered for %s', text => {
+    const element = SubtitleRenderer({ text, style: undefined })!;
+    const [box, label] = element.props.children as [{ props: { y: number; height: number } },
+      { props: { y: number; height: number; text: string; fontSize: number; lineHeight: number } }];
+    expect(label.props.text.split('\n')).toHaveLength(2);
+    expect(label.props.height).toBeGreaterThanOrEqual(2 * label.props.fontSize * label.props.lineHeight);
+    expect(label.props.y + label.props.height / 2).toBe(box.props.y + box.props.height / 2);
+  });
+
   it('makes the caption group and every visual child non-listening', () => {
     const element = SubtitleRenderer({ text: '字幕', style: undefined });
     expect(element).not.toBeNull();
