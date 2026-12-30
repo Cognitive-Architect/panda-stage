@@ -118,7 +118,7 @@ ${prefix?.muted ? '<p role="status">开头同期声已失效，当前为静音�
 <label id="overlay-control" hidden>画面对照 <select id="overlay"><option value="">关闭</option></select></label>
 <label id="comparison-mode-control" hidden>对照方式 <select id="comparison-mode"><option value="overlay">同帧叠加</option>
 <option value="ghost">上一帧残影</option><option value="difference">同帧视觉差异</option></select></label></header>
-<details id="playback-metrics"><summary>回放统计</summary><output id="playback-metrics-body"></output></details>
+<details id="playback-metrics"><summary id="playback-review-state">回放统计</summary><output id="playback-metrics-body"></output></details>
 <section id="overlay-pane" hidden aria-label="画面对照"><canvas id="overlay-picture" aria-label="首版与选中版叠加原景" hidden></canvas><p id="overlay-status" role="status" hidden></p></section>
 <main id="lanes"></main>
 <script>
@@ -676,8 +676,40 @@ function snapshotMetrics(){
     bothDisplayedCount:run.allDisplayed.size,lanes:laneStats,lastRun,
     stallCount,stallMs:Math.round(stallTotalMs+liveStallMs),maxAudioDriftMs:metrics.maxAudioDriftMs};
 }
+// A comparison's evidence is local to this viewer. Do not equate Main's
+// prepared files, a resolved play promise or canvas submission with viewing
+// or acceptance. Use the existing per-run evidence, not a new playback clock.
+function renderReviewState(client){
+  if(!observationDiagnostic)return;
+  const summary=byId('playback-review-state');
+  if(!summary)return;
+  let message='回放核对 · 观察已失效，请重新观察 · 本页未记录导演认可';
+  if(!targetInvalid){
+    const selected=Number(listen.value), label=columns[selected]?.label??'未选声音';
+    const frame=observationDiagnostic.targetFrame;
+    const target=frame===undefined?'当前画格 '+(client.drawSubmitted===columns.length?'已提交画布':'待提交'):
+      '目标 F'+frame+(targetPairDrawMs===null?' 待提交':' 已提交画布');
+    const ready=client.state==='joint-ready'?'短窗可播':client.state==='picture-only'?'短窗仅画面':
+      client.state==='audio-unavailable'?'短窗同期声不可用':'短窗待核对';
+    const matching=entry=>entry&&!entry.failed&&entry.selection===listen.value&&entry.direction==='forward'&&
+      entry.rate===1&&!entry.aligned&&direction.value==='forward'&&playRate()===1&&!alignedView();
+    const now=matching(run)&&run.started&&run.allDisplayed.size>1?run:null;
+    // History deliberately survives unstarted runs. Only an immediate pause
+    // may describe the previous run in the live summary.
+    const prior=!now&&!run.started&&matching(lastRun)&&run.number===lastRun.number+1&&
+      lastRun.endReason==='pause'&&lastRun.allDisplayed>1?lastRun:null;
+    const measured=now??prior;
+    const lane=measured?.lanes[selected];
+    const sound=observationDiagnostic.lanes[selected]?.sound;
+    const progress=!lane?'原速播放待证':sound==='scheduled'&&lane.playAcknowledgedMs!==null&&lane.audioAdvancedMs!==null
+      ?'原速画声已推进（画布与媒体时钟）':sound==='silent'?'原速画面已推进（计划静音）':'原速画面已推进，声轨前进待证';
+    message='回放核对 · '+target+' · '+ready+' · '+label+' · '+progress+(prior?'（上段）':'')+' · 本页未记录导演认可';
+  }
+  if(summary.textContent!==message)summary.textContent=message;
+}
 function renderMetrics(){
   const client=recordClientReadiness();
+  renderReviewState(client);
   if(!metricsEl?.open||!metricsBody)return;
   const m=snapshotMetrics(), fmt=v=>v===null?'—':Math.round(v)+' ms';
   const prev=m.lastRun?' · 上轮 画布绘制 '+m.lastRun.displayed+' 帧 · 跳 '+m.lastRun.skipped+' 帧'+
