@@ -35,6 +35,7 @@ import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../doma
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
+import { compileEpisodeScene } from './desktopAutomationEpisode';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
 import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/KneeAuditionService';
@@ -524,7 +525,7 @@ export async function executeDesktopNativeGeometry(request: DesktopAutomationRen
   return executeDesktopAutomation({ ...request, geometry }, previewDraft);
 }
 
-export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry },
+export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry; episodeAudioMs?: ReadonlyMap<string, number> },
   previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined,
   closePreview?: () => void): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
@@ -583,6 +584,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'episode.compile') {
+      const result = compileEpisodeScene(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
+      if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '制作单已超时，未写入镜头。');
+      const preview = command.mode === 'plan';
+      if (!preview && result.project !== current.project) {
+        editorProjectStore.editProject(() => result.project, '按制作单编排镜头');
+      }
+      return outcome(current.revision, { status: preview ? 'planned' : result.project === current.project ? 'reused' : 'applied',
+        ...result.receipt });
+    }
     if (command.name === 'director.unit.apply') {
       if (!request.productionOperationId) return fail('INVALID_REQUEST', 'A formal production operation is required.');
       const plan = planDesktopDirectorUnit(current.project, command.revision, (target, value) => {

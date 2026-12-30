@@ -6,6 +6,7 @@ import { analyzeDesktopDialogueSplice, executeDesktopDialogueSplice } from './de
 import { executeDesktopScriptLineVoiceRevision } from './desktopAutomationScriptLineVoiceRevision';
 import { inspectAudioOnset } from './desktopAutomationAudioOnset';
 import { prepareDesktopVoiceAudition } from './desktopAutomationVoiceAudition';
+import { prepareEpisodeAudio } from './desktopAutomationEpisode';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runRegionOcclusionSource } from './regionOcclusionSource';
@@ -114,7 +115,10 @@ export function useDesktopAutomation(state: EditorState): void {
         }
         // Main freezes the committed revision for observeAfter. Publish the editor
         // snapshot before replying, without turning a sync failure into a failed edit.
-        const asynchronous = request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
+        const asynchronous = !expired && request.command.name === 'episode.compile'
+          ? prepareEpisodeAudio(request, request.command, canCommit,
+              episodeAudioMs => executeDesktopAutomation({ ...request, episodeAudioMs }, latest.current.previewDraft))
+          : request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
             && request.command.action.observeAfter && syncAssetImport
           ? (async () => {
               const result = executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration);

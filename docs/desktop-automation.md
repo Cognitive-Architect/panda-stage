@@ -149,6 +149,15 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 要按鞋底、肩或道具握点摆动作，用 `layer.keyframe` 的 `edit:{kind:"place-points",anchorLayerId,keys:[{timeMs,localPoint,stagePoint,rotationDeg?,scaleX?,scaleY?}]}`。动作图层选本层或当帧直接父级。`localPoint` 为相对接触图层原点的像素偏移，向右、向下为正，`stagePoint` 为期望落点，二者均用 `{x,y}`；默认处于世界坐标（兼容 `editablePivot.world`），若传入相机画面点选得到的 `editablePivot.stage`，请同时传 `stagePointSpace:"stage"`（可选 `throughCamera`，默认 `true`）由后端换算回世界坐标。基于 `stage-pick`/`object` 点选结果写回时，可附带返回的 `pickToken` 作为 `expectedPick` 独立校验工程实例、镜头、目标、出场、演法、时间与相机模式，失效即拒绝写入。角度增量和缩放倍率沿用根属性含义，缺省取编辑前该帧的值；批次内任一帧修改了旋转或缩放时，本批各帧均会固定该通道，避免前帧改动静默改变后帧。要让鞋底连续几帧踩在同一点，给这些帧传同一落点。未指定的中间帧按原曲线插值。
 
+## 一张制作单编排已备好的镜头
+
+`episode.compile` 首版在当前工程的一个镜头内工作。先导入录音、背景和演员，给每次出场分别放置图层。传入 `session`、`expectedRevision`、`shotId`、`mode` 和 `sheet`。
+
+- 先用 `mode: "plan"` 核对解码时长、出场、动作和机位，放弃预览不会写工程。用同一版本和制作单改为 `"apply"`，整组一次撤销。回执包含对白、录音片段和动作的正式 ID。仍需 `project.save` 落盘。
+- `sheet` 包含 `version: 1` 和 `lines`。每句填 `characterId`、`layerId`、`assetId`、`text`、`startMs` 及 `mode`。正说用 `"spoken"`，心声用 `"thought"`，后者保留声音身份和手动表演，关闭自动开口。可在句上加 `action: {actionId, startMs, endMs}`。
+- 可选 `backgroundLayerId` 校验现有背景，`sounds` 每项填 `{assetId, startMs, volume?}`，`camera` 填 `{timeMs, zoom, centerX?, centerY?}`，`keys` 填 `{layerId, timeMs, values}`，属性沿用 `layer.keyframe`。时间从镜头起点计算，录音和音效保留毫秒，画面吸附到帧。
+- 冲突时保留已导入素材，修正制作单后重试。相同项可复用，手调冲突需先处理。正式写入前会再次核对当前会话和版本。
+
 ## 从画面点选创建导演批注
 
 1. 用 `query` 的 `stage-pick` 在目标时间点选，按图层和出场确认对象。取选中项的 `pickToken`，也可以用带时间的 `object` 查询返回的 `object.pick.pickToken`。

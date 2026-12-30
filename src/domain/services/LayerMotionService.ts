@@ -619,8 +619,9 @@ export class LayerMotionService {
   applyKeySeries(
     project: Project, input: LayerMotionTargetInput,
     keys: readonly { timeMs: number; values: Partial<LayerMotionValues> }[], snap: boolean,
+    options: { allowCharacterRoot?: boolean } = {},
   ): Project {
-    const { shot, layer } = assertMutableLayerContext(project, input.shotId, input.layerId);
+    const { shot, layer } = assertMutableLayerContext(project, input.shotId, input.layerId, options.allowCharacterRoot);
     const frames = new Map<number, Partial<LayerMotionValues>>();
     for (const key of keys) {
       if (!Number.isFinite(key.timeMs) || key.timeMs < 0 || key.timeMs > shot.durationMs) {
@@ -640,8 +641,7 @@ export class LayerMotionService {
       }
       frames.set(time, values);
     }
-    const existing = layerRootMotionClip(layer);
-    const clip = existing ? structuredClone(existing) : createLayerAnimationClip(project, shot.id, layer.id);
+    const clip = structuredClone(reusableActionLayerClip(project, shot, layer));
     const target = layerTargetRef(layer.id);
     for (const [time, values] of frames) {
       const missing = { ...values };
