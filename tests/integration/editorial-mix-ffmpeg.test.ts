@@ -10,6 +10,38 @@ import { clipObservationPcmPrefix } from '../../src/shared/wave-audio-metadata';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
 const run = promisify(execFile);
 
+it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('delays mono dialogue on both channels when mixed with stereo music', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-dialogue-mix-'));
+  try {
+    const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? 'ffmpeg';
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? 'ffprobe' });
+    const voice = path.join(directory, 'voice.wav'), bed = path.join(directory, 'bed.wav');
+    const output = path.join(directory, 'mixed.m4a');
+    await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=22050:duration=0.4', voice]);
+    await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '1', bed]);
+    const plan = buildFormalExportAudioMixPlan(1000, [
+      { clipId: randomUUID(), assetId: randomUUID(), role: 'bgm', sourcePath: bed,
+        startMs: 0, endMs: 1000, offsetMs: 0, volume: 1 },
+      { clipId: randomUUID(), assetId: randomUUID(), role: 'dialogue', sourcePath: voice,
+        startMs: 500, endMs: 900, offsetMs: 0, volume: 1 },
+    ]);
+    await adapter.renderFormalMp4Soundtrack(plan, output, new AbortController().signal);
+    const { stdout } = await run(ffmpegPath, ['-v', 'error', '-i', output, '-ac', '2', '-ar', '48000', '-f', 's16le', '-'],
+      { encoding: 'buffer' });
+    for (const channel of [0, 1]) {
+      const peak = (ms: number) => {
+        let value = 0;
+        for (let i = 0; i < 4800; i++) value = Math.max(value, Math.abs(stdout.readInt16LE((48 * ms + i) * 4 + channel * 2)));
+        return value;
+      };
+      expect(peak(100)).toBeLessThan(16);
+      expect(peak(600)).toBeGreaterThan(500);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('places a late effect at the exact sample, preserves overlap and ends in silence', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-chapter-mix-'));
   try {

@@ -2898,7 +2898,11 @@ export class FFmpegAdapter {
         );
     const durationSamples = mixDurationMs * 48;
     const packed = planMixLanes(request.audioInputs, mixDurationMs);
-    const filters = request.audioInputs.map(({ clip, channels }, index) => {
+    // amix can negotiate mono inputs up to stereo before adelay. The bundled
+    // FFmpeg needs an explicit delay per negotiated channel (no all= option).
+    const mixChannels = request.exactStereo ? 2 : request.audioInputs.reduce(
+      (max, input) => Math.max(max, input.channels), 1);
+    const filters = request.audioInputs.map(({ clip }, index) => {
       const inputIndex = (request.reuseWaveInputs ? readers.get(request.audioInputs[index]!.sourcePath)! : index) + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
       const span = packed?.spans.get(index);
@@ -2906,7 +2910,7 @@ export class FFmpegAdapter {
       // For long delays ffmpeg's millisecond conversion can round down by
       // one sample. The S suffix puts the clip on the exact 48 kHz clock.
       const channelDelays = Array.from(
-        { length: request.exactStereo ? 2 : channels },
+        { length: mixChannels },
         () => delay >= 10000 ? String(delay * 48) + 'S' : delay,
       ).join('|');
       const padding = span
