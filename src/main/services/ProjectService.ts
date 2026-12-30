@@ -1,10 +1,11 @@
+import { OwnedDirectoryChangedError, type OwnedTreeLedger } from './owned-directory';
 import { summarizeArsenalNoteTransfer } from '../../domain/services/ArsenalNotes';
 import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
 import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
@@ -107,6 +108,8 @@ export interface ProjectServiceOptions {
   canRestorePortableDependency?: () => boolean;
 }
 
+type EpisodePublicationEvidence = { ledger: OwnedTreeLedger; sourceLedger: OwnedTreeLedger; expected: ReadonlyMap<string, string> };
+
 export interface ProjectRevisionSnapshot {
   project: Project;
   revision: number;
@@ -184,6 +187,9 @@ export class ProjectService {
   async create(
     rawProjectRoot: string,
     rawMetadata: ProjectCreateMetadata,
+    writeGuard?: () => void,
+    onOwnedDirectory?: (check: () => void) => void,
+    ledger?: OwnedTreeLedger,
   ): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     try {
@@ -220,7 +226,7 @@ export class ProjectService {
           createdAt: timestamp,
           updatedAt: timestamp,
         });
-      });
+      }, undefined, writeGuard ? { requireAllAssets: true, commitGuard: writeGuard, writeGuard, onOwnedDirectory, ledger } : undefined);
     } catch (error) {
       throw this.mapError('create', projectRoot, error);
     }
@@ -240,11 +246,23 @@ export class ProjectService {
    * @param templateRoot - Optional source template directory.
    * @returns The freshly created project document.
    */
-  async publishEpisode(parent: string, project: Project, staging: string, receipt: string, commitGuard: () => void = () => {}): Promise<ProjectDocument> {
+  async publishEpisode(parent: string, project: Project, staging: string, receipt: string, commitGuard: () => void = () => {}, onOwnedDirectory?: (check: () => void) => void,
+    publication?: EpisodePublicationEvidence): Promise<ProjectDocument> {
     const root = this.resolveNewProjectRoot(parent, project.name);
     return this.writeNewProject(root, () => ProjectSchema.parse(project), staging,
-      { requireAllAssets: true, commitGuard, writeGuard: commitGuard,
-        verifyCopy: () => writeFile(path.join(root, 'episode-receipt.json'), receipt, { flag: 'wx' }) });
+      { requireAllAssets: true, commitGuard: publication ? () => { commitGuard(); publication.ledger.assertFinalizedFiles(); } : commitGuard,
+        writeGuard: commitGuard, onOwnedDirectory, ledger: publication?.ledger, publication,
+        verifyCopy: async () => {
+          const receiptPath = path.join(root, 'episode-receipt.json');
+          if (!publication) { await writeFile(receiptPath, receipt, { flag: 'wx' }); return; }
+          commitGuard();
+          const handle = await open(receiptPath, 'wx', 0o600);
+          try {
+            publication.ledger.trackFile(receiptPath, await handle.stat({ bigint: true }));
+            commitGuard(); await handle.writeFile(receipt, 'utf8'); await handle.sync();
+          } finally { await handle.close(); }
+          publication.ledger.finalizeDocument(receiptPath, receipt);
+        } });
   }
 
   async createAt(
@@ -642,27 +660,43 @@ export class ProjectService {
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
     options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
-      allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void }): Promise<ProjectDocument> {
+      allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void; onOwnedDirectory?: (check: () => void) => void; ledger?: OwnedTreeLedger; publication?: EpisodePublicationEvidence }): Promise<ProjectDocument> {
     options?.writeGuard?.();
-    if (options?.writeGuard) await this.fileSystem.createProjectTree(projectRoot, options.writeGuard);
+    let assertOwned: (() => void) | undefined;
+    if (options?.writeGuard) await this.fileSystem.createProjectTree(projectRoot, options.writeGuard, check => { assertOwned = check; options.onOwnedDirectory?.(check); }, options.ledger);
     else await this.fileSystem.createProjectTree(projectRoot);
+    const guard = options?.writeGuard ? () => {
+      if (!assertOwned) throw new OwnedDirectoryChangedError();
+      assertOwned(); options.writeGuard!();
+    } : undefined;
     try {
-      options?.writeGuard?.();
+      guard?.();
       const project = snapshot();
       if (copyFrom) {
         const paths = project.assets.map(asset => asset.relativePath);
         if (options?.writeGuard) await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths,
-          options.requireAllAssets, options.allowMissingAsset, options.writeGuard);
+          options.requireAllAssets, options.allowMissingAsset, guard, options.publication);
         else await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths, options?.requireAllAssets, options?.allowMissingAsset);
       }
-      options?.writeGuard?.();
+      guard?.();
       await options?.verifyCopy?.(project);
-      options?.writeGuard?.();
-      if (options?.writeGuard) await this.fileSystem.writeProjectFileAtomically(projectRoot,
-        this.serialize(project), options.commitGuard, undefined, options.writeGuard);
+      guard?.();
+      if (guard) await this.fileSystem.writeProjectFileAtomically(projectRoot,
+        this.serialize(project), () => { assertOwned?.(); options!.commitGuard(); }, undefined, guard, assertOwned, options?.ledger);
       else await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
+      options?.ledger?.assertFinalizedFiles();
       return this.document(projectRoot, project);
     } catch (error) {
+      if (options?.ledger) {
+        if (!await options.ledger.cleanupWithin(projectRoot)) throw new OwnedDirectoryChangedError('目标工程中有未知或未核实的残留，保留供核对。');
+        throw error;
+      }
+      if (guard) {
+        if (error instanceof OwnedDirectoryChangedError || (error as NodeJS.ErrnoException).code === 'EEXIST')
+          throw new OwnedDirectoryChangedError('目标工程中出现未知内容或身份变化，保留现场供核对。');
+        if (!assertOwned) throw new OwnedDirectoryChangedError();
+        assertOwned(); // Never delete an unknown replacement at the old spelling.
+      }
       await this.fileSystem.removeNewProjectRoot(projectRoot).catch(() => undefined);
       throw error;
     }

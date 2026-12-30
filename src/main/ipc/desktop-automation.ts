@@ -61,7 +61,7 @@ import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceAdoptionMediaSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationRendererResponseSchema,
+  DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, EpisodeCompileSocketCommand, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
@@ -225,7 +225,7 @@ const isLibraryCommand = (name: string) => name.startsWith('library.');
 const isFlaInspectionCommand = (name: string) => name.startsWith('fla.inspect.');
 const projectLifecycleNames = new Set(['project.create', 'project.open', 'project.close', 'project.save', 'project.handoff']);
 const commandOptions = new Map<string, z.ZodType>(
-  DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : 'series.continuity', schema]),
+  DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : schema === EpisodeCompileSocketCommand ? 'episode.compile' : 'series.continuity', schema]),
 );
 // Guidance over the registered formal entries, never a second execution or
 // permission route. Mixed read/write commands name the safe planning action.
@@ -233,7 +233,7 @@ const productionWorkflowRoutes: Record<'whole-episode' | 'local-repair' | 'direc
   'whole-episode': {
     'script.plan': 'Plan an authorized structured script in the open Project without editing.',
     'script.apply': 'Apply the explicitly accepted script plan in the current Project and revision.',
-    'episode.compile': 'Compile the specified shot sheet; mode:plan previews, mode:apply commits that scope.',
+    'episode.compile': 'Plan or edit a specified sheet; mode:create publishes a new editable Project from granted local assets and recordings.',
     'episode.produce': 'Create a new episode from an explicitly authorized local sheet and destination; submit is a write.',
     'series.production': 'Plan or submit identified episode scripts with a versioned local template. Use action:plan for assistance only.',
   },
@@ -367,7 +367,10 @@ function commandAvailability(name: string, context: EditorAvailability, flaAvail
   return { status: 'available' };
 }
 
-function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean) {
+function describeCommand(name: string, context: EditorAvailability, flaAvailable: boolean, exportAvailable: boolean, episodeAvailable: boolean) {
+  if (name === 'episode.compile' && episodeAvailable) return { name, category: 'edit', requiresProject: false, requiresEditor: false, registered: true,
+    availability: { status: 'conditional', reason: 'LOCAL_SOURCE_AND_DESTINATION_GRANTS_REQUIRED_FOR_CREATE' },
+    editorModes: ['plan', 'apply'], headlessModes: ['create'] };
   if (name === 'series.continuity' || name === 'library.shelf') return { name, category: 'interactive', requiresProject: false, requiresEditor: false, registered: true,
     availability: commandAvailability(name, context, flaAvailable, exportAvailable) };
   const discovery = discoveryNames.has(name);
@@ -441,7 +444,12 @@ function commandExamples(name: string, schema: z.ZodType) {
       sheet: { version: 2, source: { key: 'episode-one', version: 'v1' }, operation: 'create', productionMode: 'draft',
         authorizationRefs: [], deliveryChecks: [],
         shots: [{ key: 'opening', fidelity: 'script-cast', script: '镜头：开场\n时长：3000ms' }] } },
-      note: 'Use current session/revision. V2 is an entire production-sheet read-only plan; each stable shot key has its own script and requirements. V1 single-Shot plan/apply remains supported.' },
+      note: 'Use current session/revision. V2 editor planning is read-only; each stable shot key has its own script and requirements. V1 single-Shot plan/apply remains supported.' },
+    { parameters: { mode: 'create', sessionId: '550e8400-e29b-41d4-a716-446655440000', operationId: '550e8400-e29b-41d4-a716-446655440001',
+      action: { kind: 'submit', parentDirectory: 'D:/Output', name: 'Opening', media: { voice: 'D:/Voice/line.wav' }, recordings: { '1': 'voice' },
+        sheet: { version: 2, source: { key: 'episode-one', version: 'v1' }, operation: 'create', productionMode: 'strict', authorizationRefs: [], deliveryChecks: [],
+          shots: [{ key: 'opening', fidelity: 'script-cast', script: '镜头：开场\n时长：3000ms\n对白：\n旁白：开始。' }] } } },
+      note: 'With explicit local source and output grants, create an editable project without opening the editor. Query mode:create action:status with the same operationId; recordings maps native script dialogue ordinals (1-based) to media keys.' },
   ] : name === 'script.plan' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
@@ -2530,6 +2538,12 @@ export async function startDesktopAutomation(options: {
         else reply(failure('NOT_FOUND', 'No matching desktop job. Check the original jobId, jobType and desktop session.'));
         return;
       }
+      if (command.name === 'episode.compile' && command.mode === 'create') {
+        if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', '请重新读取桌面会话。'));
+        else if (!options.episodeProduction) reply(failure('NOT_FOUND', '当前会话没有整集制作服务。'));
+        else reply({ ok: true, data: options.episodeProduction.run(command, libraryShelf) });
+        return;
+      }
       if (command.name === 'episode.produce') {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', '请重新读取桌面会话。'));
         else if (!options.episodeProduction) reply(failure('NOT_FOUND', '当前会话没有整集制作服务。'));
@@ -3076,7 +3090,7 @@ export async function startDesktopAutomation(options: {
                   : { status: 'conditional', reason: 'EXPLICIT_LOCAL_SCOPE_REQUIRED' },
             };
           }
-          return describeCommand(name, context, flaAvailable(name), available(name));
+          return describeCommand(name, context, flaAvailable(name), available(name), Boolean(options.episodeProduction));
         };
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {

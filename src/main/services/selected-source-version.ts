@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import type { OwnedFileIdentity } from './owned-directory';
 import { lstatSync, realpathSync, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -126,25 +128,77 @@ async function withScopedSelectedSource(source: string, assertSourceAccess: (sou
 
 /** The formal importer subsequently hashes/inspects only the owned copy. */
 export async function copyScopedSelectedSource(source: string, destination: string,
-  assertSourceAccess: (source: string, lexicalOnly: boolean) => void): Promise<void> {
+  assertSourceAccess: (source: string, lexicalOnly: boolean) => void, assertDestination?: () => void,
+  proof?: { expectedSha256?: string; onOwnedFile?: (file: string, identity: OwnedFileIdentity) => void; onUnverifiedFile?: (file: string) => void }): Promise<string> {
+  assertDestination?.();
   const output = await open(destination, 'wx', 0o600);
   let complete = false;
+  let owned: BigIntStats | undefined;
+  let completed: BigIntStats | undefined;
+  let expectedDestinationDigest: string | undefined;
   try {
+    if (assertDestination || proof?.onOwnedFile) { owned = await output.stat({ bigint: true }); proof?.onOwnedFile?.(destination, owned); }
+    const digest = proof?.expectedSha256 || assertDestination ? createHash('sha256') : undefined;
     let offset = 0;
     const assertCurrent = await withScopedSelectedSource(source, assertSourceAccess, async chunk => {
+      digest?.update(chunk);
       let written = 0;
       while (written < chunk.length) {
+        assertDestination?.();
         const { bytesWritten } = await output.write(chunk, written, chunk.length - written, offset + written);
         if (!bytesWritten) throw new Error('Could not stage selected media.');
         written += bytesWritten;
       }
       offset += chunk.length;
     });
+    assertDestination?.();
     await output.sync();
     await assertCurrent();
+    expectedDestinationDigest = digest?.digest('hex');
+    if (proof?.expectedSha256 && expectedDestinationDigest !== proof.expectedSha256) throw new SelectedSourceChangedError();
+    assertDestination?.();
+    completed = await output.stat({ bigint: true });
     complete = true;
   } finally {
-    try { await output.close(); } finally { if (!complete) await unlink(destination).catch(() => undefined); }
+    try { await output.close(); } finally { if (!complete) {
+      try {
+        assertDestination?.();
+        if (assertDestination) {
+          const actual = lstatSync(destination, { bigint: true });
+          if (owned?.ino && actual.ino === owned.ino && actual.dev === owned.dev && actual.birthtimeNs === owned.birthtimeNs && actual.isFile())
+            await unlink(destination);
+        } else await unlink(destination);
+      } catch { /* Never remove an unverified replacement. */ }
+    } }
+  }
+  // On Windows a file's last-write time can settle only when its final
+  // write handle closes. Verify the descriptor's identity before capturing
+  // the now-closed path version for the next native import.
+  if (!completed) throw new SelectedSourceChangedError();
+  if (!assertDestination) return selectedSourceVersion(completed);
+  try {
+    assertDestination();
+    const live = lstatSync(destination, { bigint: true });
+    if (!completed.ino || !live.isFile() || live.ino !== completed.ino || live.dev !== completed.dev || live.birthtimeNs !== completed.birthtimeNs ||
+        live.size !== completed.size)
+      throw new SelectedSourceChangedError();
+    const version = selectedSourceVersion(live);
+    // Hash the actual closed destination, not only the incoming stream.
+    // Reuse the existing pinned-descriptor reader and verify the version
+    // again after its final handle closes. Only guarded publication pays
+    // this one read; ordinary legacy import stays on the existing path.
+    const verify = createHash('sha256');
+    const assertCurrent = await withScopedSelectedSource(destination, () => assertDestination(), async chunk => { verify.update(chunk); }, Number(live.size));
+    await assertCurrent();
+    assertDestination();
+    if (verify.digest('hex') !== expectedDestinationDigest || !matchesSelectedSourceSync(destination, version))
+      throw new SelectedSourceChangedError();
+    return version;
+  } catch (error) {
+    // The writer closed, but these bytes cannot be attributed to our job.
+    // Never let a later ledger cleanup unlink an unverified same-inode leaf.
+    proof?.onUnverifiedFile?.(destination);
+    throw error;
   }
 }
 

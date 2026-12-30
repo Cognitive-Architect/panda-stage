@@ -1,5 +1,5 @@
 import { SpeechArrangementSchema } from '../domain/models/speechPerformance';
-import { EpisodeProductionCommand } from './episode-production';
+import { EpisodeProductionCommand, EpisodeCompileCreateCommand } from './episode-production';
 import { BundleAction } from './arsenal-bundle';
 import { castingPreferences } from '../domain/scene/castingPreference';
 import { ProductionMaterialNeedsSchema } from './production-material-needs';
@@ -1234,6 +1234,36 @@ export const DesktopMuseCausalCutCommandSchema = z.strictObject({ name: z.litera
   ]) });
 export type DesktopMuseCausalCutCommand=z.infer<typeof DesktopMuseCausalCutCommandSchema>;
 
+const EpisodeCompileEditorCommand = z.strictObject({ name: z.literal('episode.compile'), ...GuardedScene, shotId: z.uuid().optional(), mode: z.enum(['plan', 'apply']),
+    sheet: z.union([z.strictObject({
+      version: z.literal(1), backgroundLayerId: z.uuid().optional(),
+      lines: z.array(z.strictObject({
+        characterId: z.uuid(), layerId: z.uuid(), assetId: z.uuid().optional(), startMs: TimeMsSchema,
+        mode: z.enum(['spoken', 'thought']), text: z.string().trim().min(1).max(8000),
+        action: z.strictObject({ actionId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
+        schedule: z.strictObject({
+          durationMs: z.int().positive().optional(),
+          sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
+          subtitle: z.boolean().optional(), autoSpeech: z.boolean().optional(),
+        }).optional(),
+      }).refine(line => !!line.assetId || !!line.schedule, '录音或首排设置不能为空。')
+        .refine(line => line.assetId ? line.schedule?.durationMs === undefined
+          : line.schedule?.sourceStartMs === undefined && line.schedule?.sourceEndMs === undefined,
+        '录音时长来自解码，只有未配音对白可指定估时；裁切需要录音。')).min(1).max(100),
+      sounds: z.array(z.strictObject({ assetId: z.uuid(), startMs: TimeMsSchema,
+        volume: z.number().min(0).max(1).optional() })).max(100).optional(),
+      camera: z.array(z.strictObject({ timeMs: TimeMsSchema, zoom: z.number().positive(),
+        centerX: z.number().optional(), centerY: z.number().optional() })).max(100).optional(),
+      keys: z.array(z.strictObject({ layerId: z.uuid(), timeMs: TimeMsSchema,
+        values: transformKeyframeValues })).max(100).optional(),
+    }), EpisodeCompileMixedSheetSchema]),
+  }).superRefine((command, ctx) => {
+    if (command.sheet.version === 2 && (command.mode !== 'plan' || command.shotId !== undefined))
+      ctx.addIssue({ code: 'custom', path: ['mode'], message: 'Version 2 requires plan mode and per-shot targets.' });
+    if (command.sheet.version === 1 && !command.shotId)
+      ctx.addIssue({ code: 'custom', path: ['shotId'], message: 'Version 1 requires a Shot ID.' });
+  });
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   DesktopEditorialRevealSchema,
   DesktopCameraBorrowSchema,
@@ -1560,35 +1590,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
         beforeEndMs: z.int().positive(), holdMs: z.int().positive() }).optional(),
     })).min(1).max(50),
   }),
-  z.strictObject({ name: z.literal('episode.compile'), ...GuardedScene, shotId: z.uuid().optional(), mode: z.enum(['plan', 'apply']),
-    sheet: z.union([z.strictObject({
-      version: z.literal(1), backgroundLayerId: z.uuid().optional(),
-      lines: z.array(z.strictObject({
-        characterId: z.uuid(), layerId: z.uuid(), assetId: z.uuid().optional(), startMs: TimeMsSchema,
-        mode: z.enum(['spoken', 'thought']), text: z.string().trim().min(1).max(8000),
-        action: z.strictObject({ actionId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema }).optional(),
-        schedule: z.strictObject({
-          durationMs: z.int().positive().optional(),
-          sourceStartMs: TimeMsSchema.optional(), sourceEndMs: TimeMsSchema.optional(),
-          subtitle: z.boolean().optional(), autoSpeech: z.boolean().optional(),
-        }).optional(),
-      }).refine(line => !!line.assetId || !!line.schedule, '录音或首排设置不能为空。')
-        .refine(line => line.assetId ? line.schedule?.durationMs === undefined
-          : line.schedule?.sourceStartMs === undefined && line.schedule?.sourceEndMs === undefined,
-        '录音时长来自解码，只有未配音对白可指定估时；裁切需要录音。')).min(1).max(100),
-      sounds: z.array(z.strictObject({ assetId: z.uuid(), startMs: TimeMsSchema,
-        volume: z.number().min(0).max(1).optional() })).max(100).optional(),
-      camera: z.array(z.strictObject({ timeMs: TimeMsSchema, zoom: z.number().positive(),
-        centerX: z.number().optional(), centerY: z.number().optional() })).max(100).optional(),
-      keys: z.array(z.strictObject({ layerId: z.uuid(), timeMs: TimeMsSchema,
-        values: transformKeyframeValues })).max(100).optional(),
-    }), EpisodeCompileMixedSheetSchema]),
-  }).superRefine((command, ctx) => {
-    if (command.sheet.version === 2 && (command.mode !== 'plan' || command.shotId !== undefined))
-      ctx.addIssue({ code: 'custom', path: ['mode'], message: 'Version 2 requires plan mode and per-shot targets.' });
-    if (command.sheet.version === 1 && !command.shotId)
-      ctx.addIssue({ code: 'custom', path: ['shotId'], message: 'Version 1 requires a Shot ID.' });
-  }),
+  EpisodeCompileEditorCommand,
   audioPlaceStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('audio.mix.preview'), ...GuardedScene, input:ShotSoundMixSchema }),
   z.strictObject({ name: z.literal('audio.mix.apply'), ...GuardedScene, input:ShotSoundMixSchema }),
@@ -2475,6 +2477,7 @@ export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind',
 ]);
 export type DesktopProjectHandoffWorkbenchRequest = z.infer<typeof DesktopProjectHandoffWorkbenchSchema>;
 
+export const EpisodeCompileSocketCommand = z.discriminatedUnion('mode', [EpisodeCompileEditorCommand, EpisodeCompileCreateCommand]);
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   EpisodeProductionCommand,
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
@@ -2491,7 +2494,8 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
       parentDirectory: ProjectPathSchema, name: ProjectNameSchema }),
   ]) }),
   DesktopSeriesCommandSchema,
-  ...DesktopAutomationCommandSchema.options,
+  ...DesktopAutomationCommandSchema.options.filter(schema => schema !== EpisodeCompileEditorCommand),
+  EpisodeCompileSocketCommand,
   ...DesktopExportCommandSchema.options,
   DesktopVideoResultReadCommandSchema,
   z.strictObject({ name: z.literal('export.derive'), sessionId: z.uuid(), ...DerivativeSchema.shape }),

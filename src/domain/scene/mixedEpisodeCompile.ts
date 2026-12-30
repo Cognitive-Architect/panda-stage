@@ -6,7 +6,7 @@ import { readImageSourceEvidence } from '../services/PartSourceEvidenceService';
 import { assertShotEditable } from '../models/shotFinal';
 import { planScriptPerformance } from './scriptPerformancePlanner';
 import { parseScriptSceneInput } from './scriptPerformanceInput';
-import { genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
+import { captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
 
 type SheetRow = EpisodeCompileMixedSheet['shots'][number];
 
@@ -45,7 +45,8 @@ function referenceStatus(project: Project, ref: NonNullable<SheetRow['references
 
 /** Compose the same in-memory native scene/source planner without committing its candidate.
  * Planned new identities are provisional: do not report random scratch IDs as formal IDs. */
-export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet) {
+export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet,
+  creationAudio?: Readonly<Record<number, string | null>>) {
   const problems: { shotKey?: string; message: string }[] = [];
   const rows = sheet.shots.map(row => {
     const parsed = parseScriptSceneInput(row.script);
@@ -84,7 +85,10 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     speechPace: source?.speechPace,
     direction: genesisUsesDirectorBaseline(project, source) ? undefined : source?.direction,
     inheritDirectorPreferences: !update,
-    overrides: { scene: Object.fromEntries(sheet.shots.flatMap((row, index) => row.scene ? [[index + 1, row.scene]] : [])) },
+    overrides: { scene: Object.fromEntries(sheet.shots.flatMap((row, index) => row.scene ? [[index + 1, row.scene]] : [])),
+      ...(creationAudio && !update ? { pendingUnvoiced: sheet.productionMode === 'draft',
+        audioByDraftRowId: Object.fromEntries(Object.entries(creationAudio).map(([ordinal, audioAssetId]) =>
+          ['mixed-row-' + ordinal, { audioAssetId }])) } : {}) },
   }) : undefined;
   // The underlying script adapter uses block positions only inside this submitted
   // input. Existing identity is always supplied explicitly; never infer it from order or name.
@@ -281,6 +285,13 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       deliveryChecks: sheet.deliveryChecks.map(check => ({ check, status: 'not-run' })),
       impact: { projectId: project.id, requestedShots: rows.length, existingTargets: rows.filter(row => row.targetShotId).length,
         candidateNewShots: update ? updatePlan?.createdShotIds.length ?? 0 : mapped?.createdShotIds.length ?? 0, writtenShots: 0, externalOrders: 0, planRequests: 1, humanIdLookups: 'not-measured' } },
+    ...(creationAudio && !update && mapped && mapped.candidateProject && !problems.length ? { creation: {
+      project: captureGenesisScriptSource(mapped, undefined, JSON.stringify(sheet.source)),
+      shots: mapped.blocks.map((block, index) => ({ key: sheet.shots[index]!.key, shotId: block.scene.createdShotId })),
+      dialogues: mapped.dialogues.map(line => ({ ordinal: line.ordinal, shotId: line.shotId, dialogueId: line.dialogueId,
+        audioClipId: line.audioClipId, audioAssetId: finalProject?.shots.find(shot => shot.id === line.shotId)?.audioClips
+          .find(clip => clip.id === line.audioClipId)?.assetId ?? null, status: line.status })),
+    } } : {}),
     preview: !previewBlocked && previewIndex >= 0 && previewProject && previewId && previewProject.shots.some(row => row.id === previewId)
       ? { project: previewProject, shotId: previewId } : undefined,
   };

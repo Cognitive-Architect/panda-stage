@@ -1,6 +1,10 @@
+import { constants, mkdirSync } from 'node:fs';
+import { pinOwnedDirectory, OwnedDirectoryChangedError, type OwnedFileIdentity, type OwnedTreeLedger } from './owned-directory';
+import { copyScopedSelectedSource } from './selected-source-version';
 import { randomUUID } from 'node:crypto';
 import {
   copyFile,
+  link,
   mkdir,
   open,
   readFile,
@@ -54,16 +58,19 @@ export class ProjectFileNotFoundError extends Error {
 export class ProjectFileSystemService {
   constructor(
     private readonly faults: ProjectFileSystemFaultInjector = {},
+    private readonly privateScope?: { write: () => void; cleanup: () => void; trackFile?: (file: string, identity: OwnedFileIdentity) => void; assertFile?: (file: string) => void;
+      finalizeDocument?: (file: string, content: string) => void; forgetFile?: (file: string) => void },
   ) {}
 
   projectFilePath(projectRoot: string): string {
     return path.join(projectRoot, PROJECT_FILE_NAME);
   }
 
-  async createProjectTree(projectRoot: string, writeGuard?: () => void): Promise<void> {
+  async createProjectTree(projectRoot: string, writeGuard?: () => void, onOwned?: (check: () => void) => void, ledger?: OwnedTreeLedger): Promise<void> {
     writeGuard?.();
     try {
-      await mkdir(projectRoot, { recursive: false });
+      if (writeGuard) mkdirSync(projectRoot, { recursive: false });
+      else await mkdir(projectRoot, { recursive: false });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
         throw new ProjectRootAlreadyExistsError(projectRoot, { cause: error });
@@ -71,11 +78,21 @@ export class ProjectFileSystemService {
       throw error;
     }
 
+    let assertOwned: (() => void) | undefined;
     try {
       if (writeGuard) {
+        const rootCheck = pinOwnedDirectory(projectRoot);
+        ledger?.trackDirectory(projectRoot, rootCheck);
+        const childChecks = [rootCheck];
+        assertOwned = () => { for (const check of childChecks) check(); };
+        onOwned?.(assertOwned);
         for (const directory of PROJECT_DIRECTORIES) {
-          writeGuard();
-          await mkdir(path.join(projectRoot, directory), { recursive: false });
+          assertOwned(); writeGuard();
+          const child = path.join(projectRoot, directory);
+          mkdirSync(child, { recursive: false });
+          const check = pinOwnedDirectory(child);
+          ledger?.trackDirectory(child, check);
+          childChecks.push(check);
         }
       } else await Promise.all(
         PROJECT_DIRECTORIES.map((directory) =>
@@ -83,9 +100,17 @@ export class ProjectFileSystemService {
         ),
       );
     } catch (error) {
-      await rm(projectRoot, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
+      if (ledger) {
+        if (!await ledger.cleanupWithin(projectRoot)) throw new OwnedDirectoryChangedError('新工程预约目录有未核实内容，保留供核对。');
+        throw error;
+      }
+      if (writeGuard && (error as NodeJS.ErrnoException).code === 'EEXIST')
+        throw new OwnedDirectoryChangedError('目标工程预约目录出现未知内容，保留现场供核对。');
+      if (writeGuard) {
+        if (!assertOwned) throw new OwnedDirectoryChangedError();
+        assertOwned(); // Unknown or unverified directory must survive cleanup.
+      }
+      await rm(projectRoot, { recursive: true, force: true }).catch(() => undefined);
       throw error;
     }
   }
@@ -109,8 +134,10 @@ export class ProjectFileSystemService {
   }
 
   async readProjectFile(projectRoot: string): Promise<string> {
+    this.privateScope?.write();
     await this.assertProjectRoot(projectRoot);
     try {
+      this.privateScope?.write(); this.privateScope?.assertFile?.(this.projectFilePath(projectRoot));
       return await readFile(this.projectFilePath(projectRoot), 'utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -125,8 +152,32 @@ export class ProjectFileSystemService {
   }
 
   async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false,
-    allowMissingAsset?: (relativePath: string) => boolean, writeGuard?: () => void): Promise<void> {
+    allowMissingAsset?: (relativePath: string) => boolean, writeGuard?: () => void,
+    publication?: { ledger: OwnedTreeLedger; sourceLedger: OwnedTreeLedger; expected: ReadonlyMap<string, string> }): Promise<void> {
     const copied = new Set<string>();
+    const ownedDirectories = new Map<string, () => void>();
+    if (writeGuard) {
+      writeGuard();
+      for (const directory of [targetRoot, ...PROJECT_DIRECTORIES.map(child => path.join(targetRoot, child))])
+        ownedDirectories.set(directory, pinOwnedDirectory(directory));
+    }
+    const prepareTargetDirectory = (directory: string) => {
+      const relative = path.relative(targetRoot, directory);
+      if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep))
+        throw new OwnedDirectoryChangedError();
+      let current = targetRoot;
+      for (const child of relative.split(path.sep).filter(Boolean)) {
+        current = path.join(current, child);
+        const check = ownedDirectories.get(current);
+        if (check) { check(); continue; }
+        writeGuard?.();
+        try { mkdirSync(current, { recursive: false }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new OwnedDirectoryChangedError('目标素材目录出现未知内容，保留现场供核对。'); throw error; }
+        const pinned = pinOwnedDirectory(current);
+        ownedDirectories.set(current, pinned); publication?.ledger.trackDirectory(current, pinned);
+      }
+      return () => { for (const [name, guard] of ownedDirectories) if (directory === name || directory.startsWith(name + path.sep)) guard(); };
+    };
     for (const relativePath of paths) {
       writeGuard?.();
       // A persisted reference can be missing or unsafe in a legacy project.
@@ -149,9 +200,32 @@ export class ProjectFileSystemService {
       const target = path.resolve(targetRoot, relativePath);
       if (copied.has(target)) continue;
       writeGuard?.();
-      await mkdir(path.dirname(target), { recursive: true });
-      writeGuard?.();
-      await copyFile(source, target);
+      if (writeGuard) {
+        const assertTargetParent = prepareTargetDirectory(path.dirname(target));
+        writeGuard(); assertTargetParent();
+        try {
+          if (publication) {
+            const expectedSha256 = publication.expected.get(relativePath);
+            if (!expectedSha256) throw new Error('Imported asset has no exact source digest.');
+            const assertSource = (file: string) => { writeGuard(); publication.sourceLedger.assertFile(file); };
+            assertSource(source);
+            const version = await copyScopedSelectedSource(source, target, assertSource, () => { writeGuard(); assertTargetParent(); }, {
+              expectedSha256, onOwnedFile: (file, identity) => publication.ledger.trackFile(file, identity),
+              onUnverifiedFile: file => publication.ledger.forgetFile(file),
+            });
+            publication.ledger.finalizeFile(target, version);
+          } else await copyFile(source, target, constants.COPYFILE_EXCL);
+        }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+            throw new OwnedDirectoryChangedError('目标素材文件已有未知内容，保留现场供核对。');
+          throw error;
+        }
+        assertTargetParent();
+      } else {
+        await mkdir(path.dirname(target), { recursive: true });
+        await copyFile(source, target);
+      }
       copied.add(target);
     }
   }
@@ -162,6 +236,8 @@ export class ProjectFileSystemService {
     commitGuard?: () => void,
     onInstalledVersion?: (version: string) => void,
     writeGuard?: () => void,
+    cleanupGuard?: () => void,
+    ledger?: OwnedTreeLedger,
   ): Promise<void> {
     await this.assertProjectRoot(projectRoot);
     const targetPath = this.projectFilePath(projectRoot);
@@ -172,28 +248,55 @@ export class ProjectFileSystemService {
     const context = { targetPath, temporaryPath };
     let handle: Awaited<ReturnType<typeof open>> | null = null;
     let temporaryFileExists = false;
+    let identity: OwnedFileIdentity | undefined;
+    const trackFile = (file: string) => { if (identity) { ledger?.trackFile(file, identity); this.privateScope?.trackFile?.(file, identity); } };
+    const finalizeDocument = (file: string) => { ledger?.finalizeDocument(file, serializedProject); this.privateScope?.finalizeDocument?.(file, serializedProject); };
+    const forgetFile = (file: string) => { ledger?.forgetFile(file); this.privateScope?.forgetFile?.(file); };
 
     try {
       await this.faults.beforeTemporaryWrite?.(context);
-      writeGuard?.();
+      this.privateScope?.write(); writeGuard?.();
       handle = await open(temporaryPath, 'wx', 0o600);
       temporaryFileExists = true;
-      writeGuard?.();
+      if (ledger || this.privateScope?.trackFile) { identity = await handle.stat({ bigint: true }); trackFile(temporaryPath); }
+      this.privateScope?.write(); writeGuard?.();
       await handle.writeFile(serializedProject, 'utf8');
-      writeGuard?.();
+      this.privateScope?.write(); writeGuard?.();
       await handle.sync();
       const written = onInstalledVersion ? await handle.stat({ bigint: true }).catch(() => undefined) : undefined;
       await handle.close();
       handle = null;
+      finalizeDocument(temporaryPath);
       await this.faults.afterTemporarySync?.(context);
       await this.faults.beforeAtomicReplace?.(context);
       try {
-        commitGuard?.();
+        this.privateScope?.write(); commitGuard?.();
       } catch (error) {
         throw new AtomicWriteCommitRejectedError({ cause: error });
       }
-      await rename(temporaryPath, targetPath);
-      temporaryFileExists = false;
+      if (writeGuard) {
+        // Guarded new projects are reservations, never replacements. Link
+        // the fully synced image exclusively; cleanup of its private temp
+        // name happens below, even after the final document is installed.
+        try {
+          ledger?.assertFile(temporaryPath);
+          await link(temporaryPath, targetPath);
+          trackFile(targetPath);
+          finalizeDocument(targetPath);
+        }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new OwnedDirectoryChangedError('目标工程文档已有未知内容，保留现场供核对。');
+          throw error;
+        }
+      } else {
+        this.privateScope?.assertFile?.(temporaryPath);
+        this.privateScope?.assertFile?.(targetPath);
+        await rename(temporaryPath, targetPath);
+        trackFile(targetPath);
+        temporaryFileExists = false;
+        forgetFile(temporaryPath);
+        finalizeDocument(targetPath);
+      }
       if (written && onInstalledVersion) {
         const version = await this.projectFileVersion(projectRoot, written.ino);
         if (version) onInstalledVersion(version);
@@ -201,7 +304,8 @@ export class ProjectFileSystemService {
     } finally {
       await handle?.close().catch(() => undefined);
       if (temporaryFileExists) {
-        await rm(temporaryPath, { force: true }).catch(() => undefined);
+        try { this.privateScope?.cleanup(); cleanupGuard?.(); ledger?.assertFile(temporaryPath); this.privateScope?.assertFile?.(temporaryPath); await rm(temporaryPath, { force: true }); forgetFile(temporaryPath); }
+        catch { ledger?.markCleanupPending(); /* Preserve unknown replacement. */ }
       }
     }
   }

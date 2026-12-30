@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { EpisodeCompileMixedSheetSchema } from './episode-compile-sheet';
 import { ProjectNameSchema } from './project-api';
 import { DesktopLocalProjectPathSchema as file } from './structured-script-input';
 
@@ -32,3 +33,20 @@ export const EpisodeProductionCommand = z.strictObject({
   ]),
 });
 export type EpisodeProductionRequest = z.infer<typeof EpisodeProductionCommand>;
+
+// Main-only entry for the same native V2 creation sheet. Local sources are
+// explicit preparation inputs; the renderer's V1/V2 preview contract is intact.
+const localKey = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
+const compileSubmission = z.strictObject({
+  kind: z.literal('submit'), parentDirectory: file, name: ProjectNameSchema,
+  sheet: EpisodeCompileMixedSheetSchema.refine(sheet => sheet.operation === 'create', 'New projects require a creation sheet.'),
+  media: z.record(localKey, file).refine(items => Object.keys(items).length <= 100),
+  recordings: z.record(z.string().regex(/^[1-9]\d{0,3}$/u), localKey).refine(items => Object.keys(items).length <= 128),
+}).refine(({ media, recordings }) => Object.values(recordings).every(key => Object.hasOwn(media, key)),
+  'All explicit recording bindings must refer to submitted media keys.');
+export const EpisodeCompileCreateCommand = z.strictObject({
+  name: z.literal('episode.compile'), mode: z.literal('create'), sessionId: z.uuid(), operationId: z.uuid(),
+  action: z.discriminatedUnion('kind', [compileSubmission, z.strictObject({ kind: z.literal('status') }),
+    z.strictObject({ kind: z.literal('cancel') })]),
+});
+export type EpisodeCompileCreateRequest = z.infer<typeof EpisodeCompileCreateCommand>;

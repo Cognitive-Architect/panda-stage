@@ -78,6 +78,7 @@ export class AssetImportFileSystemCleanupError extends Error {
 export class AssetImportFileSystemService {
   constructor(
     private readonly faults: AssetImportFileSystemFaultInjector = {},
+    private readonly privateScope?: { write: () => void; cleanup: () => void; trackFile?: (file: string, identity: AssetCopyFileIdentity) => void; assertFile?: (file: string) => void },
   ) {}
 
   assetsDirectory(projectRoot: string): string {
@@ -112,6 +113,7 @@ export class AssetImportFileSystemService {
     verifyBeforePublish?: (temporaryPath: string, targetPath: string) => Promise<void>,
   ): Promise<string> {
     const directory = this.assetsDirectory(projectRoot);
+    this.privateScope?.write();
     await mkdir(directory, { recursive: true });
     const targetPath = this.assetPath(projectRoot, targetFileName);
     const temporaryPath = path.join(
@@ -124,14 +126,18 @@ export class AssetImportFileSystemService {
     let identity: AssetCopyFileIdentity | undefined;
     try {
       await this.faults.beforeCopy?.(context);
+      this.privateScope?.write();
       const handle = await open(temporaryPath, 'wx', 0o600);
       temporaryFileExists = true;
       try {
         identity = await handle.stat({ bigint: true });
         onOwnedFile?.(temporaryPath, identity);
+        this.privateScope?.trackFile?.(temporaryPath, identity);
         for await (const chunk of createReadStream(sourcePath)) {
+          this.privateScope?.write();
           await handle.writeFile(chunk);
         }
+        this.privateScope?.write();
         await handle.sync();
       } finally {
         await handle.close();
@@ -145,13 +151,16 @@ export class AssetImportFileSystemService {
         await verifyBeforePublish(temporaryPath, targetPath);
         if (onOwnedFile && await this.inspectImportFileOwnership(temporaryPath, identity) !== 'owned') throw Error('Verified asset copy changed before publishing.');
       }
+      this.privateScope?.write(); this.privateScope?.assertFile?.(temporaryPath);
       await link(temporaryPath, targetPath);
       targetFileExists = true;
       onOwnedFile?.(targetPath, identity);
+      this.privateScope?.trackFile?.(targetPath, identity);
       await this.faults.beforeCommitTemporaryRemove?.(context);
       if (onOwnedFile && await this.inspectImportFileOwnership(temporaryPath, identity) === 'unverified') {
         throw new Error('Asset copy temporary file changed before cleanup.');
       }
+      this.privateScope?.cleanup(); this.privateScope?.assertFile?.(temporaryPath);
       await rm(temporaryPath, { force: true });
       temporaryFileExists = false;
       return targetPath;
@@ -167,6 +176,7 @@ export class AssetImportFileSystemService {
           if (onOwnedFile && await this.inspectImportFileOwnership(targetPath, identity) === 'unverified') {
             throw new Error('Asset copy residue no longer matches the file created by this import.', { cause: error });
           }
+          this.privateScope?.cleanup(); this.privateScope?.assertFile?.(targetPath);
           await rm(targetPath, { force: true });
           targetFileExists = false;
         } catch {
@@ -183,6 +193,7 @@ export class AssetImportFileSystemService {
           if (onOwnedFile && await this.inspectImportFileOwnership(temporaryPath, identity) === 'unverified') {
             throw new Error('Asset copy residue no longer matches the file created by this import.', { cause: error });
           }
+          this.privateScope?.cleanup(); this.privateScope?.assertFile?.(temporaryPath);
           await rm(temporaryPath, { force: true });
           temporaryFileExists = false;
         } catch {
@@ -215,6 +226,8 @@ export class AssetImportFileSystemService {
   async rollbackImportedFile(filePath: string, stillOwned?: () => Promise<boolean>): Promise<boolean> {
     await this.faults.beforeRollbackRemove?.(filePath);
     if (stillOwned && !await stillOwned()) return false;
+    this.privateScope?.cleanup();
+    try { this.privateScope?.assertFile?.(filePath); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true; throw error; }
     await rm(filePath, { force: true });
     return true;
   }
