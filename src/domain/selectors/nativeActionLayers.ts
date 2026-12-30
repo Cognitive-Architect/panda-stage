@@ -1,0 +1,157 @@
+import { invertAffineMatrix, multiplyAffineMatrices as multiply, type AffineMatrix2D } from '../../shared/affine-matrix';
+import { collectRetainedResourceIds, isStrictPrefixPath, sameNodePath } from '../fla-graphic-subtree';
+import { blendsWithBackdrop, evaluateFlaGraphicNodeCompositePlan, type EvaluatedFlaGraphicNode as Node,
+  type EvaluatedFlaGraphicLayer as Row, type EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
+import type { AdaptivePartsCharacter, Project } from '../models';
+import { nativeActionFaceFromVisual } from './nativeActionFace';
+import type { LayerVisualPart, LayerVisualParts } from './visualParts';
+
+const translation = (tx: number, ty: number): AffineMatrix2D => ({ a: 1, b: 0, c: 0, d: 1, tx, ty });
+const idOf = (part: LayerVisualPart) => 'characterPartId' in part.source ? part.source.characterPartId : undefined;
+
+type Graphic = EvaluatedFlaGraphicVisual;
+type Split = { behind: Graphic; front?: Graphic };
+const splitCache = new WeakMap<Graphic, Map<string, Split>>();
+
+
+type Path = readonly string[];
+
+function sliceVisual(graphic: Graphic, layers: Row[]): Graphic {
+  const resources = new Set<string>();
+  for (const layer of layers) collectRetainedResourceIds(layer.nodes, resources);
+  return { ...graphic, layers, resourceAssetIds: [...resources] };
+}
+
+// Retain neutral parent transforms on both sides. A mask, opacity group or
+// blend that needs its backdrop must never become two independent composites.
+function splitAtFace(graphic: Graphic, target: Path, replace: boolean, hide: Path[]): Split | undefined {
+  const cache = splitCache.get(graphic);
+  const key = JSON.stringify([target, replace, hide]);
+  const hit = cache?.get(key);
+  if (hit) return hit;
+  let found = false;
+  let unsafe = false;
+  function splitNodes(nodes: readonly Node[]): [Node[], Node[]] {
+    const back: Node[] = [], front: Node[] = [];
+    for (const node of nodes) {
+      if (hide.some(path => sameNodePath(path, node.path))) continue;
+      if (sameNodePath(node.path, target)) {
+        if (!replace) back.push(node);
+        found = true;
+      } else if (isStrictPrefixPath(node.path, target) || hide.some(path => isStrictPrefixPath(node.path, path))) {
+        const [before, after] = splitNodes(node.children);
+        if (before.length && after.length && evaluateFlaGraphicNodeCompositePlan(node).needsComposite) unsafe = true;
+        if (before.length) back.push({ ...node, children: before });
+        if (after.length) front.push({ ...node, children: after });
+      } else {
+        (found ? front : back).push(node);
+      }
+    }
+    return [back, front];
+  }
+  const back: Row[] = [], front: Row[] = [];
+  for (const layer of graphic.layers ?? []) {
+    const [before, after] = splitNodes(layer.nodes);
+    if (before.length) back.push({ ...layer, nodes: before });
+    if (after.length) front.push({ ...layer, nodes: after });
+  }
+  if (!found || unsafe || front.some(row => row.nodes.some(blendsWithBackdrop))) return;
+  const split = { behind: sliceVisual(graphic, back), ...(front.length && { front: sliceVisual(graphic, front) }) };
+  if (cache) cache.set(key, split);
+  else splitCache.set(graphic, new Map([[key, split]]));
+  return split;
+}
+
+/** Carry just the assembled face controls into the current native exposure.
+ * The action still owns its placement, authored timing, body and occluders. */
+export function projectNativeActionFace(
+  project: Project, character: AdaptivePartsCharacter, action: LayerVisualParts,
+  assembly: readonly LayerVisualPart[], projected: readonly LayerVisualPart[],
+): LayerVisualPart[] | undefined {
+  const graphic = action.flaGraphic;
+  if (!graphic?.structureFrame) return;
+  const binding = character.faceBinding;
+  const facePart = character.parts.find(part => part.partId === binding?.targetPartId);
+  const bound = facePart?.visualSource;
+  const onBase = bound?.kind === 'fla-graphic' && bound.nodePath?.length;
+  const path = onBase ? bound.nodePath : undefined;
+  const candidates = onBase ? assembly.filter(part => idOf(part) === facePart?.partId) : assembly;
+  for (const part of candidates) {
+    if (!part.flaGraphic || !part.imageTransform) continue;
+    const original = nativeActionFaceFromVisual(part.flaGraphic, project.assets, undefined, path);
+    if (!original) continue;
+    const reference = part.flaGraphic;
+    const current = nativeActionFaceFromVisual(graphic, project.assets, original,
+      graphic.frameAssetId === reference.frameAssetId ? path : undefined);
+    if (!current) continue;
+    return compose(part.imageTransform, reference, original.matrix, current.matrix, current.path);
+  }
+
+  function compose(referenceTransform: AffineMatrix2D, reference: Graphic, sourceMatrix: AffineMatrix2D,
+    currentMatrix: AffineMatrix2D, target: Path): LayerVisualPart[] | undefined {
+    const graphic = action.flaGraphic!;
+    // Subtree parts are placed relative to the source canvas top-left. A native
+    // action is center anchored. Neither coordinate system includes owner scale.
+    const from = multiply(referenceTransform,
+      multiply(translation(-reference.anchor.x, -reference.anchor.y), sourceMatrix));
+    const inverse = invertAffineMatrix(from);
+    if (!inverse) return;
+    const origin = translation(-graphic.canvas.width / 2, -graphic.canvas.height / 2);
+    const to = multiply(origin, multiply(translation(-graphic.anchor.x, -graphic.anchor.y), currentMatrix));
+    const delta = multiply(to, inverse);
+    const controls = new Set<string>();
+    if (binding) controls.add(binding.targetPartId);
+    for (const { target } of character.mouthPoseSet?.poses ?? []) {
+      if (target.kind === 'mouth') controls.add(target.partId);
+    }
+    const overlays = projected.flatMap(part => {
+      const id = idOf(part);
+      if (!id || !controls.has(id) || part.visible === false || !part.imageTransform ||
+        part.partId.endsWith(':base') || (onBase && part.flaGraphic === reference)) return [];
+      return [{ ...part, imageTransform: multiply(delta, part.imageTransform) }];
+    });
+    if (!overlays.length) return;
+    const replace = !!onBase && !binding?.keepBase && overlays.some(p => idOf(p) === binding?.targetPartId);
+    const hide: Path[] = [];
+    for (const part of character.parts) {
+      const source = part.visualSource;
+      if (source?.kind !== 'fla-graphic' || !source.nodePath?.length || part.partId === binding?.targetPartId) continue;
+      if (!controls.has(part.partId) && !binding?.replacePartIds.includes(part.partId)) continue;
+      const shown = projected.find(p => idOf(p) === part.partId);
+      if (shown?.visible !== false && !overlays.some(p => idOf(p) === part.partId)) continue;
+      const original = assembly.find(p => idOf(p) === part.partId)?.flaGraphic;
+      // Paths are local to a frame. Another pose can reuse the mouth id
+      // for a hat. A dedicated mouth layer includes its own teeth and lips.
+      if (original?.frameAssetId === graphic.frameAssetId) {
+        hide.push(source.nodePath);
+        continue;
+      }
+      const name = original?.layers?.[0]?.name;
+      if (name && /^(五官|表情|eyes)$/iu.test(name)) {
+        const matches = graphic.layers?.filter(row => row.name === name);
+        if (matches?.length === 1 && matches[0]!.nodes.length === 1) hide.push(matches[0]!.nodes[0]!.path);
+      }
+    }
+    if ([...controls].some(id => id !== binding?.targetPartId)) {
+      const mouths = graphic.layers?.filter(row => /^(嘴|嘴巴|口型|嘴型|mouth)$/iu.test(row.name.trim())) ?? [];
+      if (mouths.length > 1) return;
+      if (mouths.length) hide.push(...mouths[0]!.nodes.map(node => node.path));
+      else if (graphic.frameAssetId !== reference.frameAssetId &&
+        graphic.layers?.some(row => /^(五官|表情)$/u.test(row.name) &&
+          row.nodes.some(node => !hide.some(path => sameNodePath(path, node.path))))) return;
+    }
+    const split = splitAtFace(graphic, target, replace, hide);
+    if (!split) return;
+    const originalPart = action.parts[0]!;
+    function nativePart(visual: Graphic, slot: string): LayerVisualPart {
+      return {
+        ...originalPart, partId: originalPart.partId + ':' + slot,
+        assetId: undefined, flaGraphic: visual, imageTransform: origin,
+        localRect: { x: 0, y: 0, ...visual.canvas },
+      };
+    }
+    return [nativePart(split.behind, 'back'), ...overlays,
+      ...(split.front ? [nativePart(split.front, 'front')] : [])]
+      .map((part, drawOrder) => ({ ...part, drawOrder }));
+  }
+}

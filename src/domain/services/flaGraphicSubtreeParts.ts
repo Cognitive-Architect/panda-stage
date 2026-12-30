@@ -3,6 +3,7 @@ import {
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
 import {
+  blendsWithBackdrop,
   evaluateFlaGraphicNodeCompositePlan,
   evaluateFlaGraphicVisual,
   type EvaluatedFlaGraphicNode,
@@ -747,14 +748,6 @@ function readableSkippedLabel(
         node.source.opaqueKind === 'shape' ? '形状' : '图形节点'
       );
   }
-}
-
-// Neutral wrappers draw into the parent's canvas. Only a composited ancestor
-// starts a fresh backdrop and isolates a descendant blend from earlier siblings.
-function blendsWithBackdrop(node: EvaluatedFlaGraphicNode): boolean {
-  const plan = evaluateFlaGraphicNodeCompositePlan(node);
-  if (plan.needsComposite) return plan.blendMode !== 'normal';
-  return node.children.some(blendsWithBackdrop);
 }
 
 /**

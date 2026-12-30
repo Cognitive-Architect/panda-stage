@@ -16,6 +16,7 @@ import { sampleCompositionSource } from '../composition-source-time';
 import { effectiveCompositionContent } from '../services/CompositionParameterService';
 import { projectShotDialogueVisual } from './temporalRender';
 import { resolveLayerCharacter, singleImageArtTransform } from './layerCharacterAppearance';
+import { projectNativeActionFace } from './nativeActionLayers';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
@@ -1887,6 +1888,7 @@ function resolveLayerVisualPartsBase(
     throw new Error(`Cannot resolve visual owner Layer ${evaluated.id}.`);
   }
 
+  let nativeAction: LayerVisualParts | undefined;
   if (evaluated.characterAction) {
     const actionLayer: Layer = {
       ...layer,
@@ -1897,13 +1899,16 @@ function resolveLayerVisualPartsBase(
       ...resolveCharacterActionRenderTransform(evaluated),
       characterAction: undefined,
     };
-    return resolveLayerVisualPartsBase(
+    nativeAction = resolveLayerVisualPartsBase(
       project,
       { layers: shot.layers.map((candidate) => candidate.id === layer.id ? actionLayer : candidate) },
       actionEvaluated,
       timeMs,
       isImageUnavailable,
     );
+    const actor = layer.source.kind === 'character' && resolveLayerCharacter(project, layer, evaluated.activeSkinId);
+    if (!nativeAction.flaGraphic?.structureFrame || !actor || actor.mode !== 'adaptive-parts' ||
+        (!actor.faceBinding && !actor.mouthPoseSet)) return nativeAction;
   }
 
   const source = layer.source;
@@ -2534,6 +2539,7 @@ function resolveLayerVisualPartsBase(
         .filter((candidate) => candidate.kind === 'image')
         .map((candidate) => candidate.id),
     );
+    const assembly = parts;
     const faceProjection = projectAdaptivePartsFaceVisual({
       project,
       character,
@@ -2573,6 +2579,11 @@ function resolveLayerVisualPartsBase(
           imageTransform: composeAffine(deltaMatrix, part.imageTransform),
         };
       });
+    }
+    if (nativeAction) {
+      const composite = projectNativeActionFace(project, character, nativeAction, assembly, parts);
+      if (!composite) return nativeAction;
+      parts = composite;
     }
     const requiredAssetIds = new Set<string>();
     const candidateAssetIds = new Set<string>();
@@ -2649,7 +2660,7 @@ function resolveLayerVisualPartsBase(
       }
     }
     return baseResult(
-      evaluated,
+      nativeAction ? { ...evaluated, ...nativeAction.ownerTransform } : evaluated,
       'adaptive-parts-character',
       null,
       parts,

@@ -42,6 +42,7 @@ import {
 import type { FlaPartPreviewResponse } from '../../src/shared/fla-part-preview-api';
 import type { FlaRenderableTargetCatalogResponse } from '../../src/shared/fla-static-snapshot-api';
 import { buildProject, IDS } from './domain/testProject';
+import { projectShotDialogueVisual } from '../../src/domain/selectors/temporalRender';
 
 const GRAPHIC_ID = 'c3000000-0000-4000-8000-000000000001';
 const FRAME0_ASSET_ID = 'c5000000-0000-4000-8000-000000000001';
@@ -522,6 +523,73 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       },
     };
   }
+
+  it('draws the attached expression between a moving native face and its foreground, without drawing the rest pose', () => {
+    const { project, definition } = makeRichGraphicProject([]);
+    const layers = (x: number) => [
+      { name: '脸', nodes: [makeSubtreeGroupNode('face-' + x, '脸', 0, x, 15)] },
+      { name: '嘴', nodes: [makeSubtreeGroupNode('mouth-' + x, '嘴', 0, x, 45),
+        ...(x === 20 ? [] : [makeSubtreeGroupNode('teeth', '牙', 1, x, 46)])] },
+      { name: '帽檐', nodes: [makeSubtreeGroupNode(x === 20 ? 'cap' : 'mouth-20', '帽檐', 0, x, 10)] },
+    ];
+    const frame = definition.frames[0]!;
+    const nextId = crypto.randomUUID();
+    const moving = FlaGraphicDefinitionSchema.parse({
+      ...definition, source: { ...definition.source, endFrameIndex: 1 }, durationMs: frame.durationMs * 2,
+      frames: [frame, { ...frame, ordinal: 1, startMs: frame.durationMs, sourceFrameIndex: 1, assetId: nextId }],
+      structure: { ...definition.structure, frames: [0, 1].map(ordinal => ({ ordinal, layers: layers(20 + ordinal * 25) })) },
+    });
+    const owner = project.assets.find(a => a.id === FRAME0_ASSET_ID)!;
+    const input = { ...project, animations: [moving], assets: [...project.assets, { ...owner, id: nextId,
+      relativePath: 'assets/moving.svg', flaGraphicFrame: { definitionId: moving.id, ordinal: 1 } }] };
+    const { selections } = collectFlaGraphicSubtreeSelections({ definition: moving, frameOrdinal: 0, assets: input.assets });
+    const parts = buildAdaptivePartsFromFlaGraphicSubtrees({
+      project: input, definition: moving, frameOrdinal: 0, selections, characterName: '换姿',
+    });
+    const created = new CharacterService().createAdaptiveParts(input, {
+      ...parts, name: '换姿', graphicActions: [{ name: '侧移', animationId: moving.id }],
+    });
+    const hero = created.characters.at(-1)!;
+    if (hero.mode !== 'adaptive-parts') throw Error('Expected an assembled character');
+    const faceId = hero.parts[0]!.partId;
+    const mouthId = hero.parts[1]!.partId;
+    const poseId = crypto.randomUUID();
+    const closedId = crypto.randomUUID();
+    hero.mouthPoseSet = {
+      poses: [{ id: closedId, name: '闭', target: { kind: 'mouth', partId: mouthId },
+        source: { kind: 'image', assetId: SHAPE_ASSET_ID } },
+      { id: poseId, name: '开', target: { kind: 'mouth', partId: mouthId },
+        source: { kind: 'image', assetId: BITMAP_ASSET_ID } }],
+      driveMode: 'mouth-poses', restPoseId: closedId,
+      analyzerMapping: { rest: closedId, open: poseId, closed: closedId, wide: poseId, round: poseId },
+    };
+    const expressionId = crypto.randomUUID();
+    hero.expressions = [{ id: expressionId, name: '笑', assetId: IDS.assetChar }];
+    hero.defaultExpressionId = expressionId;
+    hero.faceBinding = { targetPartId: faceId, keepBase: true, replacePartIds: [],
+      anchorRect: { x: 20, y: 15, width: 80, height: 90 },
+      placement: { scale: 0.8, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } };
+    const staged = new LayerService().createFromAdaptiveCharacter(created, IDS.shot, hero.id, { x: 400, y: 200 }).project;
+    const shot = staged.shots[0]!;
+    shot.timelineEvents.push({ id: crypto.randomUUID(), type: 'character-action', layerId: shot.layers.at(-1)!.id,
+      actionId: hero.actions![0]!.id, startMs: 200, endMs: 500 });
+    shot.timelineEvents.push({ id: crypto.randomUUID(), type: 'mouth-cue', state: 'open',
+      layerId: shot.layers.at(-1)!.id, startMs: 200, endMs: 200 });
+    const sample = (t: number) => resolveLayerVisualParts(staged, shot,
+      projectShotDialogueVisual(staged, shot, evaluateShotAtTime(shot, t, staged)).layers.at(-1)!, t);
+    const first = sample(210), next = sample(250);
+    for (const visual of [first, next]) {
+      expect(visual.parts.flatMap(p => p.flaGraphic?.layers?.map(l => l.name) ?? [p.assetId]))
+        .toEqual(['脸', IDS.assetChar, BITMAP_ASSET_ID, '帽檐']);
+      expect(visual.parts[2]!.partId).toBe(shot.layers.at(-1)!.id + ':' + mouthId);
+    }
+    expect(next.parts[2]!.imageTransform!.tx - first.parts[2]!.imageTransform!.tx).toBeCloseTo(25);
+    expect(next.parts[1]!.imageTransform!.tx - first.parts[1]!.imageTransform!.tx).toBeCloseTo(25);
+    expect(first.activeFace?.currentExpressionId).toBe(expressionId);
+    expect(first.parts[0]!.flaGraphic?.frameOrdinal).toBe(0);
+    expect(next.parts[3]!.flaGraphic?.frameOrdinal).toBe(1);
+    expect(first.resources.required.some(ref => ref.assetId === IDS.assetChar)).toBe(true);
+  });
 
   it.each(['structured', 'playback-only first', 'playback-only last'])(
     'retains native actions at original frame times with a %s occurrence', async (order) => {
