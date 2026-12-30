@@ -530,21 +530,29 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       { name: '脸', nodes: [makeSubtreeGroupNode('face-' + x, '脸', 0, x, 15)] },
       { name: '嘴', nodes: [makeSubtreeGroupNode('mouth-' + x, '嘴', 0, x, 45),
         ...(x === 20 ? [] : [makeSubtreeGroupNode('teeth', '牙', 1, x, 46)])] },
-      { name: '帽檐', nodes: [makeSubtreeGroupNode(x === 20 ? 'cap' : 'mouth-20', '帽檐', 0, x, 10)] },
+      { name: '帽檐', nodes: [makeSubtreeGroupNode(x === 20 ? 'cap' : 'original-mouth', '帽檐', 0, x, 10)] },
     ];
+    // A node id is unique within a definition, but reusable in another pose.
+    const restLayers = layers(20);
+    restLayers[1]!.nodes = [makeSubtreeGroupNode('original-mouth', '嘴', 0, 20, 45)];
+    const rest = FlaGraphicDefinitionSchema.parse({ ...definition,
+      structure: { ...definition.structure, frames: [{ ordinal: 0, layers: restLayers }] } });
     const frame = definition.frames[0]!;
+    const firstId = crypto.randomUUID();
     const nextId = crypto.randomUUID();
     const moving = FlaGraphicDefinitionSchema.parse({
-      ...definition, source: { ...definition.source, endFrameIndex: 1 }, durationMs: frame.durationMs * 2,
-      frames: [frame, { ...frame, ordinal: 1, startMs: frame.durationMs, sourceFrameIndex: 1, assetId: nextId }],
+      ...definition, id: crypto.randomUUID(), name: '侧移', source: { ...definition.source, endFrameIndex: 1 },
+      durationMs: frame.durationMs * 2,
+      frames: [{ ...frame, assetId: firstId }, { ...frame, ordinal: 1, startMs: frame.durationMs, sourceFrameIndex: 1, assetId: nextId }],
       structure: { ...definition.structure, frames: [0, 1].map(ordinal => ({ ordinal, layers: layers(20 + ordinal * 25) })) },
     });
     const owner = project.assets.find(a => a.id === FRAME0_ASSET_ID)!;
-    const input = { ...project, animations: [moving], assets: [...project.assets, { ...owner, id: nextId,
-      relativePath: 'assets/moving.svg', flaGraphicFrame: { definitionId: moving.id, ordinal: 1 } }] };
-    const { selections } = collectFlaGraphicSubtreeSelections({ definition: moving, frameOrdinal: 0, assets: input.assets });
+    const input = { ...project, animations: [rest, moving], assets: [...project.assets,
+      ...[firstId, nextId].map((id, ordinal) => ({ ...owner, id, relativePath: 'assets/' + id + '.svg',
+        flaGraphicFrame: { definitionId: moving.id, ordinal } }))] };
+    const { selections } = collectFlaGraphicSubtreeSelections({ definition: rest, frameOrdinal: 0, assets: input.assets });
     const parts = buildAdaptivePartsFromFlaGraphicSubtrees({
-      project: input, definition: moving, frameOrdinal: 0, selections, characterName: '换姿',
+      project: input, definition: rest, frameOrdinal: 0, selections, characterName: '换姿',
     });
     const created = new CharacterService().createAdaptiveParts(input, {
       ...parts, name: '换姿', graphicActions: [{ name: '侧移', animationId: moving.id }],

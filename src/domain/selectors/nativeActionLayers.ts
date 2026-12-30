@@ -70,6 +70,11 @@ export function projectNativeActionFace(
 ): LayerVisualPart[] | undefined {
   const graphic = action.flaGraphic;
   if (!graphic?.structureFrame) return;
+  const actionSource = action.parts[0]?.source;
+  const sameFrame = (part: LayerVisualPart | undefined) =>
+    actionSource?.kind === 'animation-frame' && part?.source.kind === 'adaptive-part-fla-graphic' &&
+    part.source.animationId === actionSource.animationId &&
+    part.flaGraphic?.structureFrame?.ordinal === graphic.structureFrame?.ordinal;
   const binding = character.faceBinding;
   const facePart = character.parts.find(part => part.partId === binding?.targetPartId);
   const bound = facePart?.visualSource;
@@ -82,13 +87,13 @@ export function projectNativeActionFace(
     if (!original) continue;
     const reference = part.flaGraphic;
     const current = nativeActionFaceFromVisual(graphic, project.assets, original,
-      graphic.frameAssetId === reference.frameAssetId ? path : undefined);
+      sameFrame(part) ? path : undefined);
     if (!current) continue;
-    return compose(part.imageTransform, reference, original.matrix, current.matrix, current.path);
+    return compose(part.imageTransform, reference, original.matrix, current.matrix, current.path, sameFrame(part));
   }
 
   function compose(referenceTransform: AffineMatrix2D, reference: Graphic, sourceMatrix: AffineMatrix2D,
-    currentMatrix: AffineMatrix2D, target: Path): LayerVisualPart[] | undefined {
+    currentMatrix: AffineMatrix2D, target: Path, samePose: boolean): LayerVisualPart[] | undefined {
     const graphic = action.flaGraphic!;
     // Subtree parts are placed relative to the source canvas top-left. A native
     // action is center anchored. Neither coordinate system includes owner scale.
@@ -119,14 +124,14 @@ export function projectNativeActionFace(
       if (!controls.has(part.partId) && !binding?.replacePartIds.includes(part.partId)) continue;
       const shown = projected.find(p => idOf(p) === part.partId);
       if (shown?.visible !== false && !overlays.some(p => idOf(p) === part.partId)) continue;
-      const original = assembly.find(p => idOf(p) === part.partId)?.flaGraphic;
+      const original = assembly.find(p => idOf(p) === part.partId);
       // Paths are local to a frame. Another pose can reuse the mouth id
       // for a hat. A dedicated mouth layer includes its own teeth and lips.
-      if (original?.frameAssetId === graphic.frameAssetId) {
+      if (sameFrame(original)) {
         hide.push(source.nodePath);
         continue;
       }
-      const name = original?.layers?.[0]?.name;
+      const name = original?.flaGraphic?.layers?.[0]?.name;
       if (name && /^(五官|表情|eyes)$/iu.test(name)) {
         const matches = graphic.layers?.filter(row => row.name === name);
         if (matches?.length === 1 && matches[0]!.nodes.length === 1) hide.push(matches[0]!.nodes[0]!.path);
@@ -136,7 +141,7 @@ export function projectNativeActionFace(
       const mouths = graphic.layers?.filter(row => /^(嘴|嘴巴|口型|嘴型|mouth)$/iu.test(row.name.trim())) ?? [];
       if (mouths.length > 1) return;
       if (mouths.length) hide.push(...mouths[0]!.nodes.map(node => node.path));
-      else if (graphic.frameAssetId !== reference.frameAssetId &&
+      else if (!samePose &&
         graphic.layers?.some(row => /^(五官|表情)$/u.test(row.name) &&
           row.nodes.some(node => !hide.some(path => sameNodePath(path, node.path))))) return;
     }
