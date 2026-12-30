@@ -352,6 +352,11 @@ export class CharacterStore {
     return this.apply(project => this.service.setExpressionTalkingAnimation(project, characterId, expressionId, animationId, playback), '设置表情说话来源');
   }
 
+  setNativeFaceFrameOffset(characterId: string, actionId: string,
+    input: Parameters<CharacterService['setNativeFaceFrameOffset']>[3], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setNativeFaceFrameOffset(project, characterId, actionId, input), '单动作画格校准', expected);
+  }
+
   setAction(characterId: string, draft: CharacterActionDraft): Project {
     return this.apply(project => this.service.setAction(project, characterId, draft), 'Save character action');
   }

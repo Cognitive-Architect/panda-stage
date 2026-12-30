@@ -337,6 +337,8 @@ function createGraphicSourceProject(): {
         name: '招手',
         animationId: graphicId,
         placement: { offsetX: 0, offsetY: 0, scale: 1 },
+        nativeFaceFrameOffsets: [{ frameOrdinal: 0, targetPartId: partHeadId,
+          targetPath: ['node-head-instance', 'node-head-bitmap'], offsetX: 0.05, offsetY: -0.02 }],
       },
       {
         id: layeredActionId,
@@ -630,6 +632,11 @@ describe('ProjectResourceImportPlanner', () => {
     // Verify local source identities are preserved on adaptive parts
     expect(importedChar.mode).toBe('adaptive-parts');
     if (importedChar.mode === 'adaptive-parts') {
+      const importedAction = importedChar.actions?.find(action => action.name === '招手');
+      expect(importedAction).toMatchObject({ nativeFaceFrameOffsets: [{
+        frameOrdinal: 0, targetPartId: importedChar.faceBinding!.targetPartId,
+        targetPath: ['node-head-instance', 'node-head-bitmap'], offsetX: 0.05, offsetY: -0.02,
+      }] });
       expect(importedChar.faceBinding?.expressionPlacements).toEqual({
         [importedChar.expressions![0]!.id]: { offsetX: 3, offsetY: -2, allowOverflow: true },
       });
@@ -675,6 +682,35 @@ describe('ProjectResourceImportPlanner', () => {
         expect(importedChain.chain.tip).toEqual(sourceChain.chain.tip);
       }
     }
+  });
+
+  it('borrows a baked action alone without imposing another actor’s face calibration', () => {
+    const src = createGraphicSourceProject();
+    const action = src.project.characters[0]!.actions!.find(item => item.name === '招手')!;
+    const image = makeImageAsset({ id: randomUUID(), name: '目标演员' });
+    const targetId = randomUUID(), expressionId = randomUUID(), voiceId = randomUUID();
+    const targetProject = makeBaseProject({ assets: [image], voiceProfiles: [{
+      id: voiceId, name: '目标声音', characterId: targetId, locale: 'zh-CN', rate: 1, pitch: 0,
+    }], characters: [{
+      id: targetId, name: '目标演员', mode: 'single-image', baseAssetId: image.id, defaultVoiceProfileId: voiceId,
+      expressions: [{ id: expressionId, name: '默认', assetId: image.id }], defaultExpressionId: expressionId,
+      defaultFlipX: false, defaultScale: 1,
+    }] });
+    const selections = [{ kind: 'character-action' as const, id: action.id,
+      actionTarget: { characterId: targetId, partMap: {} } }];
+    const closure = collectProjectResourceClosure(src.project, selections);
+    const result = buildImportedProjectCandidate({
+      targetProject, sourceProject: src.project, selections, closure,
+      plannedAssets: closure.assets.map((asset, i) => ({
+        sourceAsset: asset, targetId: randomUUID(), reused: false,
+        targetRelativePath: `assets/borrow-${i}${asset.mimeType === 'image/svg+xml' ? '.svg' : '.png'}`, sha256: asset.sha256,
+      })),
+      createId: randomUUID, updatedAtIso: '2026-11-27T01:00:00.000Z',
+    });
+    const imported = result.project.characters[0]!.actions?.[0];
+    expect(imported).toMatchObject({ name: action.name });
+    expect(imported).not.toHaveProperty('nativeFaceFrameOffsets');
+    expect(src.project.characters[0]!.actions?.[0]).toHaveProperty('nativeFaceFrameOffsets');
   });
 
   it('protects the original white paper and remaps it when importing just the shaded expression', () => {

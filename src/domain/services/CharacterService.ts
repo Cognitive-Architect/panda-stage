@@ -1,3 +1,6 @@
+import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
+import { nativeActionFaceFromVisual } from '../selectors/nativeActionFace';
+import { sameNodePath } from '../fla-graphic-subtree';
 import { SpeechPerformanceSchema, type SpeechPerformance } from '../models/speechPerformance';
 import { contextualVoiceProfileId, preserveRecordingVoiceProfile, voiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import {
@@ -7,6 +10,8 @@ import {
   BodyPlacementSchema,
   CharacterActionPlacementSchema,
   BakedCharacterActionSchema,
+  NativeFaceFrameOffsetSchema,
+  type NativeFaceFrameOffset,
   CharacterHeadSchema,
   CharacterPartSchema,
   DEFAULT_BODY_PLACEMENT,
@@ -60,7 +65,7 @@ import {
   resolveLayerAttachmentLocalMatrix,
 } from '../layer-attachment';
 import { NameSchema } from '../models/common';
-import { evaluateShotAtTime, hasFlaGraphicTemporalPlayback } from '../evaluate-shot-at-time';
+import { evaluateShotAtTime, hasFlaGraphicTemporalPlayback, resolveAnimationPlaybackFrameState } from '../evaluate-shot-at-time';
 import { isTalkingAnimationPlaybackInRange } from '../selectors/animationSourceTimeline';
 import { resolveCharacterFaceSource } from '../selectors/characterFaceSource';
 import { adaptiveCharacterSourceAnchor } from '../selectors/visualParts';
@@ -721,6 +726,11 @@ export class CharacterService {
       ...character,
       sourceRootTransform: definition.sourceRootTransform,
       parts: [...definition.parts],
+      ...(character.actions ? { actions: character.actions.map(action => {
+        if ('kind' in action || !action.nativeFaceFrameOffsets?.some(row => !nextPartIds.has(row.targetPartId))) return action;
+        const offsets = action.nativeFaceFrameOffsets.filter(row => nextPartIds.has(row.targetPartId));
+        return { ...action, nativeFaceFrameOffsets: offsets.length ? offsets : undefined };
+      }) } : {}),
       ...(prunedVectorSkins.changed
         ? { vectorSkins: prunedVectorSkins.skins.length > 0 ? prunedVectorSkins.skins : undefined }
         : {}),
@@ -1456,6 +1466,8 @@ export class CharacterService {
       id: existing?.id ?? this.createId(),
       name: parsedName.data,
       animationId: draft.animationId,
+      ...(existing?.animationId === draft.animationId && existing.nativeFaceFrameOffsets
+        ? { nativeFaceFrameOffsets: existing.nativeFaceFrameOffsets } : {}),
       placement: CharacterActionPlacementSchema.parse(
         draft.placement ?? existing?.placement ?? { offsetX: 0, offsetY: 0, scale: 1 },
       ),
@@ -1464,6 +1476,40 @@ export class CharacterService {
       ? actions.map((candidate) => candidate.id === action.id ? action : candidate)
       : [...actions, action];
     return this.replaceCharacter(project, { ...character, actions: nextActions });
+  }
+
+  /** Save a manual local correction without rebasing the shared face or other exposures. */
+  setNativeFaceFrameOffset(
+    project: Project, characterId: string, actionId: string, input: NativeFaceFrameOffset,
+  ): Project {
+    const character = this.adaptivePartsCharacter(project, characterId);
+    const action = character.actions?.find(candidate => candidate.id === actionId);
+    const row = NativeFaceFrameOffsetSchema.parse(input);
+    if (!action || 'kind' in action || character.faceBinding?.targetPartId !== row.targetPartId) {
+      throw new Error('动作或脸部校准目标已变化，请重新预览。');
+    }
+    const animation = project.animations.find(candidate => candidate.id === action.animationId);
+    if (!animation || !isFlaGraphicDefinition(animation) ||
+      !animation.structure?.frames.some(frame => frame.ordinal === row.frameOrdinal)) {
+      throw new Error('所选原生动作画格已不可用。');
+    }
+    const index = animation.frames.findIndex(frame => frame.ordinal === row.frameOrdinal);
+    const sample = index >= 0 ? resolveAnimationPlaybackFrameState(animation, 0, index,
+      { mode: 'single-frame', endBehavior: 'hold' }, 0) : null;
+    const visual = sample && evaluateFlaGraphicVisual({ definition: animation, frameOrdinal: row.frameOrdinal,
+      mode: 'instance', internalTimeMs: sample.internalTimeMs });
+    const face = visual && nativeActionFaceFromVisual(visual, project.assets, undefined, row.targetPath);
+    if (!face || !sameNodePath(face.path, row.targetPath)) throw new Error('原生脸部定位已变化，请重新预览。');
+    const previous = action.nativeFaceFrameOffsets ?? [];
+    const offsets = previous.filter(item => item.frameOrdinal !== row.frameOrdinal || item.targetPartId !== row.targetPartId ||
+      !sameNodePath(item.targetPath, row.targetPath));
+    if (row.offsetX !== 0 || row.offsetY !== 0) offsets.push(row);
+    const sorted = offsets.sort((a, b) => a.frameOrdinal - b.frameOrdinal || a.targetPartId.localeCompare(b.targetPartId) ||
+      JSON.stringify(a.targetPath).localeCompare(JSON.stringify(b.targetPath)));
+    if (JSON.stringify(previous) === JSON.stringify(sorted)) return project;
+    const next = { ...action, nativeFaceFrameOffsets: sorted.length ? sorted : undefined };
+    const parsed = BakedCharacterActionSchema.parse(next);
+    return this.replaceCharacter(project, { ...character, actions: character.actions!.map(item => item.id === action.id ? parsed : item) });
   }
 
   removeAction(

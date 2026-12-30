@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterService,
+  ProjectSchema,
   LayerService,
   evaluateShotAtTime,
   resolveLayerVisualParts,
@@ -24,6 +25,8 @@ import {
   FlaCharacterImportFlow,
   type FlaCharacterImportAttempt,
 } from '../../src/renderer/features/fla-import/FlaCharacterImportFlow';
+import { CharacterAssemblyWorkbench } from '../../src/renderer/features/characters/CharacterAssemblyWorkbench';
+import { isAdaptivePartsAssemblySnapshot } from '../../src/renderer/features/characters/characterAssemblyPreview';
 import { CharacterManager } from '../../src/renderer/features/characters/CharacterManager';
 import { FlaGraphicInstanceWorkbench } from '../../src/renderer/fla-import/FlaGraphicInstanceWorkbench';
 import type { FlaRenderTarget } from '../../src/shared/fla-static-snapshot-api';
@@ -525,7 +528,7 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     };
   }
 
-  it('draws the attached expression between a moving native face and its foreground, without drawing the rest pose', () => {
+  it('draws and calibrates the chosen native face exposure without moving original foreground or the other pose', async () => {
     const { project, definition } = makeRichGraphicProject([]);
     const layers = (x: number) => [
       { name: '脸', nodes: [makeSubtreeGroupNode('face-' + x, '脸', 0, x, 15)] },
@@ -564,6 +567,9 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     });
     const hero = created.characters.at(-1)!;
     if (hero.mode !== 'adaptive-parts') throw Error('Expected an assembled character');
+    const firstAction = hero.actions![0]!;
+    const secondAction = { ...firstAction, id: crypto.randomUUID(), name: '另一装配动作' };
+    hero.actions!.push(secondAction);
     const faceId = hero.parts[0]!.partId;
     const mouthId = hero.parts[1]!.partId;
     const poseId = crypto.randomUUID();
@@ -612,6 +618,101 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       return resolveLayerVisualParts(project, current,
         projectShotDialogueVisual(project, current, evaluateShotAtTime(current, 250, project)).layers.at(-1)!, 250);
     };
+    // A correction is tied to the chosen native exposure, not the shared face.
+    const calibration = next.nativeFaceCalibrationTarget;
+    expect(calibration).toMatchObject({ frameOrdinal: 1, targetPartId: faceId });
+    const corrected = new CharacterService().setNativeFaceFrameOffset(staged, hero.id, hero.actions![0]!.id,
+      { ...calibration!, offsetX: 0.125, offsetY: 0 });
+    expect(corrected.shots).toEqual(staged.shots);
+    expect(() => new CharacterService().setNativeFaceFrameOffset(staged, hero.id, firstAction.id,
+      { ...calibration!, targetPath: ['obsolete'], offsetX: 0.125, offsetY: 0 })).toThrow();
+    expect(new CharacterService().setNativeFaceFrameOffset(corrected, hero.id, firstAction.id,
+      { ...calibration!, offsetX: 0.125, offsetY: 0 })).toBe(corrected);
+    expect((corrected.characters.at(-1) as AdaptivePartsCharacter).faceBinding).toEqual(hero.faceBinding);
+    expect(corrected.characters.at(-1)?.actions?.[1]).toEqual(secondAction);
+    const correctedPose = atNext(corrected);
+    expect(correctedPose.parts[0]).toEqual(next.parts[0]);
+    expect(correctedPose.parts[3]).toEqual(next.parts[3]);
+    expect(atNext(ProjectSchema.parse(JSON.parse(JSON.stringify(corrected)))).parts).toEqual(correctedPose.parts);
+    expect(correctedPose.parts[1]!.imageTransform!.tx - next.parts[1]!.imageTransform!.tx).toBeCloseTo(10);
+    expect(correctedPose.parts[2]!.imageTransform!.tx - next.parts[2]!.imageTransform!.tx).toBeCloseTo(10);
+    const firstAfter = resolveLayerVisualParts(corrected, corrected.shots[0]!,
+      projectShotDialogueVisual(corrected, corrected.shots[0]!, evaluateShotAtTime(corrected.shots[0]!, 210, corrected)).layers.at(-1)!, 210);
+    expect(firstAfter.parts).toEqual(first.parts);
+    const history = new EditorProjectStore();
+    history.open('D:/Temp/Pose', staged);
+    const edits = new CharacterStore(history, new CharacterService());
+    const beforeEdit = history.getSnapshot()!;
+    edits.setNativeFaceFrameOffset(hero.id, hero.actions![0]!.id,
+      { ...calibration!, offsetX: 0.125, offsetY: 0 }, beforeEdit);
+    expect(history.getSnapshot()!.project.characters).toEqual(corrected.characters);
+    history.undo();
+    expect(history.getSnapshot()!.project.characters).toEqual(staged.characters);
+    history.redo();
+    expect(history.getSnapshot()!.project.characters).toEqual(corrected.characters);
+    // Exercise the real workbench with the same native actor, not a scripted side player.
+    Object.defineProperty(window, 'pandaStage', { configurable: true, value: { assets: {
+      readThumbnail: async () => ({ ok: false, error: { code: 'NOT_FOUND', message: 'synthetic test' } }),
+      readAssetUrl: async () => ({ ok: false, error: { code: 'NOT_FOUND', message: 'synthetic test' } }),
+    } } });
+    editorProjectStore.open('D:/Temp/ActionPose', staged);
+    characterAssemblySessionStore.beginAdaptiveParts(hero.id);
+    characterAssemblySessionStore.setAssemblyContinuityOwner(hero.id);
+    function Harness() {
+      const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+      const session = useSyncExternalStore(characterAssemblySessionStore.subscribe, characterAssemblySessionStore.getSnapshot);
+      return snapshot && session && isAdaptivePartsAssemblySnapshot(session)
+        ? createElement(CharacterAssemblyWorkbench, { projectSnapshot: snapshot, session }) : null;
+    }
+    await act(async () => root.render(createElement(Harness)));
+    const baseSnapshot = editorProjectStore.getSnapshot()!;
+    const click = async (label: string, within: ParentNode = container) => {
+      const button = [...within.querySelectorAll('button')].find(item => item.textContent === label || item.getAttribute('aria-label') === label);
+      expect(button, label).toBeDefined();
+      await act(async () => button!.click());
+    };
+    await click('动作');
+    const actionButton = container.querySelector<HTMLButtonElement>('.character-action-item')!;
+    await act(async () => actionButton.click());
+    expect(container.querySelector('[data-testid="native-action-pose-preview"]')).not.toBeNull();
+    await click('更换');
+    expect(container.querySelector('[data-testid="native-action-pose-preview"]')).toBeNull();
+    await click(rest.name, container.querySelector('.character-action-sources')!);
+    await click('使用此动画');
+    expect(container.querySelector('[data-testid="native-action-pose-preview"]')).toBeNull();
+    expect(container.querySelector('[data-testid="animation-preview"]')?.getAttribute('data-animation-id')).toBe(rest.id);
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await click('更换');
+    await click(moving.name, container.querySelector('.character-action-sources')!);
+    await click('使用此动画');
+    const preview = container.querySelector<HTMLElement>('[data-testid="native-action-pose-preview"]')!;
+    expect(preview).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await act(async () => {
+      const selector = preview.querySelector<HTMLSelectElement>('select[aria-label="动作画格"]')!;
+      selector.value = '1';
+      selector.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="adaptive-parts-assembly-canvas"]')?.getAttribute('data-native-action-frame')).toBe('1');
+    await click('向右微调', preview);
+    await click('取消校准', preview);
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await click('向右微调', preview);
+    await click('调整前', preview);
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await click('采纳此格', preview);
+    const actual = editorProjectStore.getSnapshot()!;
+    expect(actual.revision).toBe(baseSnapshot.revision + 1);
+    const actualActor = actual.project.characters.at(-1) as AdaptivePartsCharacter;
+    expect(actualActor.actions?.[0]).toMatchObject({ nativeFaceFrameOffsets: [
+      { frameOrdinal: 1, targetPartId: faceId, offsetX: 0.01, offsetY: 0 },
+    ] });
+    expect(actualActor.faceBinding).toEqual(hero.faceBinding);
+    expect(actual.project.shots).toEqual(staged.shots);
+    await act(async () => { editorProjectStore.undo(); });
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(staged.characters);
+    await act(async () => { editorProjectStore.redo(); });
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(actual.project.characters);
     const adjusted = atNext(moved);
     expect(adjusted.parts[1]!.imageTransform).toEqual(next.parts[1]!.imageTransform);
     expect(adjusted.parts[2]!.imageTransform!.tx - next.parts[2]!.imageTransform!.tx).toBeCloseTo(3);

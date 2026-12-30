@@ -353,6 +353,8 @@ export interface LayerVisualParts {
   compositionSize?: { width: number; height: number };
   compositionCrop?: VisualLocalRect;
   compositionMaskIssues?: readonly CoverageMaskGeometryIssue[];
+  /** Exact exposed native face target, only when the composite was safely resolved. */
+  nativeFaceCalibrationTarget?: NonNullable<ReturnType<typeof projectNativeActionFace>>['calibrationTarget'];
   /** Exact per-frame Definition/Instance result for structured FLA Graphics. */
   flaGraphic?: EvaluatedFlaGraphicVisual;
 }
@@ -2599,11 +2601,14 @@ function resolveLayerVisualPartsBase(
         };
       });
     }
+    let nativeFaceCalibrationTarget: LayerVisualParts['nativeFaceCalibrationTarget'];
     if (nativeAction) {
       const composite = projectNativeActionFace(project, character, nativeAction, assembly, parts,
-        evaluated.speechHeadPartIds && headDelta ? { ids: evaluated.speechHeadPartIds, ...headDelta } : undefined);
+        evaluated.speechHeadPartIds && headDelta ? { ids: evaluated.speechHeadPartIds, ...headDelta } : undefined,
+        evaluated.characterAction);
       if (!composite) return nativeAction;
-      parts = composite;
+      parts = composite.parts;
+      nativeFaceCalibrationTarget = composite.calibrationTarget;
     }
     const requiredAssetIds = new Set<string>();
     const candidateAssetIds = new Set<string>();
@@ -2679,7 +2684,7 @@ function resolveLayerVisualPartsBase(
         }
       }
     }
-    return baseResult(
+    return { ...baseResult(
       nativeAction ? { ...evaluated, ...nativeAction.ownerTransform } : evaluated,
       'adaptive-parts-character',
       null,
@@ -2699,7 +2704,7 @@ function resolveLayerVisualPartsBase(
           reason: 'current-expression-fallback' as const,
         })),
       },
-    );
+    ), ...(nativeFaceCalibrationTarget && { nativeFaceCalibrationTarget }) };
   }
   const resolved = resolveCharacterFace(
     project,

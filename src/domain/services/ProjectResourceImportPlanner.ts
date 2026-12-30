@@ -2058,6 +2058,7 @@ function remapCharacterActions(
   allocateId: () => string,
   preallocatedActionIdMap?: ReadonlyMap<string, string>,
   remapBoneId: (sourceId: string) => string = id => id,
+  remapCalibrationPartId?: (sourceId: string) => string | undefined,
 ): { actions?: CharacterAction[]; actionIdMap: Map<string, string> } {
   // The preallocated map covers every imported shared action, plus every
   // importable private copy as an alias of its imported shared origin.
@@ -2108,13 +2109,20 @@ function remapCharacterActions(
       });
       continue;
     }
-    const { borrowedAction: _borrowedAction, ...definition } = action;
+    const { borrowedAction: _borrowedAction, nativeFaceFrameOffsets, ...definition } = action;
+    // Only a complete actor import has a verified face binding map. Borrowing
+    // an artwork action alone must remain legal and must not change another actor's face.
+    const mappedCalibration = nativeFaceFrameOffsets?.flatMap(row => {
+      const targetPartId = remapCalibrationPartId?.(row.targetPartId);
+      return targetPartId ? [{ ...row, targetPartId, targetPath: [...row.targetPath] }] : [];
+    });
     void _borrowedAction;
     mapped.push({
       ...definition,
       id: nextId,
       animationId: remapAnimation(action.animationId),
       placement: { ...action.placement },
+      ...(mappedCalibration?.length ? { nativeFaceFrameOffsets: mappedCalibration } : {}),
     });
   }
   return {
@@ -2692,6 +2700,8 @@ export function buildImportedProjectCandidate(options: {
         remapPartId,
         allocateId,
         characterActionIdMaps.get(character.id),
+        undefined,
+        id => partIdMap.get(id),
       );
       const bodyPoses: CharacterBodyPose[] | undefined = character.bodyPoses?.map(
         (pose) => ({

@@ -2,7 +2,7 @@ import { invertAffineMatrix, multiplyAffineMatrices as multiply, type AffineMatr
 import { collectRetainedResourceIds, isStrictPrefixPath, sameNodePath } from '../fla-graphic-subtree';
 import { blendsWithBackdrop, evaluateFlaGraphicVisual, evaluateFlaGraphicNodeCompositePlan, type EvaluatedFlaGraphicNode as Node,
   type EvaluatedFlaGraphicLayer as Row, type EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
-import type { AdaptivePartsCharacter, Project } from '../models';
+import type { AdaptivePartsCharacter, BakedCharacterAction, NativeFaceFrameOffset, Project } from '../models';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { nativeActionFaceFromVisual } from './nativeActionFace';
 import { nativeFaceRegion } from './nativeFaceRegion';
@@ -78,7 +78,8 @@ export function projectNativeActionFace(
   project: Project, character: AdaptivePartsCharacter, action: LayerVisualParts,
   assembly: readonly LayerVisualPart[], projected: readonly LayerVisualPart[],
   head?: { ids: readonly string[]; translateX: number; translateY: number },
-): LayerVisualPart[] | undefined {
+  bakedAction?: BakedCharacterAction,
+): { parts: LayerVisualPart[]; calibrationTarget?: Omit<NativeFaceFrameOffset, 'offsetX' | 'offsetY'> } | undefined {
   const graphic = action.flaGraphic;
   if (!graphic?.structureFrame) return;
   const actionSource = action.parts[0]?.source;
@@ -123,7 +124,17 @@ export function projectNativeActionFace(
         }
       }
     }
-    return compose(part.imageTransform, reference, sourceMatrix, currentMatrix, current.path, sameFrame(part));
+    const calibrationTarget = binding && {
+      frameOrdinal: graphic.structureFrame.ordinal,
+      targetPartId: binding.targetPartId,
+      targetPath: [...current.path],
+    };
+    const manual = calibrationTarget && bakedAction?.nativeFaceFrameOffsets?.find(row =>
+      row.frameOrdinal === calibrationTarget.frameOrdinal && row.targetPartId === calibrationTarget.targetPartId &&
+      sameNodePath(row.targetPath, calibrationTarget.targetPath));
+    if (manual) currentMatrix = multiply(currentMatrix, translation(manual.offsetX, manual.offsetY));
+    const parts = compose(part.imageTransform, reference, sourceMatrix, currentMatrix, current.path, sameFrame(part));
+    return parts && { parts, ...(calibrationTarget && { calibrationTarget }) };
   }
 
   function compose(referenceTransform: AffineMatrix2D, reference: Graphic, sourceMatrix: AffineMatrix2D,

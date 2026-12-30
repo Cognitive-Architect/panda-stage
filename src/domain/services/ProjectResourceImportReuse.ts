@@ -730,8 +730,9 @@ function compareActions(
         }
       }
     } else if (!('kind' in sa) && !('kind' in ta)) {
-      const { id: _sid, animationId: sAnim, ...sRest } = sa;
-      const { id: _tid, animationId: tAnim, ...tRest } = ta;
+      const { id: _sid, animationId: sAnim, nativeFaceFrameOffsets: sOffsets, ...sRest } = sa;
+      const { id: _tid, animationId: tAnim, nativeFaceFrameOffsets: tOffsets, ...tRest } = ta;
+      if (!stableJsonEqual(sOffsets?.map(row => ({ ...row, targetPartId: partIdMap.get(row.targetPartId) })) ?? [], tOffsets ?? [])) return false;
       void _sid;
       void _tid;
       if (!stableJsonEqual(sRest, tRest) || !checkAnim(sAnim, tAnim)) {

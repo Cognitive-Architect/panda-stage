@@ -718,12 +718,25 @@ const BorrowedCharacterActionSchema = z.strictObject({
   gaitRhythms: z.array(GaitRhythmSchema).min(1).max(MAX_BORROWED_GAIT_RHYTHMS).optional(),
 });
 
+/** Manual calibration for one selected native Graphic exposure, in unit face coordinates. */
+export const NativeFaceFrameOffsetSchema = z.strictObject({
+  frameOrdinal: z.number().int().nonnegative(),
+  targetPartId: IdSchema,
+  targetPath: z.array(z.string().min(1).max(512)).min(1).max(64),
+  offsetX: z.number().finite().min(-2).max(2),
+  offsetY: z.number().finite().min(-2).max(2),
+});
+export type NativeFaceFrameOffset = z.infer<typeof NativeFaceFrameOffsetSchema>;
+
 export const BakedCharacterActionSchema = z.object({
   id: IdSchema,
   name: NameSchema,
   animationId: IdSchema,
   placement: CharacterActionPlacementSchema,
   borrowedAction: BorrowedCharacterActionSchema.optional(),
+  nativeFaceFrameOffsets: z.array(NativeFaceFrameOffsetSchema).max(256)
+    .refine(rows => new Set(rows.map(row => JSON.stringify([row.frameOrdinal, row.targetPartId, row.targetPath]))).size === rows.length,
+      'Native face calibration must use distinct exposure and binding identities.').optional(),
 }).strict();
 
 const ArmPointSchema = z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict();
