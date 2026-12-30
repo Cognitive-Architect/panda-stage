@@ -63,7 +63,7 @@ import {
 import {
   captureCharacterPartAnimationBasis, composeAnimatedCharacterPartTransform, resolveLayeredCharacterPartTransforms,
 } from '../character-part-animation';
-import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, type EvaluatedCharacterBonePose } from '../character-bone-pose';
+import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, isIndependentMouthPart, type EvaluatedCharacterBonePose } from '../character-bone-pose';
 import type { AdaptiveShotMotion } from '../models/animationCore';
 import { evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from '../evaluate-animation-core';
 import {
@@ -1106,6 +1106,7 @@ function projectAdaptivePartsFaceVisual(input: {
     flipX: false,
     imageTransform: replacedImageTransform,
     visible: targetVisual.visible,
+    ...(independentTarget && targetVisual.opacity !== undefined ? { opacity: targetVisual.opacity } : {}),
     drawOrder: targetVisual.drawOrder,
     ownerZIndex: targetVisual.ownerZIndex,
   };
@@ -2228,6 +2229,8 @@ function resolveLayerVisualPartsBase(
       ? resolveLiveCharacterPoseBasis(project, character, layer.id, Boolean(layeredAction)) : undefined);
     const protectedParts = characterBoneProtectedPartIds(character);
     const partOverrides = layer.characterPartOverrides;
+    const lockedAdjustments = partOverrides && character.mouthPoseSet
+      ? new Set([...protectedParts].filter(id => !isIndependentMouthPart(character, id))) : protectedParts;
     const replacements = new Map<string, CharacterPartInstanceVisual>();
     const rigidPartIds = new Set<string>();
     const originalBitmapFallbackIds = new Set<string>();
@@ -2301,7 +2304,7 @@ function resolveLayerVisualPartsBase(
       });
       if (invalid || remaining.size > 0 || [...syntheticBones].some(boneId => boneSlots.get(boneId) !== 5))
         throw new Error('Animation Clip requires complete Shot-time evaluation.');
-      const poseClip = withCharacterPartInstanceBasisAdjustments(clip, layer, protectedParts);
+      const poseClip = withCharacterPartInstanceBasisAdjustments(clip, layer, lockedAdjustments);
       const layeredTransforms = layeredAction ? resolveLayeredCharacterPartTransforms(poseClip, character, values, layeredAction) : undefined;
       // One authored Bone delta on top of one authored Part pose. Parts without
       // a Bone keep today's matrices exactly; protected face/mouth/head Parts
@@ -2408,7 +2411,7 @@ function resolveLayerVisualPartsBase(
           sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
           parts: character.parts.map(part => {
             const partId = part.partId;
-            const adjustment = protectedParts.has(partId) ? undefined : partOverrides?.[partId]?.adjustment;
+            const adjustment = lockedAdjustments.has(partId) ? undefined : partOverrides?.[partId]?.adjustment;
             const replacement = replacements.get(partId);
             const base = multiplyAffineMatrices(character.sourceRootTransform, part.restTransform);
             const reference = adjustment ? characterPartInstanceBase(project, layer, character, partId) : undefined;
@@ -2468,7 +2471,7 @@ function resolveLayerVisualPartsBase(
     }
     const appearanceByPart = new Map<string, { opacity?: number; visible?: boolean }>();
     for (const [partId, { opacity, visible }] of Object.entries(partOverrides ?? {})) {
-      if (!protectedParts.has(partId) && (opacity !== undefined || visible !== undefined)) {
+      if (!lockedAdjustments.has(partId) && (opacity !== undefined || visible !== undefined)) {
         appearanceByPart.set(partId, { opacity, visible });
       }
     }
