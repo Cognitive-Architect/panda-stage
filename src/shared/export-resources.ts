@@ -24,6 +24,7 @@ const idle = z.object({
   reclaimed: z.object({ expiredCandidates: count, cacheBytes: count,
     cacheStatus: z.enum(['unsupported-no-exclusive-owner', 'not-removed', 'removed-owned-pixels']) }).optional(),
   mode: IdleModeSchema.optional(), scope: ExportScopeSchema.optional(), revision: count.optional(),
+  preparingScope: ExportScopeSchema.optional(), waitingRecordingShots: count.optional(),
   completedFrames: count.optional(), totalFrames: count.optional(),
   interruptions: count.optional(), journaledPrefixFrames: count.optional(),
   sealedSegmentProgress: z.object({ revision: count, verifiedFrames: count,

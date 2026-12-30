@@ -17,7 +17,8 @@ import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { idleRenderer, IdleRenderService } from '../../src/main/services/IdleRenderService';
 import { decodeRgbaPng, encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
-import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { editorProjectStore, historyStore } from '../../src/renderer/stores/EditorProjectStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import type { ExportLoadFormalRequest } from '../../src/shared/export-types';
@@ -429,3 +430,77 @@ it.each(['workbench-and-cli', 'immediate-second-lease', 'queued-still-sharing'] 
       await rm(dir, { recursive: true, force: true });
     }
   }, 45_000);
+
+it('prepares only the stable native shot on the original clock while another shot waits for recording', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-idle-waiting-voice-'));
+  const root = path.join(dir, 'story.pandastage');
+  const asset = encodeRgbaPng({ width: 2, height: 2, data: Uint8Array.from({ length: 16 }, (_, i) => i % 4 === 3 ? 255 : 23) });
+  const base = buildProject(), first = base.shots[0]!;
+  const stableId = randomUUID(), stableLayerId = randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: base.assets.map(row => ({
+    ...row, relativePath: 'assets/' + row.id + '.png', width: 2, height: 2,
+    sha256: createHash('sha256').update(asset).digest('hex'),
+  })), shots: [
+    { ...first, durationMs: 550, dialogues: [{ id: randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+      subtitleStyleId: IDS.subtitle, speakerLayerId: IDS.layerChar, startMs: 0, endMs: 550, text: '等录音', subtitleHidden: true }] },
+    { ...first, id: stableId, durationMs: 500, backgroundLayerId: null,
+      layers: [{ ...first.layers[0]!, id: stableLayerId, source: { kind: 'asset', assetId: IDS.assetBg },
+        shotMotion: { tracks: [{ target: { kind: 'layer', layerId: stableLayerId }, property: 'transform.offsetX',
+          keys: [0, 458].map(timeMs => ({ timeMs, value: timeMs / 42, interpolationToNext: 'linear' })) }] } }] },
+  ] });
+  await mkdir(path.join(root, 'assets'), { recursive: true });
+  for (const row of project.assets) await writeFile(path.join(root, row.relativePath), asset);
+  editorProjectStore.open(root, project);
+  shotStore.select(first.id);
+  editorProjectStore.updateProject({ ...project, shots: [project.shots[0]!, { ...project.shots[1]!,
+    layers: [{ ...project.shots[1]!.layers[0]!, x: 43 }] }] });
+  const editorBefore = editorProjectStore.getSnapshot()!;
+  const historyBefore = historyStore.getSnapshot();
+  const getSnapshot = (candidateRoot: string) => {
+    const snapshot = editorProjectStore.getSnapshot();
+    return snapshot && candidateRoot === root ? { ...snapshot, openInstanceId: editorProjectStore.getProjectInstanceId() } : null;
+  };
+  expect(editorBefore.dirty).toBe(true);
+  const target = { root, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()!, revision: editorBefore.revision };
+  const captured: { shotId: string; frameIndex: number; shotLocalTimeMs: number }[] = [];
+  let loaded: ExportLoadFormalRequest;
+  const renderer: FrameRenderer = {
+    loadProbe: async () => { throw Error('expected formal renderer'); },
+    loadFormal: async request => { loaded = request; return { jobId: request.jobId, acknowledged: true }; },
+    renderFrame: async request => {
+      expect(loaded.jobId).toBe(request.jobId);
+      expect(loaded.project.shots.find(shot => shot.id === stableId)?.layers[0]?.x).toBe(43);
+      if (!request.shotId || request.shotLocalTimeMs === undefined) throw Error('expected native shot frame');
+      captured.push({ shotId: request.shotId, frameIndex: request.frameIndex, shotLocalTimeMs: request.shotLocalTimeMs });
+      return { ...request, width: 2, height: 2, pngBytes: Uint8Array.from(asset) };
+    },
+    cancelJob: () => true,
+  };
+  const background = new ExportService(renderer,
+    new FileSystemService(dir, { inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }) }), {
+      encodePngSequence: async () => undefined,
+      probeVideo: async () => { throw Error('idle must not publish'); },
+    }, new ExportVisualIntermediate(path.join(dir, 'cache'), 'test-renderer'));
+  const idle = new IdleRenderService(idleRenderer({ getCurrentProjectSnapshot: getSnapshot }, background), () => true, getSnapshot);
+  try {
+    idle.command(target, { kind: 'schedule', mode: 'full', scope: { kind: 'project' },
+      output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: true } });
+    await vi.waitFor(() => expect(idle.command(target, { kind: 'status' })).toMatchObject({
+      phase: 'partial', waitingRecordingShots: 1, preparingScope: { kind: 'range', startMs: 625, endMs: 1050 },
+      scope: { kind: 'project' }, totalFrames: 11,
+    }), { timeout: 5000 });
+    // The stable shot starts off-grid at 550 ms. Preheat from full-film F15
+    // (625 ms), not from a differently phased 550 ms range grid.
+    expect(captured).toEqual(Array.from({ length: 11 }, (_, frameIndex) => ({
+      shotId: stableId, frameIndex, shotLocalTimeMs: Math.floor((15 + frameIndex) * 1000 / 24) - 550,
+    })));
+    expect(editorProjectStore.getSnapshot()).toBe(editorBefore);
+    expect(historyStore.getSnapshot()).toEqual(historyBefore);
+    expect(shotStore.getCurrentShotId()).toBe(first.id);
+  } finally {
+    idle.stop();
+    await background.interruptIdle();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);
