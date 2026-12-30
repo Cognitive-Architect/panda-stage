@@ -24,6 +24,13 @@ import { validatePresetApplication } from '../validators';
 import { scanAssetReferences } from '../validators/referenceScanner';
 import type { PlannedPerformanceRow, ScriptPerformanceBlockSummary, ScriptPerformancePlan } from './scriptPerformancePlanner';
 
+/** Rebuild a scratch script against the current reusable definitions. Existing
+ * formal Shot identity is reconciled only by the source-update owner. */
+export function genesisScriptUpdateCandidateBase(project: Project): Project {
+  return { ...project, shots: [], editorialSequences: undefined, activeEditorialSequenceId: undefined,
+    shotFinals: undefined, shotTakes: undefined, shotSplitReceipts: undefined, genesisScriptSources: undefined };
+}
+
 export interface GenesisScriptUpdateRequest {
   readonly sourceId: string;
   /** Explicit incoming block index -> formal Shot ID; null explicitly creates a new Shot. */

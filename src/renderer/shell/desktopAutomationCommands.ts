@@ -36,6 +36,7 @@ import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnSe
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { retakeEpisode } from './desktopAutomationRetake';
+import { planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
 import { compileEpisodeScene } from './desktopAutomationEpisode';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
@@ -595,7 +596,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         ...result.receipt });
     }
     if (command.name === 'episode.compile') {
-      const result = compileEpisodeScene(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
+      if (command.sheet.version === 2) {
+        if (command.mode !== 'plan' || command.shotId !== undefined)
+          return fail('INVALID_REQUEST', '整集制作单只支持计划模式。');
+        const plan = planMixedEpisodeSheet(current.project, command.sheet);
+        if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '制作单已超时，未写入镜头。');
+        const previewed = !!(plan.preview && previewDraft(plan.preview.project, plan.preview.shotId));
+        return outcome(current.revision, { ...plan.receipt, previewed });
+      }
+      if (!command.shotId) return fail('INVALID_REQUEST', '旧制作单要求镜头编号。');
+      const result = compileEpisodeScene(current.project, { ...command, shotId: command.shotId, sheet: command.sheet }, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
       if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '制作单已超时，未写入镜头。');
       const preview = command.mode === 'plan';
       if (!preview && result.project !== current.project) {

@@ -159,6 +159,29 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 - 可选 `backgroundLayerId` 校验现有背景，`sounds` 每项填 `{assetId, startMs, volume?}`，`camera` 填 `{timeMs, zoom, centerX?, centerY?}`，`keys` 填 `{layerId, timeMs, values}`，属性沿用 `layer.keyframe`。时间从镜头起点计算，录音和音效保留毫秒，画面吸附到帧。
 - 冲突时保留已导入素材，修正制作单后重试。相同项可复用，手调冲突需先处理。正式写入前会再次核对当前会话和版本。
 
+### 整集混合制作单（只看计划，version 2）
+
+仍使用 `episode.compile`，带当前 `session`、`expectedRevision` 和 `mode: "plan"`，不传顶层 `shotId`。例如：
+
+```json
+{
+  "version": 2,
+  "source": { "key": "episode-one", "version": "v3" },
+  "operation": "create",
+  "productionMode": "strict",
+  "authorizationRefs": [],
+  "deliveryChecks": ["1080p 交付检查"],
+  "shots": [
+    { "key": "opening", "fidelity": "script-cast", "script": "镜头：开场\n时长：3000ms" },
+    { "key": "closeup", "fidelity": "director", "script": { "version": 1, "shots": [{ "name": "近景", "durationMs": 2000 }] },
+      "requirements": [{ "key": "subtitle", "kind": "subtitle", "detail": "保留指定字幕位置", "required": true }] }
+  ],
+  "previewShotKey": "opening"
+}
+```
+
+每行仅包含一个原生 Genesis 镜头，可混用文本和结构化剧本；`scene` 沿用原生布景显式覆盖字段。可选 `references` 指定演员、装配、素材版本、出场、对白、剪辑位置的正式 ID。引用存在不代表已使用；显式布景覆盖逐项校验正式候选镜头（即使未提供引用列表），未能证明的覆盖会令严格计划不完整；显式背景和道具图片以及正式候选中实际引用的直接图片、录音（包括名称推断）按原件当前版本核对工程使用许可，受限则严格计划不完整、不展示受限候选预览，旧素材未留证据标记未知而非已授权；额外要求若没有正式执行能力，会在该行标出未满足，不擅自降级。新建计划不接管同名旧镜。更新需 `operation:"update"`、`update.sourceId`、`expectedSourceOperationId`（旧来源缺少版本时为 null）和逐行 `targetShotId`（null 为新镜）；对白、表演更新也须显式映射；具体更新范围与来源修订参数沿用原生来源更新。输出展示拟新增/更新、映射、问题、授权及交付检查待办；可选在桌面预览指定候选镜头。新建候选中的临时 ID 不是正式 ID。严格模式未满足要求时不会声称完整；v2 不支持 apply，不生成订单、工程写入或 Undo。
+
 ## 从画面点选创建导演批注
 
 1. 用 `query` 的 `stage-pick` 在目标时间点选，按图层和出场确认对象。取选中项的 `pickToken`，也可以用带时间的 `object` 查询返回的 `object.pick.pickToken`。

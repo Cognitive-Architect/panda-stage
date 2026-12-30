@@ -15,6 +15,7 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 import { editorProjectStore } from '../stores/EditorProjectStore';
 
 type Compile = Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.compile' }>;
+type LegacyCompile = Compile & { shotId: string; sheet: Extract<Compile['sheet'], { version: 1 }> };
 
 /** Read one recording at a time through the same verified bridge used by voice auditions.
  * Decoder padding on MP3 files is not spoken time. Do not accept durations from the wire. */
@@ -31,6 +32,8 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   if (!snapshot || !live()) return changed();
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
+  if (command.name === 'episode.compile' && command.sheet.version !== 1)
+    return { ok: false, code: 'INVALID_REQUEST', message: '整集计划不读取或解码录音。' };
   const sources = command.name === 'episode.retake' ? command.lines : [...command.sheet.lines, ...(command.sheet.sounds ?? [])];
   for (const { assetId } of sources) {
     if (!assetId || lengths.has(assetId)) continue;
@@ -59,7 +62,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
 
 /** One prepared shot. Both planning and applying use the same immutable candidate.
  * Visual starts use the shot grid. Never shorten audio to the next picture cut. */
-export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: Compile, checkAsset: (id: string) => void,
+export function compileEpisodeScene(project: Project, { shotId, sheet, mode }: LegacyCompile, checkAsset: (id: string) => void,
   decoded?: ReadonlyMap<string, number>) {
   const shot = project.shots.find(s => s.id === shotId);
   if (!shot) throw Error('找不到制作单指定的镜头。');

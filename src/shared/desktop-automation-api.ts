@@ -105,6 +105,7 @@ import { SupplementOrderCommand } from './supplement-order-api';
 import { GenesisVisualEditSchema, LocalTrialBudget } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema, GenesisAdaptationUpdateRequestSchema, GenesisSharedBackgroundSchema } from './genesis-script-api';
+import { EpisodeCompileMixedSheetSchema } from './episode-compile-sheet';
 import { DesktopLocalProjectPathSchema, DesktopScriptInputSchema, FormalFlaRasterSelectionSchema, ProductionScriptSchema, ProductionSlotAliasesSchema, ScriptAudioByOrdinalSchema } from './structured-script-input';
 import { z } from 'zod';
 import { ArsenalSceneCueSchema, ArsenalShelfActionSchema, LibraryAspectSchema, LibraryFrameRegion } from './fla-library-api';
@@ -1517,8 +1518,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
         beforeEndMs: z.int().positive(), holdMs: z.int().positive() }).optional(),
     })).min(1).max(50),
   }),
-  z.strictObject({ name: z.literal('episode.compile'), ...GuardedScene, mode: z.enum(['plan', 'apply']),
-    sheet: z.strictObject({
+  z.strictObject({ name: z.literal('episode.compile'), ...GuardedScene, shotId: z.uuid().optional(), mode: z.enum(['plan', 'apply']),
+    sheet: z.union([z.strictObject({
       version: z.literal(1), backgroundLayerId: z.uuid().optional(),
       lines: z.array(z.strictObject({
         characterId: z.uuid(), layerId: z.uuid(), assetId: z.uuid().optional(), startMs: TimeMsSchema,
@@ -1539,7 +1540,12 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
         centerX: z.number().optional(), centerY: z.number().optional() })).max(100).optional(),
       keys: z.array(z.strictObject({ layerId: z.uuid(), timeMs: TimeMsSchema,
         values: transformKeyframeValues })).max(100).optional(),
-    }),
+    }), EpisodeCompileMixedSheetSchema]),
+  }).superRefine((command, ctx) => {
+    if (command.sheet.version === 2 && (command.mode !== 'plan' || command.shotId !== undefined))
+      ctx.addIssue({ code: 'custom', path: ['mode'], message: 'Version 2 requires plan mode and per-shot targets.' });
+    if (command.sheet.version === 1 && !command.shotId)
+      ctx.addIssue({ code: 'custom', path: ['shotId'], message: 'Version 1 requires a Shot ID.' });
   }),
   audioPlaceStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('audio.mix.preview'), ...GuardedScene, input:ShotSoundMixSchema }),

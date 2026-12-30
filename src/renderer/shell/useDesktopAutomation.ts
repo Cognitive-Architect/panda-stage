@@ -115,7 +115,7 @@ export function useDesktopAutomation(state: EditorState): void {
         }
         // Main freezes the committed revision for observeAfter. Publish the editor
         // snapshot before replying, without turning a sync failure into a failed edit.
-        const asynchronous = !expired && (request.command.name === 'episode.compile' || request.command.name === 'episode.retake')
+        const asynchronous = !expired && (request.command.name === 'episode.compile' && request.command.sheet.version === 1 || request.command.name === 'episode.retake')
           ? prepareEpisodeAudio(request, request.command, canCommit,
               episodeAudioMs => executeDesktopAutomation({ ...request, episodeAudioMs }, latest.current.previewDraft))
           : request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'

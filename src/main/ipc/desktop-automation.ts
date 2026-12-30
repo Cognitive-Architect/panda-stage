@@ -399,6 +399,13 @@ function commandExamples(name: string, schema: z.ZodType) {
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
     expectedRevision: 0, settings: { title: 'Opening cut' } },
     note: 'Replace session and expectedRevision with the current query values. Title does not rename the project directory.' },
+  ] : name === 'episode.compile' ? [
+    { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
+      projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 }, expectedRevision: 0, mode: 'plan',
+      sheet: { version: 2, source: { key: 'episode-one', version: 'v1' }, operation: 'create', productionMode: 'draft',
+        authorizationRefs: [], deliveryChecks: [],
+        shots: [{ key: 'opening', fidelity: 'script-cast', script: '镜头：开场\n时长：3000ms' }] } },
+      note: 'Use current session/revision. V2 is an entire production-sheet read-only plan; each stable shot key has its own script and requirements. V1 single-Shot plan/apply remains supported.' },
   ] : name === 'script.plan' ? [
     { parameters: { session: { sessionId: '550e8400-e29b-41d4-a716-446655440000',
       projectId: '550e8400-e29b-41d4-a716-446655440001', instanceId: 1 },
