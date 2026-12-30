@@ -133,3 +133,68 @@ it('copies a character default performance into new dialogue; batch and single-l
   expect(saved.shots[0]!.dialogues.map(row => row.speechPerformance)).toEqual(['calm', 'excited', 'offscreen']);
   expect(saved.shots[0]!.dialogues.map(row => row.voiceProfileId)).toEqual(original.map(row => row.voiceProfileId));
 });
+
+it('leaves a retained narration recording unknown on both single and batched speaker changes (#2685)', () => {
+  const service = new DialogueService();
+  const base = buildProject();
+  const assetId = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, name: '旁白旧录音', kind: 'audio', relativePath: 'assets/narration.wav',
+    mimeType: 'audio/wav', durationMs: 2000,
+  }] });
+  const lineInput = { text: '原旁白', startMs: 200, endMs: 1200, audioAssetId: assetId, offsetMs: 100 };
+  const narrator = service.createManyTimed(project, { shotId: IDS.shot, lines: [
+    { ...lineInput, speakerType: 'narrator' },
+  ] }).project;
+  const original = narrator.shots[0]!.dialogues[0]!;
+  const clip = narrator.shots[0]!.audioClips[0]!;
+  const profile = narrator.voiceProfiles[0]!;
+  expect(profile.settingsEdited).toBeUndefined();
+  const single = service.update(narrator, { shotId: IDS.shot, dialogueId: original.id, characterId: IDS.character });
+  const batch = service.createManyTimed(narrator, { shotId: IDS.shot, lines: [
+    { ...lineInput, existingDialogueId: original.id, characterId: IDS.character },
+  ] }).project;
+  for (const next of [single, batch]) {
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(next)));
+    const line = reopened.shots[0]!.dialogues[0]!;
+    expect(line).toMatchObject({ id: original.id, characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+      audioClipId: clip.id, recordedVoiceProfileHash: 'unknown' });
+    expect(recordingVoiceProfileMatches(line, profile)).toBe(false);
+    expect(reopened.shots[0]!.audioClips).toEqual([clip]);
+    expect(reopened.assets).toEqual(narrator.assets);
+  }
+  // A genuinely character-bound source retains its exact declaration on a
+  // subsequent batch update, so the cross-episode sample check still accepts it.
+  const known = service.createManyTimed(project, { shotId: IDS.shot, lines: [
+    { ...lineInput, characterId: IDS.character },
+  ] }).project;
+  const source = known.shots[0]!.dialogues[0]!;
+  const retimed = service.createManyTimed(known, { shotId: IDS.shot, lines: [
+    { ...lineInput, startMs: 400, endMs: 1400, existingDialogueId: source.id, characterId: IDS.character },
+  ] }).project;
+  const retained = retimed.shots[0]!.dialogues[0]!;
+  expect(retained.recordedVoiceProfileHash).toBe(source.recordedVoiceProfileHash);
+  expect(recordingVoiceProfileMatches(retained, profile)).toBe(true);
+  expect(retimed.shots[0]!.audioClips[0]!).toMatchObject({ id: source.audioClipId, assetId });
+});
+
+it('does not retrospectively declare a prepared narration recording as a character sample when arranging it', () => {
+  const service = new DialogueService();
+  const base = buildProject();
+  const assetId = crypto.randomUUID();
+  const project = ProjectSchema.parse({ ...base, assets: [...base.assets, {
+    id: assetId, name: '待排旁白', kind: 'audio', relativePath: 'assets/narration.wav',
+    mimeType: 'audio/wav', durationMs: 2000,
+  }] });
+  const narrator = service.create(project, { shotId: IDS.shot, speakerType: 'narrator',
+    text: '待排旁白', pointTimeMs: 200, prepareAudio: { assetId } });
+  const original = narrator.shots[0]!.dialogues[0]!;
+  const next = service.createManyTimed(narrator, { shotId: IDS.shot, lines: [
+    { existingDialogueId: original.id, characterId: IDS.character, text: original.text, startMs: 200, endMs: 1200, audioAssetId: assetId },
+  ] }).project;
+  const line = next.shots[0]!.dialogues[0]!;
+  expect(line).toMatchObject({ id: original.id, recordedVoiceProfileHash: 'unknown' });
+  expect(line.preparedAudio).toBeUndefined();
+  expect(recordingVoiceProfileMatches(line, next.voiceProfiles[0]!)).toBe(false);
+  expect(next.shots[0]!.audioClips[0]!).toMatchObject({ assetId, startMs: 200, endMs: 1200 });
+});

@@ -590,10 +590,15 @@ export class DialogueService {
           ...updatedDialogue,
           ...this.explicitSpeakerTarget(shot, updatedDialogue.characterId, line.speakerLayerId),
           audioClipId: clipId,
-          recordedVoiceProfileHash: sameAsset ? (updatedDialogue.voiceProfileId === existing.voiceProfileId
-            ? existing.recordedVoiceProfileHash : preserveRecordingVoiceProfile(project, existing))
-            : existing.preparedAudio?.assetId === asset.id ? preserveRecordingVoiceProfile(project, existing)
-              : newRecordingVoiceProfileHash(project, updatedDialogue),
+          // Speaker and profile edits already preserve the recording evidence
+          // (including explicit unknown) in asCharacter/applyVoiceSelection.
+          // Never replace it with the adopted character's prospective profile
+          // just because the same WAV is being scheduled again.
+          recordedVoiceProfileHash: !updatedDialogue.characterId ? undefined
+            : sameAsset ? updatedDialogue.recordedVoiceProfileHash
+              : existing.preparedAudio?.assetId === asset.id
+                ? updatedDialogue.recordedVoiceProfileHash ?? preserveRecordingVoiceProfile(project, existing)
+                : newRecordingVoiceProfileHash(project, updatedDialogue),
           ...(line.durationMode === undefined ? {} : { audioDurationMode: line.durationMode }),
         };
         dialogueIds.push(existing.id);
