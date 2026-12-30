@@ -57,18 +57,21 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
     }
 
     const operationId = randomUUID();
+    const temporal = { name: 'layer.temporal.edit', shotId: IDS.shot, layerId: IDS.layerChar,
+      edit: { kind: 'flip.set', timeMs: 125, flipped: true } };
     const submit = { name: 'edit.submit', session, operationId, expectedRevision: revision,
       operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '新镜头' },
         { name: 'asset.edit', edit: { kind: 'animation', animationId: IDS.animation, changes: { name: 'C:/private/animated.fla' } } },
-        { name: 'character.parts.create', title: '新分件', parts }] };
+        { name: 'character.parts.create', title: '新分件', parts }, temporal] };
     // Reject at the socket before dispatch, with a useful location but no payload echo.
     const batch = { name: 'batch', session, expectedRevision: revision };
     expect(await send({ ...batch, operations: Array(33).fill(submit.operations[0]) }))
       .toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringContaining('32') });
     const unsupported = await send({ ...batch, operations: [submit.operations[0],
-      { name: 'layer.temporal.edit', shotId: IDS.shot, layerId: IDS.layerChar,
-        edit: { kind: 'flip.set', timeMs: 125, flipped: true } }] });
+      { name: 'mouth.cue', shotId: IDS.shot, layerId: IDS.layerChar,
+        edit: { kind: 'set', timeMs: 125, state: 'open' } }] });
     expect(unsupported).toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringMatching(/第 2 步.*rehearsal/) });
+    expect(unsupported.message).not.toContain(IDS.layerChar);
     const invalid = await send({ ...submit, operations: [submit.operations[0], { name: 'layer.keyframe',
       shotId: IDS.shot, layerId: IDS.layerChar, edit: { kind: 'upsert', timeMs: '我的台词',
         values: { 'transform.offsetX': 0 } } }] });
@@ -95,6 +98,8 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
     expect(recoveries).toBe(0);
     expect(dispatches).toBe(1);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('新镜头');
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents)
+      .toContainEqual(expect.objectContaining({ layerId: IDS.layerChar, type: 'flip', startMs: 125, flipped: true }));
     expect(await send({ ...reconcile, session: { ...session, instanceId: session.instanceId + 1 } }))
       .toMatchObject({ ok: false, code: 'NOT_FOUND' });
     expect(await send(submit)).toMatchObject({ ok: true, data: { status: 'unknown' } });
@@ -117,7 +122,8 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
           command: 'batch', changed: true, dirty: true, revision: revision + 1,
           steps: [{ command: 'shot.rename', shotId: IDS.shot },
             { command: 'asset.edit', kind: 'animation', animationId: IDS.animation },
-            { command: 'character.parts.create', characterId: generatedCharacterId, partIds: parts.map(part => part.partId) }],
+            { command: 'character.parts.create', characterId: generatedCharacterId, partIds: parts.map(part => part.partId) },
+            { command: 'layer.temporal.edit', shotId: IDS.shot, layerId: IDS.layerChar }],
         } }, nextAction: { ...status, receiptMode: 'standard' },
       } });
       expect(JSON.stringify(compact)).not.toContain('private');
