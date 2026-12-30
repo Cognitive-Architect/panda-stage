@@ -3573,12 +3573,14 @@ export class ExportService {
             await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
           signal.throwIfAborted();
           const stamp = !pcm && preparedProbes ? await frozenMixFileStamp(sourcePath) : undefined;
-          const probe = pcm ?? await adapter.probeAudioFile(sourcePath, signal, 'mix');
-          if (!pcm && stamp && preparedProbes) {
+          const fileProbe = pcm ? undefined : await adapter.probeAudioFile(sourcePath, signal, 'mix');
+          const probe = pcm ?? fileProbe;
+          if (!probe) throw new Error('Frozen audio has no media metadata.');
+          if (fileProbe && stamp && preparedProbes) {
             if (await frozenMixFileStamp(sourcePath) !== stamp) {
               throw new Error('Frozen audio staging changed during preflight.');
             }
-            preparedProbes.set(path.resolve(sourcePath), { stamp, probe });
+            preparedProbes.set(path.resolve(sourcePath), { stamp, probe: fileProbe });
           }
           signal.throwIfAborted();
           if (
