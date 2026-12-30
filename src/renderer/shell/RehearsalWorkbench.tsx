@@ -1291,7 +1291,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           }
         })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button></>}
       </div>)}
-      {!repair && !repairReadOnly && candidates.length > 1 && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
+      {!repair && !repairReadOnly && (candidates.length > 1 || (Boolean(candidates[0]?.changed) && !candidates[0]?.historicalOnly && !candidates[0]?.alreadyPresent)) && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
         onClick={() => handle(comparePicks)}>比较并合版</Button>}
       {comparison && comparison.setId === setId && <section aria-label="合版选择">
         {comparison.revision !== revision && <p>正式工程已变更，请重新比较后再合版。</p>}
