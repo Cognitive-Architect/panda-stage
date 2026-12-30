@@ -109,6 +109,7 @@ type AutoBatchStatus = 'running' | 'completed' | 'stopped-session' | 'stopped-re
 type BatchRunner = { session: Command['session']; readLive: NonNullable<Editor['readLive']>; edit: Editor['edit'] };
 
 type SequencePlan = {
+  liveReview?: boolean;
   signature: string; total: number; completed: number; cost: number;
   status: 'running' | 'ready' | 'failed' | 'paused' | 'stopped-revision' | 'stopped-session';
   pause?: () => boolean;
@@ -236,7 +237,7 @@ function scheduleRehearsalBatchTurn() {
             boundProject?.sessionId !== session.sessionId || boundProject.projectId !== session.projectId ||
             boundProject.instanceId !== session.instanceId) {
           sequence.status = 'stopped-session';
-        } else if (live.revision !== set.revision) {
+        } else if (live.revision !== set.revision && !sequence.liveReview) {
           sequence.status = 'stopped-revision';
         } else advance();
       } catch {
@@ -2584,6 +2585,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
       const recalculated = new globalThis.Set<string>();
       let firstGraphFailure: SequencePlan['failure'];
       let cursor = sequence.completed;
+      // Only the isolated candidate may continue while the director edits.
+      // The normal combine/confirm path still checks the latest scene and revision.
+      sequence.liveReview = action.liveReview;
       sequence.runner = { session, readLive: editor.readLive, advance: () => {
         const end = Math.min(cursor + SEQUENCE_STEPS_PER_TURN, sequence.total);
         let phase: 'edit' | 'checkpoint' | 'finalize' = 'edit';

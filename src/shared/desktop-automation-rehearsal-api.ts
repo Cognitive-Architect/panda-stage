@@ -738,6 +738,7 @@ export type RehearsalObservationVariant = z.infer<typeof RehearsalObservationSou
 
 export function rehearseSequenceStart<T extends z.ZodType>(operation: T) {
   return z.strictObject({ kind: z.literal('start-sequence'), planId: z.uuid(), expectedRevision: TimeMsSchema,
+    liveReview: z.boolean().optional(),
     expectedBaseline: z.hash('sha256').optional(),
     goal: z.string().trim().min(1).max(240), shotIds: z.array(z.uuid()).min(1).max(32),
     variant: z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(192) }),
