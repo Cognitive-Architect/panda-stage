@@ -240,6 +240,13 @@ export class ProjectService {
    * @param templateRoot - Optional source template directory.
    * @returns The freshly created project document.
    */
+  async publishEpisode(parent: string, project: Project, staging: string, receipt: string): Promise<ProjectDocument> {
+    const root = this.resolveNewProjectRoot(parent, project.name);
+    return this.writeNewProject(root, () => ProjectSchema.parse(project), staging,
+      { requireAllAssets: true, commitGuard: () => {},
+        verifyCopy: () => writeFile(path.join(root, 'episode-receipt.json'), receipt, { flag: 'wx' }) });
+  }
+
   async createAt(
     rawParentDirectory: string,
     rawProjectName: string,

@@ -1,3 +1,4 @@
+import { EpisodeProductionService } from './services/EpisodeProductionService';
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem, tmpdir } from 'node:os';
@@ -276,6 +277,7 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
 }
 
 let startingEditor: StartingEditor | undefined;
+let episodeWorker = app.commandLine.hasSwitch('episode-worker');
 export function useStartingEditor(start: StartingEditor): void {
   startingEditor = start;
 }
@@ -1518,6 +1520,21 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       libraryVideo: libraryMedia,
       localDialogueRecognition,
+      openEpisodeEditor: async () => {
+        if (!episodeWorker || mainWindow) return;
+        episodeWorker = false;
+        try {
+          await createApplicationWindows();
+          void visualReuse.retryAfterWindowLoad();
+        } catch (error) {
+          episodeWorker = true;
+          throw error;
+        }
+      },
+      episodeProduction: new EpisodeProductionService({ flaImportService,
+        partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
+          rasterizer: flaSnapshotWindowManager, wallTimeMs: 110000 }),
+        rasterizer: flaSnapshotWindowManager, audioProbe: ffmpegAdapter }),
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
@@ -1560,11 +1577,13 @@ async function initialize(): Promise<void> {
     if (quitting) stop();
     else stopDesktopAutomation = stop;
   });
-  await createApplicationWindows();
-  if (quitting) return;
-  void visualReuse.retryAfterWindowLoad();
+  if (!episodeWorker) {
+    await createApplicationWindows();
+    if (quitting) return;
+    void visualReuse.retryAfterWindowLoad();
+  }
   app.on('activate', () => {
-    if (!mainWindow && !quitting) {
+    if (!episodeWorker && !mainWindow && !quitting) {
       void createApplicationWindows().catch((error: unknown) => {
         console.error('Panda Stage failed to recreate its windows.', error);
       });
@@ -1690,6 +1709,7 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+  if (episodeWorker) return;
   if (process.env.PANDA_STAGE_GATE_A === '1') return;
   if (process.platform !== 'darwin') {
     app.quit();

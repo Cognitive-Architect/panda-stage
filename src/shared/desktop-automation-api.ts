@@ -1,3 +1,4 @@
+import { EpisodeProductionCommand } from './episode-production';
 import { BundleAction } from './arsenal-bundle';
 import { castingPreferences } from '../domain/scene/castingPreference';
 import { ProductionMaterialNeedsSchema } from './production-material-needs';
@@ -2407,6 +2408,7 @@ export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind',
 export type DesktopProjectHandoffWorkbenchRequest = z.infer<typeof DesktopProjectHandoffWorkbenchSchema>;
 
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
+  EpisodeProductionCommand,
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
   z.strictObject({ name: z.literal('project.handoff'), sessionId: z.uuid(), action: PortableProjectHandoffActionSchema }),
   z.strictObject({ name: z.literal('series.delivery'), sessionId: z.uuid(), action: SeriesDeliveryActionSchema }),

@@ -492,6 +492,8 @@ export async function startDesktopAutomation(options: {
   seriesDelivery?: import('../services/SeriesDeliveryService').SeriesDeliveryService;
   seriesContinuity?: ReturnType<typeof createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
+  episodeProduction?: import('../services/EpisodeProductionService').EpisodeProductionService;
+  openEpisodeEditor?: () => Promise<void>;
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
   libraryAudioProbe?: AudioMetadataProbe;
@@ -2443,6 +2445,15 @@ export async function startDesktopAutomation(options: {
           reply(liveJobReceipt('export', result, exportOwner(jobId), concise));
         } else if (prior) reply(prior.ok && command.name === 'job.cancel' ? { ok: true, data: { ...prior.data, accepted: false } } : prior);
         else reply(failure('NOT_FOUND', 'No matching desktop job. Check the original jobId, jobType and desktop session.'));
+        return;
+      }
+      if (command.name === 'episode.produce') {
+        if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', '请重新读取桌面会话。'));
+        else if (!options.episodeProduction) reply(failure('NOT_FOUND', '当前会话没有整集制作服务。'));
+        else if (command.action.kind === 'openEditor') {
+          await options.openEpisodeEditor?.();
+          reply({ ok: true, data: { status: 'opening' } });
+        } else reply({ ok: true, data: options.episodeProduction.run(command) });
         return;
       }
       const window = options.getWindow();
