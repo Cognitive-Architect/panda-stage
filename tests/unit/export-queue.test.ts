@@ -18,7 +18,7 @@ const order = (): QueueSubmission => ({ jobId: randomUUID(), outputPath: 'D:/sho
 
 function queueHarness() {
   let disk: QueueIndex = { version: 1, items: [], resumeOnStartup: false, paused: false };
-  const snapshot = { project: { id: randomUUID(), name: '月宫快递' }, revision: 3, openInstanceId: 4, dirty: true } as TrackedProjectSnapshot;
+  const snapshot = { project: { id: randomUUID(), name: '月宫快递', shots: [{id: randomUUID(), name: '开场'}, {id: randomUUID(), name: '中景'}, {id: randomUUID(), name: '片尾'}] }, revision: 3, openInstanceId: 4, dirty: true } as TrackedProjectSnapshot;
   const inputs = new Map<string, FrozenExportInput>();
   const errors = new Map<string, Error>();
   const preparation = new Map<string, Promise<void>>();
@@ -32,7 +32,7 @@ function queueHarness() {
       await preparation.get(request.jobId);
       const stub = { attemptId: request.jobId, snapshotId: randomUUID(), outputIntent: { targetPath: request.outputPath },
         capturedAt: new Date().toISOString(), scope: 'scope' in request.target ? request.target.scope : { kind: 'shot', shotId: request.target.options.shotId }, renderSettings: request.target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION, cameraMode: request.cameraMode ?? 'static' } as FrozenExportInput['candidate'];
-      const candidate = { ...stub, mediaManifest: [] };
+      const candidate = { ...stub, project: structuredClone(_snapshot.project), mediaManifest: [] };
       inputs.set(request.jobId, { candidate, media: [] });
       return candidate;
     }),
@@ -290,11 +290,18 @@ it('keeps distinct picture reuse, mux and fallback measurements in the reopened 
       preparation: { preflightMs: 40, freezeMs: 50 }, submittedToCompletedMs: expect.any(Number) },
   } });
   expect((await q.page()).items[0]?.stats).not.toHaveProperty('frameWork');
+  expect((await q.page()).items[0]?.stats).not.toHaveProperty('shotDrawCounts');
 });
 
 it('persists actual segment recovery reasons through the formal queue receipt after reopening', async () => {
   const q = queueHarness(), request = order();
   await q.reopen();
+  const [opening, middle, ending] = q.snapshot.project.shots;
+  const shotDrawCounts = [
+    { shotId: opening!.id, shotName: '开场', paintedFrames: 12 },
+    { shotId: middle!.id, shotName: '中景', paintedFrames: 0 },
+    { shotId: ending!.id, shotName: '片尾', paintedFrames: 12 },
+  ];
   const segmentRecoveryRanges = [
     { shotId: 'a', shotName: '开场', fromFrame: 0, endFrameExclusive: 12, outcome: 'encoded' as const, reason: 'checkpoint-unavailable' as const },
     { shotId: 'b', shotName: '中景', fromFrame: 12, endFrameExclusive: 60, outcome: 'reused' as const, source: 'retained' as const },
@@ -306,14 +313,16 @@ it('persists actual segment recovery reasons through the formal queue receipt af
   q.setStats({ elapsedMs: 410, intervals: {}, renderedFrames: 24, discardedCaptures: 0, visualReuseFrames: 0,
     checkpointFrames: 0, encodedReuseFrames: 48, encodedSegmentsReused: 2, repeatedSegmentFrames: 0,
     encoderInputFrames: 24, encoderInputBytes: 1024, route: 'segments', avMux: 'performed', checkpoint: 'track-only', fallbacks: [],
+    renderedByShot: Object.fromEntries(shotDrawCounts.map(row => [row.shotId, row.paintedFrames])),
     segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges, segmentEvidence });
   await q.submit(request);
   await tick();
   q.finish();
   await tick();
+  q.snapshot.project.shots[0]!.name = '之后改名';
   await q.reopen();
   expect((await q.page()).items[0]).toMatchObject({ state: 'completed', stats: {
-    encodedReuseFrames: 48, encoderInputFrames: 24,
+    shotDrawCounts, encodedReuseFrames: 48, encoderInputFrames: 24,
     segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges, segmentEvidence,
   } });
 });

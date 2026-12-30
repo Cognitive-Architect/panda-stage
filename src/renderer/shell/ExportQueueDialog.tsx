@@ -61,6 +61,12 @@ function PipelineDetails({ stats }: { stats: NonNullable<QueueReceipt['stats']> 
     <div>方式：{route[stats.route] ?? '未记录'} · 重绘 {stats.renderedFrames} 帧 · 送编 {stats.encoderInputFrames} 帧</div>
     <div>复用已编码画面 {stats.encodedReuseFrames} 帧
       {stats.encodedSegmentsReused !== undefined && ` · 复用独立片段 ${stats.encodedSegmentsReused} 段`}</div>
+    {stats.shotDrawCounts && <details><summary>按镜头查看实测绘制</summary>
+      <p>按冻结镜头汇总本次接受的绘制；同镜多次出场合计。零次绘制不单独证明编码片段复用。</p>
+      <ul>{stats.shotDrawCounts.map(row => <li key={row.shotId} title={row.shotId}>
+        {row.shotName ?? '未留存名称的镜头'} · 绘制 {row.paintedFrames} 次
+      </li>)}</ul>
+    </details>}
     {stats.segmentEvidence ? <SegmentEvidenceList evidence={stats.segmentEvidence} /> : stats.segmentRecoveryRanges?.length ? <SegmentRecoveryRangeList ranges={stats.segmentRecoveryRanges} /> :
       !!Object.keys(stats.segmentRedrawReasons ?? {}).length && <ul>{
       Object.entries(stats.segmentRedrawReasons ?? {}).map(([reason, frames]) =>

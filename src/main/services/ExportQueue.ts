@@ -982,8 +982,14 @@ export class ExportQueue {
         if (record) { entry.totalFrames = record.totalFrames; entry.completedFrames = record.completedFrames; }
         if (record?.exportStats) {
           const { renderedByShot, ...summary } = record.exportStats;
-          void renderedByShot;
-          entry.stats = { ...summary, ...(summary.deliveryTiming && {
+          const shotCounts = renderedByShot && Object.entries(renderedByShot);
+          // These are accepted drawing counts, not output-frame totals. Keep
+          // the frozen source names; an omitted map is not a measured zero.
+          const shotDrawCounts = shotCounts && shotCounts.length <= 64 ? shotCounts.map(([shotId, paintedFrames]) => {
+            const shotName = input.candidate.project.shots.find(shot => shot.id === shotId)?.name;
+            return { shotId, ...(shotName !== undefined && { shotName }), paintedFrames };
+          }) : undefined;
+          entry.stats = { ...summary, ...(shotDrawCounts && { shotDrawCounts }), ...(summary.deliveryTiming && {
             deliveryTiming: summarizeExportDeliveryTiming(summary.deliveryTiming.preparation, summary.deliveryTiming.publishedAt,
               entry.completedAt, entry.submittedAt ?? summary.deliveryTiming.submittedAt),
           }) };
