@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calculateViewportTransform, type LayerVisualPart } from '../../src/domain';
+import { calculateViewportTransform, composeAdaptiveFaceReplacementMatrix, transformVisualRectByPart, type LayerVisualPart } from '../../src/domain';
 import {
   assemblyMarqueeRect,
   createAdaptivePartAlphaHitMapFromRgba,
@@ -52,6 +52,18 @@ describe('Adaptive Parts assembly camera and hit testing', () => {
     expect(placement?.offsetX).toBeCloseTo(0);
     expect(placement?.offsetY).toBeCloseTo(10);
     expect(placement?.scale).toBeCloseTo(2 / 3);
+    const rotated = fitVisibleFacePlacement([base, hat], surfaces, rect, transform, 45)!;
+    expect(rotated.scale).toBeCloseTo(Math.SQRT2 / 3);
+    const imageTransform = composeAdaptiveFaceReplacementMatrix({
+      targetBaseTransform: transform, anchorRect: rect, resolvedWidth: 60, resolvedHeight: 60,
+      placement: { ...rotated, rotationDeg: 45, flipX: false },
+    });
+    const centered = { ...rect, x: -30, y: -30 };
+    const bounds = transformVisualRectByPart(centered, { ...base, imageTransform });
+    expect(bounds.x).toBeCloseTo(0);
+    expect(bounds.y).toBeCloseTo(20);
+    expect(bounds.width).toBeCloseTo(80);
+    expect(bounds.height).toBeCloseTo(80);
     surfaces.set('hat', { rect, alpha: solid });
     expect(fitVisibleFacePlacement([base, hat], surfaces, rect, transform)).toBeNull();
   });

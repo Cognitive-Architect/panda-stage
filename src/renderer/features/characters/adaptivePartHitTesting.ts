@@ -255,6 +255,7 @@ export function fitVisibleFacePlacement(
   surfaces: ReadonlyMap<string, AdaptivePartHitSurface>,
   anchor: VisualLocalRect,
   sourceToStage: AffineMatrix2D,
+  rotationDeg = 0,
 ): { scale: number; offsetX: number; offsetY: number } | null {
   const visible = drawings.filter(part => part.visible !== false && part.opacity !== 0);
   if (!drawings[0] || visible[0] !== drawings[0] || visible.some(part => {
@@ -286,8 +287,12 @@ export function fitVisibleFacePlacement(
       }
     }
   }
-  if (best / size < 0.1) return null;
-  return { scale: best / size, offsetX: dx * anchor.width / size, offsetY: dy * anchor.height / size };
+  // The expression is fitted into the local anchor before the director's
+  // rotation. Keep its rotated envelope inside the unobstructed rectangle.
+  const rotated = transformVisualRectByPart(anchor, { localRect: anchor, rotationDeg, flipX: false });
+  const scale = (best / size) * Math.min(anchor.width / rotated.width, anchor.height / rotated.height);
+  if (!Number.isFinite(scale) || scale < 0.1) return null;
+  return { scale, offsetX: dx * anchor.width / size, offsetY: dy * anchor.height / size };
 }
 
 export function assemblyMarqueeRect(start: Point, end: Point): VisualLocalRect {

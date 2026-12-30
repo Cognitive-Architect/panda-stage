@@ -1964,7 +1964,7 @@ function AdaptivePartsAssemblyWorkbench({
     if (!original || !base?.imageTransform) return;
     const foreground = canvasParts.slice(index + 1).filter(part => adaptiveCharacterPartIdOf(part) !== targetPartId);
     const placement = fitVisibleFacePlacement([base, ...foreground], hitSurfaces, anchorRect,
-      stripCropTransformFromAdaptivePartMatrix(original, base.imageTransform));
+      stripCropTransformFromAdaptivePartMatrix(original, base.imageTransform), activeFaceBinding.placement.rotationDeg);
     if (placement) updateFacePlacementDraft(placement);
     else setMessage('未找到可用脸区，请手动对齐。');
   };
