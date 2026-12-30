@@ -4,11 +4,13 @@ import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 type JobControl = Extract<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>;
 type QueueJob = NonNullable<Awaited<ReturnType<ExportQueue['lookup']>>>;
 
-export function liveJobReceipt(jobType: 'export' | 'observation', result: DesktopAutomationResult, operationId?: string): DesktopAutomationResult {
+export function liveJobReceipt(jobType: 'export' | 'observation', result: DesktopAutomationResult,
+  owner?: { operationId: string; generation?: string }): DesktopAutomationResult {
   if (!result.ok) return result;
   const { data } = result;
   const phase = data.phase ?? (data.queued ? 'queued' : data.status);
-  if (operationId) return { ok: true, data: { ...data, jobType, phase, operationId,
+  if (owner) return { ok: true, data: { ...data, jobType, phase, operationId: owner.operationId,
+    ...(owner.generation && { generation: owner.generation }),
     nextActions: ['production.status'], recovery: 'Check production.status for the original operation. Production controls this export.' } };
   const nextActions = phase === 'prepared' || (phase === 'preparing' && data.startRequested === false && !data.cancelling)
     ? ['export.start', 'job.cancel']
@@ -27,8 +29,7 @@ function queueReceipt(item: QueueJob, command: JobControl, cancellation?: 'accep
     : (state === 'running' || state === 'queued') && phase !== 'committing' ? ['pause'] : [];
   const nextActions = ['job.status'];
   if (queueActions.length) nextActions.push('export.queue');
-  const resubmit = state === 'attention' && !queueActions.length &&
-    (reason === 'SUBMIT_AGAIN' || reason === 'PREPARATION_FAILED');
+  const resubmit = (state === 'attention' || state === 'failed') && !queueActions.length;
   if (resubmit) nextActions.push('export.enqueue');
   if (!settled && phase !== 'committing') nextActions.push('job.cancel');
   const concise = command.name === 'job.status' && (command.receiptMode === 'brief' || command.receiptMode === 'diagnostic');

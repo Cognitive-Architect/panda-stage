@@ -110,7 +110,7 @@ type ProductionReceipt = {
   generation?: string;
   write?: ProductionWriteReceipt;
   activeImportRequestId?: string;
-  activeExport?: { jobId: string; operationId: string };
+  activeExport?: { jobId: string; operationId: string; generation?: string };
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
@@ -1682,7 +1682,7 @@ export async function startDesktopAutomation(options: {
               return;
             }
             step.exportJobId = jobId;
-            job.activeExport = { jobId, operationId };
+            job.activeExport = { jobId, operationId, generation: job.generation };
             const preparation = jobs.whenPrepared(jobId);
             if (!preparation) {
               jobs.inspect({ name: 'job.cancel', jobId });
@@ -2436,7 +2436,7 @@ export async function startDesktopAutomation(options: {
           const result = single.inspect(command);
           if (single.requestTracked && result.ok && ['completed', 'failed', 'cancelled'].includes(String(result.data.status)) && !result.data.cancelling)
             await single.whenExportSettled(jobId);
-          reply(liveJobReceipt('export', result, exportOwner(jobId)?.operationId));
+          reply(liveJobReceipt('export', result, exportOwner(jobId)));
         } else if (prior) reply(prior.ok && command.name === 'job.cancel' ? { ok: true, data: { ...prior.data, accepted: false } } : prior);
         else reply(failure('NOT_FOUND', 'No matching desktop job. Check the original jobId, jobType and desktop session.'));
         return;

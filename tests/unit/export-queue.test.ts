@@ -114,19 +114,19 @@ it('shows a publishing stem as committing before any pause or cancellation reque
   await vi.waitFor(async () => expect(await q.control(job.jobId)).toMatchObject({ data: { status: 'completed' } }));
 });
 
-it('directs failed initial preparation to a fresh queue id instead of retrying a nonexistent snapshot', async () => {
+it.each(['PREPARATION_FAILED', 'OUTPUT_TARGET_CHANGED'])('directs %s during initial preparation to a fresh queue id', async reason => {
   const q = queueHarness(), job = order();
-  q.store.freeze.mockRejectedValueOnce(Error('missing source'));
+  q.store.freeze.mockRejectedValueOnce(Error(reason));
   await q.submit(job);
   await tick();
-  expect(await q.control(job.jobId)).toMatchObject({ data: { reason: 'PREPARATION_FAILED', queueActions: [],
+  expect(await q.control(job.jobId)).toMatchObject({ data: { reason, queueActions: [],
     nextActions: expect.arrayContaining(['export.enqueue']), recovery: expect.stringContaining('new jobId') } });
 });
 
 it('directs a production-owned ready job back to its production operation', () => {
-  const operationId = randomUUID();
-  expect(liveJobReceipt('export', { ok: true, data: { phase: 'prepared', status: 'pending' } }, operationId))
-    .toMatchObject({ data: { operationId, nextActions: ['production.status'] } });
+  const operationId = randomUUID(), generation = randomUUID();
+  expect(liveJobReceipt('export', { ok: true, data: { phase: 'prepared', status: 'pending' } }, { operationId, generation }))
+    .toMatchObject({ data: { operationId, generation, nextActions: ['production.status'] } });
 });
 
 it('reserves only one production worker for the Windows profile', async () => {
