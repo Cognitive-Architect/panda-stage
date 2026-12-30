@@ -318,6 +318,10 @@ export class AutosaveService {
     for (const edit of request.replacements) {
       const { index } = edit;
       const previous = shots[index];
+      if (index === shots.length && request.replacements.length === 1 && 'shot' in edit) {
+        shots.push(edit.shot);
+        continue;
+      }
       if (!previous || replaced.has(index) || previous.id !== ('shot' in edit ? edit.shot.id : edit.shotId)) throw stale();
       replaced.add(index);
       if ('shot' in edit) shots[index] = edit.shot;

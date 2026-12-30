@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PROJECT_SCHEMA_VERSION, migrateProject, type Project } from '../../domain';
 import { IsoDateTimeSchema } from '../../domain/models/common';
+import { isSingleShotAppend } from '../../domain/models/project';
 import { AUTOSAVE_MAX_SHOT_REPLACEMENTS, RecoveryEnvelopeHeaderSchema } from '../../shared/recovery-api';
 
 export const RECOVERY_SHOT_DELTA_VERSION = 2;
@@ -50,7 +51,8 @@ export function encodeRecoveryShotDelta(
   checkpointNonce: string,
 ): string | null {
   const before = checkpoint.project;
-  if (before.id !== next.id || before.shots.length !== next.shots.length) return null;
+  if (before.id !== next.id || (before.shots.length !== next.shots.length &&
+      !isSingleShotAppend(before.shots, next.shots))) return null;
   const fields = new Set([...Object.keys(before), ...Object.keys(next)] as (keyof Project)[]);
   if ([...fields].some(key => key !== 'shots' && key !== 'updatedAt' &&
     (before[key] !== next[key] || Object.hasOwn(before, key) !== Object.hasOwn(next, key)))) return null;
@@ -58,8 +60,8 @@ export function encodeRecoveryShotDelta(
   const replacements: RecoveryShotDelta['replacements'] = [];
   for (let index = 0; index < next.shots.length; index++) {
     const shot = next.shots[index]!;
-    const old = before.shots[index]!;
-    if (old.id !== shot.id) return null;
+    const old = before.shots[index];
+    if (old && old.id !== shot.id) return null;
     if (shot !== old) {
       if (replacements.length >= AUTOSAVE_MAX_SHOT_REPLACEMENTS) return null;
       replacements.push({ index, shot });
@@ -90,6 +92,10 @@ export function materializeRecoveryShotDelta(
   const shots = [...checkpoint.project.shots];
   const seen = new Set<number>();
   for (const { index, shot } of delta.replacements) {
+    if (index === shots.length && delta.replacements.length === 1) {
+      shots.push(shot);
+      continue;
+    }
     if (seen.has(index) || shots[index]?.id !== shot.id) {
       throw new Error('Recovery Shot replacement does not match its checkpoint.');
     }

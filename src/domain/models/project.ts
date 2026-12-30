@@ -186,18 +186,34 @@ const ProjectShotEditReferences = z.custom<Project>().superRefine((project, cont
 
 const projectFields = Object.keys(ProjectDataSchema.shape) as (keyof Project)[];
 
+/** A tail edit preserves the exact immutable prefix of its acknowledged base. */
+export function isSingleShotAppend(before: Project['shots'], after: Project['shots']): boolean {
+  if (after.length !== before.length + 1) return false;
+  const tail = after[before.length];
+  return !!tail && !tail.projectedCompositionId &&
+    before.every((shot, index) => shot === after[index] && shot.id !== tail.id);
+}
+
 /**
- * Parse only replace-in-place Shots on a trusted immutable editor snapshot.
- * Catalog edits, reordered/new/deleted Shots, invalid or unfamiliar input
+ * Parse in-place edits or a single append on a trusted immutable snapshot.
+ * Catalog edits, reordering, deletion, invalid or unfamiliar input
  * return null; the caller then uses the full schema with its original errors.
  */
 export function tryParseProjectShotEdit(previous: Project, proposed: Project): Project | null {
   if (!proposed || Object.getPrototypeOf(proposed) !== Object.prototype ||
-      !Array.isArray(proposed.shots) || previous.shots.length !== proposed.shots.length ||
+      !Array.isArray(proposed.shots) ||
       Object.keys(proposed).some(key => !Object.hasOwn(ProjectDataSchema.shape, key)) ||
       projectFields.some(key => key !== 'shots' && key !== 'updatedAt' &&
         (proposed[key] !== previous[key] || Object.hasOwn(proposed, key) !== Object.hasOwn(previous, key)))) {
     return null;
+  }
+  if (previous.shots.length !== proposed.shots.length) {
+    if (!isSingleShotAppend(previous.shots, proposed.shots)) return null;
+    const tail = ShotSchema.safeParse(proposed.shots[previous.shots.length]);
+    const updatedAt = ProjectDataSchema.shape.updatedAt.safeParse(proposed.updatedAt);
+    if (!tail.success || !updatedAt.success) return null;
+    const next = { ...previous, shots: [...previous.shots, tail.data], updatedAt: updatedAt.data };
+    return ProjectEditReferences.safeParse(next).success ? next : null;
   }
   const dirty: Array<{ index: number; shot: Project['shots'][number] }> = [];
   for (let index = 0; index < previous.shots.length; index++) {
