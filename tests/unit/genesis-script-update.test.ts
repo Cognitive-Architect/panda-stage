@@ -167,6 +167,94 @@ describe('Genesis incremental script generation', () => {
     expect(conflicts.rows.filter(row => row.kind === 'dialogue').map(row => row.status)).toEqual(['conflict', 'conflict', 'remove-candidate', 'remove-candidate']);
   });
 
+  it('remembers clean unchanged mapped rows when another row is actually adopted, without advancing unselected baselines', () => {
+    const { project, source } = seed();
+    const [first, second] = source.shots;
+    const script = two.replace('等会儿见。', '稍后再见。');
+    const desired = fresh(project, script, { 1: 600, 2: 700, 3: 700 });
+    const request = { sourceId: source.id, revisionKey: 'updated-sheet',
+      blocks: { 1: first!.shotId, 2: second!.shotId },
+      dialogues: { 1: first!.dialogues[0]!.dialogueId, 2: first!.dialogues[1]!.dialogueId, 3: second!.dialogues[0]!.dialogueId },
+      performances: { [desired.performances[0]!.directiveId]: first!.performances[0]!.id } };
+    const result = planGenesisScriptUpdate(project, desired, request);
+    expect(result.hasIssues).toBe(false);
+    expect(result.changedShotIds).toEqual([second!.shotId]);
+    expect(result.project.shots[0]).toEqual(project.shots[0]);
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)));
+    const replay = planGenesisScriptUpdate(reopened, fresh(reopened, script, { 1: 600, 2: 700, 3: 700 }), {
+      sourceId: source.id, revisionKey: request.revisionKey,
+    });
+    expect(replay.hasIssues).toBe(false);
+    expect(replay.project).toBe(reopened);
+    expect(replay.rows.map(row => row.status)).toEqual(['noop', 'noop', 'noop', 'noop', 'noop', 'noop']);
+    expect(replay.rows.map(row => row.targetId)).toEqual(result.rows.map(row => row.targetId));
+
+    const onlyChanged = planGenesisScriptUpdate(project, desired, { ...request,
+      selected: [result.rows.find(row => row.targetId === second!.dialogues[0]!.dialogueId)!.key] });
+    const onlySource = onlyChanged.project.genesisScriptSources![0]!;
+    expect(onlySource.shots.find(row => row.shotId === first!.shotId)).toEqual(first);
+    const noContentChange = planGenesisScriptUpdate(project, desired, { ...request, selected: ['block:1'] });
+    expect(noContentChange.project).toBe(project);
+  });
+
+  it('rejects partial same-revision remaps without stealing an unselected receipt or changing sibling identities', () => {
+    const script = two.replace('请进。', '开门。');
+    const initial = fresh(buildProject(), script, { 1: 600, 2: 700, 3: 700 });
+    const project = captureGenesisScriptSource(initial, crypto.randomUUID(), 'identity-revision')!;
+    const source = project.genesisScriptSources![0]!;
+    const [first, second] = source.shots;
+    const desired = fresh(project, script, { 1: 600, 2: 700, 3: 700 });
+    const [left, right] = first!.dialogues;
+    const rowKey = 'dialogue:' + desired.dialogues[0]!.draftRowId;
+    // Both rows have identical text. The first row is already confirmed; a
+    // partial explicit remap may not claim the other formal identity.
+    const wrong = planGenesisScriptUpdate(project, desired, { sourceId: source.id, revisionKey: 'identity-revision',
+      dialogues: { [desired.dialogues[0]!.draftRowId]: right!.dialogueId }, selected: [rowKey] });
+    expect(wrong.rows.find(row => row.key === rowKey)).toMatchObject({ status: 'conflict', targetId: right!.dialogueId });
+    expect(wrong.project).toBe(project);
+
+    const wrongShot = planGenesisScriptUpdate(project, desired, { sourceId: source.id, revisionKey: 'identity-revision',
+      blocks: { 1: second!.shotId }, selected: ['block:1'] });
+    expect(wrongShot.rows.find(row => row.key === 'block:1')).toMatchObject({ status: 'conflict', targetId: second!.shotId });
+    expect(wrongShot.project).toBe(project);
+
+    const directiveId = desired.performances[0]!.directiveId;
+    const wrongPerformance = planGenesisScriptUpdate(project, desired, { sourceId: source.id, revisionKey: 'identity-revision',
+      performances: { [directiveId]: null }, selected: ['performance:' + directiveId] });
+    expect(wrongPerformance.rows.find(row => row.key === 'performance:' + directiveId)).toMatchObject({ status: 'conflict' });
+    expect(wrongPerformance.project).toBe(project);
+
+    const replay = planGenesisScriptUpdate(project, desired, { sourceId: source.id, revisionKey: 'identity-revision' });
+    expect(replay.hasIssues).toBe(false);
+    expect(replay.project).toBe(project);
+    expect(replay.rows.filter(row => row.kind === 'dialogue')[0]!.targetId).toBe(left!.dialogueId);
+  });
+
+  it('preserves an already adopted occurrence when a partial same-revision remap is submitted with a real sibling edit', () => {
+    const { project, source } = seed(two.replace('请进。', '开门。'));
+    const [first, second] = source.shots;
+    const [left, right] = first!.dialogues;
+    const script = two.replace('开门。', '请进。').replace('等会儿见。', '稍后再见。');
+    const desired = fresh(project, script, { 1: 600, 2: 700, 3: 700 });
+    const request = { sourceId: source.id, revisionKey: 'partial-adoption',
+      blocks: { 1: first!.shotId, 2: second!.shotId },
+      dialogues: { 1: left!.dialogueId, 2: right!.dialogueId, 3: second!.dialogues[0]!.dialogueId } };
+    const firstKey = 'dialogue:' + desired.dialogues[0]!.draftRowId;
+    const firstAdoption = planGenesisScriptUpdate(project, desired, { ...request, selected: [firstKey] });
+    expect(firstAdoption.project.shots[0]!.dialogues[0]!.text).toBe('请进。');
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(firstAdoption.project)));
+    const updatedPlan = fresh(reopened, script, { 1: 600, 2: 700, 3: 700 });
+    const remap = planGenesisScriptUpdate(reopened, updatedPlan, { ...request,
+      dialogues: { 1: right!.dialogueId, 3: second!.dialogues[0]!.dialogueId },
+      selected: [firstKey, 'dialogue:' + updatedPlan.dialogues[2]!.draftRowId] });
+    expect(remap.rows.find(row => row.key === firstKey)).toMatchObject({ status: 'conflict' });
+    expect(remap.changedShotIds).toEqual([second!.shotId]);
+    const saved = remap.project.genesisScriptSources![0]!;
+    expect(saved.shots[0]).toEqual(reopened.genesisScriptSources![0]!.shots[0]);
+    expect(remap.project.shots[0]).toEqual(reopened.shots[0]);
+    expect(remap.project.shots[1]!.dialogues[0]!.text).toBe('稍后再见。');
+  });
+
   it('lists removal candidates, refuses to delete hand-edited or unowned content, and only applies the selected legal deletion', () => {
     const base = one.split('表演：')[0]!.trim() + '\n熊猫：需要移除。';
     const { project, source } = seed(base);
