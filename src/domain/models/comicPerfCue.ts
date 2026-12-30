@@ -38,12 +38,14 @@ const ComicListenerReactionSchema = z.strictObject({ ...listenerTriggerShape, li
   knowledge: EditorialCharacterKnowledgeStateSchema.optional(), mode: z.enum(['delay-two', 'omit']) });
 const ComicListenerExpressionSchema = z.strictObject({ ...listenerTriggerShape, listenerLayerId: IdSchema,
   expressionId: IdSchema, knowledge: EditorialCharacterKnowledgeStateSchema, holdFrames: z.int().min(1).max(120),
-  mode: z.enum(['immediate', 'pause-two']) });
+  beforeEndFrames: z.int().min(1).max(120).optional(), mode: z.enum(['immediate', 'pause-two']) });
 export const ComicListenerTrialAuthorizationSchema = z.discriminatedUnion('channel', [
   z.strictObject({ channel: z.literal('reaction'), shotId: IdSchema, selection: ComicListenerReactionSchema.omit({ mode: true }) }),
   z.strictObject({ channel: z.literal('gaze'), shotId: IdSchema, selection: ComicListenerGazeSchema.omit({ mode: true }) }),
   z.strictObject({ channel: z.literal('expression'), shotId: IdSchema, selection: ComicListenerExpressionSchema.omit({ mode: true }) }),
-]).refine(row => explicitListenerTrigger(row.selection), '选择一个明确的听者触发源。');
+]).refine(row => explicitListenerTrigger(row.selection), '选择一个明确的听者触发源。')
+  .refine(row => row.channel !== 'expression' || row.selection.beforeEndFrames === undefined || !!row.selection.dialogueId,
+    '句尾提前只适用于明确对白。');
 export const ComicListenerTrialReceiptSchema = z.strictObject({ authorization: ComicListenerTrialAuthorizationSchema,
   mode: z.enum(['original', 'delay-two', 'omit', 'immediate', 'pause-two']),
 }).refine(row => row.mode === 'original' || (row.authorization.channel === 'reaction'
@@ -118,6 +120,8 @@ export const ComicPerfCueSchema = z.strictObject({
     const channels = [input.listenerReaction, input.listenerGaze, input.listenerExpression].filter(row => row !== undefined);
     return !channels.length || channels.length === 1 && explicitListenerTrigger(channels[0]!) && !input.cue && !input.target && !input.reeditCueId && !input.omitReactionEventId && !input.muteEffects && !input.linePresentation;
   }, '仅试演一个明确触发的独立听者通道。')
+  .refine(input => input.listenerExpression?.beforeEndFrames === undefined || !!input.listenerExpression.dialogueId,
+    '句尾提前只适用于明确对白。')
   .refine(input => !input.reeditCueId || !!input.cue && !!input.target && !input.muteEffects && !input.omitReactionEventId && !input.linePresentation,
     'Re-edit only the selected cue and its owned visual keys.');
 export type ComicPerfCue = z.infer<typeof ComicPerfCueSchema>;

@@ -13,7 +13,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
 import type { TimelineEvent } from '../models/timeline-event';
-import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs, TIMELINE_FPS } from '../timeline/frame-grid';
+import { firstExportFrameTimeAtOrAfter, frameIndexForTimeMs, frameTimeMs, lastValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import { deleteCharacterActionEvent, upsertCharacterActionEvent } from './CharacterActionEventService';
 import { DialogueService } from './DialogueService';
 import { planAlignAudioClipSyncPointToCue } from './EffectCueService';
@@ -21,6 +21,7 @@ import { effectDriverTime } from '../models/effectCue';
 import { assertUnchangedParticleDriverClocks, findParticleAnchoredToParts } from '../models/particleEmitter';
 import { stagePickEditingScope } from './StagePickService';
 import { isNarratorDialogue } from '../models/dialogue';
+import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { characterTemplateHeadParts } from './CharacterMotionTemplateService';
 import { collectProjectResourceClosure } from './ProjectResourceImportPlanner';
 import { planGazeFollow } from './GazeFollowService';
@@ -554,7 +555,21 @@ function auditionListenerExpression(project: Project, shot: Shot, input: Omit<No
   if (!layer || layer.locked || layer.source.kind !== 'character') throw new ListenerExpressionConflict('请选择独立可编辑听者。');
   assertIndependentListenerShot(project, shot);
   const definition = project.characters.find(row => layer.source.kind === 'character' && row.id === layer.source.characterId);
-  const first = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
+  const firstSpeechFrame = frameIndexForTimeMs(firstExportFrameTimeAtOrAfter(anchor.startMs, project.fps), project.fps);
+  // A lead is an explicit director choice on the native line clock, never a
+  // guessed accent or a shift of the speaker/other listeners.
+  const lead = input.beforeEndFrames;
+  if (lead !== undefined) {
+    if (!input.dialogueId || explicitOffset !== undefined || !Number.isInteger(lead) || lead < 1 || lead > 120)
+      throw new ListenerExpressionConflict('句尾提前只适用于明确对白的独立表情试演。');
+    const line = shot.dialogues.find(row => row.id === input.dialogueId)!;
+    const voice = resolveDialogueVoice(shot, line, id => project.assets.find(asset => asset.id === id));
+    if (!voice || voice.asset.durationMs === undefined || voice.startMs !== anchor.startMs || voice.endMs !== anchor.endMs)
+      throw new ListenerExpressionConflict('句尾提前需要核对与对白时段一致的绑定原声，请先核对录音。');
+  }
+  const first = lead === undefined ? firstSpeechFrame :
+    frameIndexForTimeMs(lastValidFrameTime(anchor.endMs - 1, project.fps), project.fps) + 1 - lead;
+  if (first < firstSpeechFrame) throw new ListenerExpressionConflict('句尾提前时间超出指定对白。');
   const startMs = frameTimeMs(first, project.fps), lastMs = frameTimeMs(first + (explicitOffset ?? 2) + input.holdFrames, project.fps);
   const actor = resolveLayerCharacter(project, layer, resolveActiveSkinIdAtTime(definition, layer, shot.timelineEvents, startMs));
   const overlaps = (a: number, b: number) => a <= lastMs && b >= startMs;
