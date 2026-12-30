@@ -5,6 +5,7 @@ import { buildLegPairFixture } from '../helpers/boneTreeFixtures';
 import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
 import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { editDialogueAnchor } from '../../src/domain/services/DialogueAnchorService';
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { assertUnchangedVoiceParticleDependencies, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative } from '../../src/domain/scene/scriptLineVoiceRevision';
 import { buildProject, IDS } from './domain/testProject';
@@ -49,6 +50,18 @@ it('offers fixed timing with short recording leaving silence and resized timing 
     expect(choice.project!.genesisScriptSources).toEqual(f.project.genesisScriptSources);
   }
 });
+it('offers no replacement using a restricted recording version while retaining the original and other actual candidates', () => {
+  const f = fixture();
+  const version = f.project.assets.find(row => row.id === longId)!.sha256!;
+  const restricted = recordPartSourceEvidence(f.project, longId, version, { use: 'project-use', decision: 'restricted', basis: '作者撤回许可' });
+  const denied = planScriptLineVoiceRevision(restricted, { ...f.input, assetId: longId, allowExtendShot: true });
+  expect(denied.choices.every(choice => !choice.project && choice.blockers.some(reason => reason.includes('限制工程使用')))).toBe(true);
+  expect(denied.oldAssetId).toBe(oldId);
+  const alternate = planShortScriptLineVoiceAlternative(restricted, { ...f.input, assetId: longId }, denied, shortId).plan;
+  expect(alternate.choices.find(choice => choice.mode === 'keep')!.project!.shots[0]!.audioClips[0]!.assetId).toBe(shortId);
+  expect(restricted.shots).toEqual(f.project.shots);
+});
+
 it('identifies the exact next dialogue and refuses both unapproved collision and silent truncation', () => {
   const f = fixture();
   const plan = planScriptLineVoiceRevision(f.project, { ...f.input, assetId: longId });

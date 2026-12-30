@@ -7,20 +7,21 @@ import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScript
 import type { EditorialPreviewGeometry } from '../../src/renderer/features/shots/GenesisScriptContext';
 import { ScriptLineVoiceRevisionControl } from '../../src/renderer/features/shots/ScriptLineVoiceRevisionControl';
 import { editorProjectStore as editor } from '../../src/renderer/stores/EditorProjectStore';
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { editorialClock } from '../../src/domain/selectors/editorialClock';
 import { buildProject, IDS } from './domain/testProject';
 
 it.each([false,true])('from the selected line compares timing, previews without a write and applies an exact recording (takes: %s)', async (withTakes) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const old = crypto.randomUUID(), short = crypto.randomUUID(), long = crypto.randomUUID(), extraLong = crypto.randomUUID();
+  const old = crypto.randomUUID(), short = crypto.randomUUID(), long = crypto.randomUUID(), extraLong = crypto.randomUUID(), denied = crypto.randomUUID();
   const base = buildProject();
   const rest = crypto.randomUUID(), open = crypto.randomUUID();
   base.characters[0]!.mouthPoseSet = { driveMode: 'mouth-poses', restPoseId: rest, poses: [
     { id: rest, name: '闭嘴', source: { kind: 'image', assetId: IDS.assetChar }, target: { kind: 'face' } },
     { id: open, name: '开口', source: { kind: 'image', assetId: IDS.assetChar2 }, target: { kind: 'face' } },
   ], analyzerMapping: { rest, closed: rest, open, wide: open, round: open } };
-  base.assets.push(...[{ id: old, durationMs: 500, name: '原录音' }, { id: short, durationMs: 200, name: '新短录音' }, { id: long, durationMs: 1500, name: '长录音' }, { id: extraLong, durationMs: 5000, name: '需要延镜' }]
+  base.assets.push(...[{ id: old, durationMs: 500, name: '原录音' }, { id: short, durationMs: 200, name: '新短录音' }, { id: long, durationMs: 1500, name: '长录音' }, { id: extraLong, durationMs: 5000, name: '需要延镜' }, { id: denied, durationMs: 100, name: '限制录音' }]
     .map(row => ({ ...row, kind: 'audio' as const, relativePath: `assets/${row.id}.wav`, mimeType: 'audio/wav' as const, sha256: 'a'.repeat(64) })));
   const model = ProjectSchema.parse(captureGenesisScriptSource(planScriptPerformance({ ...base, shots: [] },
     '镜头：开场\n背景：背景\n出场：熊猫\n时长：4s\n对白：\n熊猫：原句。\n熊猫：下一句。', { bindSpeakerInstances: true })));
@@ -44,6 +45,7 @@ it.each([false,true])('from the selected line compares timing, previews without 
       editorialSequences: [{ id: sequenceId, name: '正片', occurrences: [{ id: crypto.randomUUID(), shotId: shot.id,
         takeId: aId, sourceInMs: 0, sourceOutMs: shot.durationMs }] }] });
   }
+  voiced = recordPartSourceEvidence(voiced, denied, 'a'.repeat(64), { use: 'project-use', decision: 'restricted', basis: '作者撤回许可' });
   editor.open('C:/synthetic-voice-revision.pandastage', voiced);
   let before = editor.getSnapshot()!;
   const analyzeMouthPoses = vi.fn(async ({ durationMs }: { durationMs: number }) =>
@@ -66,6 +68,7 @@ it.each([false,true])('from the selected line compares timing, previews without 
   const click = async (name: string) => act(async () => { button(name).click(); });
   try {
     await act(() => root.render(createElement(Surface)));
+    expect(rootNode.querySelector<HTMLOptionElement>(`select[aria-label="选择本句新录音"] option[value="${denied}"]`)?.disabled).toBe(true);
     if (withTakes) {
       expect(rootNode.textContent).toContain('当前编辑演法：B');
       expect(rootNode.textContent).toContain('正片 · 原版（与当前编辑不一致）');
@@ -80,6 +83,9 @@ it.each([false,true])('from the selected line compares timing, previews without 
       expect(rootNode.textContent).toContain('当前编辑演法：原版');
     }
     await choose(long); await click('比较时段方案');
+    const deniedShort = rootNode.querySelector<HTMLOptionElement>(`select[aria-label="选择已确认的短录"] option[value="${denied}"]`);
+    expect(deniedShort?.disabled).toBe(true);
+    expect(deniedShort?.textContent).toContain('限制工程使用');
     expect(rootNode.textContent).toContain('相邻对白：下一句。');
     expect(button('采纳保留版').disabled).toBe(true); expect(button('采纳调整版').disabled).toBe(true);
     expect(button('试听借尾版').disabled).toBe(true); expect(button('采纳借尾版').disabled).toBe(true);

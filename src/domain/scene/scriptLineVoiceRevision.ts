@@ -1,3 +1,4 @@
+import { recordingPermission } from '../models/eventSound';
 import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { isNarratorDialogue, type AudioClip, type Dialogue, type Project, type Shot } from '../models';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
@@ -213,6 +214,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
   const mouth = isNarratorDialogue(line) || isAutomaticSpeechDisabled(line) || line.speakerLayerId === null ? 'none' as const : !layer ? 'unresolved' as const :
     project.characters.find(row => row.id === line.characterId)?.mouthPoseSet?.driveMode === 'mouth-poses' ? 'analyze' as const : 'native' as const;
   const common: string[] = [];
+  if (recordingPermission(project, asset) === 'restricted') common.push('此版录音已限制工程使用，请选择另一份获准录音。');
   if (revision.impact.blockedReason) common.push(revision.impact.blockedReason);
   if (mouth === 'unresolved') common.push('请先确认本句说话实例。');
   if (line.endMs <= line.startMs && input.recordingStartMs === undefined || line.preparedAudio) common.push('请先完成本句排轴，保留待用录音。');
@@ -748,6 +750,9 @@ interface ScriptLineVoiceExtensionSummary {
 function planScriptLineVoiceRevisionChoices(project: Project, input: ScriptLineVoiceRevisionInput) {
   const base = planScriptLineVoiceRevisionCore(project, input);
   const choices: VoiceChoice[] = [...base.choices];
+  // Increasing space cannot make a restricted source a legal recording.
+  const recording = project.assets.find(row => row.id === base.assetId);
+  if (recording?.kind === 'audio' && recordingPermission(project, recording) === 'restricted') return { ...base, choices };
   const hasOrdinaryChoice = choices.some(choice => choice.project);
   const shot = getShot(project, input.shotId);
   const borrow = base.choices.find(choice => choice.mode === 'borrow-tail')!;
