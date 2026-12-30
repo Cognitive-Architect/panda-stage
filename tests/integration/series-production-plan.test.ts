@@ -12,6 +12,50 @@ import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-a
 import { seriesPlanFocus, visibleSeriesPlan } from '../../src/renderer/shell/series-production-view';
 import { SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
 
+it('plans an assisted production without admitting a batch or creating any output', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-assist-'));
+  try {
+    const projects = new ProjectService();
+    const pilot = await projects.createAt(root, '试播', { name: '试播' });
+    const series = { seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1, slots: [],
+      retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true } };
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: pilot.project, revision: 0,
+      parentDirectory: root, templateName: '系列样例', series });
+    const main = new SeriesProductionService(path.join(root, 'journal'), projects);
+    const value = { batchId: randomUUID(), templateRoot: template.projectRoot, parentDirectory: root,
+      episodes: [{ name: '第一集', episode: { episodeId: randomUUID(), operationId: randomUUID(), productionOrder: 1,
+        storyStart: 0, storyEnd: 1, resourceMode: 'frozen' as const },
+      input: { script: '镜头：到家\n时长：3s', allowPartial: true } }],
+      brief: { source: 'authorized-text' as const, goal: '先核对分镜', freedom: 'faithful' as const, mustKeep: [],
+        priority: { kind: 'rough-cuts' as const }, deliverables: ['editable-cut' as const], budget: {},
+        assistantMode: 'assist' as const } };
+    const original = await readFile(path.join(template.projectRoot, 'project.json'));
+    const before = await readdir(root);
+    for (const kind of ['plan', 'submit'] as const) {
+      const command = DesktopAutomationSocketCommandSchema.parse({ name: 'series.production', sessionId: randomUUID(), action: { kind, value } });
+      if (command.name !== 'series.production') throw Error('wrong route');
+      if (kind === 'plan') {
+        const result = SeriesBatchReceiptSchema.parse(await main.command(command.action));
+        expect(result.episodes).toEqual([]);
+        expect(result.planning?.brief.assistantMode).toBe('assist');
+        expect(result.planning?.episodes[0]?.shots.map(shot => shot.label)).toEqual(['到家']);
+      } else {
+        await expect(main.command(command.action)).rejects.toThrow('辅助模式');
+      }
+    }
+    expect(await readdir(root)).toEqual(before);
+    expect(await readFile(path.join(template.projectRoot, 'project.json'))).toEqual(original);
+    await expect(main.command({ kind: 'status', batchId: value.batchId })).rejects.toThrow();
+    // Other explicitly submitted modes retain the same read-only planning route;
+    // no mode can manufacture authority or external execution.
+    for (const assistantMode of ['collaborate', 'autonomous'] as const) {
+      const planned = await main.command({ kind: 'plan', value: { ...value, brief: { ...value.brief, assistantMode } } });
+      expect(planned.planning?.brief.assistantMode).toBe(assistantMode);
+      expect(planned.planning?.external).toBe('paused');
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 it('plans both local voiced cuts, prioritizes a requested shot without reordering the cut, and re-plans saved originals', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'muse-rough-cuts-'));
   try {
@@ -53,7 +97,7 @@ it('plans both local voiced cuts, prioritizes a requested shot without reorderin
       input: { script: `镜头：开门\n时长：3s\n背景：办公室\n出场：老板、老板娘\n对白：\n老板：${name}。\n---\n镜头：放下工资条\n时长：2s\n背景：办公室\n出场：老板娘`, allowPartial: true },
     }));
     const brief: SeriesProductionBrief = { source: 'authorized-text', goal: '两集先出可编辑有声粗剪',
-      freedom: 'faithful', mustKeep: ['放下工资条'], deliverables: ['editable-cut', 'preview'],
+      freedom: 'faithful', assistantMode: 'collaborate', mustKeep: ['放下工资条'], deliverables: ['editable-cut', 'preview'],
       priority: { kind: 'shot', episodeId: episodes[1]!.episode.episodeId, block: 2 },
       budget: { timeMs: { limit: 160_000, spent: 25_000, estimated: 20_000 }, calls: { limit: 10, spent: 3 },
         visibleQuotaUnits: { limit: 500 }, cost: { currency: 'CNY', spent: 0 } } };
@@ -75,6 +119,7 @@ it('plans both local voiced cuts, prioritizes a requested shot without reorderin
     await main.command({ kind: 'submit', value });
     await main.settled(batchId);
     const done = SeriesBatchReceiptSchema.parse(await main.command({ kind: 'status', batchId }));
+    expect(done.planning?.brief.assistantMode).toBe('collaborate');
     const stale = { ...reviewed, brief: { ...reviewed.brief, priority: { kind: 'rough-cuts' as const } } };
     expect(visibleSeriesPlan({ draftPlanInput: 'changed story range', previewPlan: { input: 'original input', plan: stale } })).toBeUndefined();
     expect(visibleSeriesPlan({ draftPlanInput: 'edited script', previewPlan: { input: 'edited script', plan: stale }, receipt: done }))

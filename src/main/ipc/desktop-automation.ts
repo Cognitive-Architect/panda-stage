@@ -227,6 +227,42 @@ const projectLifecycleNames = new Set(['project.create', 'project.open', 'projec
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : 'series.continuity', schema]),
 );
+// Guidance over the registered formal entries, never a second execution or
+// permission route. Mixed read/write commands name the safe planning action.
+const productionWorkflowRoutes: Record<'whole-episode' | 'local-repair' | 'direct-edit' | 'observe' | 'export', Record<string, string>> = {
+  'whole-episode': {
+    'script.plan': 'Plan an authorized structured script in the open Project without editing.',
+    'script.apply': 'Apply the explicitly accepted script plan in the current Project and revision.',
+    'episode.compile': 'Compile the specified shot sheet; mode:plan previews, mode:apply commits that scope.',
+    'episode.produce': 'Create a new episode from an explicitly authorized local sheet and destination; submit is a write.',
+    'series.production': 'Plan or submit identified episode scripts with a versioned local template. Use action:plan for assistance only.',
+  },
+  'local-repair': {
+    'script.plan': 'Plan a bounded script update; keep unaffected Shots and manual work.',
+    'script.apply': 'Apply the selected script update after checking the same plan and revision.',
+    'episode.retake': 'Plan or apply exact selected dialogue/recording retakes, not a full episode rebuild.',
+    'script.prop-revision': 'Use a scoped prop revision candidate and acceptance for the specified Shot.',
+  },
+  'direct-edit': {
+    'query': 'Read the current Project and exact selected object identities before editing.',
+    'layer.edit': 'Edit the specified native Layer directly; no need for a whole-episode compile.',
+    'layer.temporal.edit': 'Change the exact temporal state of one native Layer.',
+    'character.part.instance.edit': 'Change the identified Character Part on the selected occurrence.',
+  },
+  observe: {
+    'query': 'Read current native state and exact timeline targets.',
+    'navigate': 'Navigate to the exact Shot or timeline location in the editor.',
+    'observe.frames': 'Observe bounded exact frame samples; visual evidence is not creative approval.',
+    'observe.clip': 'Observe a bounded native clip without applying a creative edit.',
+  },
+  export: {
+    'export.prepare': 'Prepare an explicitly scoped formal export and inspect preflight.',
+    'export.start': 'Start the original prepared job only once.',
+    'export.enqueue': 'Submit an explicitly requested queued export, preserving the formal scope and source.',
+    'job.status': 'Check the original export job before retrying.',
+    'series.delivery': 'Plan or submit a locally saved series delivery through the original verified source.',
+  },
+};
 const batchEnvelope = DesktopAutomationSocketRequestSchema.extend({
   command: z.object({ name: z.enum(['batch', 'edit.submit']), operations: z.array(z.unknown()) }),
 });
@@ -3015,25 +3051,45 @@ export async function startDesktopAutomation(options: {
       }
       if (command.name === 'capabilities' || command.name === 'help') {
         const available = (name: string) => isJobControl(name) ? Boolean(options.exportJobs || options.frameObservation || options.exportQueue)
+          : name === 'observe.frames' ? Boolean(options.frameObservation)
           : name === 'export.enqueue' || name === 'export.deliver' || sessionExport(name)
           ? Boolean(options.exportQueue) : Boolean(options.exportJobs);
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let library: { scope: string; visual: Awaited<ReturnType<typeof visualSearch.status>> } | undefined;
+        const currentCommand = (name: string, context: EditorAvailability) => {
+          if (name === 'episode.produce') return {
+            name, category: 'edit', requiresProject: false, requiresEditor: false, registered: true,
+            availability: options.episodeProduction ? { status: 'conditional', reason: 'AUTHORIZED_SHEET_AND_DESTINATION_REQUIRED' }
+              : { status: 'blocked', reason: 'EPISODE_PRODUCTION_UNAVAILABLE' },
+          };
+          // These local saved-project routes require a ready window but do not
+          // use its open Project, paused edit state or active revision.
+          if (name === 'series.production' || name === 'series.delivery') return {
+            name, category: name === 'series.production' ? 'edit' : 'export', requiresProject: false, requiresEditor: true, registered: true,
+            availability: !(name === 'series.production' ? options.seriesProduction : options.seriesDelivery)
+              ? { status: 'blocked', reason: 'SERVICE_UNAVAILABLE' }
+              : !readyWindow ? { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' }
+                : { status: 'conditional', reason: 'EXPLICIT_LOCAL_SCOPE_REQUIRED' },
+          };
+          return describeCommand(name, context, flaAvailable(name), available(name));
+        };
         let describe: (context: EditorAvailability) => DesktopAutomationResult;
         if (command.name === 'capabilities') {
-          const { prefix, category, availability, offset, limit } = command;
-          const narrow = prefix !== undefined || category !== undefined || availability !== undefined ||
+          const { prefix, category, availability, offset, limit, workflow } = command;
+          const uses = workflow === undefined ? undefined : productionWorkflowRoutes[workflow];
+          const narrow = workflow !== undefined || prefix !== undefined || category !== undefined || availability !== undefined ||
             offset !== undefined || limit !== undefined;
           describe = context => {
             const matches = [...commandOptions.keys()]
-              .filter(name => prefix === undefined || name.startsWith(prefix))
-              .map(name => describeCommand(name, context, flaAvailable(name), available(name)))
+              .filter(name => (prefix === undefined || name.startsWith(prefix)) && (!uses || Object.hasOwn(uses, name)))
+              .map(name => ({ ...currentCommand(name, context), ...(uses && { workflowUse: uses[name] }) }))
               .filter(item => (category === undefined || item.category === category) &&
                 (availability === undefined || item.availability.status === availability));
             if (!narrow) return { ok: true, data: { ...identity, availabilityScope, commands: matches } };
             const start = offset ?? 0;
             const commands = matches.slice(start, start + (limit ?? 30));
             return { ok: true, data: { ...identity, availabilityScope, commands, total: matches.length,
+              ...(workflow && { workflow }),
               ...(library && { library }),
               nextOffset: start + commands.length < matches.length ? start + commands.length : null } };
           };
@@ -3051,8 +3107,11 @@ export async function startDesktopAutomation(options: {
                 ...(examples.length ? { examples } : {}) };
               help.set(command.command, fixed);
             }
+            const productionWorkflows = Object.entries(productionWorkflowRoutes).flatMap(([workflow, uses]) =>
+              Object.hasOwn(uses, command.command) ? [{ workflow, use: uses[command.command] }] : []);
             describe = context => ({ ok: true, data: { ...identity, availabilityScope, command: command.command,
-              ...describeCommand(command.command, context, flaAvailable(command.command), available(command.command)), ...fixed } });
+              ...currentCommand(command.command, context), ...fixed,
+              ...(productionWorkflows.length && { productionWorkflows }) } });
           } catch {
             reply(failure('COMMAND_FAILED', 'The command schema could not be described by this build.'));
             return;

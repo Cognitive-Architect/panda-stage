@@ -1068,6 +1068,10 @@ For a multi-person video reference, both extraction commands accept optional `re
 要带走不能直接交换的原生画面，先选该次引用，通过 `series.delivery` 的 `otio.bake` 将已保存版的单段画面明确交给正式编码队列，不含相邻转场和混音。导入实际生成的 MP4 后，将它的 asset ID 与源范围传入 `export` 的 `bakes`，这才记录为“已烘焙”。原工程及原始表演不变。额外的视频轨道、未知效果和缺少把手的外部媒体会列明，不会默认压平。
 
 `series.production` 的 `plan` 使用同一份分集表与 `brief`，只读取版本化模板，解析授权剧本、核对共用资源槽与本地录音，不创建项目、不写计划日志、不调用外部服务。可修改原输入重算，再显式 `submit` 并附同一 `brief`，把计划留在原批次。剧本仍由正式 Genesis 路径按原顺序落成可编辑工程，不自动改写必留剧情；必留内容是创作计划约束，由导演核对。默认先保存各集粗剪，指定集改变制作顺序，指定镜头改变首先检查或局部续作的目标，不把它挪到成片开头。录音不足会显示缺项，不以合成或占位音冒充录音。对已有批次，`plan-existing` 接受 `batchId` 和 `source: "saved-episodes"` 的新 brief，只重读确认过的原分集，给出可修改的续作计划；实际续作仍走原有的局部 `continue` 或打开工程编辑。
+分集制作入口的本次 `brief.assistantMode` 可选 `assist`（辅助，只拟计划）、`collaborate`（协作，明确本次提交）或 `autonomous`（自主，继续已提交的本地批次）。辅助模式用 `plan`，Main 拒绝该模式的 `submit`，不登记批次或创建工程；工作台同步禁止提交。选择执行模式后仍须明确本次剧本、目标、素材权限与本地输出位置，由原生工作队列和原采纳流程执行。模式保留在实际计划、批次及接手回执；预设不继承本次授权。没有指定模式的既有合法调用照旧。当前它不自动判断关键包袱或剧情分歧，不自动完成导演质检或外发、付费、正式出片；未明确采纳的创作选择与原授权仍由各正式入口核对。
+
+`capabilities {workflow:"whole-episode"|"local-repair"|"direct-edit"|"observe"|"export"}` 按制作范围检索当前已注册入口和当前可用状态；可叠加原 `availability`、`prefix` 及分页查询。单命令 `help` 返回相同用途说明。改一个既有道具优先查询精确图层后使用 `layer.edit`；素材替换候选走对应局部规划与采纳。制作整集按新工程、版本模板或现有工程结构化剧本选择原入口；`episode.compile` 的单镜头制作单区分预览与提交。入口可用不代表参数、授权、当前版本或正式质量已经通过。
+
 制作预设：`series.production` 的 `save-preset` 传 `templateRoot` 和 `preset: {id, name, scope, choices}`。`scope` 为 `{kind:"personal"}` 或 `{kind:"series", seriesId}`，`choices` 仅含 `freedom`、`deliverables`、`productionPolicy`；预设保存在此设备用户资料，不修改系列模板或项目。`read-preset` 传 `templateRoot / presetId` 重读原选择。要修改预设另存新 UUID，原 ID 内容不变。单集或多集 `plan / submit` 附 `presetId` 和本次 `brief`；其中显式填写的 `freedom / deliverables` 和每集显式 `productionPolicy` 优先于预设，已有按集或镜头的优先级由本次指定。素材授权、预算、币种、期限、设备及服务授权不从预设中读取；生产计划仍明确标为外部调用暂停。交付物是制作计划，不会自动生成、上传或发布成片。
 `series.delivery` 的 `urgent-item {batchId,jobId,urgent}`（交付面板「优先此交付项」）为一份已冻结且正在等候的交付预约下一个同批安全机会。同批新预约替换旧预约，原队列顺序不改，不越过队首其他批次，若同批正式交付仍在绘制且原生导出允许取消，先落盘预约，再请求现有导出器中断；备料或原生准备中的预约在下一次可中断绘制进度重新核对。等待帧检查点写入、暂存清理及原任务结算，保留冻结快照并将原任务放回原队列位置。编码、封装、发布等收尾不抢占；恢复时只复用已核实的缓存/片段，不保证未落盘的帧。队首仍在备料时，相邻已冻结的同批任务可以先做，显式急件沿用同批预约；其后按原队列继续。单项暂停或取消会清除该预约；全队暂停及正常重开沿用原恢复设置。这不是跨设备调度。
 

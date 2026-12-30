@@ -58,7 +58,7 @@ it.each(['original', 'native-choices'] as const)('reads exactly one saved episod
     const [a, b] = episodes;
     const metric = { kind: 'model-call' } as const;
     await main.command({ kind: 'submit', value: { batchId, parentDirectory: folder, templateRoot: template.projectRoot, episodes,
-      brief: { source: 'authorized-text', goal: '保留原音画', freedom: 'faithful', mustKeep: ['原结尾'],
+      brief: { source: 'authorized-text', goal: '保留原音画', freedom: 'faithful', assistantMode: 'autonomous', mustKeep: ['原结尾'],
         deliverables: ['editable-cut'], priority: { kind: 'rough-cuts' }, budget: {} },
       quotaPolicy: { limits: [{ metric, units: 8 }], episodes: [
         { episodeId: a!.episode.episodeId, authorizationRef: 'private-A', limits: [{ metric, units: 8 }] },
@@ -201,7 +201,7 @@ it.each(['original', 'native-choices'] as const)('reads exactly one saved episod
     const { data: identity } = await firstSocket('session.info');
     const before = SeriesBatchReceiptSchema.parse((await firstSocket('series.production', { sessionId: identity.sessionId, action })).data);
     expect(before).toMatchObject({ episodes: [], takeover: { originalOperationId: a!.episode.operationId, originalInput: a!.input,
-      next: 'skip-completed', brief: { goal: '保留原音画' }, plan: { episodeId }, saved: { sourceId: first!.sourceId, shotIds: [shotId] },
+      next: 'skip-completed', brief: { goal: '保留原音画', assistantMode: 'autonomous' }, plan: { episodeId }, saved: { sourceId: first!.sourceId, shotIds: [shotId] },
       candidates: { scope: 'retained-preview-only', adoption: 'unverified', entries: [{ id: retained, label: '保留候选' }] },
       quota: { external: 'paused', totals: [{ unknown: 2, available: 4 }], operations: [{ episodeId, state: 'unknown' }] } } });
     expect(JSON.stringify(before)).not.toMatch(/private-[AB]|隔离剧本|候选镜头/u);

@@ -200,6 +200,23 @@ it('discovers a live session and describes real commands without a project or re
       name: 'dialogue.update', category: 'edit', requiresProject: true, requiresEditor: true,
       registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
     });
+    const direct = await run('capabilities', JSON.stringify({ workflow: 'direct-edit' }));
+    expect(direct.data).toMatchObject({ workflow: 'direct-edit', commands: expect.arrayContaining([
+      expect.objectContaining({ name: 'layer.edit', availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' }, workflowUse: expect.any(String) }),
+      expect.objectContaining({ name: 'character.part.instance.edit' }),
+    ]) });
+    expect(direct.data.commands.map(({ name }: { name: string }) => name)).not.toContain('episode.produce');
+    const whole = await run('capabilities', JSON.stringify({ workflow: 'whole-episode' }));
+    expect(whole.data.commands).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'episode.produce', requiresProject: false, requiresEditor: false,
+        availability: { status: 'blocked', reason: 'EPISODE_PRODUCTION_UNAVAILABLE' } }),
+      expect.objectContaining({ name: 'script.plan', workflowUse: expect.any(String) }),
+    ]));
+    for (const [workflow, entry] of [['local-repair', 'episode.retake'], ['observe', 'observe.frames'], ['export', 'export.prepare']]) {
+      const scoped = await run('capabilities', JSON.stringify({ workflow }));
+      expect(scoped.data.commands).toEqual(expect.arrayContaining([expect.objectContaining({ name: entry, workflowUse: expect.any(String) })]));
+    }
+    expect((await run('help', 'layer.edit')).data.productionWorkflows).toContainEqual({ workflow: 'direct-edit', use: expect.any(String) });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
       total: 14, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
@@ -348,6 +365,12 @@ it('explains live command availability without replaying a command or exposing e
       expect.objectContaining({ name: 'project.close', availability: { status: 'conditional', reason: 'UNSAVED_CHANGES' } }),
       expect.objectContaining({ name: 'recipe.preview', availability: { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' } }),
     ]));
+    const beforeWorkflow = sender.send.mock.calls.length;
+    const local = await run('capabilities', JSON.stringify({ workflow: 'direct-edit', availability: 'available' }));
+    expect(sender.send).toHaveBeenCalledTimes(beforeWorkflow + 1);
+    expect(local.data.commands).toEqual(expect.arrayContaining([expect.objectContaining({
+      name: 'layer.edit', availability: { status: 'available' }, workflowUse: expect.any(String),
+    })]));
     context = { ...context, busy: true };
     const help = await run('help', 'shot.create');
     expect(help).toMatchObject({ ok: true, data: {
@@ -361,7 +384,8 @@ it('explains live command availability without replaying a command or exposing e
     replyMode = 'untrusted';
     const unknown = await run('help', 'query');
     expect(unknown).toMatchObject({ ok: true, data: { availability: { status: 'unknown', reason: 'EDITOR_STATUS_UNKNOWN' } } });
-    expect(sender.send).toHaveBeenCalledTimes(5);
+    // The extra workflow discovery also performs exactly one verified read-only query.
+    expect(sender.send).toHaveBeenCalledTimes(6);
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });

@@ -1,5 +1,5 @@
 import { seriesQuotaMetricLabel } from './series-quota-view';
-import { blankSeriesBrief, seriesPolicyLabels, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
+import { blankSeriesBrief, seriesAssistantModeLabels, seriesPolicyLabels, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
 import { exactSeriesHandoff, seriesHandoffQuotaMatches, seriesHandoffStamp, seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
 import { SeriesRoughCutReviewPanel } from './SeriesRoughCutReviewPanel';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
@@ -251,7 +251,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   }
   const request = (preview: boolean) => {
     const versionId = template.series?.spec.versionId;
-    if (!versionId) return;
+    if (!versionId || (!preview && (brief.assistantMode === 'assist' || (brief.assistantMode && !brief.goal.trim())))) return;
     const value = { batchId, parentDirectory: directory, templateRoot: template.templateRoot,
       episodes: visible.map((row, order) => ({ name: row.name, productionPolicy: row.productionPolicy,
         episode: { ...defaults, episodeId: row.episodeId, operationId: row.operationId, templateVersionId: versionId,
@@ -311,7 +311,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           <button type="button" disabled={!canRequest || !brief.goal.trim() || brief.source !== 'authorized-text'}
             onClick={() => request(true)}>核对计划</button>
         </details>
-        <button type="button" disabled={!canRequest || !!brief.goal.trim() && brief.source !== 'authorized-text'}
+        <button type="button" disabled={!canRequest || brief.assistantMode === 'assist' || (Boolean(brief.assistantMode) && !brief.goal.trim()) || !!brief.goal.trim() && brief.source !== 'authorized-text'}
           onClick={() => request(false)}>提交 {count} 集本地制作</button>
       </fieldset>
       <fieldset disabled={busy}>
@@ -477,7 +477,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           'skip-completed': '已有正式保存结果，不重复提交原要求。',
           'review-pending': '尚无可确认的正式结果，先检查原请求。',
         }[handoffValue.next]}</p>
-        {handoffValue.brief && <p>导演目标：{handoffValue.brief.goal}</p>}
+        {handoffValue.brief && <p>导演目标：{handoffValue.brief.goal}{handoffValue.brief.assistantMode && ' · ' + seriesAssistantModeLabels[handoffValue.brief.assistantMode]}</p>}
         <p>原操作：{handoffValue.originalOperationId}；已保存：{handoffValue.saved.updatedAt}</p>
         <details><summary>原剧本</summary><pre>{handoffValue.originalInput.script}</pre></details>
         {handoffValue.latestRequest && <details><summary>最近续作请求</summary>

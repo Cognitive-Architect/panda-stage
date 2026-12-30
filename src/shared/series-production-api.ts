@@ -19,6 +19,7 @@ export const SeriesScriptInputSchema = z.strictObject({
   update: GenesisScriptUpdateRequestSchema.optional(),
   allowPartial: z.boolean().default(true),
 });
+export const SeriesAssistantModeSchema = z.enum(['assist', 'collaborate', 'autonomous']);
 export const SeriesEpisodeProductionPolicySchema = z.enum(['quality', 'balanced', 'deadline']);
 export const SeriesEpisodeProductionInputSchema = z.strictObject({
   name: ProjectNameSchema, episode: SeriesEpisodeOptionsSchema, input: SeriesScriptInputSchema,
@@ -34,6 +35,7 @@ export const SeriesProductionBriefSchema = z.strictObject({
   source: z.enum(['authorized-text', 'saved-episodes']),
   goal: z.string().trim().min(1).max(2000),
   freedom: z.enum(['faithful', 'adaptable']),
+  assistantMode: SeriesAssistantModeSchema.optional(),
   mustKeep: z.array(z.string().trim().min(1).max(500)).max(20),
   deadline: z.iso.datetime({ offset: true }).optional(),
   deliverables: z.array(z.enum(['editable-cut', 'preview', 'final-delivery'])).min(1).max(3),
@@ -271,7 +273,7 @@ const EpisodeTakeover = z.strictObject({
   originalInput: SeriesScriptInputSchema, latestRequest: z.strictObject({ operationId: z.uuid(), input: SeriesScriptInputSchema,
     expectedProjectUpdatedAt: z.string().optional() }).optional(),
   priorOperationIds: z.array(z.uuid()).max(32),
-  brief: SeriesProductionBriefSchema.pick({ source: true, goal: true, mustKeep: true, freedom: true, deadline: true, deliverables: true }).optional(),
+  brief: SeriesProductionBriefSchema.pick({ source: true, goal: true, mustKeep: true, freedom: true, deadline: true, deliverables: true, assistantMode: true }).optional(),
   plan: PlanningEpisode.optional(), bindings: z.record(z.uuid(), z.string()).optional(),
   state: EpisodeResult.shape.state,
   next: z.enum(['verify-original-first', 'await-running', 'review-saved-edits', 'review-local-gaps', 'skip-completed', 'review-pending']),

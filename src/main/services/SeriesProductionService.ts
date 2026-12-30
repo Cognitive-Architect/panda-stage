@@ -689,6 +689,9 @@ export class SeriesProductionService {
     });
     if (action.kind === 'submit' || action.kind === 'plan') {
       const request = SeriesBatchSubmissionSchema.parse(action.value);
+      // A planning-only choice is not authority to admit a worker or write a journal.
+      if (action.kind === 'submit' && request.brief?.assistantMode === 'assist')
+        throw new Error('辅助模式只拟计划，不执行制作。请使用 plan；明确选择执行模式后再提交。');
       if (!path.isAbsolute(request.parentDirectory) || !path.isAbsolute(request.templateRoot))
         throw new Error('请给出模板和分集存放目录的绝对路径。');
       if (request.brief?.source === 'saved-episodes') throw new Error('此计划应从已保存的原批次读取。');
@@ -1702,7 +1705,7 @@ export class SeriesProductionService {
         } } : {}),
         priorOperationIds: row.pastOperations.map(item => item.id), state: row.state, next,
         ...(brief ? { brief: { source: brief.source, goal: brief.goal, mustKeep: brief.mustKeep, freedom: brief.freedom,
-          deadline: brief.deadline, deliverables: brief.deliverables } } : {}),
+          deadline: brief.deadline, deliverables: brief.deliverables, ...(brief.assistantMode && { assistantMode: brief.assistantMode }) } } : {}),
         plan: journal.planning?.episodes.find(item => item.episodeId === action.episodeId), bindings: template.resolved,
         saved: { updatedAt: project.updatedAt, previousReceiptAt: row.projectUpdatedAt, state: savedState,
           sourceId: source ? source.id : undefined, shotIds },

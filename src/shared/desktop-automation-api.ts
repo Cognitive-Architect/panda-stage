@@ -2513,6 +2513,7 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
   z.strictObject({ name: z.literal('production.cancel'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional() }),
   z.strictObject({
     name: z.literal('capabilities'),
+    workflow: z.enum(['whole-episode', 'local-repair', 'direct-edit', 'observe', 'export']).optional(),
     prefix: z.string().trim().min(1).max(100).optional(),
     category: z.enum(['discovery', 'read', 'inspection', 'export', 'lifecycle', 'interactive', 'group', 'plan', 'edit']).optional(),
     availability: z.enum(['available', 'conditional', 'blocked', 'unknown']).optional(),
