@@ -1271,6 +1271,103 @@ describe('ProjectResourceImportService integration', () => {
     for (const id of images) await expect(readFile(path.join(copy.projectRoot, reopened.assets.find(asset => asset.id === id)!.relativePath))).resolves.toBeInstanceOf(Buffer);
   });
 
+  it('reuses one proven library actor with distinct portable speech and thought voices without merging a same-name actor', async () => {
+    const dir = await makeTempDir('panda-library-multivoice-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(path.join(dir, 'original'));
+    const other = await createSourceFixture(path.join(dir, 'other'));
+    const actor = sourceProject.characters[0]!;
+    const ordinary = sourceProject.voiceProfiles[0]!;
+    const thought = { ...ordinary, id: randomUUID(), name: '心声', thoughtDefault: true as const,
+      rate: 0.8, source: { kind: 'system' as const, voiceId: 'fixture-local-voice' }, settingsEdited: true as const };
+    const source = ProjectSchema.parse({ ...sourceProject,
+      characters: [{ ...actor, defaultSpeechPerformance: 'angry' }],
+      voiceProfiles: [ordinary, thought] });
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(source));
+    const projects = new ProjectService();
+    const library = new LocalResourceLibraryService(projects);
+    const libraryDirectory = path.join(dir, 'library');
+    await mkdir(libraryDirectory);
+    const published = await library.publishCharacter({ libraryDirectory, sourceProjectRoot: sourceRoot, characterId });
+    const packaged = await library.resolveVersion(libraryDirectory, published.entry.id);
+    await rename(sourceRoot, path.join(dir, 'original-offline'));
+    let snapshot = { project: other.sourceProject, revision: 0, openInstanceId: 7, dirty: false };
+    const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: () => snapshot });
+    const scope = () => ({ projectRoot: other.sourceRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: 7 });
+    const select = async () => {
+      const selected = (await runLibraryOperation({ library, resources: importer, readSnapshot: () => ({ ...snapshot, projectRoot: other.sourceRoot }) },
+        libraryDirectory, { kind: 'select', entryId: published.entry.id }, scope())).selection;
+      if (!selected?.ok || selected.status !== 'selected') throw new Error('missing native library selection');
+      return { ...scope(), sourceToken: selected.sourceToken, resources: [{ kind: 'character' as const, id: packaged.characterId }] };
+    };
+    const first = await importer.importResources(await select());
+    snapshot = { ...snapshot, project: first.project, revision: first.savedRevision };
+    const installed = first.importedCharacters[0]!;
+    expect(installed.id).not.toBe(other.characterId);
+    expect(installed.name).not.toBe(other.sourceProject.characters[0]!.name);
+    expect(installed.defaultSpeechPerformance).toBe('angry');
+    const profiles = first.project.voiceProfiles.filter(row => row.characterId === installed.id);
+    expect(profiles).toHaveLength(2);
+    const thoughtId = profiles.find(row => row.thoughtDefault)!.id;
+    expect(profiles.find(row => row.id === thoughtId)).toMatchObject({ name: '心声', rate: 0.8, source: thought.source, settingsEdited: true });
+    expect(thoughtId).not.toBe(thought.id);
+    expect(installed.defaultVoiceProfileId).not.toBe(ordinary.id);
+    const repeat = await select();
+    const choice = { kind: 'character' as const, sourceId: packaged.characterId, targetId: installed.id };
+    const preview = importer.previewImport(repeat);
+    if (!preview.ok) throw new Error('Could not preview definition reuse.');
+    expect(preview.reusableDefinitions).toContainEqual(expect.objectContaining(choice));
+    const reused = await importer.importResources({ ...repeat, reuseDefinitions: [choice] });
+    expect(reused.reusedCharacterIds).toEqual([installed.id]);
+    expect(reused.importedCharacters).toEqual([]);
+    expect(reused.importedVoiceProfiles).toEqual([]);
+    expect(reused.importedAssets).toEqual([]);
+    expect(reused.project.characters).toEqual(first.project.characters);
+    expect(reused.project.voiceProfiles).toEqual(first.project.voiceProfiles);
+    expect(reused.savedRevision).toBe(snapshot.revision);
+
+    // An otherwise identical actor with changed voice role, recording-settings
+    // evidence or default performance is not an exact definition match.
+    const packedProject = (await projects.openReadOnly(packaged.projectRoot)).project;
+    const closure = collectProjectResourceClosure(packedProject, repeat.resources);
+    const reusable = (targetProject: Project, sourceProject = packedProject) =>
+      analyzeProjectResourceReuse({ sourceProject, targetProject, closure }).reusableDefinitions
+        .some(row => row.kind === 'character' && row.targetId === installed.id);
+    expect(reusable(reused.project)).toBe(true);
+    for (const edit of [
+      (p: Project) => { delete p.voiceProfiles.find(row => row.id === thoughtId)!.thoughtDefault; },
+      (p: Project) => { delete p.voiceProfiles.find(row => row.id === thoughtId)!.settingsEdited; },
+      (p: Project) => { p.characters.find(row => row.id === installed.id)!.defaultSpeechPerformance = 'quiet'; },
+    ]) {
+      const changed = structuredClone(reused.project);
+      edit(changed);
+      expect(reusable(ProjectSchema.parse(changed))).toBe(false);
+    }
+    // Two indistinguishable alternate choices cannot be matched one-to-one
+    // without recording a real identity; never guess based on array order.
+    const ambiguousSource = structuredClone(packedProject), ambiguousTarget = structuredClone(reused.project);
+    const duplicateSource = { ...ambiguousSource.voiceProfiles.find(row => row.id === thought.id)!, thoughtDefault: undefined };
+    const duplicateTarget = { ...ambiguousTarget.voiceProfiles.find(row => row.id === thoughtId)!, thoughtDefault: undefined };
+    for (const copy of [ambiguousSource, ambiguousTarget]) delete copy.voiceProfiles.find(row => row.thoughtDefault &&
+      row.characterId === (copy === ambiguousSource ? characterId : installed.id))!.thoughtDefault;
+    ambiguousSource.voiceProfiles.push({ ...duplicateSource, id: randomUUID() });
+    ambiguousTarget.voiceProfiles.push({ ...duplicateTarget, id: randomUUID() });
+    expect(reusable(ProjectSchema.parse(ambiguousTarget), ProjectSchema.parse(ambiguousSource))).toBe(false);
+    await rename(libraryDirectory, path.join(dir, 'library-offline'));
+    const reopened = (await projects.openReadOnly(other.sourceRoot)).project;
+    const shots = new ShotService(), dialogue = new DialogueService();
+    const withShot = shots.create(reopened, { name: '后续录音', durationMs: 8000 });
+    const shotId = withShot.shots[0]!.id;
+    const placed = new LayerService().createFromAdaptiveCharacter(withShot, shotId, installed.id, { x: 100, y: 100 });
+    const speech = dialogue.create(placed.project, { shotId, characterId: installed.id, text: '正说。', pointTimeMs: 500 });
+    const inner = dialogue.create(speech, { shotId, characterId: installed.id, text: '心声。', pointTimeMs: 4000, voiceContext: 'thought' });
+    expect(inner.shots[0]!.dialogues).toMatchObject([
+      { characterId: installed.id, voiceProfileId: installed.defaultVoiceProfileId, speechPerformance: 'angry' },
+      { characterId: installed.id, voiceProfileId: thoughtId, voiceContext: 'thought', autoSpeechDisabled: true },
+    ]);
+    await projects.save(other.sourceRoot, inner);
+    expect((await projects.openReadOnly(other.sourceRoot)).project.shots[0]!.dialogues).toEqual(inner.shots[0]!.dialogues);
+  });
+
   it('publishes native sound, artwork and Graphic resources through a shared catalog and deduplicates a retried publication', async () => {
     const dir = await makeTempDir('panda-library-types-');
     const { sourceRoot, sourceProject, graphicId, bgAssetId, propAssetId } = await createSourceFixture(dir);

@@ -2268,7 +2268,7 @@ export function buildImportedProjectCandidate(options: {
   // expression, and action identities, so only those characters are copied;
   // unrelated character reuse choices in the same batch stay valid.
   const templateCharacterIds = new Set(closure.templateCharacterIds);
-  const effectiveReusedCharacters = new Map(
+  const effectiveReusedCharacters = new Map<string, ProjectResourceReusableDefinition>(
     [...reusedCharacters].filter(
       ([sourceId]) => !templateCharacterIds.has(sourceId),
     ),
@@ -2376,11 +2376,8 @@ export function buildImportedProjectCandidate(options: {
     if (reused) {
       characterIdMap.set(character.id, reused.targetId);
       reusedCharacterIds.push(reused.targetId);
-      if (reused.voiceProfileId) {
-        voiceProfileIdMap.set(
-          character.defaultVoiceProfileId,
-          reused.voiceProfileId,
-        );
+      for (const [sourceId, targetId] of Object.entries(reused.voiceProfileIdMap ?? {})) {
+        voiceProfileIdMap.set(sourceId, targetId);
       }
       if (reused.partIdMap) {
         characterPartIdMaps.set(
