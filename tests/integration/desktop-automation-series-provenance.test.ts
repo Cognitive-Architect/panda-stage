@@ -2104,7 +2104,7 @@ it('B54 waits for the late-opened queue in the real fallback automation session'
     const selection = { shotId: IDS.shot, layerId: IDS.layerChar, eventId: stage.event.id, startMs: 100, endMs: 300 };
     expect(await call({ action: 'save-resource', resource: { id: resourceRecordId, episodeId: 'e1', resourceId: stage.actionId,
       kind: 'character-action', status: 'unused-candidate', recordedBy: '导演', suitability: '表演', selection } })).toMatchObject({ ok: true });
-    const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn(),
+    const worker = { command: vi.fn(), lookup: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn(),
       performanceDeliveryEvidence: vi.fn(async () => proof) };
     let opened = false;
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
