@@ -238,9 +238,7 @@ async function prepareGraphicDefinition(
   const reusedDefinition = options.reusedAnimationId
     ? snapshot.project.animations.find(
         (candidate): candidate is FlaGraphicDefinition =>
-          candidate.id === options.reusedAnimationId &&
-          isFlaGraphicDefinition(candidate) &&
-          Boolean(candidate.structure),
+          candidate.id === options.reusedAnimationId && isFlaGraphicDefinition(candidate),
       )
     : undefined;
 
@@ -341,13 +339,12 @@ async function prepareGraphicDefinition(
     (candidate): candidate is FlaGraphicDefinition =>
       candidate.id === animationId && isFlaGraphicDefinition(candidate),
   );
-  if (!definition || !definition.structure) {
+  if (!definition) {
     return {
       ok: false,
-      kind: 'no-multipart-candidates',
+      kind: 'definition-commit-failed',
       animationId,
-      definitionName: definition?.name,
-      message: '已保存原元件，但该元件缺少可用于自动拆件的结构信息，可在结构树中继续查看。',
+      message: '找不到已保存的原元件，请重试。',
     };
   }
 
@@ -366,6 +363,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
     return { ok: false, kind: 'character-create-failed', message: '一个角色最多可以保存 64 个动作。' };
   }
   const graphicActions: { animationId: string; name: string }[] = [];
+  const actionWarnings: string[] = [];
   const names = new Set<string>();
   let base: {
     definition: FlaGraphicDefinition;
@@ -394,6 +392,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
       }
       names.add(name.toLocaleLowerCase());
       graphicActions.push({ animationId: definition.id, name });
+      if (!definition.structure) actionWarnings.push(`「${name}」可播放，不能拆件编辑`);
     }
     // A single-piece pose can still play as an action. Use the first pose with
     // editable siblings for the assembly without flattening any of the actions.
@@ -410,6 +409,15 @@ export async function createAdaptiveCharacterFromFlaGraphic(
     return { ok: false, kind: 'character-create-failed', code: 'PROJECT_NOT_TRACKED', message: '请先打开项目。' };
   }
   const { definition, frameOrdinal, collection, authorPoseReferences } = base;
+  if (!definition.structure) {
+    return {
+      ok: false,
+      kind: 'no-multipart-candidates',
+      animationId: definition.id,
+      definitionName: definition.name,
+      message: '已保存原元件，但该元件缺少可用于自动拆件的结构信息，可在结构树中继续查看。',
+    };
+  }
   if (collection.selections.length < 2) {
     const reason = collection.skipped[0]?.reason ?? collection.warnings[0];
     const detail = reason ? `（${reason}）` : '';
@@ -509,7 +517,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
       autoPlacedOrigin,
       autoPlacedReferenceLabel,
       skipped: collection.skipped,
-      warnings: collection.warnings,
+      warnings: [...collection.warnings, ...actionWarnings],
     };
   } catch (error) {
     return {

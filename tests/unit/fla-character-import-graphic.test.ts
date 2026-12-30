@@ -523,7 +523,8 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     };
   }
 
-  it('retains distinct native actions and plays the second source at its original frame times', async () => {
+  it.each(['structured', 'playback-only first', 'playback-only last'])(
+    'retains native actions at original frame times with a %s occurrence', async (order) => {
     const { project, definition } = makeRichGraphicProject([
       makeSubtreeGroupNode('head', '头', 0, 0, 0),
       makeSubtreeGroupNode('body', '衣服', 1, 0, 10),
@@ -536,7 +537,7 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       frames: [0, 1].map(ordinal => ({
         ...frame, ordinal, sourceFrameIndex: ordinal, startMs: frame.durationMs * ordinal, assetId: crypto.randomUUID(),
       })),
-      structure: { ...definition.structure, frames: [
+      structure: order !== 'structured' ? undefined : { ...definition.structure, frames: [
         definition.structure!.frames[0],
         { ordinal: 1, layers: [{ name: 'main', nodes: [makeSubtreeGroupNode('head-1', '头', 0, 35, 0)] }] },
       ] },
@@ -562,26 +563,32 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     });
     const preview = makeGraphicPreview(crypto.randomUUID());
     const unitId = preview.partPreviews[0]!.unitId;
+    const actionUnits = [
+      { unitId, name: '动作', reusedAnimationId: GRAPHIC_ID },
+      { unitId: 'part-002-graphic0002', name: '动作' },
+    ];
+    const walkIndex = order === 'playback-only first' ? 0 : 1;
+    if (!walkIndex) actionUnits.reverse();
     const result = await createAdaptiveCharacterFromFlaGraphic({
-      preview, unitId, reusedAnimationId: GRAPHIC_ID,
-      actionUnits: [
-        { unitId, name: '动作', reusedAnimationId: GRAPHIC_ID },
-        { unitId: 'part-002-graphic0002', name: '动作' },
-      ],
+      preview, unitId, reusedAnimationId: GRAPHIC_ID, actionUnits,
       api: { commitGraphicInstance }, store, characters: new CharacterStore(store, new CharacterService()),
     });
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ ok: true, animationId: GRAPHIC_ID, partCount: 2 });
+    if (order !== 'structured' && result.ok) {
+      expect(result.warnings.join('')).toContain(`「${walkIndex ? '动作 (2)' : '动作'}」可播放，不能拆件编辑`);
+    }
     expect(commitGraphicInstance).toHaveBeenCalledTimes(1);
     const updated = store.getSnapshot()!.project;
     const actor = updated.characters.at(-1)!;
     expect(actor.actions).toMatchObject([
-      { animationId: GRAPHIC_ID, name: '动作' }, { animationId: secondId, name: '动作 (2)' },
+      { animationId: walkIndex ? GRAPHIC_ID : secondId, name: '动作' },
+      { animationId: walkIndex ? secondId : GRAPHIC_ID, name: '动作 (2)' },
     ]);
     const staged = new LayerService().createFromAdaptiveCharacter(updated, IDS.shot, actor.id, { x: 400, y: 200 }).project;
     const shot = staged.shots[0]!;
     shot.timelineEvents.push({
       id: crypto.randomUUID(), type: 'character-action', layerId: shot.layers.at(-1)!.id,
-      actionId: actor.actions![1]!.id, startMs: 200, endMs: 500,
+      actionId: actor.actions![walkIndex]!.id, startMs: 200, endMs: 500,
     });
     const sample = (timeMs: number) => resolveLayerVisualParts(
       staged, shot, evaluateShotAtTime(shot, timeMs, staged).layers.at(-1)!,
@@ -597,6 +604,50 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     expect(sample(240).parts).toHaveLength(1);
     expect(sample(240).flaGraphic?.frameOrdinal).toBe(0);
     expect(sample(245).flaGraphic?.frameOrdinal).toBe(1);
+  });
+
+  it.each([false, true])('preserves the no-structure notice when no pose can be assembled (batch=%s)', async batch => {
+    const { project, definition } = makeRichGraphicProject([]);
+    const store = new EditorProjectStore();
+    store.open('D:/Temp/NoStructure', { ...project, animations: [{ ...definition, structure: undefined }] });
+    const preview = makeGraphicPreview(crypto.randomUUID());
+    const unitId = preview.partPreviews[0]!.unitId;
+    const commitGraphicInstance = vi.fn();
+    const result = await createAdaptiveCharacterFromFlaGraphic({
+      preview, unitId, reusedAnimationId: GRAPHIC_ID,
+      actionUnits: batch ? [unitId, 'part-002-graphic0002'].map(id => ({
+        unitId: id, name: id, reusedAnimationId: GRAPHIC_ID,
+      })) : undefined,
+      api: { commitGraphicInstance }, store, characters: new CharacterStore(store, new CharacterService()),
+    });
+    expect(result).toMatchObject({
+      ok: false, kind: 'no-multipart-candidates', message: expect.stringContaining('缺少可用于自动拆件的结构信息'),
+    });
+    expect(commitGraphicInstance).not.toHaveBeenCalled();
+    expect(store.getSnapshot()!.project.characters).toHaveLength(project.characters.length);
+  });
+
+  it('never treats a FULL_FRAME_REQUIRED refusal as a saved playable occurrence', async () => {
+    const { project } = makeRichGraphicProject([
+      makeSubtreeGroupNode('head', '头', 0, 0, 0), makeSubtreeGroupNode('body', '身体', 1, 0, 10),
+    ]);
+    const store = new EditorProjectStore();
+    store.open('D:/Temp/Prompt', project);
+    const preview = makeGraphicPreview(crypto.randomUUID());
+    const unitId = preview.partPreviews[0]!.unitId;
+    const commitGraphicInstance = vi.fn().mockResolvedValue({
+      ok: false, error: { code: 'FULL_FRAME_REQUIRED', message: '需要整帧确认' },
+    });
+    const result = await createAdaptiveCharacterFromFlaGraphic({
+      preview, unitId, actionUnits: [
+        { unitId, name: '站', reusedAnimationId: GRAPHIC_ID }, { unitId: 'part-002-graphic0002', name: '坐' },
+      ],
+      api: { commitGraphicInstance }, store, characters: new CharacterStore(store, new CharacterService()),
+    });
+    expect(result).toMatchObject({ ok: false, code: 'FULL_FRAME_REQUIRED' });
+    expect(commitGraphicInstance).toHaveBeenCalledTimes(1);
+    expect(commitGraphicInstance.mock.calls[0]![0].acceptFullFrame).toBeUndefined();
+    expect(store.getSnapshot()!.project.characters).toHaveLength(project.characters.length);
   });
 
   it('commits Definition without shotId, survives character creation failure, and reuses Definition on retry', async () => {
