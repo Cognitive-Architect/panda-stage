@@ -35,8 +35,14 @@ it('applies existing local shelf grants to the real whole-episode command and ch
   const output = path.join(directory, 'output'), sources = path.join(directory, 'sources');
   await mkdir(output);
   await mkdir(sources);
-  const file = path.join(sources, 'private.fla');
-  await writeFile(file, 'not inspected');
+  const sourceFile = path.join(sources, 'private.fla');
+  await writeFile(sourceFile, 'not inspected');
+  // The shelf stores canonical directory rules. Submit the same file via a
+  // directory alias to cover Windows short paths/junctions without opening
+  // the unconfirmed source leaf.
+  const alias = path.join(directory, 'source-alias');
+  await fileSystem.symlink(sources, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const file = path.join(alias, 'private.fla');
   const shelf = createArsenalShelf(directory);
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const probe = vi.fn(), inspectSource = vi.fn();
@@ -66,8 +72,12 @@ it('applies existing local shelf grants to the real whole-episode command and ch
     };
 
     await shelf.setAgentAccess(sources, { level: 3 });
-    await submit();
-    await expectDenied(4);
+    const initialGrant = vi.spyOn(realpathSync, 'native');
+    try {
+      await submit();
+      await expectDenied(4);
+      expect(initialGrant.mock.calls.some(args => path.basename(String(args[0])) === 'private.fla')).toBe(false);
+    } finally { initialGrant.mockRestore(); }
     expect(speech.spawn).not.toHaveBeenCalled();
 
     // A different existing project's authorization does not authorize a new episode.

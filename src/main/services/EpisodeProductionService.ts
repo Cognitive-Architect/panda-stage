@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { copyFile, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { EpisodeSheet, EpisodeProductionRequest } from '../../shared/episode-production';
@@ -148,14 +149,24 @@ export class EpisodeProductionService {
           !access.canOperate(path.join(parent, sheet.name + '.pandastage'), 4, undefined, true)))
         throw new EpisodeAccessDenied(5);
     };
+    const assertLexicalSource = (source: string) => {
+      if (!access.canOperateLexical(source, 4)) throw new EpisodeAccessDenied(4);
+      // Shelf rules store canonical directory identities. Expand only the
+      // parent (including Windows short-name aliases/junctions), never the
+      // unconfirmed leaf: resolving a cloud placeholder could retrieve it.
+      let canonicalParent: string;
+      try { canonicalParent = realpathSync.native(path.dirname(source)); }
+      catch { throw new EpisodeAccessDenied(4); }
+      const canonicalSpelling = path.join(canonicalParent, path.basename(source));
+      if (!access.canOperateLexical(canonicalSpelling, 4)) throw new EpisodeAccessDenied(4);
+    };
     const sources = new Set([sheet.faceLibraryPath, ...Object.values(sheet.media),
       ...sheet.cast.flatMap(row => [row.sourcePath, ...(row.extraFaceLibraryPath ? [row.extraFaceLibraryPath] : [])])]);
     const confirmedSources = new Set<string>();
     const assertSources = () => {
       // The target project does not yet exist, so an existing-project-only L4
       // grant cannot silently authorize copying into a new project.
-      for (const source of [...sources, ...confirmedSources]) if (!access.canOperateLexical(source, 4))
-        throw new EpisodeAccessDenied(4);
+      for (const source of [...sources, ...confirmedSources]) assertLexicalSource(source);
     };
     assertOutput(parentDirectory);
     const parent = await realpath(parentDirectory);
@@ -163,7 +174,8 @@ export class EpisodeProductionService {
     const assertAccess = () => { assertOutput(parentDirectory); assertOutput(parent); assertSources(); };
     const assertProductionSource = (source: string, lexicalOnly: boolean) => {
       assertAccess();
-      if (!(lexicalOnly ? access.canOperateLexical(source, 4) : access.canOperate(source, 4))) throw new EpisodeAccessDenied(4);
+      if (lexicalOnly) assertLexicalSource(source);
+      else if (!access.canOperate(source, 4)) throw new EpisodeAccessDenied(4);
       if (!lexicalOnly) confirmedSources.add(source);
     };
     assertOutput(parent);
@@ -176,7 +188,8 @@ export class EpisodeProductionService {
       const assertReuse = (source: string, lexicalOnly = false) => {
         assertOutput(parentDirectory);
         assertOutput(parent);
-        if (!(lexicalOnly ? access.canOperateLexical(source, 4) : access.canOperate(source, 4))) throw new EpisodeAccessDenied(4);
+        if (lexicalOnly) assertLexicalSource(source);
+        else if (!access.canOperate(source, 4)) throw new EpisodeAccessDenied(4);
       };
       const readDocument = async (source: string) => {
         try { return await readScopedSelectedSourceBytes(source, assertReuse, MAX_EPISODE_REUSE_JSON_BYTES); }
