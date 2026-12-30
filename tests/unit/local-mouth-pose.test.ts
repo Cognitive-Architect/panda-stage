@@ -6,7 +6,8 @@ import {
 import { measureFlaGraphicSubtreeBounds } from '../../src/domain/fla-graphic-subtree';
 import { resolveCharacterFaceSource } from '../../src/domain/selectors/characterFaceSource';
 import { adoptLocalMouthPose, localMouthPoseChoices } from '../../src/domain/services/LocalMouthPoseService';
-import { createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { addNativeGraphicNode, createBlankNativeGraphicDefinition, setNativeGraphicDrawing } from '../../src/domain/services/NativeGraphicDefinitionService';
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -20,7 +21,7 @@ function fixture() {
   } });
   const blank = createBlankNativeGraphicDefinition(leaf.project, { name: '独立嘴', width: 160, height: 100 });
   const drawn = setNativeGraphicDrawing(blank.project, { animationId: blank.animationId, frameOrdinal: 0, drawing: {
-    geometry: { kind: 'ellipse', x: 20, y: 45, width: 120, height: 10 }, fill: '#552233', stroke: null, opacity: 1,
+    geometry: { kind: 'ellipse', x: 12, y: 45, width: 120, height: 10 }, fill: '#552233', stroke: null, opacity: 1,
   } });
   const actor = new CharacterService();
   const partId = crypto.randomUUID(), faceId = crypto.randomUUID(), rest = crypto.randomUUID();
@@ -91,4 +92,41 @@ it('isolates only the chosen mouth subtree, even when an opening already exists,
   const graphic = resolveCharacterFaceSource(result, poses.poses.at(-1)!.source).flaGraphic!;
   expect(graphic.layers?.[0]?.nodes).toHaveLength(1);
   expect(measureFlaGraphicSubtreeBounds(graphic, result.assets)).toEqual({ x: 0, y: 0, width: 52, height: 22 });
+});
+
+it('extracts a real bitmap mouth but rejects any stale choice after its permission or receipt changes', () => {
+  const { project, characterId, partId, face, layer } = fixture();
+  const assetId = crypto.randomUUID(), sha256 = 'b'.repeat(64);
+  const withImage = ProjectSchema.parse({ ...project, assets: [...project.assets, {
+    kind: 'image', id: assetId, name: '原嘴', relativePath: 'assets/mouth.png', mimeType: 'image/png',
+    width: 40, height: 14, usage: 'character', keywords: [], sha256,
+  }] });
+  const original = addNativeGraphicNode(withImage, {
+    animationId: face.animationId, frameOrdinal: 0, source: { kind: 'media-asset', assetId },
+  });
+  const scoped = ProjectSchema.parse({ ...original.project, characters: original.project.characters.map(actor =>
+    actor.id === characterId && actor.mode === 'adaptive-parts' ? { ...actor, parts: actor.parts.map(part =>
+      part.partId === partId ? { ...part, visualSource: { kind: 'fla-graphic', animationId: face.animationId,
+        nodePath: original.nodePath, poseFrameOrdinal: 0 } } : part) } : actor) });
+  const choice = localMouthPoseChoices(scoped, characterId, partId).find(row => row.kind === 'part')!;
+  const adopted = adoptLocalMouthPose(scoped, characterId, partId, choice);
+  const pose = adopted.characters.at(-1)!.mouthPoseSet!.poses.at(-1)!;
+  expect(resolveCharacterFaceSource(adopted, pose.source).flaGraphic?.resourceAssetIds).toEqual([assetId]);
+  const restricted = recordPartSourceEvidence(scoped, assetId, sha256,
+    { use: 'project-use', decision: 'restricted', basis: '仅供对照' });
+  const receipt = ProjectSchema.parse({ ...scoped, supplementPlacements: [{
+    id: crypto.randomUUID(), layerId: layer.id, shotId: IDS.shot, characterId, withdrawn: true, switches: [],
+    sources: [{ dx: 0, dy: 0, feather: 0, applied: brief(), candidate: {
+      id: crypto.randomUUID(), brief: brief(), reviewId: sha256, origin: 'manual', layout: 'native', sha256, createdAt: project.updatedAt,
+    } }], slots: [{ partId, skinId: null, assetId, sha256 }],
+  }] });
+  function brief() {
+    return { shotId: IDS.shot, first: 0, last: 10, purpose: 'profile', must: '补嘴', free: '', protect: [], references: [],
+      target: { kind: 'part', layerId: layer.id, characterId, partId, skinId: null, assetId, sha256,
+        crop: { x: 0, y: 0, width: 40, height: 14 } } };
+  }
+  for (const denied of [restricted, receipt]) {
+    expect(localMouthPoseChoices(denied, characterId, partId).some(row => row.kind === 'part')).toBe(false);
+    expect(() => adoptLocalMouthPose(denied, characterId, partId, choice)).toThrow();
+  }
 });

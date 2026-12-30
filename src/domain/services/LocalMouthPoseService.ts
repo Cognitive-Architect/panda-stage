@@ -50,7 +50,16 @@ function candidates(project: Project, characterId: string, partId: string) {
   if (!part || !set || set.poses.length >= 64 || rest?.target.kind !== 'mouth' || rest.target.partId !== partId) return;
   const options: { choice: LocalMouthPoseChoice; source: Leaf; drawing?: ReturnType<typeof openedDrawing>; standalone: boolean }[] = [];
   const seen = new Set<string>();
+  // Supplement receipts have their own origin, version and approval rules. Don't let a
+  // nested bitmap bypass that route by presenting it as a detachable mouth.
+  const supplements = new Set([
+    ...(project.supplementArtwork ?? []).map(row => row.assetId),
+    ...(project.supplementPlacements ?? []).flatMap(row => row.slots.map(slot => slot.assetId)),
+  ]);
+  const face = actor.parts.find(row => row.partId === actor.faceBinding?.targetPartId)?.visualSource;
   function inspect(source: Leaf, label: string, detachable: boolean, standalone = false) {
+    if (face?.kind === 'fla-graphic' && face.animationId === source.animationId && face.nodePath &&
+        face.nodePath.length === source.nodePath.length && face.nodePath.every((id, i) => source.nodePath[i] === id)) return;
     const key = JSON.stringify([characterId, partId, rest?.id, source.animationId, source.frameOrdinal, source.nodePath]);
     if (seen.has(key)) return;
     try {
@@ -61,7 +70,7 @@ function candidates(project: Project, characterId: string, partId: string) {
       if (!frame) return;
       const leaf = selectFlaGraphicSubtreeVisual(frame, source.nodePath);
       if (!measureFlaGraphicSubtreeBounds(leaf, project.assets) || leaf.resourceAssetIds.some(id =>
-        readImageSourceEvidence(project, id, 'project-use').status === 'restricted')) return;
+        supplements.has(id) || readImageSourceEvidence(project, id, 'project-use').status === 'restricted')) return;
       seen.add(key);
       if (detachable) options.push({ choice: { kind: 'part', label, key }, source, standalone });
       const definition = project.animations.find(row => row.id === source.animationId);
@@ -81,7 +90,6 @@ function candidates(project: Project, characterId: string, partId: string) {
     inspect({ animationId: original.animationId, frameOrdinal: original.poseFrameOrdinal ?? 0, nodePath: original.nodePath },
       part.displayName ?? '原嘴部件', true);
   }
-  const face = actor.parts.find(row => row.partId === actor.faceBinding?.targetPartId)?.visualSource;
   const wholeDrawing = (id: string) => (face?.kind === 'fla-graphic' && face.animationId === id) ||
     actor.expressions?.some(entry => entry.visualSource?.animationId === id) || actor.mouthOpenVisualSource?.animationId === id;
   if (original.kind === 'fla-graphic' && !original.nodePath && !original.instanceTransformOverrides &&
@@ -154,10 +162,15 @@ export function adoptLocalMouthPose(project: Project, characterId: string, partI
   const node = visual.layers?.[0]?.nodes[0];
   if (!rect || !node) throw Error('无法对齐嘴部件。');
   const scale = Math.min(1, width / rect.width, height / rect.height);
+  const align = (size: number, start: number, extent: number, anchor: number) => {
+    const space = Math.max(0, size - scale * extent);
+    const offset = option.standalone ? Math.max(0, Math.min(space, start - anchor)) : space / 2;
+    return offset - scale * start;
+  };
   const transform = multiplyAffineMatrices({
     a: scale, b: 0, c: 0, d: scale,
-    tx: width / 2 - scale * (rect.x + rect.width / 2),
-    ty: height / 2 - scale * (rect.y + rect.height / 2),
+    tx: align(width, rect.x, rect.width, original.anchor.x),
+    ty: align(height, rect.y, rect.height, original.anchor.y),
   }, node.authoredLocalTransform);
   const animations = edited.animations.map(row => row.id === animationId && isFlaGraphicDefinition(row)
     ? { ...row, structure: updateFlaGraphicStructureAuthoredTransform(row.structure!, 0, added.nodePath, transform) } : row);
