@@ -1022,7 +1022,7 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 ### 批量分集生产
 
-`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 重查没有结算的分集，也可在补回缺件后重试因缺少必要素材而尚未建档的分集；已生成的分集不重做。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。
+`series.production` 的 `submit` 一次提交模板所在目录、输出父目录、批次 UUID 及独立分集脚本。每集指定自己的 `episodeId`、`operationId`、模板版本、制作顺序、剧情范围和槽位绑定。其余分集不因某一集有缺项而停止。 `status` 可再打开已有工程；`recover` 重查没有结算的分集，也可在补回缺件后重试因缺少必要素材而尚未建档的分集；已生成的分集不重做。`pause {batchId}`（工作台「当前集结算后暂停」）在当前分集结算后的安全边界停止排入下一集；等待期间不是已暂停。若仍有待开始或待核对分集，回执与原日志记录 `paused: true`。重开查询和重复原 `submit` 不清除此标志；明确调用同一批次的 `recover` 才恢复。暂停不删除文件、不取消正在提交的分集，也不证明未决结果已经结算。已生成分集的 `continue` 按已保存版本和原剧本来源，传精确 `update.scope` 与新的操作 UUID；已保存的人工镜头编辑不被重建。这些是 Panda Stage 自己可重开、可单独出片的真实工程，不是复制到同一工程的五组镜头。
 
 已保存的分集先用 `preview-template-upgrade` 对照新旧版本。仅未建档的分集沿用原规则升级。已开拍的分集只返回可比较的 `comparisonTargets` 和本次 `savedDigest`，保留原批次固定版本。
 

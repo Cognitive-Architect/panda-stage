@@ -360,3 +360,38 @@ it('keeps template upgrade on an explicit preview/confirm route and cancel only 
   expect(host.textContent).toContain(newVersion);
   expect(host.querySelector('[aria-label="模板升级预览"]')).toBeNull();
 });
+
+it('shows receipt counts, waits for the pause boundary, and explicitly resumes the displayed original batch', async () => {
+  const batchId = crypto.randomUUID();
+  const templateVersionId = crypto.randomUUID();
+  const episodes = (['completed', 'running', 'pending', 'uncertain'] as const).map((state, index) => ({
+    state, episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), productionOrder: index + 1,
+    storyStart: index, storyEnd: index + 1, name: '第' + index + '集',
+  }));
+  const receipt: SeriesBatchReceipt = { batchId, templateVersionId, episodes };
+  const paused: SeriesBatchReceipt = { ...receipt, paused: true, episodes: episodes.map(row =>
+    row.state === 'running' ? { ...row, state: 'partial' } : row) };
+  let release!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  const call = vi.fn(async (action: SeriesBatchAction) => {
+    if (action.kind === 'pause') {
+      await pause;
+      return { ok: true, value: paused };
+    }
+    return { ok: true, value: receipt };
+  });
+  const { host, click, enter } = await openPanel(call);
+  await enter(batchId);
+  await click('查询批次');
+  expect(host.querySelector('[aria-label="分集制作进度"]')?.textContent).toContain('1 集待核对');
+  await click('当前集结算后暂停');
+  expect(host.textContent).toContain('等待当前分集结算后确认暂停');
+  expect(host.textContent).not.toContain('原批次已暂停');
+  await act(async () => release());
+  expect(host.textContent).toContain('原批次已暂停');
+  expect(host.querySelector('[aria-label="分集制作进度"]')?.textContent).toContain('1 集部分完成');
+  await enter(crypto.randomUUID());
+  await click('继续此批次');
+  expect(call.mock.lastCall?.[0]).toEqual({ kind: 'recover', batchId });
+  expect(host.textContent).not.toContain('原批次已暂停');
+});

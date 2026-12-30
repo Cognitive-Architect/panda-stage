@@ -180,6 +180,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('check-template-scene-import'), batchId: z.uuid(), operationId: z.uuid() }),
   z.strictObject({ kind: z.literal('urgent-episode'), batchId: z.uuid(), episodeId: z.uuid().nullable() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('pause'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('takeover'), ...EpisodeLocation }),
   z.strictObject({ kind: z.literal('prepare-portable-episode-check'), ...EpisodeLocation, shareMetadata: z.literal(true), assetIds: ListedAssets, shotIds: PortableShotIds.optional(), shareOperation: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal('inspect-portable-episode-check'), projectRoot: Location, packet: PortableEpisodeCheckPacketSchema, incomingProjectRoot: Location.optional() }),
@@ -302,7 +303,7 @@ const TemplateSceneCopy = z.strictObject({ episodeId: z.uuid(), originalProjectI
     originalWritten: z.literal(false), qualification: z.literal('isolated-editable-scene-not-rendered') });
 export const SceneComparisonSchema = TemplateSceneCopy.extend({ templateRoot: Location, candidateSavedDigest: ManifestDigest });
 
-export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), urgentEpisodeId: z.uuid().optional(), quota: SeriesQuotaReceiptSchema.optional(),
+export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), urgentEpisodeId: z.uuid().optional(), paused: z.literal(true).optional(), quota: SeriesQuotaReceiptSchema.optional(),
   episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional(), takeover: EpisodeTakeover.optional(),
   templateUpgrade: SeriesTemplateUpgradePreview.optional(),
   pendingTemplateSceneImports: z.array(z.strictObject({ operationId: z.uuid(), episodeId: z.uuid(),

@@ -297,6 +297,7 @@ it('temporarily promotes episode 12 at the next production boundary and restores
       templateRoot: template.projectRoot, episodes, brief } });
     await reachedBoundary;
     const promotion = main.command(command.action);
+    const pause = main.command({ kind: 'pause', batchId });
     // The current episode is protected; promotion applies at the next safe boundary.
     expect(order).toEqual(['第10集']);
     release();
@@ -307,9 +308,23 @@ it('temporarily promotes episode 12 at the next production boundary and restores
         { name: '第11集', productionOrder: 2, productionPolicy: 'balanced', state: 'pending' },
       ],
     });
+    expect(SeriesBatchReceiptSchema.parse(await pause)).toMatchObject({ paused: true });
     await main.settled(batchId);
-    expect(order).toEqual(['第10集', '第12集', '第11集']);
+    expect(order).toEqual(['第10集']);
     const reopened = new SeriesProductionService(journal, projects);
+    const paused = SeriesBatchReceiptSchema.parse(await reopened.command({ kind: 'status', batchId }));
+    expect(paused).toMatchObject({ paused: true, episodes: [
+      { name: '第12集', state: 'pending' }, { name: '第10集', state: 'partial' }, { name: '第11集', state: 'pending' },
+    ] });
+    const firstBytes = await readFile(path.join(paused.episodes[1]!.projectRoot!, 'project.json'));
+    expect(await reopened.command({ kind: 'submit', value: { batchId, parentDirectory: root,
+      templateRoot: template.projectRoot, episodes, brief } })).toEqual(paused);
+    await reopened.settled(batchId);
+    expect(order).toEqual(['第10集']);
+    expect(SeriesBatchReceiptSchema.parse(await reopened.command({ kind: 'recover', batchId })).paused).toBeUndefined();
+    await reopened.settled(batchId);
+    expect(order).toEqual(['第10集', '第12集', '第11集']);
+    expect(await readFile(path.join(paused.episodes[1]!.projectRoot!, 'project.json'))).toEqual(firstBytes);
     const prioritized = SeriesBatchReceiptSchema.parse(await reopened.command({ kind: 'status', batchId }));
     expect(prioritized.urgentEpisodeId).toBe(episodes[2]!.episode.episodeId);
     expect(prioritized.episodes.map(row => row.state)).toEqual(['partial', 'partial', 'partial']);
