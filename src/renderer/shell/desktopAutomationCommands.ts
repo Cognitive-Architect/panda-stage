@@ -923,6 +923,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return outcome(current.revision, { command: command.name, events });
     }
     if (command.name === 'prop.group.create') {
+      editorProjectStore.assertAssetNotDeleting(command.input.assetId);
       const { project, ...receipt } = new PropGroupService().create(current.project, command.shotId, command.input);
       editorProjectStore.updateProject(project, '铺设独立小道具组');
       return outcome(current.revision, receipt);

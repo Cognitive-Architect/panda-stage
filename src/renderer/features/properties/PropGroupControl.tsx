@@ -26,7 +26,7 @@ export function PropGroupControl({ snapshot, shot, layer, timeMs, suspended }: {
   const nameCounts = new Map<string, number>();
   for (const member of members) nameCounts.set(member.name, (nameCounts.get(member.name) ?? 0) + 1);
   const instance = editorProjectStore.getProjectInstanceId();
-  const assets = snapshot.project.assets.filter(row => row.kind === 'image' && !isReservedLayerExpressionAsset(snapshot.project, row.id));
+  const assets = snapshot.project.assets.filter(row => row.kind === 'image');
   const live = () => !suspended && shotStore.getCurrentShotId() === shot.id &&
     editorProjectStore.getProjectInstanceId() === instance && editorProjectStore.getEditingSnapshot() === snapshot &&
     selectionStore.getSelectedLayerId() === (layer?.id ?? null) && timelineUiStore.getSnapshot().currentTimeMs === timeMs;
@@ -64,13 +64,14 @@ export function PropGroupControl({ snapshot, shot, layer, timeMs, suspended }: {
       </>}
     </> : <>
       <label>图片素材<select value={assetId} onChange={event => setAsset(event.target.value)}>
-        <option value="">请选择</option>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+        <option value="">请选择</option>{assets.map(asset => <option key={asset.id} value={asset.id}>{asset.name}{isReservedLayerExpressionAsset(snapshot.project, asset.id) ? ' · 角色表情原图' : ''}</option>)}
       </select></label>
       <label>数量<input type="number" value={count} min={1} max={99} onChange={e => setCount(e.currentTarget.valueAsNumber)} /></label>
       <label>列数<input type="number" value={columns} min={1} max={99} onChange={e => setColumns(e.currentTarget.valueAsNumber)} /></label>
       <label>间距<input type="number" value={spacing} min={1} onChange={e => setSpacing(e.currentTarget.valueAsNumber)} /></label>
       <label>缩放<input type="number" value={scale} min={0.01} step={0.01} onChange={e => setScale(e.currentTarget.valueAsNumber)} /></label>
       <Button disabled={suspended || !assetId} onClick={() => run(() => {
+        editorProjectStore.assertAssetNotDeleting(assetId);
         const result = service.create(snapshot.project, shot.id, { assetId, count, columns, spacing, scale,
           x: snapshot.project.width / 2, y: snapshot.project.height / 2 });
         editorProjectStore.updateProject(result.project, '铺设独立小道具组');

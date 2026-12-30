@@ -195,7 +195,7 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
     return { project: next, label: '编辑镜头图层', value: { shotId, layerId, action: edit.kind, ...(parentKeys ? { parentKeys } : {}) } };
   }
   const { source, initialScale, depth, cameraSpace, position } = command;
-  const placed = placeLayerWithOptions(project, shotId, source, { position, initialScale, depth, cameraSpace }, assertAssetAvailable, layers, requestedLayerId);
+  const placed = placeLayerWithOptions(project, shotId, source, { position, initialScale, depth, cameraSpace, explicitImage: source.kind === 'image' }, assertAssetAvailable, layers, requestedLayerId);
   const value: Record<string, unknown> = { shotId, layerId: placed.layer.id, ...(cameraSpace !== undefined && { cameraSpace }) };
   if (initialScale !== undefined || depth) Object.assign(value, { transform: authoredTransform(placed.layer), zIndex: placed.layer.zIndex });
 

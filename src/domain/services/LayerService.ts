@@ -645,6 +645,17 @@ export class LayerService {
     requestedId?: string,
     snapshotPlacement?: Extract<Layer['source'], { kind: 'asset' }>['flaSnapshotPlacement'],
   ): CreateLayerResult {
+    return this.createAssetLayer(project, shotId, input, requestedId, snapshotPlacement, false);
+  }
+
+  /** An explicit image command is a different intent from a generic drag payload. */
+  createExplicitImage(project: Project, shotId: string, assetId: string, position: Point,
+    requestedId?: string, snapshotPlacement?: Extract<Layer['source'], { kind: 'asset' }>['flaSnapshotPlacement']): CreateLayerResult {
+    return this.createAssetLayer(project, shotId, { version: 2, type: 'asset-image', assetId, position }, requestedId, snapshotPlacement, true);
+  }
+
+  private createAssetLayer(project: Project, shotId: string, input: CreateLayerInput, requestedId: string | undefined,
+    snapshotPlacement: Extract<Layer['source'], { kind: 'asset' }>['flaSnapshotPlacement'] | undefined, explicitImage: boolean): CreateLayerResult {
     const shot = this.shot(project, shotId);
     const position = clampLayerPosition(input.position);
     if ((requestedId || snapshotPlacement) && input.type !== 'asset-image') throw new Error('A requested image Layer ID is only for ordinary images.');
@@ -684,7 +695,7 @@ export class LayerService {
       );
     }
 
-    if (input.type === 'asset-image' && isReservedLayerExpressionAsset(project, asset.id)) {
+    if (input.type === 'asset-image' && !explicitImage && isReservedLayerExpressionAsset(project, asset.id)) {
       throw new LayerServiceError(
         'ASSET_TYPE_MISMATCH',
         '素材类型与受控拖放载荷不一致。',

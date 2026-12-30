@@ -1197,7 +1197,7 @@ export function AssetLibrary({
     if (item.kind === 'asset' && item.entry.asset.kind === 'image' && !atStart) return '请先将播放头移到镜头开头';
     return undefined;
   };
-  const activateItem = (target: AssetLibraryItem) => {
+  const activateItem = (target: AssetLibraryItem, explicitImage = false) => {
     const item = findCurrentItem(target.id);
     if (busy || !item) return;
     if (item.kind === 'asset' && item.entry.asset.kind === 'video') { selectAsset(item.entry.asset.id, item.id); return; }
@@ -1207,6 +1207,8 @@ export function AssetLibrary({
     try {
       if (item.kind === 'asset' && item.entry.asset.kind === 'audio') {
         audioClipStore.create(item.entry.asset.id, 'sfx', currentTimeMs);
+      } else if (explicitImage && item.kind === 'asset' && item.entry.asset.kind === 'image') {
+        layerStore.createExplicitImage(item.entry.asset.id, { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 });
       } else {
         layerStore.createFromAsset({
           ...(item.kind === 'animation'
@@ -1267,6 +1269,10 @@ export function AssetLibrary({
       commands.push({ id: 'place', label: '放入镜头', reason: busy ? '等待当前操作完成' : placementReason(item), run: () => activateItem(item) });
     }
     if (item.kind === 'asset') {
+      if (item.entry.dropPayload.type === 'character-expression' && item.entry.asset.kind === 'image') {
+        commands.push({ id: 'place-image', label: '作为普通图片放入镜头', reason: busy ? '等待当前操作完成' : placementReason(item),
+          run: () => activateItem(item, true) });
+      }
       commands.push({ id: 'details', label: '素材详情', reason: editorProjectStore.isAssetDeletePending(item.entry.asset.id) ? '正在删除此素材' : undefined, run: () => {
         const current = findCurrentItem(item.id);
         if (current?.kind !== 'asset') return false;
