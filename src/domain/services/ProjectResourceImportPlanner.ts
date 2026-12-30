@@ -14,6 +14,7 @@ import { characterBoneProtectedPartIds } from '../character-bone-pose';
 import { resolveCharacterPartAttachmentsAtTime } from '../character-part-instance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { DialogueService } from './DialogueService';
+import { voiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
 import { resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
@@ -3224,6 +3225,23 @@ export function buildImportedProjectCandidate(options: {
     return mapped;
   };
   const sourceCompositions = new Map(sourceProject.compositions?.map(row => [row.id, row]));
+  const sourceVoiceProfiles = new Map(sourceProject.voiceProfiles.map(profile => [profile.id, profile]));
+  const targetVoiceProfiles = new Map([...targetProject.voiceProfiles, ...importedVoiceProfiles].map(profile => [profile.id, profile]));
+  const remapRecordedVoiceProfileHash = (line: Shot['dialogues'][number]): string | undefined => {
+    const recorded = line.recordedVoiceProfileHash;
+    if (!recorded || recorded === 'unknown' || (!line.audioClipId && !line.preparedAudio) ||
+      !line.voiceProfileId || !line.characterId) return recorded;
+    const source = sourceVoiceProfiles.get(line.voiceProfileId);
+    const targetId = voiceProfileIdMap.get(line.voiceProfileId);
+    const target = targetId ? targetVoiceProfiles.get(targetId) : undefined;
+    if (!source || !target || source.characterId !== line.characterId ||
+      target.characterId !== characterIdMap.get(line.characterId) || voiceProfileHash(source) !== recorded) return recorded;
+    // A transfer may change the profile and actor IDs, not the configuration
+    // associated with the existing recording. Never promote unknown or stale evidence.
+    const remappedSource = voiceProfileHash({ ...source, id: target.id, characterId: target.characterId });
+    const targetHash = voiceProfileHash(target);
+    return remappedSource === targetHash ? targetHash : recorded;
+  };
   const definitionRemap = {
     assetId: remapAsset, animationId: remapAnimation, characterId: remapCharacter,
     expressionId: remapExpression, actionId: remapAction, partId: remapPart, poseId: remapMouthPose,
@@ -3237,6 +3255,7 @@ export function buildImportedProjectCandidate(options: {
       if (!target) throw new Error(`Missing remapped voice profile ${id}.`);
       return target;
     },
+    recordedVoiceProfileHash: remapRecordedVoiceProfileHash,
     parkedCharacterId: (id: string) => characterIdMap.get(id),
     parkedActionId: (owner: string, id: string) => characterActionIdMaps.get(owner)?.get(id),
     parkedExpressionId: (owner: string, id: string) => characterExpressionIdMaps.get(owner)?.get(id),

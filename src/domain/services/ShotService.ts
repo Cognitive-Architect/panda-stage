@@ -522,6 +522,7 @@ export interface ShotTemplateDefinitionRemap {
   poseId: (characterSourceId: string, poseSourceId: string) => string;
   subtitleStyleId: (sourceId: string) => string;
   voiceProfileId: (sourceId: string) => string;
+  recordedVoiceProfileHash: (source: Shot['dialogues'][number]) => string | undefined;
   parkedCharacterId: (sourceId: string) => string | undefined;
   parkedExpressionId: (characterId: string, sourceId: string) => string | undefined;
   parkedActionId: (characterId: string, sourceId: string) => string | undefined;
@@ -892,6 +893,8 @@ export function buildShotFromTemplateSnapshot(
       subtitleStyleId: remap.subtitleStyleId?.(dialogue.subtitleStyleId) ?? dialogue.subtitleStyleId,
       ...(dialogue.characterId ? { characterId: remap.characterId?.(dialogue.characterId) ?? dialogue.characterId } : {}),
       ...(dialogue.voiceProfileId ? { voiceProfileId: remap.voiceProfileId?.(dialogue.voiceProfileId) ?? dialogue.voiceProfileId } : {}),
+      ...(dialogue.recordedVoiceProfileHash !== undefined && remap.recordedVoiceProfileHash
+        ? { recordedVoiceProfileHash: remap.recordedVoiceProfileHash(dialogue) } : {}),
       ...(dialogue.preparedAudio ? { preparedAudio: { ...dialogue.preparedAudio,
         assetId: remap.assetId?.(dialogue.preparedAudio.assetId) ?? dialogue.preparedAudio.assetId } } : {}),
     })),
