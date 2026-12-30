@@ -1,3 +1,5 @@
+import { isAutomaticSpeechDisabled } from '../../../domain/models/speechPerformance';
+import type { MouthPoseAnalysisRequest } from '../../../shared/mouth-pose-analysis-api';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyMouthPoseDraft, selectMouthPoseGeneration, type Dialogue, type ImageAsset, type MouthPoseDraftSegment, type Shot,
@@ -24,6 +26,7 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   const voice = resolveDialogueVoice(shot, dialogue.voiceSplice ? { audioClipId: dialogue.voiceSplice.replacementClipId } : dialogue, (id) => snapshot.project.assets.find((asset) => asset.id === id));
   const editableStart = dialogue.voiceSplice && voice ? Math.max(voice.startMs, dialogue.startMs) : (voice ?? dialogue).startMs;
   const editableEnd = dialogue.voiceSplice && voice ? Math.min(voice.endMs, dialogue.endMs) : (voice ?? dialogue).endMs;
+  const [mode, setMode] = useState<NonNullable<MouthPoseAnalysisRequest['mode']>>('acoustic');
   const [from, setFrom] = useState(String(editableStart / 1_000));
   const [to, setTo] = useState(String(editableEnd / 1_000));
   const [pending, setPending] = useState<DraftAuthority>();
@@ -39,7 +42,7 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
     editorProjectStore.getSnapshot() === authority.snapshot &&
     editorProjectStore.getProjectInstanceId() === authority.projectInstanceId &&
     shotStore.getCurrentShotId() === authority.selection.shotId;
-  const key = JSON.stringify([projectInstanceId, shot.id, dialogue.id, layerId, from, to]);
+  const key = JSON.stringify([projectInstanceId, shot.id, dialogue.id, layerId, from, to, mode]);
   const isCurrent = (authority?: DraftAuthority) =>
     authority?.snapshot === snapshot && authority.key === key && isLive(authority);
   const currentDraft = isCurrent(draft) ? draft : undefined;
@@ -75,7 +78,7 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
       setDraft(undefined);
       const analyzed = await window.pandaStage.assets.analyzeMouthPoses({
         projectRoot: snapshot.projectRoot, assetId: source.asset.id, sha256: source.sha256,
-        requestId: id, sourceStartMs: source.sourceStartMs, durationMs: source.audio.endMs - source.audio.startMs,
+        requestId: id, mode, sourceStartMs: source.sourceStartMs, durationMs: source.audio.endMs - source.audio.startMs,
       });
       if (request.current !== id || !isLive(authority)) return;
       if (!analyzed?.length) throw new Error('无法分析这段配音，请确认音频文件可以正常播放。');
@@ -127,12 +130,15 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   return <details className="dialogue-mouth-pose" data-testid="dialogue-mouth-pose">
     <summary>生成口型</summary>
     {dialogue.voiceSplice && <p>已定位到替配与台词重叠的范围；仅分析这段录音，手修口型保持不变。</p>}
-    {dialogue.autoSpeechDisabled ? <p>已关闭自动说话表现。</p> : !character.mouthPoseSet ? <p>请先在角色的「可编辑口型」中配置姿态。</p> : <>
+    {isAutomaticSpeechDisabled(dialogue) ? <p>已关闭自动说话表现。</p> : !character.mouthPoseSet ? <p>请先在角色的「可编辑口型」中配置姿态。</p> : <>
       {!layerId && <p>{speaker?.locked ? '说话实例已锁定。' : '请先在对白属性中绑定具体说话实例。'}</p>}
       <label>开始（秒） <input aria-label="口型分析开始秒数" type="number" min="0" step="0.001" value={from}
         onChange={(event) => { cancel(); setFrom(event.currentTarget.value); }} /></label>
       <label>结束（秒） <input aria-label="口型分析结束秒数" type="number" min="0" step="0.001" value={to}
         onChange={(event) => { cancel(); setTo(event.currentTarget.value); }} /></label>
+      <label>匹配方式<select aria-label="口型匹配方式" value={mode} onChange={event => { cancel(); setMode(event.currentTarget.value as typeof mode); }}>
+        <option value="open-close">开闭</option><option value="energy">声强</option><option value="acoustic">声学匹配（非音素）</option>
+      </select></label>
       {busy ? <button type="button" onClick={cancel}>取消分析</button>
         : <button type="button" disabled={!layerId || !voice} onClick={() => void generate()}>分析配音</button>}
       {!voice ? <p>绑定配音后可生成草稿。时间轴仍可手动添加口型。</p> : null}

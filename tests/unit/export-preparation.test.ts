@@ -2016,6 +2016,18 @@ describe('DL-01 export preparation domain rules', () => {
     ).map((entry) => entry.asset.id);
     expect(closedOnlyMediaIds).toContain(audioAssetId);
     expect(closedOnlyMediaIds).not.toContain(mouthAssetId);
+
+    // The 360–520ms visible window is closed under the legacy 320ms cycle,
+    // but excited speech opens again at 440ms. Keep media needed by the
+    // same timeline evaluator used for the final frame.
+    const excited = ProjectSchema.parse({
+      ...closedOnlyProject,
+      shots: closedOnlyProject.shots.map(shot => ({ ...shot, dialogues: shot.dialogues.map(line => ({
+        ...line, speechPerformance: 'excited',
+      })) })),
+    });
+    expect(evaluateExportShotAtTime(excited, excited.shots[0]!, 458, DIALOGUE_ID).layers.find(layer => layer.id === IDS.layerChar)?.mouthOverrideAssetId).toBe(mouthAssetId);
+    expect(collectExportPreparationMedia(excited).map(({ asset }) => asset.id)).toContain(mouthAssetId);
   });
 
 

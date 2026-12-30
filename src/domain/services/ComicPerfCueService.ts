@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
@@ -38,7 +39,7 @@ export function canMuteComicEffect(shot: Shot, clipId: string): boolean {
 
 export function comicInnerVoiceClip(shot: Shot, dialogueId: string) {
   const line = shot.dialogues.find(row => row.id === dialogueId);
-  if (!line || !(isNarratorDialogue(line) || line.autoSpeechDisabled) || line.voiceSplice) return undefined;
+  if (!line || !(isNarratorDialogue(line) || isAutomaticSpeechDisabled(line)) || line.voiceSplice) return undefined;
   const clip = shot.audioClips.find(row => row.id === line.audioClipId && row.role === 'dialogue');
   if (!clip || shot.dialogues.some(row => row.id !== line.id && (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id))) ||
       shot.effectCues?.some(effect => effect.driver.kind === 'audio' && effect.driver.id === clip.id || effect.lockedAudioClipIds?.includes(clip.id))) return undefined;

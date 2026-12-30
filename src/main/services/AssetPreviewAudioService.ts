@@ -261,7 +261,7 @@ export class AssetPreviewAudioService {
         if (directPcm) {
           if (directPcm.byteLength <= 0 || directPcm.byteLength > maximumBytes + 2) return null;
           signal.throwIfAborted();
-          return await analyzeMouthPosePcm(directPcm, request.durationMs, signal);
+          return await analyzeMouthPosePcm(directPcm, request.durationMs, signal, request.mode);
         }
       }
       directory = await mkdtemp(path.join(tmpdir(), 'panda-mouth-pose-'));
@@ -273,7 +273,7 @@ export class AssetPreviewAudioService {
       if (info.size <= 0 || info.size > maximumBytes + 2) return null;
       const pcm = await readFile(output);
       signal.throwIfAborted();
-      return await analyzeMouthPosePcm(pcm, request.durationMs, signal);
+      return await analyzeMouthPosePcm(pcm, request.durationMs, signal, request.mode);
     } catch {
       return null;
     } finally {

@@ -582,3 +582,27 @@ describe('Mouth Cue rest/open domain & evaluator (#1159)', () => {
     },
   );
 });
+
+it('projects different automatic rhythms and suppresses thought/offscreen without suppressing authored cues in export', () => {
+  const lines = new DialogueService();
+  const original = buildMouthProject({ withDialogue: true });
+  const set = (performance: 'calm' | 'excited' | 'thought' | 'offscreen') => lines.update(original, {
+    shotId: IDS.shot, dialogueId: DIALOGUE_ID, speechPerformance: performance,
+  });
+  const at = (project: Project, timeMs: number) => {
+    const shot = project.shots[0]!;
+    const result = evaluateExportShotAtTime(project, shot, timeMs, DIALOGUE_ID);
+    return resolveLayerVisualParts(project, shot, result.layers.find(l => l.id === IDS.layerChar)!, timeMs).activeFace?.source;
+  };
+  const calm = set('calm');
+  const excited = set('excited');
+  expect(Array.from({ length: 20 }, (_, i) => at(calm, 400 + i * 25)))
+    .not.toEqual(Array.from({ length: 20 }, (_, i) => at(excited, 400 + i * 25)));
+  for (const performance of ['thought', 'offscreen'] as const) {
+    const project = set(performance);
+    expect(at(project, 400)).toBe('expression');
+    const authored = upsertMouthCueEventAtTime(project, IDS.shot, IDS.layerChar, 'open', 500);
+    const time = authored.shots[0]!.timelineEvents.find(event => event.type === 'mouth-cue')!.startMs;
+    expect(at(authored, time)).toBe('mouth');
+  }
+});

@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled, speechPerformanceMotion } from '../models/speechPerformance';
 import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { applyLayerParenting, resolveLayerParentBindingAtTime } from '../layer-parent-space';
@@ -434,7 +435,7 @@ function projectResolvedMouth(
   for (const [layerId, { line, voice }] of activeByLayer) {
     // Explicitly timed silent dialogue can rehearse with the existing
     // open/closed art. Do not reinterpret older legacy/no-source projections.
-    if (line.autoSpeechDisabled || (!voice && (line.audioClipId || !line.audioDurationMode))) continue;
+    if (isAutomaticSpeechDisabled(line) || (!voice && (line.audioClipId || !line.audioDurationMode))) continue;
     const startMs = voice?.clip.startMs ?? line.startMs;
     const silence = voice && dialogueSilence?.[voice.asset.id];
     if (line.voiceSplice && voice && silence?.sha256 === voice.asset.sha256 && silence?.intervals.some(([start, end]) => {
@@ -442,7 +443,8 @@ function projectResolvedMouth(
       return sourceTime >= start && sourceTime < end;
     })) continue;
     const character = project.characters.find(({ id }) => id === line.characterId);
-    if ((timeMs - startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
+    const motion = speechPerformanceMotion(line.speechPerformance);
+    if ((timeMs - startMs) % motion.periodMs >= motion.openMs ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (!character.mouthOpenAssetId && !character.mouthOpenVisualSource && !independentMouthPair(character))) continue;
     fallbackOpenLayers.add(layerId);
@@ -456,7 +458,7 @@ function projectResolvedMouth(
   const dedicatedByLayer = activeDialogueId === undefined ? activeByLayer
     : resolveFrameDialoguePerformance(project, speechShot, evaluatedShot);
   for (const [layerId, { line, voice }] of dedicatedByLayer) {
-    if (line.autoSpeechDisabled || !line.characterId || !talkingCharacters.has(line.characterId) || !voice) continue;
+    if (isAutomaticSpeechDisabled(line) || !line.characterId || !talkingCharacters.has(line.characterId) || !voice) continue;
     const { clip, asset } = voice;
     const analysis = dialogueSilence?.[asset.id];
     const sourceTime = audioClipSourceTimeMs(clip, timeMs);
@@ -483,7 +485,7 @@ function projectResolvedMouth(
     const performance = activeByLayer.get(layer.id);
     const voiceForLayer = performance?.line;
     const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, timeMs, (generated) => {
-      return Boolean(performance?.voice && voiceForLayer && voiceForLayer.id === generated.dialogueId && !voiceForLayer.autoSpeechDisabled &&
+      return Boolean(performance?.voice && voiceForLayer && voiceForLayer.id === generated.dialogueId && !isAutomaticSpeechDisabled(voiceForLayer) &&
         !((voiceForLayer.voiceSplice?.beforeGeneratedMouthPoses?.includes(generated.id)) &&
           timeMs >= voiceForLayer.voiceSplice.changedStartMs && timeMs < voiceForLayer.voiceSplice.changedEndMs));
     }) : undefined;
@@ -543,7 +545,7 @@ function projectResolvedMouth(
       return layer;
     }
 
-    if (cue === 'none' && voiceForLayer && !voiceForLayer.autoSpeechDisabled &&
+    if (cue === 'none' && voiceForLayer && !isAutomaticSpeechDisabled(voiceForLayer) &&
       !voiceForLayer.audioClipId && hasTalkingSource) {
       changed = true;
       return { ...layer, talkingAnimationElapsedMs: timeMs - voiceForLayer.startMs };
@@ -639,7 +641,7 @@ function projectResolvedHeadMotion(
   let changed = false;
   const layers = neutralShot.layers.map((layer) => {
     const performance = activeByLayer.get(layer.id);
-    if (!performance || performance.line.autoSpeechDisabled) return layer;
+    if (!performance || isAutomaticSpeechDisabled(performance.line)) return layer;
     const { line, startMs, endMs } = performance;
     const character = project.characters.find(({ id }) => id === line.characterId);
     const supportsHeadMotion =
@@ -648,7 +650,7 @@ function projectResolvedHeadMotion(
     if (!character || !supportsHeadMotion) return layer;
     const headGroupTransform = resolveTalkingHeadMotionTransform(
       neutralShot.timeMs - startMs, endMs - startMs,
-      character.talkingHeadMotionIntensityPercent ?? 100,
+      (character.talkingHeadMotionIntensityPercent ?? 100) * speechPerformanceMotion(line.speechPerformance).headPercent / 100,
     );
     if (!headGroupTransform.translateX && !headGroupTransform.translateY && !headGroupTransform.rotationDeg) return layer;
     changed = true;

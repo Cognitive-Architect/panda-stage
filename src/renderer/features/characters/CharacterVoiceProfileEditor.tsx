@@ -1,3 +1,4 @@
+import { SPEECH_PERFORMANCE_LABELS, SpeechPerformanceSchema } from '../../../domain/models/speechPerformance';
 import { useState, useSyncExternalStore } from 'react';
 import type { VoiceProfile } from '../../../domain';
 import type { VoiceProfileDraft } from '../../../domain/services/CharacterService';
@@ -85,6 +86,9 @@ function VoiceProfiles({ characterId, disabled }: { characterId: string; disable
   return (
     <details className="character-settings-section character-voice-profiles">
       <summary>声音配置</summary>
+      <label>新对白默认演法<select value={character.defaultSpeechPerformance ?? 'calm'} disabled={disabled} onChange={event => run(() => { characterStore.setDefaultSpeechPerformance(characterId, SpeechPerformanceSchema.parse(event.currentTarget.value), snapshot); })}>
+        {SpeechPerformanceSchema.options.map(value => <option key={value} value={value}>{SPEECH_PERFORMANCE_LABELS[value]}</option>)}
+      </select></label>
       <label>默认声音<select value={character.defaultVoiceProfileId} disabled={disabled}
         onChange={event => run(() => { characterStore.setDefaultVoiceProfile(characterId, event.currentTarget.value, snapshot); })}>
         {profiles.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}

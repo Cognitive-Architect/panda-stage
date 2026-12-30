@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { isNarratorDialogue, type AudioClip, type Dialogue, type Project, type Shot } from '../models';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
 import { readShotTake } from '../services/RehearsalChanges';
@@ -209,7 +210,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
   const recordingTiming = { startMs: recordingStartMs, endMs: recordingStartMs + sourceEndMs - sourceStartMs };
   const fixedEnd = Math.max(line.endMs, oldRecording.endMs);
   const layer = resolveDialogueSpeakerLayer(shot, line);
-  const mouth = isNarratorDialogue(line) || line.autoSpeechDisabled || line.speakerLayerId === null ? 'none' as const : !layer ? 'unresolved' as const :
+  const mouth = isNarratorDialogue(line) || isAutomaticSpeechDisabled(line) || line.speakerLayerId === null ? 'none' as const : !layer ? 'unresolved' as const :
     project.characters.find(row => row.id === line.characterId)?.mouthPoseSet?.driveMode === 'mouth-poses' ? 'analyze' as const : 'native' as const;
   const common: string[] = [];
   if (revision.impact.blockedReason) common.push(revision.impact.blockedReason);
@@ -339,7 +340,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
             blockers.push(label);
             borrowConflicts.push({ kind: 'locked-dialogue', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,
               startMs: row.startMs, endMs: row.endMs, label });
-          } else if (!isNarratorDialogue(row) && !row.autoSpeechDisabled && row.speakerLayerId !== null && !movedSpeaker) {
+          } else if (!isNarratorDialogue(row) && !isAutomaticSpeechDisabled(row) && row.speakerLayerId !== null && !movedSpeaker) {
             const label = `后续对白“${row.text}”说话实例未确认，保留原版。`;
             blockers.push(label);
             borrowConflicts.push({ kind: 'uncertain-association', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,

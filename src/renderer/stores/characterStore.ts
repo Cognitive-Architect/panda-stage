@@ -51,6 +51,9 @@ export class CharacterStore {
   updateVoiceProfile(characterId: string, profileId: string, draft: Parameters<CharacterService['updateVoiceProfile']>[3], expected: EditorProjectSnapshot): Project {
     return this.apply(project => this.service.updateVoiceProfile(project, characterId, profileId, draft), '修改声音配置', expected);
   }
+  setDefaultSpeechPerformance(characterId: string, performance: Parameters<CharacterService['setDefaultSpeechPerformance']>[2], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setDefaultSpeechPerformance(project, characterId, performance), '设置默认说话演法', expected);
+  }
   setDefaultVoiceProfile(characterId: string, profileId: string, expected: EditorProjectSnapshot): Project {
     return this.apply(project => this.service.setDefaultVoiceProfile(project, characterId, profileId), '设置默认声音', expected);
   }

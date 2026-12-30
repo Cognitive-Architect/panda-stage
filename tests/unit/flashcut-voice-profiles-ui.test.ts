@@ -34,6 +34,8 @@ it('creates a second real profile and chooses default and thought independently 
     await act(async () => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
     expect(editorProjectStore.getSnapshot()).toBe(unchanged);
     expect(editorProjectStore.getSnapshot()!.project.voiceProfiles[0]).not.toHaveProperty('settingsEdited');
+    await choose('新对白默认演法', 'angry');
+    expect(editorProjectStore.getSnapshot()!.project.characters[0]?.defaultSpeechPerformance).toBe('angry');
     await choose('编辑配置', 'new');
     await type('配置名称', '心声');
     await type('合成语速', '0.8');
@@ -64,9 +66,9 @@ it('changes a line voice in the docked inspector without replacing its visual Ch
   });
   const thoughtId = project.voiceProfiles.at(-1)!.id;
   project = actors.setThoughtVoiceProfile(project, IDS.character, thoughtId);
-  project = new DialogueService().createMany(project, { shotId: IDS.shot, pointTimeMs: 0, lines: [
-    { characterId: IDS.character, speakerLayerId: IDS.layerChar, text: '测试' },
-  ] });
+  project = new DialogueService().createManyTimed(project, { shotId: IDS.shot, lines: [
+    { characterId: IDS.character, speakerLayerId: IDS.layerChar, text: '测试', startMs: 0, endMs: 500, durationMode: 'manual' },
+  ] }).project;
   const initial = project.shots[0]!.dialogues[0]!;
   expect(initial.speakerLayerId).toBe(IDS.layerChar);
   const host = document.body.appendChild(document.createElement('div'));
@@ -87,6 +89,11 @@ it('changes a line voice in the docked inspector without replacing its visual Ch
     });
     expect([...voice.options].map(option => option.value)).toEqual(['inherit', IDS.voiceProfile, thoughtId]);
     expect(voice.value).toBe('inherit');
+    const performance = host.querySelector<HTMLSelectElement>('select[aria-label="说话演法"]')!;
+    await choose(performance, 'offscreen');
+    expect(line()).toMatchObject({ speechPerformance: 'offscreen', voiceProfileId: IDS.voiceProfile });
+    await choose(performance, 'excited');
+    expect(line().speechPerformance).toBe('excited');
     await choose(context, 'thought');
     expect(line()).toMatchObject({ characterId: IDS.character, voiceProfileId: thoughtId, voiceContext: 'thought' });
     await choose(voice, IDS.voiceProfile);

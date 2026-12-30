@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled, SPEECH_PERFORMANCE_LABELS, SpeechPerformanceSchema } from '../../../domain/models/speechPerformance';
 import { contextualVoiceProfileId } from '../../../domain/selectors/dialogueVoiceProfile';
 import { DialogueVoiceSpliceControls } from './DialogueVoiceSpliceControls';
 import { DialogueAnchors } from './DialogueAnchors';
@@ -607,15 +608,24 @@ export function DialogueInspector({
   };
 
   const autoSpeechControl = timed && character ? (
+    <>
     <label className="dialogue-field">
-      <span>{dialogue.voiceContext === 'thought' ? '自动说话表现（心声不自动开口）' : '自动说话表现'}</span>
-      <input type="checkbox" checked={!dialogue.autoSpeechDisabled}
-        disabled={readOnly || dialogue.voiceContext === 'thought'}
+      <span>说话演法</span>
+      <select aria-label="说话演法" disabled={readOnly} value={dialogue.speechPerformance ?? 'calm'}
+        onChange={({currentTarget}) => report('speaker', () => dialogueStore.update(dialogue.id, { speechPerformance: SpeechPerformanceSchema.parse(currentTarget.value) }), '演法设置失败。')}>
+        {SpeechPerformanceSchema.options.map(value => <option key={value} value={value}>{SPEECH_PERFORMANCE_LABELS[value]}</option>)}
+      </select>
+    </label>
+    <label className="dialogue-field">
+      <span>{dialogue.voiceContext === 'thought' || dialogue.speechPerformance === 'thought' || dialogue.speechPerformance === 'offscreen' ? '自动说话表现（心声/画外不自动开口）' : '自动说话表现'}</span>
+      <input type="checkbox" checked={!isAutomaticSpeechDisabled(dialogue)}
+        disabled={readOnly || dialogue.voiceContext === 'thought' || dialogue.speechPerformance === 'thought' || dialogue.speechPerformance === 'offscreen'}
         onChange={({ currentTarget }) => {
           const autoSpeechDisabled = !currentTarget.checked;
           report('speaker', () => dialogueStore.update(dialogue.id, { autoSpeechDisabled }), '说话表现设置失败。');
         }} />
     </label>
+    </>
   ) : null;
 
   const mouthPoseDraftControl = snapshot && shot && timed ? <>

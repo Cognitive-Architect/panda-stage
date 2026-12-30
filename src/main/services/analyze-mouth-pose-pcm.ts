@@ -1,5 +1,5 @@
 import { setImmediate } from 'node:timers/promises';
-import { MOUTH_POSE_SAMPLE_RATE, type MouthPoseAnalysisResponse } from '../../shared/mouth-pose-analysis-api';
+import { MOUTH_POSE_SAMPLE_RATE, type MouthPoseAnalysisResponse, type MouthPoseAnalysisRequest } from '../../shared/mouth-pose-analysis-api';
 
 type Segment = NonNullable<MouthPoseAnalysisResponse>[number];
 const FRAME_MS = 40;
@@ -33,7 +33,7 @@ function formant(samples: Float32Array, frequencies: readonly number[]) {
 
 /** Acoustic draft inspired by AniCraft's bounded energy + formant approach. */
 export async function analyzeMouthPosePcm(
-  pcm: Buffer, durationMs: number, signal?: AbortSignal,
+  pcm: Buffer, durationMs: number, signal?: AbortSignal, mode: MouthPoseAnalysisRequest['mode'] = 'acoustic',
 ): Promise<NonNullable<MouthPoseAnalysisResponse>> {
   signal?.throwIfAborted();
   const frameCount = Math.ceil(durationMs / FRAME_MS);
@@ -56,6 +56,11 @@ export async function analyzeMouthPosePcm(
     if (frame && frame % 64 === 0) await setImmediate(undefined, { signal });
     if (levels[frame]! <= silence) {
       states.push('rest');
+      continue;
+    }
+    if (mode === 'open-close') { states.push('open'); continue; }
+    if (mode === 'energy') {
+      states.push(levels[frame]! < peak * 0.23 ? 'closed' : levels[frame]! >= peak * 0.68 ? 'wide' : 'open');
       continue;
     }
     for (let i = 0; i < FRAME_SAMPLES; i += 1) {

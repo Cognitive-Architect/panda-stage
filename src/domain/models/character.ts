@@ -17,6 +17,7 @@ import {
   CharacterStructureMappingSchema,
 } from './characterSkin';
 import { z } from 'zod';
+import { SpeechPerformanceSchema } from './speechPerformance';
 import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
   CHARACTER_PART_MAX_SCALE,
@@ -1243,7 +1244,7 @@ const ExpressionTalkingShape = {
 const CurrentCharacterActionsShape = {
   actions: z.array(CharacterActionV37Schema).max(64).optional(),
 };
-const CurrentCharacterFields = { appearanceStatus: z.literal('placeholder').optional(), ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
+const CurrentCharacterFields = { defaultSpeechPerformance: SpeechPerformanceSchema.optional(), appearanceStatus: z.literal('placeholder').optional(), ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
 const AdaptivePartsCharacterV35Schema = AdaptivePartsCharacterV26Schema.safeExtend(CurrentCharacterFields);
 function bodyPoseLibrary<Schema extends typeof CharacterBodyPoseV39Schema>(schema: Schema) {
   return z.array(schema).max(64).refine((poses) =>

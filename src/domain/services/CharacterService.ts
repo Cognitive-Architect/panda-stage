@@ -1,3 +1,4 @@
+import { SpeechPerformanceSchema, type SpeechPerformance } from '../models/speechPerformance';
 import { contextualVoiceProfileId, preserveRecordingVoiceProfile, voiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import {
   AdaptivePartsCharacterSchema,
@@ -437,6 +438,13 @@ export class CharacterService {
     // to this ID. Newly bound recordings carry their own declared profile hash.
     profile.settingsEdited = true;
     return this.finish(project, { ...project, voiceProfiles: project.voiceProfiles.map(row => row.id === profileId ? profile : row) });
+  }
+
+  setDefaultSpeechPerformance(project: Project, characterId: string, performance: SpeechPerformance): Project {
+    const character = this.character(project, characterId);
+    const value = SpeechPerformanceSchema.parse(performance);
+    if (character.defaultSpeechPerformance === value) return project;
+    return this.finish(project, { ...project, characters: project.characters.map(row => row.id === characterId ? { ...row, defaultSpeechPerformance: value } : row) });
   }
 
   setDefaultVoiceProfile(project: Project, characterId: string, profileId: string): Project {

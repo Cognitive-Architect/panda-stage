@@ -1,3 +1,4 @@
+import { SPEECH_PERFORMANCE_LABELS, SpeechPerformanceSchema } from '../../../domain/models/speechPerformance';
 import * as ContextMenu from '@radix-ui/react-context-menu';
 import {
   useCallback,
@@ -1257,6 +1258,8 @@ export function DialogueSheet({
                       <ContextMenu.Separator />
                       <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { subtitleHidden: true })}>隐藏字幕</ContextMenu.Item>
                       <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { subtitleHidden: false })}>显示字幕</ContextMenu.Item>
+                      {dialogue.characterId && SpeechPerformanceSchema.options.map(value => <ContextMenu.Item key={value}
+                        onSelect={() => updateListPresentation(dialogue.id, { speechPerformance: value })}>说话演法：{SPEECH_PERFORMANCE_LABELS[value]}</ContextMenu.Item>)}
                       <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { autoSpeechDisabled: true })}>关闭自动说话表现</ContextMenu.Item>
                       <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { autoSpeechDisabled: false })}>启用自动说话表现</ContextMenu.Item>
                       <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, {

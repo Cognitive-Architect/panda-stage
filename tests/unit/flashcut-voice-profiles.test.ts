@@ -115,3 +115,21 @@ it('preserves the declared recording identity when a default or profile changes,
   project = lines.update(project, { shotId: IDS.shot, dialogueId: original.id, voiceContext: 'speech' });
   expect(line().autoSpeechDisabled).toBe(true);
 });
+
+it('copies a character default performance into new dialogue; batch and single-line changes preserve recording selections and round-trip', () => {
+  const actors = new CharacterService();
+  const lines = new DialogueService();
+  let project = actors.setDefaultSpeechPerformance(buildProject(), IDS.character, 'calm');
+  project = lines.createMany(project, { shotId: IDS.shot, pointTimeMs: 0, lines: [
+    { characterId: IDS.character, text: '甲' }, { characterId: IDS.character, text: '乙' },
+    { characterId: IDS.character, text: '丙' },
+  ] });
+  const original = project.shots[0]!.dialogues;
+  expect(original.map(row => row.speechPerformance)).toEqual(['calm', 'calm', 'calm']);
+  for (const line of original) project = lines.update(project, { shotId: IDS.shot, dialogueId: line.id, speechPerformance: 'calm' });
+  project = lines.update(project, { shotId: IDS.shot, dialogueId: original[1]!.id, speechPerformance: 'excited' });
+  project = lines.update(project, { shotId: IDS.shot, dialogueId: original[2]!.id, speechPerformance: 'offscreen' });
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(project)));
+  expect(saved.shots[0]!.dialogues.map(row => row.speechPerformance)).toEqual(['calm', 'excited', 'offscreen']);
+  expect(saved.shots[0]!.dialogues.map(row => row.voiceProfileId)).toEqual(original.map(row => row.voiceProfileId));
+});

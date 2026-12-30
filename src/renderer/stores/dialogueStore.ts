@@ -199,7 +199,7 @@ export class DialogueStore {
 
   updatePresentation(
     dialogueIds: readonly string[],
-    changes: Pick<UpdateDialogueInput, 'subtitleHidden' | 'subtitleStyleInherits' | 'subtitleLocalStyle' | 'autoSpeechDisabled'>,
+    changes: Pick<UpdateDialogueInput, 'subtitleHidden' | 'subtitleStyleInherits' | 'subtitleLocalStyle' | 'autoSpeechDisabled' | 'speechPerformance'>,
   ): void {
     if (dialogueIds.length === 0) return;
     this.editShot((project, shotId) => [...new Set(dialogueIds)].reduce((next, dialogueId) =>
@@ -221,6 +221,7 @@ export class DialogueStore {
       subtitleStyleInherits?: boolean;
       subtitleLocalStyle?: import('../../domain/models/subtitle').SubtitleStyleOverride | null;
       autoSpeechDisabled?: boolean;
+      speechPerformance?: UpdateDialogueInput['speechPerformance'];
       audioDurationMode?: 'auto' | 'manual';
       subtitleWindow?: { startMs: number; endMs: number } | null;
       text?: string;

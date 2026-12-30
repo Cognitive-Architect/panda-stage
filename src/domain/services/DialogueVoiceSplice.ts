@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { z } from 'zod';
 import { ProjectSchema, type AudioClip, type Dialogue, type Project, type Shot } from '../models';
 import { effectDriverTime } from '../models/effectCue';
@@ -174,7 +175,7 @@ export function revertDialogueVoiceSplice(project: Project, shotId: string, dial
 }
 
 export function spliceMouthSpeaker(shot: Shot, line: Dialogue) {
-  if (line.speakerType === 'narrator' || line.autoSpeechDisabled) return;
+  if (line.speakerType === 'narrator' || isAutomaticSpeechDisabled(line)) return;
   return resolveDialogueSpeakerLayer(shot, line);
 }
 

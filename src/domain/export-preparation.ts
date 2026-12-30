@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled, speechPerformanceMotion, type SpeechPerformance } from './models/speechPerformance';
 import type { ExportAudioGroup } from './selectors/editorialMix';
 import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -16,7 +17,7 @@ import { selectFlaGraphicSubtreeVisual } from './fla-graphic-subtree';
 import { evaluatePreparedShotAtTime } from './evaluate-shot-at-time';
 import { prepareShotCached } from './prepared-shot';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
-import { listCharacterActionVisualAssetIds, MOUTH_FLAP_PERIOD_MS, MOUTH_OPEN_MS, projectShotMouth } from './selectors/temporalRender';
+import { listCharacterActionVisualAssetIds, projectShotMouth } from './selectors/temporalRender';
 import { resolveDialogueSpeakerLayer } from './selectors/dialogue-speaker';
 import { resolveDialogueVoice } from './selectors/dialogue-voice';
 import { resolveLayerVisualParts } from './selectors/visualParts';
@@ -209,7 +210,9 @@ function characterVisibleDuringMouthOpen(
   shot: Project['shots'][number],
   audioClip: { startMs: number; endMs: number },
   speakerLayerId: string,
+  performance?: SpeechPerformance,
 ): boolean {
+  const { periodMs, openMs } = speechPerformanceMotion(performance);
   const activeEndMs = Math.min(audioClip.endMs, shot.durationMs);
   if (audioClip.startMs >= activeEndMs) return false;
   const stateChangeTimes = [
@@ -236,10 +239,10 @@ function characterVisibleDuringMouthOpen(
     if (!visible) continue;
 
     const phase =
-      (segmentStartMs - audioClip.startMs) % MOUTH_FLAP_PERIOD_MS;
-    if (phase < MOUTH_OPEN_MS) return true;
+      (segmentStartMs - audioClip.startMs) % periodMs;
+    if (phase < openMs) return true;
     const nextOpenStartMs =
-      segmentStartMs + (MOUTH_FLAP_PERIOD_MS - phase);
+      segmentStartMs + (periodMs - phase);
     if (nextOpenStartMs < segmentEndMs) return true;
   }
   return false;
@@ -348,7 +351,7 @@ function addShotVisualAssets(
   for (const { dialogue, voice } of voices) {
     const mouthTiming = voice ??
       (!dialogue.audioClipId && dialogue.audioDurationMode ? dialogue : undefined);
-    if (!mouthTiming || dialogue.autoSpeechDisabled) continue;
+    if (!mouthTiming || isAutomaticSpeechDisabled(dialogue)) continue;
     const speaker = resolveDialogueSpeakerLayer(shot, dialogue);
     if (!speaker || (outputLayerId && speaker.id !== outputLayerId)) continue;
     const character = resolveLayerCharacter(project, speaker);
@@ -370,6 +373,7 @@ function addShotVisualAssets(
       shot,
       mouthTiming,
       speaker.id,
+      dialogue.speechPerformance,
     );
     if (!visibleDuringMouthOpen) continue;
     if (character.mouthOpenVisualSource) {

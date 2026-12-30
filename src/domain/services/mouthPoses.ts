@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import type { MouthPoseCategory, MouthPoseEvent, Project, Shot, TimelineEvent } from '../models';
 import { ProjectSchema } from '../models';
 import { resolveDialogueVoiceParts, resolveDialogueVoiceClip } from '../selectors/dialogue-voice';
@@ -27,7 +28,7 @@ export function selectMouthPoseGeneration(project: Project, selection: MouthPose
   if (!shot || !layer || layer.locked || !character?.mouthPoseSet || characterId !== dialogue?.characterId) {
     throw new Error('请选择当前对白角色的一个可编辑镜头实例，并配置口型。');
   }
-  if (dialogue?.autoSpeechDisabled) throw new Error('请先启用这条对白的自动说话表现。');
+  if (dialogue && isAutomaticSpeechDisabled(dialogue)) throw new Error('请先启用这条对白的自动说话表现。');
   // An authoring request owns a persistent occurrence, not a temporary
   // visibility winner. With two occurrences, bind explicitly before analysis.
   if (dialogue && resolveDialogueSpeakerLayer(shot, dialogue)?.id !== selection.layerId) {

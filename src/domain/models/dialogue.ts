@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SpeechPerformanceSchema } from './speechPerformance';
 import { AudioClipSchema } from './audio';
 import { SubtitleRevealMsSchema, SubtitleStyleOverrideSchema } from './subtitle';
 import {
@@ -180,6 +181,7 @@ export const DialogueV22Schema = z
     subtitleLocalStyle: SubtitleStyleOverrideSchema.optional(),
     subtitleAnchorY: z.number().finite().min(0).max(1).optional(),
     subtitleRevealMs: SubtitleRevealMsSchema.optional(),
+    speechPerformance: SpeechPerformanceSchema.optional(),
     autoSpeechDisabled: z.boolean().optional(),
     speechHeadPartIds: z.array(IdSchema).min(1).max(128).optional(),
     preparedAudio: PreparedDialogueAudioSchema.optional(),

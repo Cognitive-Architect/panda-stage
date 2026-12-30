@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { isNarratorDialogue, type Dialogue, type Project, type Shot } from '../models';
 import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
 import { resolveEffectiveMouthCueEvent } from '../evaluate-shot-at-time';
@@ -98,7 +99,7 @@ export function planScriptLineRevision(project: Project, input: ScriptLineRevisi
     ...anchors.flatMap(row => row.target.kind === 'event' ? [row.target.eventId] : []), ...cues.flatMap(row => row.eventIds)]);
   const mouthPoses = shot.timelineEvents.flatMap(row => row.type === 'mouth-pose' && row.dialogueId === dialogueId ?
     [{ id: row.id, origin: row.origin, ...timeSpan(row) }] : []);
-  const mouthMode = isNarratorDialogue(line) || line.autoSpeechDisabled ? 'none' as const : layer ? 'review' as const : 'unresolved' as const;
+  const mouthMode = isNarratorDialogue(line) || isAutomaticSpeechDisabled(line) ? 'none' as const : layer ? 'review' as const : 'unresolved' as const;
   const voices = resolveDialogueVoiceParts(shot, line, id => project.assets.find(asset => asset.id === id));
   const recording = voices.map(({ clip, asset, startMs, endMs }) => ({ clipId: clip.id, assetId: asset.id, name: asset.name,
     startMs, endMs, sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + endMs - startMs, muted: clip.muted || clip.volume === 0 }));

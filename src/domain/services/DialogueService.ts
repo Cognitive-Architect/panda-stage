@@ -1,3 +1,4 @@
+import { SpeechPerformanceSchema } from '../models/speechPerformance';
 import { contextualVoiceProfileId, newRecordingVoiceProfileHash, preserveRecordingVoiceProfile, type VoiceSelection } from '../selectors/dialogueVoiceProfile';
 import { followDialogueAnchors } from './DialogueAnchorService';
 import type { PrepareDialogueAudioInput, PreparedDialogueAudio } from '../models/dialogue';
@@ -159,6 +160,7 @@ export interface UpdateDialogueInput extends VoiceSelection {
   subtitleStyleInherits?: boolean;
   subtitleLocalStyle?: SubtitleStyleOverride | null;
   autoSpeechDisabled?: boolean;
+  speechPerformance?: Dialogue['speechPerformance'] | null;
   audioDurationMode?: Dialogue['audioDurationMode'];
   subtitleWindow?: { startMs: number; endMs: number } | null;
 }
@@ -728,6 +730,15 @@ export class DialogueService {
         if (JSON.stringify(local) !== JSON.stringify(next.subtitleLocalStyle ?? {})) {
           next = { ...next, subtitleLocalStyle: local };
         }
+      }
+    }
+    if (input.speechPerformance !== undefined && next.characterId) {
+      const performance = input.speechPerformance === null
+        ? this.character(project, next.characterId).defaultSpeechPerformance : SpeechPerformanceSchema.parse(input.speechPerformance);
+      if (performance !== next.speechPerformance) {
+        next = { ...next };
+        if (performance === undefined) delete next.speechPerformance;
+        else next.speechPerformance = performance;
       }
     }
     if (input.autoSpeechDisabled !== undefined && next.voiceContext !== 'thought' && input.autoSpeechDisabled !== (next.autoSpeechDisabled ?? false)) {
@@ -1798,7 +1809,7 @@ export class DialogueService {
   private resolveNewSpeaker(
     project: Project,
     input: { characterId?: string; speakerType?: DialogueSpeakerType } & VoiceSelection,
-  ): Pick<Dialogue, 'speakerType' | 'characterId' | 'voiceProfileId' | 'voiceProfileInherits' | 'voiceContext' | 'voiceContextSuppressedSpeech' | 'autoSpeechDisabled'> {
+  ): Pick<Dialogue, 'speakerType' | 'characterId' | 'voiceProfileId' | 'voiceProfileInherits' | 'voiceContext' | 'voiceContextSuppressedSpeech' | 'autoSpeechDisabled' | 'speechPerformance'> {
     if (input.speakerType === DIALOGUE_SPEAKER_NARRATOR) {
       if (input.voiceProfileId !== undefined || input.voiceContext !== undefined) throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '旁白不绑定角色声音。');
       return { speakerType: DIALOGUE_SPEAKER_NARRATOR };
@@ -1815,6 +1826,7 @@ export class DialogueService {
     return {
       characterId: character.id,
       voiceProfileId,
+      ...(character.defaultSpeechPerformance ? { speechPerformance: character.defaultSpeechPerformance } : {}),
       ...(input.voiceProfileId == null ? { voiceProfileInherits: true as const } : {}),
       ...(input.voiceContext === 'thought' ? { voiceContext: 'thought' as const, autoSpeechDisabled: true, voiceContextSuppressedSpeech: true as const } : {}),
     };
@@ -1869,6 +1881,7 @@ export class DialogueService {
     delete narration.voiceProfileId;
     delete narration.voiceProfileInherits;
     delete narration.voiceContext;
+    delete narration.speechPerformance;
     if (narration.voiceContextSuppressedSpeech) delete narration.autoSpeechDisabled;
     delete narration.voiceContextSuppressedSpeech;
     delete narration.recordedVoiceProfileHash;
@@ -1898,6 +1911,8 @@ export class DialogueService {
     if (character.id !== dialogue.characterId) {
       if (next.speakerLayerId !== undefined) next.speakerLayerId = null;
       next.voiceProfileInherits = true;
+      if (character.defaultSpeechPerformance) next.speechPerformance = character.defaultSpeechPerformance;
+      else delete next.speechPerformance;
       next.voiceProfileId = contextualVoiceProfileId(project, character, next.voiceContext === 'thought');
       next.recordedVoiceProfileHash = dialogue.characterId === undefined && (dialogue.audioClipId || dialogue.preparedAudio)
         ? 'unknown' : preserveRecordingVoiceProfile(project, dialogue);
