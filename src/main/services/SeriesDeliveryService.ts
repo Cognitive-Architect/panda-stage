@@ -2,6 +2,9 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-
 import { SERIES_AUDIO_BUS_LABELS } from '../../shared/series-audio-delivery';
 import type { Project } from '../../domain/models/project';
 import { availableTemporaryTakes, prepareTemporaryTake, preventsTemporaryTake } from '../../domain/services/EditorialSequenceService';
+import { editorialAudioInterval } from '../../domain/selectors/editorialAudio';
+import { editorialMixVoices, gainEnvelopeAt, resolveEditorialAudioMix, type EditorialMixClip } from '../../domain/selectors/editorialMix';
+import { projectEditorialPresentation } from '../../domain/services/EditorialPresentationService';
 import { editorialClock, editorialSequence, editorialView } from '../../domain/selectors/editorialClock';
 import { savedReviewTargets, savedSeriesCutView, savedSeriesSceneModel, resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
@@ -9,12 +12,14 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { occurrenceId } from '../../domain/composition-audio-occurrences';
-import { resolveExportScope } from '../../shared/export-types';
+import { formalFrameCount, resolveExportScope } from '../../shared/export-types';
 import type { ExportScope } from '../../shared/export-preparation-types';
 import { QueuePageSchema, QueueReceiptSchema, QueueSubmissionSchema, type QueueSubmission } from '../../shared/export-queue';
 import { missingOriginalSeriesDelivery, SeriesDeliveryBatchSchema,
   type DeliveryAudioWindow, type OriginalSeriesDeliveryProof, type OriginalSeriesDeliveryQuery, type SeriesDeliveryAction } from '../../shared/series-delivery-api';
 import { SERIES_TEMPORARY_TAKE_OPTION_LIMIT, type SeriesArtifactHandback, type SeriesArtifactInspection } from '../../shared/series-delivery-response';
+import { roughCutMediaReadable, roughCutVoiceEvidence } from './SeriesRoughCutEvidence';
+import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
 import { PathService } from './PathService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
 import type { ExportQueue } from './ExportQueue';
@@ -42,19 +47,154 @@ const readSourceSignature = (file: string) => deliveryFile(async () => digest(aw
   '无法读取已保存的工程文件，请检查读取权限；如果文件缺失，请从备份恢复后重新预览。');
 const outputDirectoryRecovery = '无法使用输出目录，请重新选择可写文件夹后再试。';
 
-function cutReview(project: Project, scope: ExportScope) {
-  const { shots, durationMs } = resolveExportScope(project, scope);
-  // resolveExportScope returns the resolved native Shot for each included
-  // occurrence, including retained takes. The same source UUID may look and
-  // sound different in two occurrences, so never deduplicate by that UUID.
-  const flags = new Set(project.characters.filter(actor => actor.appearanceStatus === 'placeholder').map(actor => actor.id));
-  const placeholderActors = shots.reduce((count, shot) => count + new Set(shot.layers.flatMap(layer =>
-    layer.visible && layer.source.kind === 'character' && flags.has(layer.source.characterId) ? [layer.source.characterId] : [])).size, 0);
-  const silentDialogues = shots.reduce((count, shot) => count + shot.dialogues.filter(line => line.text.trim() &&
-    !shot.audioClips.some(clip => clip.id === line.audioClipId && clip.role === 'dialogue' &&
-      !clip.muted && clip.volume > 0 && clip.endMs > clip.startMs && clip.startMs < line.endMs && clip.endMs > line.startMs)).length, 0);
-  return { durationMs, review: { placeholderActors, silentDialogues, audition: 'unverified' as const,
-    status: placeholderActors || silentDialogues ? 'known-gaps' as const : 'unverified' as const } };
+async function cutReview(root: string, project: Project, scope: ExportScope, includeAudio = true) {
+  const { spans, durationMs, startMs, endMs } = resolveExportScope(project, scope);
+  // Use the same presentation, selected occurrence identities and absolute
+  // mix clock as the formal exporter (including master/bus/occurrence mutes).
+  const view = scope.kind === 'sequence' ? scope.profileId
+    ? projectEditorialPresentation(project, scope.sequenceId, scope.profileId).project
+    : editorialView(project, scope.sequenceId) : scope.kind === 'shot' ? editorialView(project) : project;
+  const mix = includeAudio ? resolveEditorialAudioMix(view) : undefined;
+  const mixed = new Map<string, EditorialMixClip[]>();
+  for (const clip of mix?.clips ?? []) {
+    const id = clip.mixSourceClipId ?? clip.id;
+    const pieces = mixed.get(id) ?? [];
+    pieces.push(clip);
+    mixed.set(id, pieces);
+  }
+  const native = new Map((mix ? editorialMixVoices(view) : []).filter(row => row.native)
+    .map(row => [row.clip.id, row.clip] as const));
+  const intersects = (from: number, to: number) => from < endMs && to > startMs && to > from;
+  const audible = (clip: EditorialMixClip) => {
+    const a = Math.max(clip.startMs, startMs), b = Math.min(clip.endMs, endMs);
+    return a < b && !clip.muted && clip.volume > 0 && (
+      gainEnvelopeAt(clip.gainEnvelope, a) > 0 || gainEnvelopeAt(clip.gainEnvelope, b) > 0 ||
+      clip.gainEnvelope?.some(key => key.timeMs > a && key.timeMs < b && key.gain > 0));
+  };
+  type Gap = NonNullable<NonNullable<DeliveryTag['review']>['gaps']>[number];
+  const gaps: Gap[] = [];
+  let placeholderActors = 0, silentDialogues = 0, omittedGaps = 0;
+  const append = (gap: Gap) => {
+    if (gaps.length < 120) gaps.push(gap);
+    else omittedGaps++;
+    if (gap.kind === 'cast') placeholderActors++;
+    else silentDialogues++;
+  };
+  const actors = new Map(project.characters.map(actor => [actor.id, actor]));
+  const mediaPresence = new Map<string, boolean>();
+  const assets = new Map(view.assets.map(asset => [asset.id, asset]));
+  const readOwnedMedia = async (id: string) => {
+    if (mediaPresence.has(id)) return;
+    const asset = assets.get(id);
+    // Only the selected native voice assets are checked, once per cut.
+    // Reuse the authorized project asset path/readability check: never fetch
+    // or follow external paths, and no additional whole-media hash pass.
+    mediaPresence.set(id, asset?.kind === 'audio' && await roughCutMediaReadable(root, asset.relativePath));
+  };
+  // Use the same resolved Take in each occurrence, and retain locators even
+  // for a missing source layer/line. A known gap is not an instruction to
+  // reconstruct it or overwrite an intentional director edit.
+  const selected = new Set(spans.map(span => span.index));
+  for (const span of editorialClock(view).spans) {
+    if (span.occurrence?.exchange?.gap) continue;
+    const pictureIncluded = selected.has(span.index);
+    if (!pictureIncluded && !mix) continue;
+    const { shot } = span;
+    const common = { shotId: shot.id, shotName: shot.name.slice(0, 160),
+      occurrenceId: span.occurrence?.id, shotNumber: span.index + 1 };
+    const castNames = new Set<string>();
+    const visibleActors = new Set(shot.layers.flatMap(layer => layer.visible && layer.source.kind === 'character'
+      ? [layer.source.characterId] : []));
+    const addCast = (name: string) => {
+      const key = normalizeSceneResourceName(name);
+      if (castNames.has(key)) return;
+      castNames.add(key);
+      append({ ...common, kind: 'cast', label: name.slice(0, 500) });
+    };
+    if (pictureIncluded) for (const id of visibleActors) {
+      const actor = actors.get(id);
+      if (actor?.appearanceStatus === 'placeholder') addCast(actor.name);
+    }
+    const baselines = (project.genesisScriptSources ?? []).flatMap(source => source.shots.filter(row => row.shotId === shot.id));
+    if (pictureIncluded) for (const baseline of baselines) {
+      for (const material of baseline.creationMaterialSelection ?? []) {
+        if (material.kind !== 'cast') continue;
+        const expected = [material.requested, material.actualName].filter((name): name is string => Boolean(name)).map(normalizeSceneResourceName);
+        if (![...visibleActors].some(id => {
+          const actor = actors.get(id);
+          return actor && actor.appearanceStatus !== 'placeholder' && expected.includes(normalizeSceneResourceName(actor.name));
+        })) addCast(material.requested);
+      }
+    }
+    // A silent output is a legitimate format, not evidence that the underlying
+    // editable episode contains the required voice/line. Source checks always
+    // run; only the output audibility/mix checks follow the requested audio flag.
+    const lineIds = new Set<string>();
+    const addVoice = (line: { id: string; text: string }) => {
+      if (lineIds.has(line.id)) return;
+      lineIds.add(line.id);
+      append({ ...common, kind: 'voice', dialogueId: line.id, label: line.text.slice(0, 500) });
+    };
+    const relevantLine = (line: { startMs: number; endMs: number }) => {
+      const from = Math.max(span.sourceInMs, line.startMs), to = Math.min(span.sourceOutMs, line.endMs);
+      if (from >= to) return false;
+      const { localStart, localEnd } = editorialAudioInterval(span, from, to);
+      const origin = span.startMs + (includeAudio ? span.occurrence?.dialogueOffsetMs ?? 0 : 0);
+      return intersects(origin + localStart, origin + localEnd);
+    };
+    for (const line of shot.dialogues) {
+      if (!line.text.trim()) continue;
+      const owned = line.voiceSplice?.clips.map(clip => clip.id) ?? (line.audioClipId ? [line.audioClipId] : []);
+      const projectedIds = span.occurrence ? owned.map(id => occurrenceId(span.occurrence!.id, [], id)) : owned;
+      const selectedIds = projectedIds.filter(id => {
+        const raw = native.get(id);
+        return raw && intersects(raw.startMs, raw.endMs);
+      });
+      // Crosscut dialogue may move beyond the corresponding picture span; an
+      // occurrence outside the selected picture range is still relevant when
+      // its own sound falls inside the actual selected output.
+      if (!relevantLine(line) && !selectedIds.length) continue;
+      for (const clip of shot.audioClips) {
+        if (owned.includes(clip.id)) await readOwnedMedia(clip.assetId);
+      }
+      if (roughCutVoiceEvidence(view, shot, line, id => mediaPresence.get(id) === true).state !== 'playable' ||
+          (mix && (!selectedIds.length || selectedIds.some(id => !(mixed.get(id) ?? []).some(audible)))))
+        addVoice(line);
+    }
+    for (const baseline of baselines) for (const line of baseline.dialogues) {
+      if (line.text.trim() && relevantLine(line) && !shot.dialogues.some(item => item.id === line.dialogueId))
+        addVoice({ id: line.dialogueId, text: line.text });
+    }
+  }
+  return { durationMs, review: { placeholderActors, silentDialogues, durationMs, gaps, omittedGaps, audition: 'unverified' as const,
+    status: gaps.length ? 'known-gaps' as const : 'unverified' as const } };
+}
+
+// Queue completion already verifies the staged media before publication.
+// A requested master label alone is not proof of the actual output; preserve
+// legacy/unknown receipts and distinguish this local technical evidence from
+// continuous listening, picture/creative review, and director acceptance.
+function deliveryQualification(artifact: SeriesArtifactInspection): NonNullable<SeriesArtifactHandback['deliveryQualification']> {
+  const { series, media, verification } = artifact;
+  if (series.review?.status === 'known-gaps') return 'missing-content-sample';
+  if (series.temporaryTake || series.approval?.kind === 'rough-cut') return 'review-sample';
+  const expected = series.review?.durationMs;
+  const format = path.extname(artifact.outputPath).toLowerCase();
+  const expectedCodec = format === '.mp4' ? ['h264', 'aac'] : format === '.webm' ? ['vp9', 'opus'] : [];
+  let expectedFrames: number | undefined;
+  try { if (expected) expectedFrames = formalFrameCount(expected, series.output.fps); }
+  catch { return 'technical-pending'; }
+  if (verification !== 'verified' || !media || !expected || !series.review?.gaps ||
+      series.review.omittedGaps || series.audioStem ||
+      media.width !== series.output.width || media.height !== series.output.height ||
+      Math.abs(media.fps - series.output.fps) > 0.001 || media.frames === null || media.frames !== expectedFrames ||
+      media.video !== expectedCodec[0] || (media.audio !== null && media.audio !== expectedCodec[1]) ||
+      Math.abs(media.durationMs - media.frames * 1000 / media.fps) > 50 ||
+      (series.output.audio && (media.audio === null || media.audioOffsetMs === undefined ||
+        media.audioLengthDeltaMs === undefined || Math.abs(media.audioOffsetMs) >= 50 || Math.abs(media.audioLengthDeltaMs) >= 50)) ||
+      (!series.output.audio && media.audio !== null) || media.warnings.length)
+    return 'technical-pending';
+  return 'technical-verified';
 }
 
 function isolateOtioOccurrence(project: Project, sequenceId: string, occurrenceIdToBake: string, jobId: string) {
@@ -302,7 +442,10 @@ export class SeriesDeliveryService {
       tag.projectRoot === series.projectRoot && tag.requestFingerprint === series.requestFingerprint &&
       tag.sourceSignature === series.sourceSignature && tag.approval?.kind === series.approval?.kind &&
       tag.sequenceId === series.sequenceId && tag.presetId === series.presetId && tag.profileId === series.profileId &&
-      tag.selectedRange === series.selectedRange && stableReceiptJson(tag.temporaryTake ?? null) === stableReceiptJson(series.temporaryTake ?? null);
+      tag.selectedRange === series.selectedRange &&
+      stableReceiptJson(tag.output) === stableReceiptJson(series.output) &&
+      stableReceiptJson(tag.review ?? null) === stableReceiptJson(series.review ?? null) &&
+      stableReceiptJson(tag.temporaryTake ?? null) === stableReceiptJson(series.temporaryTake ?? null);
     if (after.jobId !== jobId || after.projectId !== row.projectId || after.outputPath !== row.outputPath ||
       artifact.state !== row.state || after.state !== row.state || after.attempts !== row.attempts ||
       (window && artifact.attempts !== row.attempts) ||
@@ -327,6 +470,14 @@ export class SeriesDeliveryService {
     }
     const retargeted = after.retargets?.some(change => change.state === 'applied');
     let temporaryDecision = artifact.verification === 'verified' ? checked.temporaryDecision : undefined;
+    const qualification = deliveryQualification(artifact);
+    if (qualification === 'technical-verified') {
+      const rechecked = await this.queue.inspectSeriesArtifact(jobId);
+      if (rechecked.jobId !== jobId || rechecked.outputPath !== row.outputPath || rechecked.state !== row.state ||
+          !same(rechecked.series) || deliveryQualification(rechecked) !== qualification ||
+          stableReceiptJson(rechecked.media ?? null) !== stableReceiptJson(artifact.media ?? null))
+        throw new Error('正式规格核对期间交付文件已变化，请重新核对。');
+    }
     if (temporaryDecision || checked.reviewTargets?.length) {
       if (!window && frozenCoverage.status !== 'frozen') {
         // The file may disappear while the editable source is being opened.
@@ -364,7 +515,9 @@ export class SeriesDeliveryService {
       savedProject,
       file: artifact.verification === 'verified' ? retargeted ? 'retargeted-verified' : 'original-verified'
         : artifact.verification === 'not-completed' ? 'not-completed' : fileMissing ? 'missing' : 'unverified',
-      disposition: series.approval?.kind === 'master' ? 'local-master' : series.approval?.kind ?? 'unspecified',
+      disposition: qualification === 'missing-content-sample' || qualification === 'review-sample' ? 'rough-cut' :
+        qualification === 'technical-verified' && series.approval?.kind === 'master' ? 'local-master' : 'unspecified',
+      deliveryQualification: qualification,
       audioTrack: artifact.verification !== 'verified' ? 'unknown'
         : artifact.stemMedia || artifact.media?.audio ? 'recorded-present' : artifact.media ? 'recorded-absent' : 'unknown',
       listening: 'unverified', unresolvedAnchors: 'not-certified', frozenCoverage, ...(temporaryDecision && { temporaryDecision }),
@@ -423,17 +576,18 @@ export class SeriesDeliveryService {
     if (original.sequenceId && !sequence || original.profileId && !sequence?.presentations?.some(item => item.id === original.profileId))
       throw new Error('原剪法或包装规格已不可用。');
     const absent = (target: string) => lstat(target).then(() => false, error => (error as NodeJS.ErrnoException).code === 'ENOENT');
+    const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: original.profileId,
+      selectedRange: original.selectedRange } : { kind: 'project' as const };
+    const snapshot = { project: sequence ? project : { ...project, activeEditorialSequenceId: undefined },
+      dirty: false, openInstanceId: 1, revision: Number.parseInt(original.sourceSignature.slice(0, 12), 16) };
+    const reviewed = await cutReview(root, snapshot.project, scope, original.output.audio);
     // Recheck after all asynchronous reads; do not overwrite either original or new target.
     const after = QueueReceiptSchema.parse(await this.queue.command({ kind: 'status', jobId: row.jobId }));
     if (stableReceiptJson(after) !== stableReceiptJson(row) || !await absent(row.outputPath) || !await absent(outputPath) ||
         !await linked() || await readSourceSignature(file) !== original.sourceSignature || !editorAllowed(this.hasUnsavedChanges?.(root)))
       throw new Error('工程、原任务或目标已变化，请重新核对。');
-    const scope = sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: original.profileId,
-      selectedRange: original.selectedRange } : { kind: 'project' as const };
-    const snapshot = { project: sequence ? project : { ...project, activeEditorialSequenceId: undefined },
-      dirty: false, openInstanceId: 1, revision: Number.parseInt(original.sourceSignature.slice(0, 12), 16) };
     const submission = QueueSubmissionSchema.parse({ jobId: action.newJobId, outputPath,
-      series: { ...original, redeliveryOf: row.jobId, review: cutReview(snapshot.project, scope).review },
+      series: { ...original, redeliveryOf: row.jobId, review: reviewed.review },
       target: { format: row.format, output: original.output, scope } });
     if (recover) {
       if (!this.queue.recoverRedelivery) throw new Error('当前队列无法恢复失败的补交。');
@@ -530,9 +684,10 @@ export class SeriesDeliveryService {
         libraryVersions: [...new Set((project.libraryInstallations ?? []).map(item => item.versionId))].slice(0, 256) };
       const scope = isolated?.scope ?? (sequence ? { kind: 'sequence' as const, sequenceId: sequence.id, profileId: profile?.id,
         selectedRange: original.selectedRange } : { kind: 'project' as const });
-      const inspection = original.approval ? cutReview(snapshot.project, scope) : undefined;
+      const inspection = await cutReview(root, snapshot.project, scope, output.audio);
+      if (sourceSignature !== await readSourceSignature(file)) throw new Error('所指定的保存版本已变化。');
       const submission = QueueSubmissionSchema.parse({ jobId: row.jobId, outputPath: request.outputPath,
-        series: { ...series, ...(inspection ? { review: inspection.review } : {}) },
+        series: { ...series, review: inspection.review },
         target: { format: row.format, output, scope } });
       return this.queue.retarget(request, { root, snapshot, submission });
     }
@@ -655,8 +810,8 @@ export class SeriesDeliveryService {
                 throw new Error('所选出镜或候选不在试映输出范围。');
             }
             const approval = temporary ? { kind: 'rough-cut' as const } : preset.approval;
-            const inspection = approval ? cutReview(sourceView, scope) : undefined;
-            const durationMs = inspection?.durationMs ?? resolveExportScope(sourceView, scope).durationMs;
+            const inspection = await cutReview(root, sourceView, scope, output.audio);
+            const durationMs = inspection.durationMs;
             const values: Record<string, string> = { episode: project.name, sequence: sequence?.name ?? '源镜头',
               preset: preset.label, order: String(episode?.productionOrder ?? sourceIndex + 1).padStart(2, '0') };
             const selectedName = sanitize(batch.pattern.replace(/\{(episode|sequence|preset|order)\}/gu, (_, key: string) => sanitize(values[key]!)));
@@ -669,13 +824,14 @@ export class SeriesDeliveryService {
               if (error.code === 'ENOENT') return false;
               throw error;
             }), '无法检查输出文件，请关闭占用它的程序，或选择另一处可写位置后再预览。');
+            if (sourceSignature !== await readSourceSignature(file)) throw new Error('已保存工程版本已变化，请重新预览。');
             if (destinations.has(key) || existing.some(item => item.outputPath.toLocaleLowerCase() === key))
               throw new Error('同一批次有重复目标，请让文件名规则包含分集与规格。');
             destinations.add(key);
             const series = { batchId: batch.batchId, requestFingerprint: fingerprint, projectRoot: root,
               sourceUpdatedAt: source.expectedUpdatedAt, sourceSignature, sequenceId: sequence?.id, sequenceName: sequence?.name ?? '源镜头',
               profileId: profile?.id, selectedRange: source.selectedRange, presetId: preset.id, presetName: preset.label, libraryVersions, output,
-              ...(approval ? { approval, review: inspection?.review } : {}),
+              ...(approval ? { approval } : {}), review: inspection.review,
               ...(temporary ? { temporaryTake: temporary.tag } : {}),
               productionOrder: episode?.productionOrder ?? sourceIndex + 1, priority: sourceIndex * 8 + presetIndex };
             const request = QueueSubmissionSchema.parse({ jobId, outputPath, series, target: { format: preset.format, output, scope },

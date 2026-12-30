@@ -13,6 +13,11 @@ const ReviewEvidence = z.strictObject({
   status: z.enum(['known-gaps', 'unverified']),
   silentDialogues: z.number().int().nonnegative(),
   placeholderActors: z.number().int().nonnegative(),
+  durationMs: z.number().int().positive().optional(),
+  gaps: z.array(z.strictObject({ kind: z.enum(['cast', 'voice']), shotId: Id,
+    shotName: z.string().max(160), occurrenceId: Id.optional(), shotNumber: z.number().int().positive(),
+    dialogueId: Id.optional(), label: z.string().max(500) })).max(120).optional(),
+  omittedGaps: z.number().int().nonnegative().optional(),
   // A scoped model inspection cannot certify appearance, sound quality or human approval.
   audition: z.literal('unverified'),
 });

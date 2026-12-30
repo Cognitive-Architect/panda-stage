@@ -303,8 +303,12 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
           'format' in row && row.format?.toUpperCase(), 'outputPath' in row && row.outputPath,
           receipt && queueStateLabels[receipt.state]].filter(Boolean).join(' · ')}
         {series?.temporaryTake && <span> · 未决试映：{series.temporaryTake.takeName} · {series.temporaryTake.reason}</span>}
-        {series?.approval && <span> · {series.approval.kind === 'master' ? '获准作为本机母版' : '可审粗剪，不是母版'}</span>}
-        {series?.review?.status === 'known-gaps' && <span> · 含占位演员 {series.review.placeholderActors}、未发声对白 {series.review.silentDialogues}（按涉及的出镜版本检查整镜，不是选区试听）</span>}
+        {series?.approval && <span> · {series.review?.status === 'known-gaps' ? '缺项样片，不是正式成片' : series.approval.kind === 'master' ? '要求母版，待核对实际文件' : '可审粗剪，不是母版'}</span>}
+        {series?.review?.status === 'known-gaps' && <span> · 含待核对演员 {series.review.placeholderActors}、未发声或缺失对白 {series.review.silentDialogues}（演员按涉及出镜版本核对；对白按输出范围及混音核对，不是试听）</span>}
+        {series?.review?.gaps?.length ? <details><summary>缺项及镜号</summary>
+          {series.review.gaps.map((gap, index) => <p key={index}>镜 {gap.shotNumber} · {gap.shotName} · {gap.kind === 'cast' ? '演员' : '对白'}：{gap.label}</p>)}
+          {!!series.review.omittedGaps && <p>另有 {series.review.omittedGaps} 项，请回原工程核对。</p>}
+        </details> : null}
         {receipt?.series && <button type="button" disabled={busy} onClick={() => inspect()}>核对本集交回</button>}
         {receipt?.series && receipt.state === 'completed' && tailEnd > 0 &&
           <button type="button" disabled={busy} onClick={() => inspect({ startMs: Math.max(0, tailEnd - 1000), endMs: tailEnd })}>核对最后一秒声音</button>}
@@ -340,6 +344,12 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
           : inspection.verification === 'changed-or-unavailable' ? '当前文件已更换、丢失或不可读，实际媒体未知。'
             : inspection.verification === 'not-completed' ? '此项尚未完成。' : '没有足够的实际媒体证据。'}</p>}
         {handback && <div aria-label="本机交回检查">
+          {handback.deliveryQualification && <p>{{
+            'missing-content-sample': '缺关键内容：仅作标缺样片，继续编辑原工程。',
+            'review-sample': '审片样片，不是正式成片。',
+            'technical-pending': '正式技术资格待核对，保留现有结果。',
+            'technical-verified': '本次规格与文件技术核对通过；原速声画及导演签收待验。',
+          }[handback.deliveryQualification]}</p>}
           <p>原生工程：{{
             'frozen-version': '可重新打开，保存版与此任务的冻结来源一致。',
             'different-version': '可重新打开，但当前保存版与影片的冻结来源不同；保留历史影片。',
