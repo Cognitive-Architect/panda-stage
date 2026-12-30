@@ -16,7 +16,7 @@ import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { inspectIndependentMp4Bytes, NeedsAvcStreamProbe } from './mp4-inspector';
 import {
   buildFaststartAudioM4a,
@@ -73,6 +73,18 @@ interface SegmentJoin {
   frameCounts: readonly number[];
   fps: number;
   joinGroups?: number;
+}
+
+/** Main-only preflight evidence for the current export's exclusively created
+ * private audio staging files. Never keyed by a mutable original asset path. */
+export interface PreparedMixProbe {
+  stamp: string;
+  probe: AudioProbeResult;
+}
+export async function frozenMixFileStamp(file: string): Promise<string | undefined> {
+  const info = await lstat(file, { bigint: true }).catch(() => undefined);
+  if (!info?.isFile() || info.nlink !== 1n || info.ino === 0n) return;
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
 }
 
 const FRAME_FILE_PATTERN = /^frame_(\d{6,})\.png$/;
@@ -904,19 +916,20 @@ export class FFmpegAdapter {
   async muxAudioMix(
     rawRequest: MuxAudioMixRequest,
     signal?: AbortSignal,
+    preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
   ): Promise<MuxAudioMixResult> {
     const request = MuxAudioMixRequestSchema.parse(rawRequest);
     const videoPath = path.resolve(request.videoPath);
-    return { ...await this.renderAudioMix(request, videoPath, signal), videoPath };
+    return { ...await this.renderAudioMix(request, videoPath, signal, false, undefined, preparedProbes), videoPath };
   }
 
   async renderFormalMp4Soundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal,
-    timing?: SoundtrackTiming): Promise<void> {
+    timing?: SoundtrackTiming, preparedProbes?: ReadonlyMap<string, PreparedMixProbe>): Promise<void> {
     const plan = ExportAudioMixPlanSchema.parse(audioMixPlan);
     if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.m4a') {
       throw new Error('Formal MP4 soundtrack needs a non-empty mix and an M4A output.');
     }
-    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false, timing);
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false, timing, preparedProbes);
     const started = performance.now();
     const probe = await this.probeAudioFile(outputPath, signal);
     if (timing) timing.intervals.soundtrackProbeMs = Math.round(performance.now() - started);
@@ -926,23 +939,26 @@ export class FFmpegAdapter {
     }
   }
 
-  async renderObservationSoundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
+  async renderObservationSoundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal,
+    preparedProbes?: ReadonlyMap<string, PreparedMixProbe>): Promise<void> {
     const plan = ExportAudioMixPlanSchema.parse(audioMixPlan);
     if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.wav') {
       throw new Error('Observation soundtrack requires a non-empty plan and a WAV output.');
     }
-    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal);
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false, undefined, preparedProbes);
   }
 
   /** Isolated editorial buses and full mix share a fixed PCM clock, including empty buses. */
-  async renderAlignedSoundtrack(rawPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal): Promise<void> {
+  async renderAlignedSoundtrack(rawPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal,
+    preparedProbes?: ReadonlyMap<string, PreparedMixProbe>): Promise<void> {
     const plan = ExportAudioMixPlanSchema.parse(rawPlan);
     if (path.extname(outputPath).toLowerCase() !== '.wav') throw new Error('Aligned audio requires a WAV output.');
-    await this.renderAudioMix({ audioMixPlan: { ...plan, preserveSilentTail: true }, outputPath, overwrite: false }, undefined, signal, true);
+    await this.renderAudioMix({ audioMixPlan: { ...plan, preserveSilentTail: true }, outputPath, overwrite: false }, undefined, signal, true, undefined, preparedProbes);
   }
 
   private async renderAudioMix(request: Omit<MuxAudioMixRequest, 'videoPath' | 'overwrite'> & { overwrite: boolean }, videoPath: string | undefined,
     signal?: AbortSignal, exactStereo = false, timing?: SoundtrackTiming,
+    preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
   ): Promise<Omit<MuxAudioMixResult, 'videoPath'>> {
     const inputsStarted = performance.now();
     const outputPath = path.resolve(request.outputPath);
@@ -964,7 +980,7 @@ export class FFmpegAdapter {
     // serial probe rather than fanning out a batch of ffprobe processes.
     if (timing?.parallel && !this.customRunner) {
       const waves = [...new Set(request.audioMixPlan.clips.map(clip => path.resolve(clip.sourcePath)))]
-        .filter(file => path.extname(file).toLowerCase() === '.wav');
+        .filter(file => path.extname(file).toLowerCase() === '.wav' && !preparedProbes?.has(file));
       while (waves.length) {
         signal?.throwIfAborted();
         const checked = await Promise.allSettled(waves.splice(0, 16).map(async file => {
@@ -980,7 +996,18 @@ export class FFmpegAdapter {
       if (!timing?.parallel || this.customRunner) await this.assertReadableInput(sourcePath, 'audio');
       let probe = audioProbes.get(sourcePath);
       if (!probe) {
-        probe = await this.probeAudioFile(sourcePath, signal, 'mix');
+        const prepared = preparedProbes?.get(sourcePath);
+        if (prepared) {
+          // A changed staging file is not the frozen source previously
+          // preflighted. Do not mix it or silently accept stale metadata.
+          if (await frozenMixFileStamp(sourcePath) !== prepared.stamp) {
+            throw new FFmpegAdapterError('AUDIO_INPUT_INVALID', 'Frozen audio staging changed after preflight.',
+              { executable: this.ffprobePath, args: [] });
+          }
+          probe = prepared.probe;
+        } else {
+          probe = await this.probeAudioFile(sourcePath, signal, 'mix');
+        }
         audioProbes.set(sourcePath, probe);
       }
       if (signal?.aborted) {
