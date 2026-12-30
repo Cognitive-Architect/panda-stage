@@ -8,6 +8,8 @@ import {
 } from '../../shared/asset-import-api';
 import {
   inspectWebpDimensions,
+  MAX_SAFE_CONVERTED_IMAGE_DIM,
+  webpAnimationFlag,
   sanitizeAndValidateSvg,
 } from './SafeImageConversionService';
 
@@ -202,17 +204,37 @@ export class MediaInspectionService {
     }
   }
 
-  // Some cover packs contain WebP bytes under .png names. Only a read-only
-  // preview may use the actual codec instead of the declared import format.
+  /** Unmanaged source recognition may recover known mislabeled raster images.
+   * Managed project copies still use the strict inspect() contract. */
   async inspectForPreview(sourcePath: string, declaredMimeType: string): Promise<InspectedMedia> {
+    let inspected: InspectedMedia;
+    let webpHeader: Buffer | undefined;
     try {
-      return await this.inspect(sourcePath, declaredMimeType);
+      inspected = await this.inspect(sourcePath, declaredMimeType);
     } catch (error) {
+      const mime = declaredMimeType.trim().toLowerCase();
       if (!(error instanceof MediaInspectionError) || error.code !== 'ASSET_IMPORT_INVALID_CONTENT' ||
-          (declaredMimeType !== 'image/png' && declaredMimeType !== 'image/jpeg')) throw error;
-      const dimensions = inspectWebpDimensions(await this.readRange(sourcePath, 0, 64));
-      return { kind: 'image', extension: '.webp', mimeType: 'image/webp', ...dimensions, requiresDerivedPngConversion: true };
+          !['image/png', 'image/jpeg', 'image/jpg'].includes(mime)) throw error;
+      try {
+        webpHeader = await this.readRange(sourcePath, 0, 64);
+        const dimensions = inspectWebpDimensions(webpHeader);
+        inspected = { kind: 'image', extension: '.webp', mimeType: 'image/webp', ...dimensions, requiresDerivedPngConversion: true };
+      } catch { throw error; }
     }
+    if (inspected.extension === '.webp' &&
+      webpAnimationFlag(webpHeader ?? await this.readRange(sourcePath, 0, 30))) {
+      throw new MediaInspectionError('ASSET_IMPORT_UNSUPPORTED_TYPE', '动图请使用保留时序的动图导入入口。');
+    }
+    return inspected;
+  }
+
+  async inspectForImport(sourcePath: string, declaredMimeType: string): Promise<InspectedMedia> {
+    const inspected = await this.inspectForPreview(sourcePath, declaredMimeType);
+    if (inspected.extension === '.webp' &&
+        (inspected.width! > MAX_SAFE_CONVERTED_IMAGE_DIM || inspected.height! > MAX_SAFE_CONVERTED_IMAGE_DIM)) {
+      throw new MediaInspectionError('ASSET_IMPORT_UNSUPPORTED_TYPE', 'WebP 尺寸超过安全转换上限。');
+    }
+    return inspected;
   }
 
   private async inspectPng(

@@ -330,6 +330,7 @@ function Clip({ item, invoke, onSource, audioCandidates, onAudioMatch, audioSear
         preview?.durationMs && (preview.previewRange ? '共 ' : '') + (preview.durationMs / 1000) + ' 秒',
         preview?.frameCount && preview.frameCount + ' 帧',
         preview?.playCount != null && (preview.playCount === 0 ? '循环' : '播放 ' + preview.playCount + ' 次'),
+        preview?.sourceMimeType === 'image/webp' && 'WebP',
         preview?.width && preview.width + ' × ' + preview.height].filter(Boolean).join(' · ')}</span>
     </div>
     {kind === 'audio' && previewKey === requestedKey && preview?.audioSourceVersion && preview.previewRange &&

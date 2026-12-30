@@ -373,6 +373,7 @@ export class AssetImportService {
                     preparation.canonicalPath,
                     derivedOriginFormat,
                     tempDerivedPngPath,
+                    preparation.sha256,
                   );
                   effectiveSourcePath = tempDerivedPngPath;
                   inspected = {
@@ -384,7 +385,7 @@ export class AssetImportService {
                   };
                 } catch (error) {
                   await unlink(tempDerivedPngPath).catch(() => undefined);
-                  results.push(await matchesSelection() ? this.inspectionFailure(sourceName, error) : sourceChanged());
+                  results.push(error instanceof SelectedSourceChangedError || !await matchesSelection() ? sourceChanged() : this.inspectionFailure(sourceName, error));
                   continue;
                 }
               }
@@ -772,7 +773,7 @@ export class AssetImportService {
     try {
       // Inspect the declared filename (including its extension) just as the
       // legacy path did; the pinned canonical source is used for byte reads.
-      inspected = await this.inspectionService.inspect(candidate.sourcePath, candidate.declaredMimeType);
+      inspected = await this.inspectionService.inspectForImport(candidate.sourcePath, candidate.declaredMimeType);
     } catch (error) {
       return { failure: await current() ? this.inspectionFailure(sourceName, error) : this.sourceChanged(sourceName) };
     }

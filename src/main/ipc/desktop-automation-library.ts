@@ -15,6 +15,7 @@ import { decodeRgbaPng } from '../services/sprite-sheet-atlas';
 import type { DesktopAutomationResult, DesktopLibraryCommand } from '../../shared/desktop-automation-api';
 import { MAX_IMAGE_PIXELS, type AudioMetadataProbe } from '../services/AssetMetadataService';
 import { MediaInspectionService } from '../services/MediaInspectionService';
+import { MAX_SAFE_CONVERTED_IMAGE_DIM } from '../services/SafeImageConversionService';
 import type { AnimatedImageReader } from '../services/animated-image-reader';
 import { animatedImageKind, readGifPlayCount } from '../services/animated-image-header';
 import { sanitizeAndValidateSvg } from '../services/SafeImageConversionService';
@@ -933,8 +934,9 @@ export async function libraryPictureCover(ref: { root: string; relativePath: str
   const results = reply.ok ? reply.data.results : undefined;
   const cover = Array.isArray(results) && results[0]?.status === 'ready' ? LibraryMediaPreview.parse(results[0]) : undefined;
   if (!cover?.pngBase64) throw Error(previewFailureMessage(Array.isArray(results) && results[0]?.reason));
-  const { pngBase64, frameCount, durationMs, playCount, animatedImage } = cover;
-  return { pngBase64, ...(frameCount && { frameCount, durationMs, playCount, animatedImage }) };
+  const { pngBase64, frameCount, durationMs, playCount, animatedImage, sourceMimeType, width, height } = cover;
+  return { pngBase64, ...(frameCount && { frameCount, durationMs, playCount, animatedImage }),
+    ...(sourceMimeType === 'image/webp' && { sourceMimeType, width, height }) };
 }
 
 // Use only evidence produced by this request. A selected path or a filename
@@ -1177,7 +1179,7 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
           }, signal);
           await assertSameSource();
           if (!frames.length) throw Error('动图选段中没有画面。');
-          return { ...result, ...info, status: 'ready', mimeType: 'image/png', sourceMimeType: mime, hasAudio: false,
+          return { ...result, ...info, status: 'ready', mimeType: 'image/png', sourceMimeType: animatedImage === 'webp' ? 'image/webp' : mime, hasAudio: false,
             ...(candidate.verifyVideo && { videoSourceVersion: selectedVersion, videoEvidence: { range: { startMs: info.startMs, endMs: info.endMs },
               hasAudio: false, sample: videoPixelEvidence(Buffer.from(frames[0]!.pngBase64, 'base64')) } }),
             durationMs: Math.ceil(info.durationMs), pngBase64: frames[0]!.pngBase64,
@@ -1185,13 +1187,14 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
               motionDurationMs: Math.ceil(frames.reduce((total, frame) => total + frame.durationMs, 0)) } : {}) };
         }
         const { width, height, mimeType } = command.mode === 'select'
-          ? await inspection.inspect(source, mime)
+          ? await inspection.inspectForImport(source, mime)
           : await inspection.inspectForPreview(source, mime);
         if (command.mode === 'select') {
           const clip = kind === 'video' && video?.extractFlaVideoAudioTrack && mime !== 'image/gif'
             ? await video.probeReferenceVideo(source, candidate.referenceRange, signal).catch(() => undefined) : undefined;
           await assertSameSource();
           return { ...candidate, sourceVersion, status: 'selected', nextCommand, ...videoActions(clip?.hasAudio),
+            ...(kind === 'image' && { sourceMimeType: mimeType, width, height }),
             ...(mime === 'image/svg+xml' && { editableSvg: {
               root: candidate.root, relativePath: candidate.relativePath, expectedSource: selectedVersion,
             } }),
@@ -1287,11 +1290,14 @@ export async function previewDesktopLibrary(command: Preview, generator: Thumbna
         await generator.generate(source, output, width, height, signal);
         const png = await readFile(output);
         await assertSameSource();
-        return { ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png',
+        const importable = mimeType === 'image/webp'
+          ? width <= MAX_SAFE_CONVERTED_IMAGE_DIM && height <= MAX_SAFE_CONVERTED_IMAGE_DIM
+          : mimeType === mime;
+        return { ...candidate, sourceVersion, status: 'ready', width, height, mimeType: 'image/png', sourceMimeType: mimeType,
           pngBase64: png.toString('base64'), capability: { image: 'supported', audio: 'unsupported',
             flaContents: 'unsupported', independentRig: 'unsupported', motionAndAssembly: 'unverified',
-            directImport: mimeType === mime ? 'supported' : 'unsupported' },
-          ...(mimeType === mime ? { nextCommand } : {}) };
+            directImport: importable ? 'supported' : 'unsupported' },
+          ...(importable ? { nextCommand } : {}) };
       } catch (error) {
         signal.throwIfAborted();
         const code = (error as NodeJS.ErrnoException | null)?.code;

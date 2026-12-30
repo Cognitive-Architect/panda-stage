@@ -1033,7 +1033,8 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 : <Image size={36} aria-hidden="true" />}
           </div>
           {chosen && <>
-            <span title={chosen.relativePath} className="arsenal-caption">{fileCaption(chosen.relativePath) || '图片'}</span>
+            <span title={chosen.relativePath} className="arsenal-caption">{fileCaption(chosen.relativePath) || '图片'}{picturePreview?.sourceMimeType === 'image/webp' &&
+              ' · WebP' + (picturePreview.width && picturePreview.height ? ' · ' + picturePreview.width + ' × ' + picturePreview.height : '')}</span>
             <div className="fla-symbol-adopt">
               <IconButton aria-label="放大查看" title="放大查看" variant="secondary" icon={<ZoomIn size={16} />}
                 disabled={!cover} onClick={() => openQuick()} />
@@ -1047,7 +1048,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
                 onClick={() => markPicture(chosen, 'keep')}>临时保留</Button>
               <Button type="button" variant="secondary" aria-pressed={choices[pictureKey(chosen)] === 'exclude'} disabled={!!activity || !!chosen.availability}
                 onClick={() => markPicture(chosen, 'exclude')}>临时排除</Button>
-              {cover && !picturePreview?.frameCount && /\.png$/iu.test(chosen.relativePath) &&
+              {cover && !picturePreview?.frameCount && picturePreview?.sourceMimeType !== 'image/webp' && /\.png$/iu.test(chosen.relativePath) &&
                 <IconButton variant="secondary" aria-label="切分图集" title="切分图集" icon={<Grid2X2 size={16} />}
                   disabled={locked || !!activity} onClick={() => setSheet(true)} />}
               {cover && <AdoptMedia {...mediaScope} key={'adopt:' + pictureKey(chosen)} selection={pictureFile(chosen)}

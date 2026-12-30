@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { initWasm, Resvg } from '@resvg/resvg-wasm';
 import { resolveMediaToolPaths } from './production-resources';
+import { SelectedSourceChangedError } from './selected-source-version';
 
 const execFileAsync = promisify(execFile);
 
@@ -55,6 +57,31 @@ export function inspectWebpDimensions(buffer: Buffer): { width: number; height: 
     }
   }
   throw new Error('Unrecognized or truncated WebP bitstream header.');
+}
+
+/** VP8X advertises animation independently of the file extension. */
+export function webpAnimationFlag(buffer: Buffer): boolean {
+  return buffer.length >= 30 && buffer.toString('ascii', 12, 16) === 'VP8X' &&
+    Boolean(buffer[20]! & 2);
+}
+
+// Validate the complete RIFF before sending it to a still-image decoder.
+// A malformed or animated container must never become a single imported frame.
+function assertStaticWebpContainer(bytes: Buffer): void {
+  if (webpAnimationFlag(bytes)) throw new UnsafeImageConversionError('Use the animated-image import path for WebP motion.');
+  if (bytes.readUInt32LE(4) !== bytes.length - 8) throw new UnsafeImageConversionError('Truncated or invalid WebP container.');
+  let imageChunks = 0;
+  for (let offset = 12; offset < bytes.length;) {
+    if (offset + 8 > bytes.length) throw new UnsafeImageConversionError('Truncated WebP chunk.');
+    const kind = bytes.toString('ascii', offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    const end = offset + 8 + size + size % 2;
+    if (end > bytes.length) throw new UnsafeImageConversionError('Truncated WebP chunk.');
+    if (kind === 'ANIM' || kind === 'ANMF') throw new UnsafeImageConversionError('Use the animated-image import path for WebP motion.');
+    if (kind === 'VP8 ' || kind === 'VP8L') imageChunks++;
+    offset = end;
+  }
+  if (imageChunks !== 1) throw new UnsafeImageConversionError('WebP still image must contain exactly one image.');
 }
 
 /**
@@ -165,12 +192,17 @@ export async function convertImageToDerivedPng(
   sourcePath: string,
   format: 'webp' | 'svg',
   outputPath: string,
+  expectedWebpSha256?: string,
 ): Promise<{ width: number; height: number }> {
   if (format === 'svg') return renderSvgPng(sourcePath, outputPath, MAX_SAFE_CONVERTED_IMAGE_DIM);
 
   // WebP -> PNG
   const rawBytes = await readFile(sourcePath);
+  if (expectedWebpSha256 && createHash('sha256').update(rawBytes).digest('hex') !== expectedWebpSha256) {
+    throw new SelectedSourceChangedError();
+  }
   const dims = inspectWebpDimensions(rawBytes);
+  assertStaticWebpContainer(rawBytes);
   if (dims.width > MAX_SAFE_CONVERTED_IMAGE_DIM || dims.height > MAX_SAFE_CONVERTED_IMAGE_DIM) {
     throw new UnsafeImageConversionError(`WebP dimensions exceed ${MAX_SAFE_CONVERTED_IMAGE_DIM}px safety limit.`);
   }
@@ -180,10 +212,10 @@ export async function convertImageToDerivedPng(
       const img = electron.nativeImage.createFromBuffer(rawBytes);
       if (!img.isEmpty()) {
         const pngBuf = img.toPNG();
-        if (pngBuf.length > 24) {
+        const size = img.getSize();
+        if (pngBuf.length > 24 && size.width === dims.width && size.height === dims.height) {
           await writeFile(outputPath, pngBuf);
-          const size = img.getSize();
-          return { width: size.width, height: size.height };
+          return dims;
         }
       }
     }
@@ -201,6 +233,16 @@ export async function convertImageToDerivedPng(
     isPackaged,
     resourcesPath: process.resourcesPath ?? '',
   });
-  await execFileAsync(ffmpegPath, ['-y', '-i', sourcePath, '-frames:v', '1', outputPath], { timeout: 15_000 });
-  return dims;
+  // The independent process must decode the very bytes checked above. Do not
+  // reopen a mutable original (including a mislabeled image) by its path.
+  const scratch = await mkdtemp(path.join(path.dirname(outputPath), '.panda-webp-'));
+  try {
+    const input = path.join(scratch, 'source.webp');
+    await writeFile(input, rawBytes, { flag: 'wx' });
+    await execFileAsync(ffmpegPath, ['-v', 'error', '-xerror', '-nostdin', '-y', '-i', input,
+      '-frames:v', '1', outputPath], { timeout: 15_000 });
+    return dims;
+  } finally {
+    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
