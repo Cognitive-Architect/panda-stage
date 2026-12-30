@@ -32,9 +32,9 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   if (!snapshot || !live()) return changed();
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
-  if (command.name === 'episode.compile' && command.sheet.version !== 1)
-    return { ok: false, code: 'INVALID_REQUEST', message: '整集计划不读取或解码录音。' };
-  const sources = command.name === 'episode.retake' ? command.lines : [...command.sheet.lines, ...(command.sheet.sounds ?? [])];
+  const sources = command.name === 'episode.retake' ? command.lines : command.sheet.version === 1
+    ? [...command.sheet.lines, ...(command.sheet.sounds ?? [])] : undefined;
+  if (!sources) return { ok: false, code: 'INVALID_REQUEST', message: '整集计划不读取或解码录音。' };
   for (const { assetId } of sources) {
     if (!assetId || lengths.has(assetId)) continue;
     const asset = snapshot.project.assets.find(a => a.id === assetId);
