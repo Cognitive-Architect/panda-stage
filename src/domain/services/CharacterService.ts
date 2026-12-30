@@ -1062,6 +1062,7 @@ export class CharacterService {
     const faceBinding = AdaptivePartsFaceBindingSchema.parse({
       targetPartId: input.targetPartId,
       ...(keepBase ? { keepBase: true } : {}),
+      ...(sameParts && current.expressionPlacements ? { expressionPlacements: current.expressionPlacements } : {}),
       replacePartIds,
       anchorRect,
       placement,
@@ -1540,10 +1541,15 @@ export class CharacterService {
       if (Object.keys(sources).length) next.expressionTalkingSources = sources;
       else delete next.expressionTalkingSources;
     }
-    if (character.mode === 'adaptive-parts' && nextExpressions.length === 0) {
-      const nextAdaptive = { ...character, expressionTalkingSources: next.expressionTalkingSources };
-      delete nextAdaptive.expressions;
-      return this.replaceCharacter(project, nextAdaptive);
+    if (next.mode === 'adaptive-parts' && next.faceBinding?.expressionPlacements?.[expressionId]) {
+      next.faceBinding = cloneAdaptivePartsFaceBinding(next.faceBinding);
+      const placements = next.faceBinding.expressionPlacements!;
+      delete placements[expressionId];
+      if (!Object.keys(placements).length) delete next.faceBinding.expressionPlacements;
+    }
+    if (next.mode === 'adaptive-parts' && nextExpressions.length === 0) {
+      delete next.expressions;
+      return this.replaceCharacter(project, next);
     }
     return this.replaceCharacter(project, {
       ...next,

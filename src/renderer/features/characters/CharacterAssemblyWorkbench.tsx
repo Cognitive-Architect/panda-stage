@@ -1834,6 +1834,23 @@ function AdaptivePartsAssemblyWorkbench({
       };
     });
   };
+  const alignedExpression = adaptiveExpressions.find(item => item.id === visual?.activeFace?.currentExpressionId);
+  const expressionPlacement = alignedExpression && activeFaceBinding?.expressionPlacements?.[alignedExpression.id];
+  const updateExpressionPlacement = (patch: { offsetX?: number; offsetY?: number; allowOverflow?: boolean } | null) => {
+    if (!alignedExpression || !activeFaceBinding) return;
+    setDefinition(definition => {
+      const faceBinding = { ...(definition.faceBinding ?? activeFaceBinding) };
+      const entries = { ...faceBinding.expressionPlacements };
+      const id = alignedExpression.id;
+      if (patch) {
+        const current = entries[id] ?? { offsetX: 0, offsetY: 0, allowOverflow: false };
+        entries[id] = { ...current, ...patch };
+      } else delete entries[id];
+      if (Object.keys(entries).length) faceBinding.expressionPlacements = entries;
+      else delete faceBinding.expressionPlacements;
+      return { ...definition, faceBinding };
+    });
+  };
   const selectedPartIds = new Set(session.selectedPartIds);
   const selectedPart = selectedPartIds.size > 1 ? null : session.draft.parts.find(
     (part) => part.partId === session.selectedPartId,
@@ -3887,6 +3904,39 @@ function AdaptivePartsAssemblyWorkbench({
                 />
                 <span>水平翻转</span>
               </label>
+              {alignedExpression && (
+                <>
+                  <div className="adaptive-parts-inspector-heading">
+                    <strong title={alignedExpression.name}>微调 · {alignedExpression.name}</strong>
+                    {expressionPlacement && (
+                      <button type="button" onClick={() => updateExpressionPlacement(null)}>重置</button>
+                    )}
+                  </div>
+                  {(['offsetX', 'offsetY'] as const).map(key => (
+                    <label className="adaptive-parts-face-field" key={key}>
+                      <span>{key === 'offsetX' ? 'X 微调' : 'Y 微调'}</span>
+                      <input
+                        data-testid={key === 'offsetX' ? 'adaptive-expression-offset-x' : 'adaptive-expression-offset-y'}
+                        type="number"
+                        value={expressionPlacement?.[key] ?? 0}
+                        onChange={event => {
+                          const value = Number(event.currentTarget.value);
+                          if (Number.isFinite(value)) updateExpressionPlacement({ [key]: value });
+                        }}
+                      />
+                    </label>
+                  ))}
+                  <label className="adaptive-character-management-flip">
+                    <input
+                      type="checkbox"
+                      data-testid="adaptive-expression-allow-overflow"
+                      checked={expressionPlacement?.allowOverflow ?? false}
+                      onChange={event => updateExpressionPlacement({ allowOverflow: event.currentTarget.checked })}
+                    />
+                    <span>允许超出脸区</span>
+                  </label>
+                </>
+              )}
             </div>
           ) : null}
           {inspectorContext === 'part' && selectedPart && selectedAdjustment ? (

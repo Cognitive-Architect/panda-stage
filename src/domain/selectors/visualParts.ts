@@ -1074,6 +1074,8 @@ function projectAdaptivePartsFaceVisual(input: {
   const placementMatrix = composeAdaptiveFaceReplacementMatrix({
     targetBaseTransform,
     anchorRect: independentTarget ? targetVisual.localRect : faceBinding!.anchorRect,
+    expressionPlacement: !independentTarget && expression
+      ? faceBinding?.expressionPlacements?.[expression.id] : undefined,
     placement: withExpressionDirection(
       independentTarget ? { scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } : faceBinding!.placement,
       chosenKind === 'expression' && expression?.flipX,

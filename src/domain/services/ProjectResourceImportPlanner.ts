@@ -2890,6 +2890,14 @@ export function buildImportedProjectCandidate(options: {
           ? {
               faceBinding: {
                 ...character.faceBinding,
+                ...(character.faceBinding.expressionPlacements ? {
+                  expressionPlacements: Object.fromEntries(
+                    Object.entries(character.faceBinding.expressionPlacements).flatMap(([id, placement]) => {
+                      const mapped = expressionIdMap.get(id);
+                      return mapped ? [[mapped, placement]] : [];
+                    }),
+                  ),
+                } : {}),
                 targetPartId: remapPartId(character.faceBinding.targetPartId),
                 replacePartIds:
                   character.faceBinding.replacePartIds.map(remapPartId),

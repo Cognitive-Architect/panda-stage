@@ -495,6 +495,12 @@ const AdaptivePartsFaceBindingV24Schema = z
     replacePartIds: z.array(IdSchema).max(64).default([]),
     /** Overlay transparent features on the original blank face. Older bindings replace it. */
     keepBase: z.boolean().optional(),
+    /** Local to this face binding. Untuned expressions retain legacy placement. */
+    expressionPlacements: z.record(IdSchema, z.strictObject({
+      offsetX: FiniteNumberSchema,
+      offsetY: FiniteNumberSchema,
+      allowOverflow: z.boolean(),
+    })).optional(),
     anchorRect: AdaptivePartsFaceAnchorRectV24Schema,
     placement: FacePlacementV22Schema.default({
       offsetX: 0,
@@ -1668,6 +1674,11 @@ export function cloneAdaptivePartsFaceBinding(
     targetPartId: binding.targetPartId,
     replacePartIds: [...binding.replacePartIds],
     ...(binding.keepBase ? { keepBase: true } : {}),
+    ...(binding.expressionPlacements ? {
+      expressionPlacements: Object.fromEntries(
+        Object.entries(binding.expressionPlacements).map(([id, entry]) => [id, { ...entry }]),
+      ),
+    } : {}),
     anchorRect: { ...binding.anchorRect },
     placement: { ...binding.placement },
   };

@@ -292,6 +292,7 @@ function createGraphicSourceProject(): {
     faceBinding: {
       targetPartId: partHeadId,
       replacePartIds: [],
+      expressionPlacements: { [exprIdleId]: { offsetX: 3, offsetY: -2, allowOverflow: true } },
       anchorRect: { x: 0, y: 0, width: 100, height: 100 },
       placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false },
     },
@@ -629,6 +630,9 @@ describe('ProjectResourceImportPlanner', () => {
     // Verify local source identities are preserved on adaptive parts
     expect(importedChar.mode).toBe('adaptive-parts');
     if (importedChar.mode === 'adaptive-parts') {
+      expect(importedChar.faceBinding?.expressionPlacements).toEqual({
+        [importedChar.expressions![0]!.id]: { offsetX: 3, offsetY: -2, allowOverflow: true },
+      });
       expect(importedChar.parts.map((p) => p.source.sourceId)).toEqual([
         'src-body-0',
         'src-head-1',
