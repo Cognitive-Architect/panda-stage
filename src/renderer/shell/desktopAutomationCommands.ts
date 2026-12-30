@@ -743,6 +743,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
           case 'subtitle.style.edit':
             return new SubtitleStyleService().update(project, operation.styleId, operation.patch);
           case 'camera.edit':
+            if (operation.edit.kind === 'coverage.inspect') throw new Error('Run coverage.inspect separately; it is a read-only inspection.');
             if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
             return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
           case 'effects.marker.foot-contact':
@@ -1924,6 +1925,10 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'camera.edit') {
+      if (command.edit.kind === 'coverage.inspect') {
+        const change = applyDesktopCameraEdit(current.project, command);
+        return outcome(current.revision, { command: command.name, ...change.value });
+      }
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCameraEdit(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
     }

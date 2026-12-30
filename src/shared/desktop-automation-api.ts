@@ -875,6 +875,7 @@ const cameraEditStep = z.strictObject({ name: z.literal('camera.edit'), shotId: 
       .omit({ timeMs: true, dialogueAnchorId: true }).partial() }),
     z.strictObject({ kind: z.literal('key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('key.remove'), timeMs: TimeMsSchema }),
+    z.strictObject({ kind: z.literal('coverage.inspect'), legacyMode: z.enum(['static', 'speaker-focus']).optional() }),
     z.strictObject({ kind: z.literal('preset.plan'), motion: CameraMotionPresetSchema }),
     z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema, overwriteExisting: z.boolean().optional() }),
   ]) });

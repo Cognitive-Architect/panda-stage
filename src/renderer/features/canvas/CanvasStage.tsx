@@ -3375,6 +3375,7 @@ export function CanvasStage({
                 shot={shot}
                 timeMs={timelineUi.currentTimeMs}
                 throughCamera={showCameraView}
+                legacyCameraMode={autoCameraEnabled ? 'speaker-focus' : 'static'}
                 cameraTool={cameraTool}
                 readOnly={playbackActive}
                 onCurveDraft={setCameraCurveDraft}

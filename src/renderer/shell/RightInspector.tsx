@@ -1292,7 +1292,7 @@ export function RightInspector({
   ) : cameraMode && currentShot ? (
     <>
       {inspectorHeading}
-      <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
+      <ShotCameraControls embedded readOnly={editingSuspended} legacyCameraMode={autoCameraEnabled ? 'speaker-focus' : 'static'} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
       {snapshot && <CameraBorrowControl key={currentShot.id} snapshot={snapshot} shot={currentShot}
         timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />}
       {snapshot ? (
