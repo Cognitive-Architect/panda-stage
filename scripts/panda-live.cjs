@@ -47,10 +47,11 @@ function streamTransport(descriptor) {
     socket = undefined;
     clear();
     if (active) {
-      const { id, reject, timer } = active;
+      const { id, reject, timer, trace, sent } = active;
       active = undefined;
       clearTimeout(timer);
-      reject(Object.assign(error, { wireRequestId: id }));
+      reject(Object.assign(error, { wireRequestId: id, sent,
+        timing: trace(error.code === 'ETIMEDOUT' ? 'timeout' : 'disconnected') }));
     }
     link.destroy();
   }
@@ -59,7 +60,7 @@ function streamTransport(descriptor) {
     const link = net.createConnection({ host: '127.0.0.1', port: descriptor.port });
     socket = link;
     link.once('connect', () => {
-      if (link === socket && active?.timings) active.connectMs = performance.now() - active.started;
+      if (link === socket) active?.send();
     });
     link.on('error', error => disconnect(link, error));
     link.on('close', () => disconnect(link, new Error('Desktop connection closed.')));
@@ -76,12 +77,13 @@ function streamTransport(descriptor) {
         if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
         observationWait = frame.observationWait === true;
         changeToken = typeof frame.changeToken === 'string' ? frame.changeToken : undefined;
-        const { id, resolve, timer, started, connected, connectMs } = active;
+        const { id, resolve, timer, trace } = active;
         active = undefined;
         clearTimeout(timer);
         clear();
         if (['UNAUTHORIZED', 'INVALID_REQUEST'].includes(frame.result.code)) disconnect(link, new Error('Request rejected.'));
-        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...(connectMs !== undefined ? { connectMs } : {}), ...frame.timing } });
+        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result,
+          timing: { ...trace('received'), ...frame.timing } });
       } catch (error) {
         disconnect(link, error);
       }
@@ -105,9 +107,20 @@ function streamTransport(descriptor) {
       const connected = Boolean(socket);
       const link = socket ?? connect();
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), (wait ?? 0) + commandTimeoutMs(command.name, command.action));
-        active = { id, resolve, reject, timer, started, connected, timings };
-        link.write(frame + '\n');
+        const timeoutMs = (wait ?? 0) + commandTimeoutMs(command.name, command.action);
+        const timer = setTimeout(() => disconnect(link, Object.assign(new Error('Desktop command timed out.'), { code: 'ETIMEDOUT' })), timeoutMs);
+        let connectMs;
+        const trace = transport => ({
+          elapsedMs: performance.now() - started, reusedConnection: connected,
+          ...(connectMs !== undefined && { connectMs }),
+          ...(timings && { wireRequestId: id, command: command.name, transport, timeoutMs }),
+        });
+        active = { id, resolve, reject, timer, trace, sent: false, send() {
+          if (!connected && timings) connectMs = performance.now() - started;
+          active.sent = true;
+          link.write(frame + '\n');
+        } };
+        if (connected) active.send();
       });
     },
     close() { if (socket) disconnect(socket, new Error('CLI stream finished.')); },
@@ -564,24 +577,31 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           if (!answer) {
             const command = isBind ? { name: 'query', target: { kind: 'project' } }
               : parsed.useBoundProject ? withBoundProject(request, bound) : request;
-            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities', 'production.status', 'production.reconcile', 'job.result.read'].includes(command.name);
+            const retryable = parallelStreamReads.has(command.name) ||
+              ['help', 'production.status', 'production.reconcile', 'job.result.read'].includes(command.name);
             try {
               answer = await transport.send(command, parsed.timings === true);
             } catch (error) {
               if (retryable) {
-                try { answer = await transport.send(command, parsed.timings === true); } catch {
+                try { answer = await transport.send(command, parsed.timings === true); } catch (second) {
                   answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not query the original desktop connection.' },
-                    recovery: await recovery() };
+                    timing: second.timing, recovery: await recovery() };
                 }
+                if (parsed.timings && answer.timing) answer.timing.retry = error.timing;
+              } else if (error.sent === false) {
+                answer = { timing: error.timing, result: { ok: false, code: 'UNAVAILABLE',
+                  message: 'Could not connect. Command was not sent. Verify the selected desktop session.' } };
               } else {
-                answer = { result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+                answer = { timing: error.timing, result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
                   wireRequestId: error.wireRequestId,
                   message: 'Connection ended before a receipt arrived. Verify the original operation or saved state; it was not repeated.' } };
               }
             }
             if (answer.result.outcomeUnknown) {
               if (parsed.useBoundProject || bound?.session.projectId === command.session?.projectId) bound = undefined;
-              if (typeof command.operationId === 'string' && !answer.result.operationId) answer.result.operationId = command.operationId;
+              for (const key of ['operationId', 'generation', 'jobId']) {
+                if (typeof command[key] === 'string' && !answer.result[key]) answer.result[key] = command[key];
+              }
             }
             if (answer.result.code === 'UNAUTHORIZED') answer.recovery = await recovery();
           }
