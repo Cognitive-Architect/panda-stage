@@ -536,6 +536,16 @@ describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (
     const src = buildSourceProjectWithTwoCharacters();
     const emptyTarget = makeBaseProject();
 
+    const actor = src.project.characters.find(c => c.id === src.charAId)!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Expected an adaptive character');
+    const expressionId = actor.expressions![0]!.id;
+    actor.faceBinding = {
+      targetPartId: actor.parts[1]!.partId, replacePartIds: [],
+      anchorRect: { x: 0, y: 0, width: 60, height: 60 },
+      placement: { scale: 1, rotationDeg: 0, flipX: false, offsetX: 0, offsetY: 0 },
+      expressionPlacements: { [expressionId]: { offsetX: 7, offsetY: -2, allowOverflow: true } },
+    };
+
     // First import: bring Character A (and SharedRigGraphic) into Target.
     const firstSelections = [{ kind: 'character' as const, id: src.charAId }];
     const firstClosure = collectProjectResourceClosure(
@@ -648,6 +658,20 @@ describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (
     });
     expect(copyBuilt.project.characters).toHaveLength(2);
     expect(copyBuilt.importedCharacters[0]!.name).toBe('大师兄 (2)');
+
+    const edited = ProjectSchema.parse(targetAfterFirst);
+    const imported = edited.characters[0]!;
+    if (imported.mode !== 'adaptive-parts') throw new Error('Expected an adaptive character');
+    const importedId = imported.expressions![0]!.id;
+    expect(importedId).not.toBe(expressionId);
+    imported.faceBinding!.expressionPlacements![importedId]!.offsetX = 8;
+    const editedAnalysis = analyzeProjectResourceReuse({
+      sourceProject: src.project, targetProject: edited, closure: firstClosure,
+    });
+    expect(editedAnalysis.reusableCharacterBySourceId.size).toBe(0);
+    expect(editedAnalysis.diagnostics).toContainEqual(expect.objectContaining({
+      kind: 'character', sourceId: src.charAId, code: 'TARGET_MODIFIED',
+    }));
   });
 
   it('AC-2: refuses silent merge when target was refined, source/dependency changed, name-only match, or internal identity is ambiguous', () => {

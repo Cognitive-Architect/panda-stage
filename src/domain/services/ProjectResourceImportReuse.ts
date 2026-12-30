@@ -1140,41 +1140,6 @@ function evaluateCharacterCompatibility(options: {
       }
     }
 
-    // faceBinding
-    if (Boolean(sourceChar.faceBinding) !== Boolean(targetChar.faceBinding)) {
-      return {
-        ok: false,
-        code: 'TARGET_MODIFIED',
-        reason: '角色面部绑定已变化，将复制为独立定义。',
-      };
-    }
-    if (sourceChar.faceBinding && targetChar.faceBinding) {
-      const {
-        targetPartId: sTgt,
-        replacePartIds: sRep,
-        ...sFbRest
-      } = sourceChar.faceBinding;
-      const {
-        targetPartId: tTgt,
-        replacePartIds: tRep,
-        ...tFbRest
-      } = targetChar.faceBinding;
-      if (
-        partIdMap.get(sTgt) !== tTgt ||
-        !stableJsonEqual(
-          sRep.map((id) => partIdMap.get(id)),
-          tRep,
-        ) ||
-        !stableJsonEqual(sFbRest, tFbRest)
-      ) {
-        return {
-          ok: false,
-          code: 'TARGET_MODIFIED',
-          reason: '角色面部绑定参数已变化，将复制为独立定义。',
-        };
-      }
-    }
-
     // headMotionBinding
     if (
       Boolean(sourceChar.headMotionBinding) !==
@@ -1402,6 +1367,51 @@ function evaluateCharacterCompatibility(options: {
       code: 'TARGET_MODIFIED',
       reason: '角色默认表情已变化，将复制为独立定义。',
     };
+  }
+
+  // A repeated import has new Part and Expression IDs, even when the
+  // authored placement values are identical.
+  if (sourceChar.mode === 'adaptive-parts' && targetChar.mode === 'adaptive-parts') {
+    if (Boolean(sourceChar.faceBinding) !== Boolean(targetChar.faceBinding)) {
+      return {
+        ok: false,
+        code: 'TARGET_MODIFIED',
+        reason: '角色面部绑定已变化，将复制为独立定义。',
+      };
+    }
+    if (sourceChar.faceBinding && targetChar.faceBinding) {
+      const {
+        targetPartId: sTgt,
+        replacePartIds: sRep,
+        expressionPlacements: sPlacements = {},
+        ...sFbRest
+      } = sourceChar.faceBinding;
+      const {
+        targetPartId: tTgt,
+        replacePartIds: tRep,
+        expressionPlacements: tPlacements = {},
+        ...tFbRest
+      } = targetChar.faceBinding;
+      if (
+        partIdMap.get(sTgt) !== tTgt ||
+        !stableJsonEqual(
+          sRep.map((id) => partIdMap.get(id)),
+          tRep,
+        ) ||
+        !stableJsonEqual(sFbRest, tFbRest) ||
+        Object.keys(sPlacements).length !== Object.keys(tPlacements).length ||
+        Object.entries(sPlacements).some(([id, placement]) => {
+          const mapped = expressionIdMap.get(id);
+          return !mapped || !stableJsonEqual(placement, tPlacements[mapped]);
+        })
+      ) {
+        return {
+          ok: false,
+          code: 'TARGET_MODIFIED',
+          reason: '角色面部绑定参数已变化，将复制为独立定义。',
+        };
+      }
+    }
   }
 
   // expressionTalkingSources
