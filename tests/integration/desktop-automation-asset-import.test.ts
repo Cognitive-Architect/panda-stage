@@ -138,8 +138,10 @@ it('reports the saved identity but not editor synchronization after an editor sw
     const importer = createDesktopAutomationAssetImporter(
       new AssetImportService({ projectService, getCurrentProjectSnapshot: readSnapshot }), readSnapshot);
     const sessionId = randomUUID();
+    const instanceId = store.getProjectInstanceId();
+    if (instanceId === null) throw new Error('The opened Project has no editor instance.');
     const command = { name: 'asset.import' as const,
-      session: { sessionId, projectId: first.project.id, instanceId: store.getProjectInstanceId() },
+      session: { sessionId, projectId: first.project.id, instanceId },
       expectedRevision: 0, paths: [path.resolve('tests/fixtures/assets/熊猫 图片.png')] };
     const request = { requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000, appVersion: '0.1.0', command };
     const result = await executeDesktopAssetImport(request, command, {

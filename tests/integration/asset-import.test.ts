@@ -773,6 +773,51 @@ describe('asset import integration', () => {
     ]);
   });
 
+  it('distinguishes a changed source during a new copy from copy corruption when metadata is unchanged', async () => {
+    const { parent, projectRoot, projectService, created, getCurrentProjectSnapshot, nextId } = await harness();
+    const source = await externalCopy(parent, '熊猫 图片.png', 'new.png');
+    const alternate = await externalCopy(parent, '另一张 图片.png', 'alternate.png');
+    const changedBytes = await readFile(alternate);
+    expect(changedBytes.length).toBe((await readFile(source)).length);
+    expect(await hash(source)).not.toBe(await hash(alternate));
+    const hashes = new HashService();
+    const readHash = hashes.hashFile.bind(hashes);
+    const canonicalSource = await realpath(source);
+    let copiedChangedBytes = false;
+    // Model stable filesystem metadata across a same-size overwrite: the
+    // initial read sees the old source, while the next copy and digest read
+    // both see the other real PNG fixture. No synthetic digest is invented.
+    vi.spyOn(hashes, 'hashFile').mockImplementation(async (...args) =>
+      args[0] === canonicalSource && copiedChangedBytes ? readHash(alternate) : readHash(...args));
+    const service = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId,
+      hashService: hashes,
+      fileSystem: new AssetImportFileSystemService({ afterTemporarySync: async ({ temporaryPath }) => {
+        await writeFile(temporaryPath, changedBytes);
+        copiedChangedBytes = true;
+      } }),
+    });
+    const operation = await service.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: [{ sourcePath: source, declaredMimeType: 'image/png' }] });
+    expect(operation.results).toMatchObject([{ inputIndex: 0, status: 'failed', code: 'ASSET_IMPORT_SOURCE_CHANGED',
+      asset: null, duplicateOfAssetId: null }]);
+    expect(operation.projectChanged).toBe(false);
+    await expectAssetsMatchProject(projectRoot);
+
+    // Identical wrong copy bytes, but the original digest really stays
+    // unchanged: report copy failure rather than asking for reselection.
+    const corruptedCopy = new AssetImportService({ projectService, getCurrentProjectSnapshot, createId: nextId,
+      fileSystem: new AssetImportFileSystemService({
+        afterTemporarySync: ({ temporaryPath }) => writeFile(temporaryPath, changedBytes),
+      }),
+    });
+    const retry = await corruptedCopy.importCandidates({ projectRoot, project: created.project, baseRevision: 0,
+      candidates: [{ sourcePath: source, declaredMimeType: 'image/png' }] });
+    expect(retry.results).toMatchObject([{ inputIndex: 0, status: 'failed', code: 'ASSET_IMPORT_COPY_FAILED',
+      asset: null, duplicateOfAssetId: null }]);
+    expect(retry.projectChanged).toBe(false);
+    await expectAssetsMatchProject(projectRoot);
+  });
+
   it('rejects a queued same-revision import before copy, then preserves both assets after retry', async () => {
     const {
       parent,

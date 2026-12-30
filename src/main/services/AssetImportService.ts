@@ -353,10 +353,22 @@ export class AssetImportService {
                 continue;
               }
               const sourceName = this.sourceName(candidate.sourcePath);
-              const version = candidate.expectedSourceVersion;
               const referenceRange = candidate.referenceRange ?? request.referenceRange;
               const matchesSelection = preparation.current;
               const sourceChanged = (): AssetImportResult => this.sourceChanged(sourceName);
+              // If the managed copy cannot be verified, distinguish a changed
+              // source from a failed copy using the captured digest. A same-size
+              // overwrite can retain Windows metadata. Do not re-read successful
+              // copies, or claim the source changed merely because a temp did.
+              const sourceChangedAfterCopyFailure = async (error: unknown) => {
+                if (error instanceof SelectedSourceChangedError) return true;
+                try {
+                  await preparation.recheckDigest();
+                  return false;
+                } catch (verificationError) {
+                  return verificationError instanceof SelectedSourceChangedError || !(await matchesSelection());
+                }
+              };
               if (!(await matchesSelection())) {
                 results.push(sourceChanged());
                 continue;
@@ -503,6 +515,10 @@ export class AssetImportService {
                     },
                   );
                 }
+                if (await sourceChangedAfterCopyFailure(error)) {
+                  results.push(sourceChanged());
+                  continue;
+                }
                 results.push({
                   sourceName,
                   status: 'failed',
@@ -537,9 +553,7 @@ export class AssetImportService {
                 const copiedHash =
                   await this.hashService.hashFile(targetPath);
                 if (copiedHash.hex !== sha256) {
-                  throw version
-                    ? new SelectedSourceChangedError()
-                    : new Error('Source content changed while the import copy was in progress.');
+                  throw new Error('Copied content differs from the captured import source.');
                 }
                 if (copiedMedia.kind === 'video') {
                   if (!this.videoProbe || completion) throw new Error('Reference video import is unavailable in this operation.');
@@ -555,7 +569,7 @@ export class AssetImportService {
                 if (completion) throw new Error('替身图片复制后校验失败。', { cause: error });
                 await this.fileSystem.rollbackImportedFile(targetPath);
                 removePendingFile(pendingFiles, targetPath);
-                if (error instanceof SelectedSourceChangedError || !(await matchesSelection())) {
+                if (await sourceChangedAfterCopyFailure(error)) {
                   results.push(sourceChanged());
                   continue;
                 }
