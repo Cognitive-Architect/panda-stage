@@ -3564,6 +3564,8 @@ export async function startDesktopAutomation(options: {
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,
           root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
+            : command.name === 'export.start' && [...production.values()].some(job => job.activeExportJobId === command.jobId)
+              ? failure('INVALID_REQUEST', 'Production owns this export. Use production.status to check its progress.')
             : jobs.request(command, root, false, canSealPackage, command.name === 'project.save-as' && command.sourceOperationId
               ? async () => capturePortableProductionProgress(recoveryStore, command.sourceOperationId!, root,
                 await savedProductionProject(root, command.session.projectId), command.expectedRevision,
