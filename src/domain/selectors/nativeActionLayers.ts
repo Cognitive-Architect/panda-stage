@@ -77,6 +77,7 @@ function splitAtFace(graphic: Graphic, target: Path, replace: boolean, hide: Pat
 export function projectNativeActionFace(
   project: Project, character: AdaptivePartsCharacter, action: LayerVisualParts,
   assembly: readonly LayerVisualPart[], projected: readonly LayerVisualPart[],
+  head?: { ids: readonly string[]; translateX: number; translateY: number },
 ): LayerVisualPart[] | undefined {
   const graphic = action.flaGraphic;
   if (!graphic?.structureFrame) return;
@@ -193,6 +194,16 @@ export function projectNativeActionFace(
     const split = splitAtFace(graphic, target, replace, hide);
     if (!split) return;
     const originalPart = action.parts[0]!;
+    // A head binding belongs to a particular exposure. Never guess paths in
+    // a replacement pose. Keep each foreground drawing at its original depth.
+    const paths = head && samePose ? character.parts.flatMap(part => {
+      const source = part.visualSource;
+      return head.ids.includes(part.partId) && source?.kind === 'fla-graphic' &&
+        bound?.kind === 'fla-graphic' && source.animationId === bound.animationId && source.nodePath?.length === 1 ? [source.nodePath] : [];
+    }) : [];
+    const moving = (node: Node) => paths.some(path => sameNodePath(node.path, path));
+    const move = head && paths.length && path && paths.some(candidate => sameNodePath(candidate, path))
+      ? translation(head.translateX, head.translateY) : undefined;
     function nativePart(visual: Graphic, slot: string): LayerVisualPart {
       return {
         ...originalPart, partId: originalPart.partId + ':' + slot,
@@ -200,8 +211,24 @@ export function projectNativeActionFace(
         localRect: { x: 0, y: 0, ...visual.canvas },
       };
     }
-    return [nativePart(split.behind, 'back'), ...overlays,
-      ...(split.front ? [nativePart(split.front, 'front')] : [])]
+    function pieces(visual: Graphic, slot: string) {
+      if (!move) return [nativePart(visual, slot)];
+      const groups: { moving: boolean; rows: Row[] }[] = [];
+      for (const row of visual.layers ?? []) {
+        for (const node of row.nodes) {
+          const follows = moving(node);
+          if (groups.at(-1)?.moving !== follows) groups.push({ moving: follows, rows: [] });
+          groups.at(-1)!.rows.push({ ...row, nodes: [node] });
+        }
+      }
+      return groups.map((group, index) => {
+        const part = nativePart(sliceVisual(visual, group.rows), slot + index);
+        return group.moving ? { ...part, imageTransform: multiply(move, origin) } : part;
+      });
+    }
+    const controlsAtHead = move ? overlays.map(part => ({ ...part, imageTransform: multiply(move, part.imageTransform) })) : overlays;
+    return [...pieces(split.behind, 'back'), ...controlsAtHead,
+      ...(split.front ? pieces(split.front, 'front') : [])]
       .map((part, drawOrder) => ({ ...part, drawOrder }));
   }
 }

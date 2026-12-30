@@ -17,7 +17,8 @@ type Compile = Extract<DesktopAutomationRendererRequest['command'], { name: 'epi
 
 /** Read one recording at a time through the same verified bridge used by voice auditions.
  * Decoder padding on MP3 files is not spoken time. Do not accept durations from the wire. */
-export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequest, command: Compile,
+export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequest, command: Compile |
+  Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.retake' }>,
   canCommit: () => boolean, run: (lengths: ReadonlyMap<string, number>) => DesktopAutomationResult): Promise<DesktopAutomationResult> {
   const snapshot = editorProjectStore.getSnapshot();
   const live = () => canCommit() && Date.now() < request.deadlineMs && editorProjectStore.getSnapshot() === snapshot &&
@@ -29,7 +30,8 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   if (!snapshot || !live()) return changed();
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
-  for (const { assetId } of [...command.sheet.lines, ...(command.sheet.sounds ?? [])]) {
+  const sources = command.name === 'episode.retake' ? command.lines : [...command.sheet.lines, ...(command.sheet.sounds ?? [])];
+  for (const { assetId } of sources) {
     if (lengths.has(assetId)) continue;
     const asset = snapshot.project.assets.find(a => a.id === assetId);
     const unavailable = (): DesktopAutomationResult => ({ ok: false, code: 'INVALID_REQUEST',

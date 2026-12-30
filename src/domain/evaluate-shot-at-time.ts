@@ -210,6 +210,7 @@ export interface EvaluatedLayer {
   };
   /** Runtime-only Head Group transform projected from the active Dialogue. */
   headGroupTransform?: EvaluatedHeadGroupTransform;
+  speechHeadPartIds?: readonly string[];
   anchor: 'center';
   x: number;
   y: number;

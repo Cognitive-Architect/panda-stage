@@ -623,6 +623,7 @@ function clearHeadGroupMotion(evaluatedShot: EvaluatedShot): EvaluatedShot {
       if (!layer.headGroupTransform) return layer;
       const neutralLayer = { ...layer };
       delete neutralLayer.headGroupTransform;
+      delete neutralLayer.speechHeadPartIds;
       return neutralLayer;
     }),
   };
@@ -643,7 +644,7 @@ function projectResolvedHeadMotion(
     const character = project.characters.find(({ id }) => id === line.characterId);
     const supportsHeadMotion =
       (character?.mode === 'composite' && Boolean(character.head)) ||
-      (character?.mode === 'adaptive-parts' && Boolean(character.headMotionBinding?.partIds.length));
+      (character?.mode === 'adaptive-parts' && Boolean(line.speechHeadPartIds?.length || character.headMotionBinding?.partIds.length));
     if (!character || !supportsHeadMotion) return layer;
     const headGroupTransform = resolveTalkingHeadMotionTransform(
       neutralShot.timeMs - startMs, endMs - startMs,
@@ -651,7 +652,7 @@ function projectResolvedHeadMotion(
     );
     if (!headGroupTransform.translateX && !headGroupTransform.translateY && !headGroupTransform.rotationDeg) return layer;
     changed = true;
-    return { ...layer, headGroupTransform };
+    return { ...layer, headGroupTransform, speechHeadPartIds: line.speechHeadPartIds };
   });
   return changed ? { ...neutralShot, layers } : neutralShot;
 }

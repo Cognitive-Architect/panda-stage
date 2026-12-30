@@ -1505,6 +1505,16 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   }),
   z.strictObject({ name: z.literal('fla.sound.import'), ...Scene, expectedRevision: TimeMsSchema,
     inspectionSessionId: z.uuid(), soundId: FlaSoundImportRequestSchema.shape.soundId }),
+  z.strictObject({ name: z.literal('episode.retake'), ...Scene, expectedRevision: TimeMsSchema,
+    mode: z.enum(['plan', 'apply']),
+    lines: z.array(z.strictObject({
+      shotId: z.uuid(), dialogueId: z.uuid(), expectedText: z.string(), expectedAssetId: z.uuid(),
+      text: z.string().trim().min(1).max(8000), assetId: z.uuid(), allowExtend: z.boolean().optional(),
+      headPartIds: z.array(z.uuid()).min(1).max(128).optional(),
+      listener: z.strictObject({ layerId: z.uuid(), expressionId: z.uuid(),
+        beforeEndMs: z.int().positive(), holdMs: z.int().positive() }).optional(),
+    })).min(1).max(50),
+  }),
   z.strictObject({ name: z.literal('episode.compile'), ...GuardedScene, mode: z.enum(['plan', 'apply']),
     sheet: z.strictObject({
       version: z.literal(1), backgroundLayerId: z.uuid().optional(),

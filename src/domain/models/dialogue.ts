@@ -170,6 +170,7 @@ export const DialogueV22Schema = z
     subtitleAnchorY: z.number().finite().min(0).max(1).optional(),
     subtitleRevealMs: SubtitleRevealMsSchema.optional(),
     autoSpeechDisabled: z.boolean().optional(),
+    speechHeadPartIds: z.array(IdSchema).min(1).max(128).optional(),
     preparedAudio: PreparedDialogueAudioSchema.optional(),
     voiceSplice: DialogueVoiceSpliceSchema.optional(),
     audioDurationMode: z.enum(['auto', 'manual']).optional(),

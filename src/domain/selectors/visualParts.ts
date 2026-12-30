@@ -2571,9 +2571,10 @@ function resolveLayerVisualPartsBase(
     });
     parts = [...faceProjection.parts];
     const headDelta = evaluated.headGroupTransform;
-    const boundHeadPartIds = character.headMotionBinding?.partIds;
+    const boundHeadPartIds = evaluated.speechHeadPartIds ?? character.headMotionBinding?.partIds;
     if (
       headDelta &&
+      !(nativeAction && evaluated.speechHeadPartIds) &&
       boundHeadPartIds &&
       boundHeadPartIds.length > 0 &&
       (headDelta.translateX !== 0 || headDelta.translateY !== 0)
@@ -2599,7 +2600,8 @@ function resolveLayerVisualPartsBase(
       });
     }
     if (nativeAction) {
-      const composite = projectNativeActionFace(project, character, nativeAction, assembly, parts);
+      const composite = projectNativeActionFace(project, character, nativeAction, assembly, parts,
+        evaluated.speechHeadPartIds && headDelta ? { ids: evaluated.speechHeadPartIds, ...headDelta } : undefined);
       if (!composite) return nativeAction;
       parts = composite;
     }
