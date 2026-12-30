@@ -18,6 +18,7 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   writeFile,
 } from 'node:fs/promises';
@@ -891,6 +892,66 @@ it('shares Main validation within each candidate but rechecks source bytes acros
     status: 'BLOCK', issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE' })]),
   });
   await fixture.service.dispose();
+});
+
+it('freezes actual image and recording bytes before source replacement and identifies a changed preflight source', async () => {
+  const png = encodeRgbaPng({ width: 16, height: 16, data: new Uint8Array(16 * 16 * 4).fill(255) });
+  const wav = Buffer.alloc(44 + 1600);
+  wav.write('RIFF', 0); wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(1600, 40);
+  const base = buildProject(), soundId = randomUUID();
+  const project = ProjectSchema.parse({ ...base,
+    assets: [...base.assets.map(asset => ({ ...asset, name: asset.id === IDS.assetBg ? '需恢复版本的原件' : asset.name,
+      width: 16, height: 16, sha256: hash(png), relativePath: 'assets/' + asset.id + '.png' })),
+      { id: soundId, kind: 'audio', name: '原录音', mimeType: 'audio/wav', relativePath: 'assets/voice.wav', sha256: hash(wav), durationMs: 100 }],
+    shots: [{ ...base.shots[0], audioClips: [{ id: randomUUID(), assetId: soundId, name: '原录音', role: 'sfx',
+      startMs: 0, endMs: 100, offsetMs: 0, volume: 1 }] }],
+  });
+  const reader = new MainProjectAssetReader(), fixture = await harness({ project, reader });
+  const folder = path.join(fixture.root, 'real-queue');
+  const store = () => new ExportQueueStore(folder, {
+    encryptStringAsync: async content => Buffer.from(content),
+    decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
+  }, { getCurrentProjectSnapshot: () => null, mediaReader: new MainProjectAssetReader() });
+  const jobId = randomUUID(), request = { jobId, outputPath: path.join(fixture.outputDirectory, 'queue.mp4'),
+    target: { format: 'mp4', scope: { kind: 'project' } } } as const;
+  const bg = project.assets.find(a => a.id === IDS.assetBg)!;
+  const replacement = Uint8Array.from(png); replacement[replacement.length - 1] ^= 1;
+  const changedAudio = Buffer.from(wav); changedAudio.writeInt16LE(1234, 44);
+  try {
+    for (const asset of project.assets) await writeFile(path.join(fixture.projectRoot, asset.relativePath), asset.kind === 'audio' ? wav : png);
+    const frozen = await store().freeze(fixture.projectRoot, fixture.getCurrent(), request, new AbortController().signal);
+    // Same-length in-place overwrite and replacement at exactly the old paths.
+    await writeFile(path.join(fixture.projectRoot, bg.relativePath), replacement);
+    const from = path.join(fixture.projectRoot, 'assets', 'voice-next.wav');
+    await writeFile(from, changedAudio);
+    await rename(from, path.join(fixture.projectRoot, 'assets', 'voice.wav'));
+    fixture.setCurrent({ ...fixture.getCurrent(), revision: 8, project: { ...project, name: '后续编辑' } });
+    const recovered = await store().acquire(frozen.snapshotId, jobId);
+    expect(recovered.candidate.project.name).toBe(project.name);
+    expect(recovered.candidate.renderSettings).toEqual(frozen.renderSettings);
+    expect(Buffer.from(await readFrozenMediaBytes(recovered.media.find(m => m.assetId === IDS.assetBg)!))).toEqual(Buffer.from(png));
+    expect(Buffer.from(await readFrozenMediaBytes(recovered.media.find(m => m.assetId === soundId)!))).toEqual(wav);
+    await store().release(frozen.snapshotId, jobId);
+    await writeFile(path.join(fixture.projectRoot, bg.relativePath), png);
+    await writeFile(path.join(fixture.projectRoot, 'assets', 'voice.wav'), wav);
+    const size = reader.getByteLength.bind(reader);
+    vi.spyOn(reader, 'getByteLength').mockImplementation(async (root, asset) => {
+      const result = await size(root, asset);
+      if (asset.id === IDS.assetBg) await writeFile(path.join(root, asset.relativePath), replacement);
+      return result;
+    });
+    const selection = await selectOutput(fixture, 'not-adopted.mp4');
+    const blocked = await fixture.service.prepare(requestFor(fixture, selection.selectionId));
+    expect(blocked).toMatchObject({ status: 'BLOCK', issues: expect.arrayContaining([
+      expect.objectContaining({ code: 'REQUIRED_MEDIA_UNAVAILABLE', location: expect.stringContaining('需恢复版本的原件') }),
+    ]) });
+    expect(await readdir(fixture.outputDirectory)).toEqual([]);
+  } finally {
+    await fixture.service.dispose();
+  }
 });
 
 it('keeps bounded observation staging isolated and falls back to the owned disk store', async () => {
