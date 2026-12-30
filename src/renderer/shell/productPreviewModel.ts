@@ -390,6 +390,8 @@ export function buildProductPreviewImagePlan(
       fallbackAssetIds,
       visual.resources.fallback.map((resource) => resource.assetId),
     );
+    // Load alternative openings, but the original mouth alone is enough for recovery.
+    appendUnique(fallbackAssetIds, activeFace?.compatibleMouthAssetIds ?? []);
     appendUnique(
       resolvedCandidateAssetIds,
       visual.resources.candidates.map((resource) => resource.assetId),
@@ -569,7 +571,7 @@ export function applyProductPreviewMouthFallback(
       ...layer,
       assetId: layer.characterAction ? layer.assetId : activeFace.fallbackAssetId ?? '',
       ...(layer.mouthPose?.target.kind === 'mouth' && { mouthFallbackPartId: layer.mouthPose.target.partId }),
-      mouthPose: undefined,
+      mouthPose: activeFace.compatibleMouthAssetIds?.length ? layer.mouthPose : undefined,
       talkingAnimationElapsedMs: undefined,
       mouthOverrideAssetId: null,
       ...(layer.mouthOpen === undefined ? {} : { mouthOpen: false }),

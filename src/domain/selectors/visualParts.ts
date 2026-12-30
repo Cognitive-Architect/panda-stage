@@ -95,6 +95,7 @@ import {
   resolveCharacterFaceSource,
   resolveCharacterFaceSourceOrNull,
   isWholeFaceMouthSource,
+  compatibleMouthOpenings,
   findTalkingAnimation,
   listCharacterTalkingSources,
   listTalkingAnimationImageIds,
@@ -281,6 +282,7 @@ export interface ActiveCharacterFace {
   visualSource?: CharacterFaceSource;
   fallbackVisualSource?: CharacterFaceSource;
   mouthResourceAssetIds?: readonly string[];
+  compatibleMouthAssetIds?: readonly string[];
   currentExpressionId: string;
   currentExpressionAssetId: string;
   source: 'expression' | 'mouth';
@@ -930,15 +932,21 @@ function projectAdaptivePartsFaceVisual(input: {
     isImageUnavailable,
   } = input;
   const faceBinding = character.faceBinding;
-  const poseSource = input.expressionOnly ? undefined : evaluated.mouthPose?.source;
-  const resolvedPose = poseSource ? resolveCharacterFaceSourceOrNull(project, poseSource) : null;
-  const poseUnavailable = isImageUnavailable && (
-    (resolvedPose?.assetId && isImageUnavailable(resolvedPose.assetId)) ||
-    resolvedPose?.flaGraphic?.resourceAssetIds.some(isImageUnavailable)
-  );
-  const poseAsset = poseUnavailable ? null : resolvedPose;
-  const independentTarget = !input.expressionOnly && evaluated.mouthPose?.target.kind === 'mouth'
-    ? evaluated.mouthPose.target.partId : undefined;
+  const pose = input.expressionOnly ? undefined : evaluated.mouthPose;
+  const independentTarget = pose?.target.kind === 'mouth' ? pose.target.partId : undefined;
+  const compatibleMouthAssetIds = new Set<string>();
+  let poseSource = pose?.source;
+  let poseAsset: ReturnType<typeof resolveCharacterFaceSourceOrNull> = null;
+  for (const option of pose ? [pose, ...compatibleMouthOpenings(character, pose)] : []) {
+    const resolved = resolveCharacterFaceSourceOrNull(project, option.source);
+    if (!isResolvedFaceRenderable(resolved, validImageAssetIds)) continue;
+    const ids = resolved.flaGraphic?.resourceAssetIds ?? (resolved.assetId ? [resolved.assetId] : []);
+    if (option !== pose) ids.forEach(id => compatibleMouthAssetIds.add(id));
+    if (poseAsset || (option === pose && evaluated.mouthFallbackPartId) ||
+      ids.some(id => !validImageAssetIds.has(id) || isImageUnavailable?.(id))) continue;
+    poseSource = option.source;
+    poseAsset = resolved;
+  }
   const expressionProjection = independentTarget && independentTarget !== faceBinding?.targetPartId
     ? projectAdaptivePartsFaceVisual({ ...input, expressionOnly: true, preservePartId: independentTarget }) : undefined;
   // Never fit an expression to a missing mouth slot, or a mouth to the entire face.
@@ -1121,6 +1129,7 @@ function projectAdaptivePartsFaceVisual(input: {
     currentExpressionId: expression?.id ?? '',
     ...(chosenSource.kind === 'fla-graphic' ? { visualSource: chosenSource } : {}),
     ...(mouthAsset?.flaGraphic ? { mouthResourceAssetIds: mouthAsset.flaGraphic.resourceAssetIds } : {}),
+    ...(compatibleMouthAssetIds.size ? { compatibleMouthAssetIds: [...compatibleMouthAssetIds] } : {}),
     ...(chosenKind === 'mouth' && expressionSource?.kind === 'fla-graphic'
       ? { fallbackVisualSource: expressionSource }
       : {}),

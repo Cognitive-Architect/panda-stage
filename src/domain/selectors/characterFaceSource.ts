@@ -5,7 +5,7 @@ import type { AnimationFrame, ProjectAnimationDefinition } from '../models/anima
 import { isTalkingAnimationPlaybackInRange, resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline, sampleTimedFrames, timedPlaybackFrames } from './animationSourceTimeline';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { findAnimationById, findAssetById } from './projectCollectionIndex';
-import { isFlaGraphicDefinition, resolveMouthVisualSource, type Character, type CharacterFaceSource, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
+import { isFlaGraphicDefinition, resolveMouthVisualSource, type Character, type CharacterFaceSource, type MouthPose, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
 
 type ResolvedFace = {
   width: number;
@@ -40,6 +40,23 @@ export function independentMouthPair(character: Character) {
       return { rest, open };
     }
   }
+}
+
+/** Only the actor's mapped openings on the same artwork are interchangeable. */
+export function compatibleMouthOpenings(character: Character, pose: MouthPose): MouthPose[] {
+  const set = character.mouthPoseSet;
+  const target = pose.target;
+  if (!set || target.kind !== 'mouth' || set.restPoseId === pose.id) return [];
+  const { open, wide, round, closed } = set.analyzerMapping;
+  const ids = new Set([open, wide, round]);
+  if (!ids.delete(pose.id)) return [];
+  ids.delete(set.restPoseId);
+  ids.delete(closed);
+  return [...ids].flatMap(id => {
+    const candidate = set.poses.find(other => other.id === id);
+    return candidate?.target.kind === 'mouth' && candidate.target.partId === target.partId &&
+      !isWholeFaceMouthSource(character, candidate.source) ? [candidate] : [];
+  });
 }
 
 export function findTalkingAnimation(project: Project, animationId: string | undefined): ProjectAnimationDefinition | undefined {

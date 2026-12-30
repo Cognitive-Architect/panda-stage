@@ -233,7 +233,7 @@ function mouthExpressionFallback(
     ...evaluated,
     assetId: evaluated.characterAction ? evaluated.assetId : fallbackAssetId ?? '',
     ...(evaluated.mouthPose?.target.kind === 'mouth' && { mouthFallbackPartId: evaluated.mouthPose.target.partId }),
-    mouthPose: undefined,
+    mouthPose: visual.activeFace.compatibleMouthAssetIds?.length ? evaluated.mouthPose : undefined,
     talkingAnimationElapsedMs: undefined,
     mouthOverrideAssetId: null,
     ...(evaluated.mouthOpen === undefined ? {} : { mouthOpen: false }),

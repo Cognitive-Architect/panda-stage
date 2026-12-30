@@ -413,6 +413,29 @@ it.each([false, true])('uses one independent mouth for open/rest cues and restor
     expect(rule?.partId).toBe(`${layerId}:${mouthId}`);
     expect(rule?.fallbackAssetIds).toContain(IDS.assetChar);
   }
+  const wide = crypto.randomUUID(), spare = crypto.randomUUID();
+  const alternatives = ProjectSchema.parse({
+    ...edited, assets: [...edited.assets, imageAsset(spare, '咧嘴')],
+    characters: edited.characters.map(character => character.id === characterId && character.mouthPoseSet
+      ? { ...character, mouthPoseSet: { ...character.mouthPoseSet,
+        poses: [...character.mouthPoseSet.poses, { id: wide, name: '咧嘴', target, source: { kind: 'image', assetId: spare } }],
+        analyzerMapping: { ...character.mouthPoseSet.analyzerMapping, open, wide } } } : character),
+  });
+  const plan = buildProductPreviewImagePlan(alternatives, shot, frame);
+  expect(plan.fallbackAssetIds).toContain(spare);
+  expect(plan.mouthFallbacks.find(rule => rule.sourceAssetId === MOUTH_OPEN_ASSET)?.fallbackAssetIds).not.toContain(spare);
+  expect(collectExportPreparationMedia(alternatives).find(row => row.asset.id === spare)?.optionalExpression).toBe(true);
+  const requested = frame.layers.find(layer => layer.id === layerId)!;
+  const substituted = resolveLayerVisualParts(alternatives, shot, requested, 250, id => id === MOUTH_OPEN_ASSET);
+  expect(substituted.parts.filter(part => part.visible).map(part => part.assetId)).toEqual([...features, spare]);
+  const playback = applyProductPreviewMouthFallback(alternatives, shot, frame, missing);
+  expect(resolveLayerVisualParts(alternatives, shot, playback.layers.find(layer => layer.id === layerId)!, 250).parts)
+    .toEqual(substituted.parts);
+  readyAssetIds.add(spare);
+  expect(resolveEditorTemporalAssetResolution(alternatives, shot, frame, readyAssetIds, new Map(), undefined, missing)
+    .visualsByLayer.get(layerId)?.parts).toEqual(substituted.parts);
+  const bothMissing = resolveLayerVisualParts(alternatives, shot, requested, 250, id => id === MOUTH_OPEN_ASSET || id === spare);
+  expect(bothMissing.parts.filter(part => part.visible).map(part => part.assetId)).toEqual(restored);
 });
 
 it('allows missing Graphic mouth artwork at export but still requires its shared body and original mouth', () => {

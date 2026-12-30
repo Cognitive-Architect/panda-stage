@@ -8,7 +8,7 @@ import type {
 } from '../evaluate-shot-at-time';
 import { audioClipSourceTimeMs } from '../audio-contract';
 import { resolveMouthPoseEvent } from '../services/mouthPoses';
-import { independentMouthPair, isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
+import { compatibleMouthOpenings, independentMouthPair, isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
 import type { AudioClip, CharacterPartVisualSource, FlaGraphicDefinition, ImageAsset, Layer, Project, Shot } from '../models';
 import { selectDialoguePerformanceBySpeakerLayer } from './dialogue-speaker';
 import { isFlaGraphicDefinition } from '../models/animation';
@@ -257,11 +257,10 @@ export function listShotRuntimeImageAssets(
         ? pose.id === set.restPoseId || pose.id === openId || events?.has(pose.id)
         : events?.get(pose.id) === true;
       if (!used) continue;
-      const face = resolveCharacterFaceSourceOrNull(project, pose.source);
-      const resourceIds = face?.flaGraphic?.resourceAssetIds ?? (face?.assetId ? [face.assetId] : []);
-      for (const id of resourceIds) {
-        const asset = assetIndex.get(id);
-        if (asset?.kind === 'image') assets.set(id, asset);
+      for (const option of [pose, ...compatibleMouthOpenings(character, pose)]) {
+        const face = resolveCharacterFaceSourceOrNull(project, option.source);
+        const resourceIds = face?.flaGraphic?.resourceAssetIds ?? (face?.assetId ? [face.assetId] : []);
+        resourceIds.forEach(addImage);
       }
     }
   }

@@ -306,9 +306,14 @@ function addShotVisualAssets(
         // A missing Graphic dependency restores the whole mouth. Keep any shared
         // artwork that the original mouth or the rest of the actor still uses.
         const mouthIds = new Set(visual.activeFace.mouthResourceAssetIds ?? [visual.activeFace.assetId]);
+        const alternatives = new Set(visual.activeFace.compatibleMouthAssetIds);
+        for (const id of alternatives) {
+          const asset = project.assets.find(candidate => candidate.id === id);
+          if (asset?.kind === 'image') addUsage(entries, asset, fallbackUsage, true);
+        }
         const partId = `${evaluatedLayer.id}:${pose.target.partId}`;
         const restored = resolveLayerVisualParts(project, shot, evaluatedLayer, timeMs,
-          id => mouthIds.has(id), { collectCandidates: false });
+          id => mouthIds.has(id) || alternatives.has(id), { collectCandidates: false });
         if (restored.parts.some(part => part.partId === partId && part.visible)) {
           for (const resource of restored.resources.required) mouthIds.delete(resource.assetId);
           optionalMouthIds = mouthIds;
