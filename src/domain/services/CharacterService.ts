@@ -445,11 +445,14 @@ export class CharacterService {
     return this.finish(project, { ...project, voiceProfiles: project.voiceProfiles.map(row => row.id === profileId ? profile : row) });
   }
 
-  setDefaultSpeechPerformance(project: Project, characterId: string, performance: SpeechPerformance): Project {
+  setDefaultSpeechPerformance(project: Project, characterId: string, performance: SpeechPerformance | null): Project {
     const character = this.character(project, characterId);
-    const value = SpeechPerformanceSchema.parse(performance);
+    const value = performance === null ? undefined : SpeechPerformanceSchema.parse(performance);
     if (character.defaultSpeechPerformance === value) return project;
-    return this.finish(project, { ...project, characters: project.characters.map(row => row.id === characterId ? { ...row, defaultSpeechPerformance: value } : row) });
+    const updated = { ...character };
+    if (value === undefined) delete updated.defaultSpeechPerformance;
+    else updated.defaultSpeechPerformance = value;
+    return this.finish(project, { ...project, characters: project.characters.map(row => row.id === characterId ? updated : row) });
   }
 
   setDefaultVoiceProfile(project: Project, characterId: string, profileId: string): Project {

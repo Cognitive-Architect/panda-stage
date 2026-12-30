@@ -184,7 +184,7 @@ describe('Issue #495 Character visual identity parity', () => {
       .map(([control]) => control.match(/\bvalue=\{([^}]+)\}/u)?.[1]).sort())
       .toEqual([
         "dialogue.speakerLayerId === null ? 'missing' : dialogue.speakerLayerId ?? 'auto'",
-        "dialogue.speechPerformance ?? 'calm'",
+        "dialogue.speechPerformance ?? 'auto'",
         "dialogue.voiceContext ?? 'speech'",
         "dialogue.voiceProfileInherits ? 'inherit' : dialogue.voiceProfileId",
         "subtitleEditScope === 'character' && !character ? 'shared' : subtitleEditScope",

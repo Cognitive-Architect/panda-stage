@@ -628,8 +628,9 @@ export function DialogueInspector({
     <>
     <label className="dialogue-field">
       <span>说话演法</span>
-      <select aria-label="说话演法" disabled={readOnly} value={dialogue.speechPerformance ?? 'calm'}
-        onChange={({currentTarget}) => report('speaker', () => dialogueStore.update(dialogue.id, { speechPerformance: SpeechPerformanceSchema.parse(currentTarget.value) }), '演法设置失败。')}>
+      <select aria-label="说话演法" disabled={readOnly} value={dialogue.speechPerformance ?? 'auto'}
+        onChange={({currentTarget}) => report('speaker', () => dialogueStore.update(dialogue.id, { speechPerformance: currentTarget.value === 'auto' ? 'auto' : SpeechPerformanceSchema.parse(currentTarget.value) }), '演法设置失败。')}>
+        <option value="auto">自动</option>
         {SpeechPerformanceSchema.options.map(value => <option key={value} value={value}>{SPEECH_PERFORMANCE_LABELS[value]}</option>)}
       </select>
     </label>

@@ -87,7 +87,8 @@ function VoiceProfiles({ characterId, disabled }: { characterId: string; disable
   return (
     <details className="character-settings-section character-voice-profiles">
       <summary>声音配置</summary>
-      <label>新对白默认演法<select value={character.defaultSpeechPerformance ?? 'calm'} disabled={disabled} onChange={event => run(() => { characterStore.setDefaultSpeechPerformance(characterId, SpeechPerformanceSchema.parse(event.currentTarget.value), snapshot); })}>
+      <label>新对白默认演法<select value={character.defaultSpeechPerformance ?? 'auto'} disabled={disabled} onChange={event => run(() => { characterStore.setDefaultSpeechPerformance(characterId, event.currentTarget.value === 'auto' ? null : SpeechPerformanceSchema.parse(event.currentTarget.value), snapshot); })}>
+        <option value="auto">自动</option>
         {SpeechPerformanceSchema.options.map(value => <option key={value} value={value}>{SPEECH_PERFORMANCE_LABELS[value]}</option>)}
       </select></label>
       <label>默认声音<select value={character.defaultVoiceProfileId} disabled={disabled}

@@ -162,7 +162,8 @@ export interface UpdateDialogueInput extends VoiceSelection {
   subtitleStyleInherits?: boolean;
   subtitleLocalStyle?: SubtitleStyleOverride | null;
   autoSpeechDisabled?: boolean;
-  speechPerformance?: Dialogue['speechPerformance'] | null;
+  /** 'auto' clears this line's explicit performance; null reapplies the character default. */
+  speechPerformance?: Dialogue['speechPerformance'] | 'auto' | null;
   audioDurationMode?: Dialogue['audioDurationMode'];
   subtitleWindow?: { startMs: number; endMs: number } | null;
 }
@@ -759,7 +760,7 @@ export class DialogueService {
       }
     }
     if (input.speechPerformance !== undefined && next.characterId) {
-      const performance = input.speechPerformance === null
+      const performance = input.speechPerformance === 'auto' ? undefined : input.speechPerformance === null
         ? this.character(project, next.characterId).defaultSpeechPerformance : SpeechPerformanceSchema.parse(input.speechPerformance);
       if (performance !== next.speechPerformance) {
         next = { ...next };

@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
-import { CharacterService, DialogueService } from '../../src/domain';
+import { CharacterService, DialogueService, ProjectSchema } from '../../src/domain';
 import { RightInspector } from '../../src/renderer/shell/RightInspector';
 import { dialogueSelectionStore } from '../../src/renderer/stores/dialogueSelectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -38,8 +38,23 @@ it('creates a second real profile and chooses default and thought independently 
     await act(async () => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
     expect(editorProjectStore.getSnapshot()).toBe(unchanged);
     expect(editorProjectStore.getSnapshot()!.project.voiceProfiles[0]).not.toHaveProperty('settingsEdited');
+    expect(select('新对白默认演法').value).toBe('auto');
     await choose('新对白默认演法', 'angry');
     expect(editorProjectStore.getSnapshot()!.project.characters[0]?.defaultSpeechPerformance).toBe('angry');
+    await choose('新对白默认演法', 'calm');
+    expect(editorProjectStore.getSnapshot()!.project.characters[0]?.defaultSpeechPerformance).toBe('calm');
+    await choose('新对白默认演法', 'auto');
+    expect(select('新对白默认演法').value).toBe('auto');
+    expect(editorProjectStore.getSnapshot()!.project.characters[0]).not.toHaveProperty('defaultSpeechPerformance');
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(unchanged.project.shots);
+    const newLine = new DialogueService().createManyTimed(editorProjectStore.getSnapshot()!.project, {
+      shotId: IDS.shot, lines: [{ characterId: IDS.character, text: '自动新句', startMs: 0, endMs: 500 }],
+    }).project.shots[0]!.dialogues[0]!;
+    expect(newLine).not.toHaveProperty('speechPerformance');
+    await act(async () => { expect(editorProjectStore.undo()).toBe(true); });
+    expect(select('新对白默认演法').value).toBe('calm');
+    await act(async () => { expect(editorProjectStore.redo()).toBe(true); });
+    expect(select('新对白默认演法').value).toBe('auto');
     await choose('编辑配置', 'new');
     await type('配置名称', '心声');
     await type('合成语速', '0.8');
@@ -74,6 +89,15 @@ it('changes a line voice in the docked inspector without replacing its visual Ch
     { characterId: IDS.character, speakerLayerId: IDS.layerChar, text: '测试', startMs: 0, endMs: 500, durationMode: 'manual' },
   ] }).project;
   const initial = project.shots[0]!.dialogues[0]!;
+  // A role's prospective default must neither rewrite old lines nor prevent
+  // an explicit return of one line to unassigned automatic arrangement.
+  project = actors.setDefaultSpeechPerformance(project, IDS.character, 'angry');
+  expect(project.shots[0]!.dialogues[0]).toEqual(initial);
+  // Preserve an authored cue, not just an empty timeline, across the reset.
+  project = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === IDS.shot ? {
+    ...shot, timelineEvents: [...shot.timelineEvents, { id: crypto.randomUUID(), layerId: IDS.layerChar,
+      type: 'mouth-cue', state: 'rest', startMs: 200, endMs: 200 }],
+  } : shot) });
   expect(initial.speakerLayerId).toBe(IDS.layerChar);
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
@@ -94,10 +118,28 @@ it('changes a line voice in the docked inspector without replacing its visual Ch
     expect([...voice.options].map(option => option.value)).toEqual(['inherit', IDS.voiceProfile, thoughtId]);
     expect(voice.value).toBe('inherit');
     const performance = host.querySelector<HTMLSelectElement>('select[aria-label="说话演法"]')!;
+    expect(performance.value).toBe('auto');
     await choose(performance, 'offscreen');
     expect(line()).toMatchObject({ speechPerformance: 'offscreen', voiceProfileId: IDS.voiceProfile });
     await choose(performance, 'excited');
     expect(line().speechPerformance).toBe('excited');
+    await choose(performance, 'calm');
+    expect(line().speechPerformance).toBe('calm');
+    const service = new DialogueService();
+    expect(() => service.setSpeechArrangement(editorProjectStore.getSnapshot()!.project, IDS.shot, initial.id, 'classic')).toThrow('显式演法');
+    await choose(performance, 'auto');
+    expect(performance.value).toBe('auto');
+    expect(line()).toEqual(initial);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+    for (const arrangement of ['classic', 'natural', 'refined'] as const) {
+      const candidate = service.setSpeechArrangement(editorProjectStore.getSnapshot()!.project, IDS.shot, initial.id, arrangement);
+      expect(candidate.shots[0]!.dialogues[0]).toEqual({ ...initial, speechArrangement: arrangement });
+      expect(candidate.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+    }
+    await act(async () => { expect(editorProjectStore.undo()).toBe(true); });
+    expect(performance.value).toBe('calm');
+    await act(async () => { expect(editorProjectStore.redo()).toBe(true); });
+    expect(performance.value).toBe('auto');
     await choose(context, 'thought');
     expect(line()).toMatchObject({ characterId: IDS.character, voiceProfileId: thoughtId, voiceContext: 'thought' });
     await choose(voice, IDS.voiceProfile);
