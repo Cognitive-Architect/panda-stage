@@ -481,3 +481,75 @@ describe('DirectStagePainter PinWarp', () => {
     },
   );
 });
+
+it('retries an incompatible encoded hold as ordinary CFR within that GOP, without disabling a compatible shorter hold', async () => {
+  vi.resetModules();
+  const submitted: number[][] = [];
+  let changeDecoderConfig = false;
+  const scope = { postMessage: noop as (value: unknown) => void,
+    onmessage: noop as (event: { data: DirectBatchWorkerInMessage }) => void };
+  vi.stubGlobal('self', scope);
+  vi.stubGlobal('OffscreenCanvas', class {
+    getContext() { return { ...frameTarget().ctx, rect: noop, fillRect: noop }; }
+  });
+  vi.stubGlobal('VideoFrame', class {
+    readonly timestamp: number;
+    constructor(_source: unknown, init: { timestamp: number }) { this.timestamp = init.timestamp; }
+    close() {}
+  });
+  // Protocol fixture from the H.264 POC=0 compatibility regression: the avcC
+  // admits CAVLC P-Skip, but only three non-reference skips per held picture.
+  // This is not a real encoder or a claim of physical hardware acceleration.
+  const avcC = Uint8Array.from([1, 66, 0, 30, 0xff, 0xe1, 0, 7,
+    0x67, 66, 0, 30, 0xf4, 0x4a, 0x20, 1, 0, 4, 0x68, 0xce, 0x3c, 0x80]);
+  const fakeIdr = Uint8Array.from([0, 0, 0, 4, 0x65, 0x88, 0x84, 0x00]);
+  vi.stubGlobal('VideoEncoder', class {
+    state = 'configured'; encodeQueueSize = 0;
+    private readonly timestamps: number[] = [];
+    constructor(private callbacks: VideoEncoderInit) { submitted.push(this.timestamps); }
+    configure() {}
+    encode(frame: { timestamp: number }, options: { keyFrame: boolean }) {
+      this.timestamps.push(frame.timestamp);
+      const description = new Uint8Array(avcC);
+      if (changeDecoderConfig && this.timestamps.length > 1) {
+        description[3] = 31; description[11] = 31;
+      }
+      this.callbacks.output({ timestamp: frame.timestamp, byteLength: fakeIdr.length,
+        type: options.keyFrame ? 'key' : 'delta', copyTo: (dest: Uint8Array) => dest.set(fakeIdr),
+      } as unknown as EncodedVideoChunk, { decoderConfig: { codec: 'avc1', description } });
+    }
+    async flush() {}
+    close() { this.state = 'closed'; }
+  });
+  await import('../../src/export-renderer/direct-batch.worker');
+  const send = (data: DirectBatchWorkerInMessage) => new Promise(resolve => {
+    scope.postMessage = resolve;
+    scope.onmessage({ data });
+  });
+  const project = buildProject(), jobId = crypto.randomUUID(), shot = project.shots[0]!;
+  shot.layers = [];
+  shot.backgroundLayerId = null;
+  shot.dialogues = [];
+  expect(await send({ type: 'init', jobId, project, cameraMode: 'static', media: [],
+    encoderConfig: { codec: 'avc1.42001e', width: 32, height: 32, fps: 24, bitrateKbps: 100,
+      hardwareAcceleration: 'prefer-software', hardwareAccelerated: false },
+    renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 32, height: 32 },
+  })).toMatchObject({ type: 'ready' });
+  const frames = (count: number) => Array.from({ length: count }, (_, frameIndex) => ({
+    frameIndex, timeMs: 0, shotId: shot.id, shotLocalTimeMs: 0,
+  }));
+  const long = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 0, frames: frames(5) } });
+  expect(long).toMatchObject({ type: 'segment-done', totalFrames: 5,
+    chunkRepeatCounts: [1, 1, 1, 1, 1], paintedFrames: 1, discardedPass: { paintedFrames: 1 } });
+  expect(submitted).toEqual([[0], [0, 41667, 83333, 125000, 166667]]);
+  const short = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 1, frames: frames(4) } });
+  expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, chunkRepeatCounts: [4], paintedFrames: 1 });
+  expect(short).not.toHaveProperty('discardedPass');
+  expect(submitted.at(-1)).toEqual([0]);
+
+  // Even an ordinary CFR retry is unsafe when later access units advertise
+  // a different decoder configuration; don't publish a mixed-description GOP.
+  changeDecoderConfig = true;
+  expect(await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 2, frames: frames(5) } }))
+    .toMatchObject({ type: 'segment-failed', fallbackReason: 'decoder-config-changed' });
+});

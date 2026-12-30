@@ -14,7 +14,7 @@ import type {
   ExportVideoBatchSegmentSpec,
 } from '../shared/export-types';
 import { MAX_RAW_EXPORT_FRAME_BYTES } from '../shared/export-types';
-import { canExpandAvccWithPSkip } from '../shared/h264-pskip';
+import { canExpandAvccWithPSkip, expandAvccGopWithPSkip } from '../shared/h264-pskip';
 import {
   buildDialogueSubtitleCues,
   resolveActiveSubtitleCaptions,
@@ -270,13 +270,21 @@ async function runVideoEncoderPass(
 
   const encoder = new VideoEncoder({
     output: (chunk, metadata) => {
-      if (metadata?.decoderConfig?.description && !avcC) {
+      if (metadata?.decoderConfig?.description) {
         const desc = metadata.decoderConfig.description;
         const src =
           ArrayBuffer.isView(desc)
             ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
             : new Uint8Array(desc);
-        avcC = new Uint8Array(src); // owned copy safe for transfer
+        if (!avcC) {
+          avcC = new Uint8Array(src); // owned copy safe for transfer
+        } else if (src.byteLength !== avcC.byteLength || src.some((byte, index) => byte !== avcC![index])) {
+          // Main muxes each closed segment with exactly one sample description.
+          // Never quietly label later access units with the first decoder config.
+          encodeError = Object.assign(new Error('WebCodecs decoder configuration changed within a segment.'),
+            { fallbackReason: 'decoder-config-changed' });
+          return;
+        }
       }
       if (chunk.timestamp <= lastChunkTimestampUs) {
         hasTimestampReordering = true;
@@ -542,7 +550,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
 
     // 2. Encode unique frames via zero-copy OffscreenCanvas -> VideoFrame -> WebCodecs VideoEncoder.
     const hasRepeats = runs.length < segment.frames.length;
-    const capKey = `${cfg.codec}:${cfg.hardwareAcceleration}:${cfg.width}x${cfg.height}`;
+    const capKey = `${cfg.codec}:${cfg.hardwareAcceleration}:${cfg.width}x${cfg.height}@${cfg.fps}:${cfg.bitrateKbps}`;
     const knownPSkip = pskipCapabilityCache.get(capKey);
     const tryPSkip = hasRepeats && knownPSkip !== false;
 
@@ -550,11 +558,22 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     const avccSupportsPSkip = canExpandAvccWithPSkip(pass.avcC);
     pskipCapabilityCache.set(capKey, avccSupportsPSkip);
 
-    // If this segment relied on P-Skip but a hardware CABAC encoder produced a
-    // non-P-Skip-expandable avcC, retry cleanly submitting duplicate GPU VideoFrames
-    // (still skipping OffscreenCanvas repaints; subsequent segments know immediately!).
+    // A supported decoder configuration is necessary but not sufficient. The
+    // actual access units and hold lengths must also meet the same expansion
+    // contract enforced by Main before muxing. If that proof fails, re-encode
+    // only this GOP with ordinary CFR submissions; keep other verified segments.
+    // Remember only avcC support, not a run-specific rejection (e.g. long POC=0
+    // hold), so another compatible GOP can still benefit from P-Skip.
+    let expands = avccSupportsPSkip;
+    if (tryPSkip && expands) {
+      try {
+        expands = Boolean(expandAvccGopWithPSkip(pass.avcC, pass.chunks.map((data, index) => ({
+          data, isSync: pass.chunkFlags[index] === 1, repeatCount: pass.chunkRepeatCounts[index]!,
+        }))));
+      } catch { expands = false; }
+    }
     let discardedPass: ExportEncodedVideoBatchSegment['discardedPass'];
-    if (tryPSkip && !avccSupportsPSkip) {
+    if (tryPSkip && !expands) {
       discardedPass = { paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
       pass = await runVideoEncoderPass(runs, cfg, false, jobId);
     }
