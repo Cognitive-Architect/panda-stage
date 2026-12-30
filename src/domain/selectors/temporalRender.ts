@@ -273,6 +273,13 @@ export function listShotRuntimeImageAssets(
       ...visual.resources.candidates,
       ...visual.resources.fallback,
     ];
+    if (layer.characterAction) {
+      // A shot starting on an action still needs the ordinary character when it ends.
+      const ordinary = resolveLayerVisualParts(project, shot, {
+        ...layer, characterAction: undefined, animationFrame: undefined,
+      });
+      resources.push(...ordinary.resources.required, ...ordinary.resources.candidates, ...ordinary.resources.fallback);
+    }
     for (const resource of resources) {
       const asset = assetIndex.get(resource.assetId);
       if (asset?.kind === 'image') {
@@ -528,7 +535,7 @@ function projectResolvedMouth(
         changed = true;
         return {
           ...restored,
-          assetId:
+          assetId: layer.characterAction ? layer.assetId :
             expression?.assetId ??
             (layerCharacter.mode === 'adaptive-parts' ? '' : layer.assetId),
           mouthOverrideAssetId: null,
@@ -597,7 +604,7 @@ function projectResolvedMouth(
     changed = true;
     return {
       ...layer,
-      assetId: mouthAsset?.id ?? layer.assetId,
+      assetId: layer.characterAction ? layer.assetId : mouthAsset?.id ?? layer.assetId,
       mouthOverrideAssetId: mouthAsset?.id ?? null,
       ...(layerCharacter.mouthOpenVisualSource ? { mouthOpen: true } : {}),
     };

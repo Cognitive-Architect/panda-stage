@@ -412,14 +412,14 @@ export function buildProductPreviewImagePlan(
       ownerCharacter?.mode === 'adaptive-parts' ? ownerCharacter.faceBinding?.targetPartId : undefined;
     const adaptiveTargetPartId = targetPartId ? `${visual.ownerLayerId}:${targetPartId}` : null;
     const activeMouthPart = visual.parts.find(
-      (part) =>
-        ((part.slot === 'face' || part.slot === 'single') &&
-          (part.assetId === visual.activeFace?.assetId || Boolean(part.flaGraphic))) ||
-        (adaptiveTargetPartId !== null && part.partId === adaptiveTargetPartId),
+      (part) => adaptiveTargetPartId !== null
+        ? part.partId === adaptiveTargetPartId
+        : (part.slot === 'face' || part.slot === 'single') &&
+          (part.assetId === visual.activeFace?.assetId || Boolean(part.flaGraphic)),
     );
     if (
       visual.activeFace?.source === 'mouth' &&
-      (visual.activeFace.fallbackAssetId || visual.activeFace.fallbackVisualSource || talking) &&
+      (visual.activeFace.fallbackAssetId || visual.activeFace.fallbackVisualSource || talking || poseTarget?.kind === 'mouth') &&
       activeMouthPart
     ) {
       for (const assetId of visual.activeFace.mouthResourceAssetIds ?? [visual.activeFace.assetId]) {
@@ -427,7 +427,8 @@ export function buildProductPreviewImagePlan(
           partId: activeMouthPart.flaGraphic ? `${visual.ownerLayerId}:fla-graphic-resource:${assetId}` : activeMouthPart.partId,
           sourceAssetId: assetId,
           fallbackAssetId: visual.activeFace.fallbackAssetId ?? '',
-          ...(visual.activeFace.fallbackVisualSource || talking ? { fallbackAssetIds: visual.resources.fallback.map(resource => resource.assetId) } : {}),
+          ...(visual.activeFace.fallbackVisualSource || talking || poseTarget?.kind === 'mouth'
+            ? { fallbackAssetIds: visual.resources.fallback.map(resource => resource.assetId) } : {}),
         });
       }
     }
@@ -550,7 +551,8 @@ export function applyProductPreviewMouthFallback(
     if (
       activeFace?.source !== 'mouth' ||
       (!failedMouthAssetIds.has(activeFace.assetId) && !activeFace.mouthResourceAssetIds?.some(id => failedMouthAssetIds.has(id))) ||
-      (!activeFace.fallbackAssetId && !activeFace.fallbackVisualSource && layer.talkingAnimationElapsedMs === undefined)
+      (!activeFace.fallbackAssetId && !activeFace.fallbackVisualSource &&
+        layer.mouthPose?.target.kind !== 'mouth' && layer.talkingAnimationElapsedMs === undefined)
     ) {
       return layer;
     }
@@ -565,7 +567,7 @@ export function applyProductPreviewMouthFallback(
     changed = true;
     return {
       ...layer,
-      assetId: activeFace.fallbackAssetId ?? '',
+      assetId: layer.characterAction ? layer.assetId : activeFace.fallbackAssetId ?? '',
       ...(layer.mouthPose?.target.kind === 'mouth' && { mouthFallbackPartId: layer.mouthPose.target.partId }),
       mouthPose: undefined,
       talkingAnimationElapsedMs: undefined,

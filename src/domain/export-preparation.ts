@@ -160,9 +160,12 @@ function referenceLabelsForShot(
 
 function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
   const times = new Set<number>([0]);
-  const attachmentLayerIds = new Set(shot.timelineEvents.flatMap((event) =>
-    event.type === 'character-part-attachment' ? [event.layerId] : []));
   for (const event of shot.timelineEvents) {
+    // Baked actions can replace the body and reveal the ordinary parts at the end.
+    if (event.type === 'character-action') {
+      times.add(event.startMs);
+      if (event.endMs < shot.durationMs) times.add(event.endMs);
+    }
     if (
       event.type === 'expression' ||
       event.type === 'character-skin' ||
@@ -184,13 +187,6 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
           times.add(key.timeMs);
         }
       }
-    }
-  }
-  // A baked Character action can hide the Parts at a switch point; as its
-  // half-open interval ends, sample what the formal renderer actually reveals.
-  for (const event of shot.timelineEvents) {
-    if (event.type === 'character-action' && attachmentLayerIds.has(event.layerId) && event.endMs < shot.durationMs) {
-      times.add(event.endMs);
     }
   }
   for (const layer of shot.layers) {
@@ -304,6 +300,20 @@ function addShotVisualAssets(
         evaluatedLayer,
         timeMs,
       );
+      const pose = evaluatedLayer.mouthPose;
+      let optionalMouthId: string | undefined;
+      if (pose?.target.kind === 'mouth' && pose.source.kind === 'image' &&
+        visual.activeFace?.source === 'mouth' && visual.activeFace.assetId === pose.source.assetId) {
+        // Only tolerate a missing pose when the renderer actually restores the original mouth.
+        const { assetId } = pose.source;
+        const partId = `${evaluatedLayer.id}:${pose.target.partId}`;
+        const restored = resolveLayerVisualParts(project, shot, evaluatedLayer, timeMs,
+          id => id === assetId, { collectCandidates: false });
+        if (restored.parts.some(part => part.partId === partId && part.visible) &&
+          !restored.resources.required.some(resource => resource.assetId === assetId)) {
+          optionalMouthId = assetId;
+        }
+      }
       for (const resource of [
         ...visual.resources.required,
         ...visual.resources.fallback,
@@ -320,7 +330,7 @@ function addShotVisualAssets(
         const face = visual.activeFace;
         addUsage(
           entries, asset, labels.length > 0 ? labels : fallbackUsage,
-          Boolean(
+          optionalMouthId === asset.id || Boolean(
             face?.originalPartsFallback &&
             face.currentExpressionAssetId === asset.id &&
             (face.source === 'expression' || face.assetId !== asset.id),
