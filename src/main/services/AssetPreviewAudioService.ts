@@ -391,17 +391,30 @@ export class AssetPreviewAudioService {
       const sourcePath = await this.resolveAssetPath(request.projectRoot, asset.relativePath);
       if (!sourcePath) throw new Error('audio source is outside project assets');
       const before = await stat(sourcePath, { bigint: true });
-      if (!before.isFile() || before.size <= 0n || before.size > BigInt(ASSET_PREVIEW_AUDIO_MAX_BYTES)) {
+      if (!before.isFile() || before.size <= 0n) {
         throw new Error('audio source size is outside preview limits');
       }
       if (request.expectedByteLength !== undefined && before.size !== BigInt(request.expectedByteLength)) {
         throw new Error('audio source size changed after preview preflight');
+      }
+      const exceedsCapacity = before.size > BigInt(ASSET_PREVIEW_AUDIO_MAX_BYTES);
+      if (exceedsCapacity) {
+        // The existing bounded format inspection detects malformed headers.
+        // It does not verify every sample or hash an oversized recording.
+        const inspected = await this.inspectionService.inspect(sourcePath, asset.mimeType);
+        if (inspected.kind !== 'audio' || inspected.mimeType !== asset.mimeType) {
+          throw new Error('source media metadata does not match the project');
+        }
       }
       const after = await stat(sourcePath, { bigint: true });
       const beforeFingerprint = this.fileFingerprint(before);
       const afterFingerprint = this.fileFingerprint(after);
       if (!beforeFingerprint || beforeFingerprint !== afterFingerprint) {
         throw new Error('audio source changed while its size was measured');
+      }
+      if (exceedsCapacity) {
+        return this.failure('ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED', request.assetId,
+          'The audio source exceeds the 64 MiB audition capacity; the complete source has not been verified.');
       }
       return {
         ok: true,

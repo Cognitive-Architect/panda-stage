@@ -91,7 +91,11 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs 
         const info = await window.pandaStage.assets.getAudioInfo(request);
         if (!isCurrent()) return;
         if (!info.ok) {
-          fail('无法读取音频。请检查源文件是否存在、格式是否为 WAV 或 MP3，以及大小是否超过 64 MiB。', true);
+          if (info.error.code === 'ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED') {
+            fail('音频超过 64 MiB，无法试听。未核对完整录音，仍可换用已有可用素材。');
+          } else {
+            fail('无法读取音频。请检查源文件是否存在、格式是否为 WAV 或 MP3。', true);
+          }
           return;
         }
         const native = await window.pandaStage.assets.readAudio({ ...request, expectedByteLength: info.byteLength });

@@ -63,6 +63,7 @@ const AssetPreviewAudioErrorResponseSchema = z
           'ASSET_PREVIEW_AUDIO_NOT_AUDIO',
           'ASSET_PREVIEW_AUDIO_HASH_MISMATCH',
           'ASSET_PREVIEW_AUDIO_READ_FAILED',
+          'ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED',
         ]),
         message: z.string().trim().min(1).max(1_000),
         assetId: z.string().trim().min(1).max(200),
