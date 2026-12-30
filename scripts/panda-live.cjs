@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 const fs = require('node:fs/promises');
 const { createHash, randomUUID } = require('node:crypto');
-const { constants } = require('node:fs');
+const { constants, existsSync } = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const LIBRARY_BOARD_CHECKPOINT_LIMIT = 256 * 1024;
 const LOCAL_SHORT_REQUEST_LIMIT = 64 * 1024;
 const LOCAL_PRODUCTION_REQUEST_LIMIT = 256 * 1024;
@@ -839,10 +841,73 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode.',
+  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+
+// Match the installed resource layout independently of Node-mode vs packaged
+// application bootstrap. Installed media must never use environment/PATH tools.
+function resolveStoryboardMediaExecutable() {
+  if (process.platform === 'win32') {
+    const scriptDir = path.win32.dirname(__filename);
+    const resourcesDir = path.win32.dirname(scriptDir);
+    if (path.win32.basename(__filename).toLowerCase() === 'panda-live.cjs' &&
+        path.win32.basename(scriptDir).toLowerCase() === 'automation' &&
+        path.win32.basename(resourcesDir).toLowerCase() === 'resources') {
+      return { executable: path.win32.join(resourcesDir, 'media', 'ffmpeg.exe'), installed: true };
+    }
+    const development = path.win32.resolve(scriptDir, '..', 'node_modules', '@ffmpeg-installer', 'win32-x64', 'ffmpeg.exe');
+    return { executable: process.env.PANDA_STAGE_FFMPEG_PATH?.trim() || (existsSync(development) ? development : 'ffmpeg.exe'), installed: false };
+  }
+  return { executable: process.env.PANDA_STAGE_FFMPEG_PATH?.trim() || 'ffmpeg', installed: false };
+}
+
+// Derived overview only: the original observation PNGs stay untouched.
+async function composeStoryboardOverview(dir, cells) {
+  const { executable, installed } = resolveStoryboardMediaExecutable();
+  const fontSource = process.platform === 'win32'
+    ? path.join(process.env.WINDIR || 'C:/Windows', 'Fonts', 'arial.ttf')
+    : '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+  const fontFile = path.join(dir, '.overview-font.ttf');
+  const target = path.join(dir, 'overview.png');
+  const columns = Math.min(3, cells.length);
+  const rows = Math.ceil(cells.length / columns);
+  const args = ['-v', 'error', '-nostdin', '-n', '-filter_complex_threads', '1'];
+  const filters = [];
+  for (let index = 0; index < columns * rows; index++) {
+    const cell = cells[index];
+    const input = cell?.file;
+    if (input) args.push('-threads', '1', '-i', input);
+    else args.push('-f', 'lavfi', '-i', 'color=c=0x282c36:s=384x216:d=0.04');
+    const label = cell ? 'Shot ' + cell.shotId + '  F' + cell.frameIndex : ' ';
+    const status = cell && !input ? 'MISSING - see manifest' : '';
+    filters.push('[' + index + ':v]scale=384:216:force_original_aspect_ratio=decrease,pad=384:216:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24,pad=384:252:0:36:color=0x16181d' +
+      ",drawtext=fontfile=.overview-font.ttf:fontsize=12:fontcolor=white:x=8:y=3:text='" + label + "'" +
+      (status ? ",drawtext=fontfile=.overview-font.ttf:fontsize=13:fontcolor=white:x=8:y=20:text='" + status + "'" : '') + '[c' + index + ']');
+  }
+  for (let row = 0; row < rows; row++) {
+    const inputs = Array.from({ length: columns }, (_, col) => '[c' + (row * columns + col) + ']').join('');
+    filters.push(inputs + (columns === 1 ? 'null' : 'hstack=inputs=' + columns) + '[r' + row + ']');
+  }
+  filters.push(Array.from({ length: rows }, (_, row) => '[r' + row + ']').join('') +
+    (rows === 1 ? 'null' : 'vstack=inputs=' + rows) + '[overview]');
+  try {
+    if (installed) await fs.access(executable, constants.R_OK);
+    await fs.copyFile(fontSource, fontFile, constants.COPYFILE_EXCL);
+    await promisify(execFile)(executable, [...args, '-filter_complex', filters.join(';'), '-map', '[overview]',
+      '-frames:v', '1', '-threads', '1', 'overview.png'],
+    { cwd: dir, windowsHide: true, timeout: 20_000, maxBuffer: 64 * 1024 });
+    if (!(await fs.lstat(target)).isFile()) throw new Error('No overview image published.');
+    return { status: 'completed', file: 'overview.png', columns, rows };
+  } catch {
+    await fs.rm(target, { force: true }).catch(() => {});
+    return { status: 'unavailable', message: (installed && !existsSync(executable) ? 'Installed FFmpeg is missing; reinstall Panda Stage from a complete distribution. ' : '') +
+      'Overview PNG composition unavailable; the original PNGs and exact retry receipt remain in this directory.', columns, rows };
+  } finally {
+    await fs.rm(fontFile, { force: true }).catch(() => {});
+  }
+}
 
 async function runStoryboard(descriptor, input, folder) {
   const { session, expectedRevision, projectPage, sampleLimit = projectPage ? 2 : 4, frameIndexesByShot = {}, output, region, cameraMode } = input;
@@ -931,6 +996,7 @@ async function runStoryboard(descriptor, input, folder) {
             : data.frames.length > sampleLimit)) {
         throw new Error(data.error || 'No completed formal frame receipt for this exact Project, revision and Shot.');
       }
+      record.snapshotId = data.snapshotId;
       for (const frame of data.frames) {
         if (typeof frame.path !== 'string' || path.dirname(path.resolve(frame.path)) !== path.resolve(data.outputPath) ||
           !(await fs.lstat(frame.path)).isFile() || path.extname(frame.path).toLowerCase() !== '.png') {
@@ -943,7 +1009,6 @@ async function runStoryboard(descriptor, input, folder) {
           width: frame.width, height: frame.height,
           reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
       }
-      record.snapshotId = data.snapshotId;
       if (data.renderSettings) record.renderSettings = data.renderSettings;
       if (data.captureRegion) record.captureRegion = data.captureRegion;
       record.status = 'completed';
@@ -952,23 +1017,43 @@ async function runStoryboard(descriptor, input, folder) {
       if (record.code === 'REVISION_CONFLICT' || record.code === 'STALE_SESSION') break;
     }
   }
-  for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, ...shotDetails?.get(shotId), status: 'not-started', frames: [] });
+  for (const shotId of shotIds.slice(shots.length)) {
+    const indexes = frameIndexesByShot[shotId];
+    shots.push({ shotId, ...shotDetails?.get(shotId), status: 'not-started',
+      samples: indexes ? { kind: 'frames', frameIndexes: indexes } : { kind: 'milestones', limit: sampleLimit }, frames: [] });
+  }
   if (page && shots.some(shot => ['REVISION_CONFLICT', 'STALE_SESSION'].includes(shot.code))) {
     page = { ...page, nextOffset: null, interrupted: true };
   }
-  const allSucceeded = shots.every(shot => shot.status === 'completed');
+  const exactOverview = shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
+  const cells = exactOverview ? shots.map(shot => {
+    const frameIndex = shot.samples.frameIndexes[0];
+    const frame = shot.frames.find(item => item.frameIndex === frameIndex);
+    return { shotId: shot.shotId, frameIndex, ...(shot.name && { name: shot.name }),
+      ...(frame ? { status: 'completed', file: frame.file, snapshotId: shot.snapshotId }
+        : { status: 'missing', reason: shot.message || shot.status }) };
+  }) : undefined;
+  const missing = shots.flatMap(shot => shot.samples.kind === 'frames'
+    ? shot.samples.frameIndexes.filter(index => !shot.frames.some(frame => frame.frameIndex === index))
+      .map(frameIndex => ({ shotId: shot.shotId, frameIndex })) : []);
+  const retry = missing.length ? { session, expectedRevision, shotIds: [...new Set(missing.map(item => item.shotId))],
+    frameIndexesByShot: Object.fromEntries([...new Set(missing.map(item => item.shotId))].map(shotId =>
+      [shotId, missing.filter(item => item.shotId === shotId).map(item => item.frameIndex)])),
+    ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}) } : undefined;
+  const overview = cells ? { ...await composeStoryboardOverview(dir, cells), cells } : undefined;
+  const allSucceeded = shots.every(shot => shot.status === 'completed') && (!overview || overview.status === 'completed');
   const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
-    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots };
+    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots, ...(overview ? { overview } : {}), ...(retry ? { retry, retryGuidance: 'Retry only while the exact session and revision remain current. Otherwise start a new overview; never merge different revisions.' } : {}) };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
   const markup = shots.map((shot, index) => `<section><h2>Shot ${(shot.index ?? index) + 1} · ${htmlEscape(shot.name ?? shot.shotId)}</h2>
     ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}
-    <div class="frames">${shot.frames.map(frame => `<figure><img src="${frame.file}" alt="Shot frame">
-    <figcaption>${htmlEscape(frame.shotTimeMs)} ms · ${htmlEscape(frame.reasons.join(', '))}</figcaption></figure>`).join('')}</div></section>`).join('');
+    <div class="frames">${shot.frames.map(frame => `<figure><a href="${frame.file}"><img src="${frame.file}" alt="Shot frame"></a>
+    <figcaption>F${htmlEscape(frame.frameIndex)} · ${htmlEscape(frame.shotTimeMs)} ms · ${htmlEscape(frame.reasons.join(', '))}</figcaption></figure>`).join('')}</div></section>`).join('');
   const indexPath = path.join(dir, 'index.html');
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
-    `<h1>Storyboard · revision ${expectedRevision}</h1>${markup}`, { flag: 'wx' });
-  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(page ? { page } : {}) } };
+    `<h1>Storyboard · revision ${expectedRevision}</h1>${overview?.file ? '<p><a href="overview.png">Overview PNG</a></p>' : overview ? '<p>' + htmlEscape(overview.message) + '</p>' : ''}${retry ? '<p>Missing exact frames: see manifest.json retry receipt. Retry at this same revision only.</p>' : ''}${markup}`, { flag: 'wx' });
+  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
 }
 
 const libraryBoard = {

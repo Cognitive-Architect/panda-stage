@@ -1,5 +1,6 @@
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -865,7 +866,7 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
   const projectId = IDS.project;
   const shotIds = [IDS.shot, 'e778b11d-8746-4075-84dc-a77d2a8af64a'];
   const pngPath = path.join(dir, 'verified.png');
-  await writeFile(pngPath, Buffer.from('89504e470d0a1a0a', 'hex'));
+  await writeFile(pngPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAFUlEQVR4nGNgYPhHIhrVMKph2GoAAAvM/gFuVngMAAAAAElFTkSuQmCC', 'base64'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 14 };
   const sender = { id: 21, mainFrame: senderFrame, isLoadingMainFrame: () => false,
@@ -925,8 +926,14 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     expect(await readFile(path.join(path.dirname(storyboard.data.indexPath), 'frame-1.png')))
       .toEqual(await readFile(pngPath));
     const scopedInput = { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [12] } };
-    const scoped = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput));
+    // A previously supported one-Shot exact frame must succeed even when the
+    // optional cross-Shot composition executable cannot be launched.
+    const scoped = JSON.parse((await exec(process.execPath,
+      [cli, '--session-dir', dir, '--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput)],
+      { env: { ...process.env, PANDA_STAGE_FFMPEG_PATH: path.join(dir, 'no-ffmpeg-executable') } })).stdout);
     expect(scoped).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true } });
+    expect(scoped.data).not.toHaveProperty('overviewStatus');
+    expect(await readFile(path.join(path.dirname(scoped.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
     expect(frameObservation.request).toHaveBeenLastCalledWith(expect.objectContaining({
       shotId: shotIds[1], expectedRevision: 10, samples: { kind: 'frames', frameIndexes: [12] },
     }), expect.any(String));
@@ -965,6 +972,25 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     const oldPage = await pageRun(1, 9);
     expect(oldPage).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(frameObservation.request).toHaveBeenCalledTimes(6);
+
+    const sixShotIds = [...shotIds, ...Array.from({ length: 4 }, () => randomUUID())];
+    const exactInputs = { session, expectedRevision: 10, shotIds: sixShotIds,
+      frameIndexesByShot: Object.fromEntries(sixShotIds.map(id => [id, [id === shotIds[1] ? 11 : 12]])) };
+    const partial = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(exactInputs))
+      .catch(error => JSON.parse(error.stdout));
+    expect(partial).toMatchObject({ ok: true, data: { allSucceeded: false, frameCount: 5, overviewStatus: 'completed',
+      retry: { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [11] } } } });
+    const partialManifest = JSON.parse(await readFile(partial.data.manifestPath, 'utf8'));
+    expect(partialManifest.overview).toMatchObject({ columns: 3, rows: 2, file: 'overview.png', cells: [
+      { shotId: shotIds[0], frameIndex: 12, status: 'completed', file: 'frame-1.png', snapshotId: 'frozen' },
+      { shotId: shotIds[1], frameIndex: 11, status: 'missing' },
+      ...sixShotIds.slice(2).map((shotId, index) => ({ shotId, frameIndex: 12, status: 'completed', file: 'frame-' + (index + 2) + '.png' })),
+    ] });
+    const sheet = await readFile(partial.data.overviewPath);
+    expect(sheet.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+    expect([sheet.readUInt32BE(16), sheet.readUInt32BE(20)]).toEqual([1152, 504]);
+    expect(await readFile(path.join(path.dirname(partial.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
+    expect(await readFile(partial.data.indexPath, 'utf8')).toContain('href="frame-1.png"');
 
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });
