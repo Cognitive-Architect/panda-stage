@@ -5,7 +5,7 @@ import type { AnimationFrame, ProjectAnimationDefinition } from '../models/anima
 import { isTalkingAnimationPlaybackInRange, resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline, sampleTimedFrames, timedPlaybackFrames } from './animationSourceTimeline';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { findAnimationById, findAssetById } from './projectCollectionIndex';
-import { isFlaGraphicDefinition, type Character, type CharacterFaceSource, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
+import { isFlaGraphicDefinition, resolveMouthVisualSource, type Character, type CharacterFaceSource, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
 
 type ResolvedFace = {
   width: number;
@@ -14,6 +14,16 @@ type ResolvedFace = {
   flaGraphic?: NonNullable<ReturnType<typeof evaluateFlaGraphicVisual>>;
   rasterFrame?: AnimationFrame;
 };
+
+/** Only explicit whole-face sources suppress a separate mouth. Transparent expressions stay independent. */
+export function isWholeFaceMouthSource(character: Character, source: MouthPoseSource): boolean {
+  const matches = (other: MouthPoseSource | null) => source.kind === 'image'
+    ? other?.kind === 'image' && other.assetId === source.assetId
+    : other?.kind === 'fla-graphic' && other.animationId === source.animationId &&
+      other.firstFrame === source.firstFrame && (other.internalTimeMs ?? 0) === (source.internalTimeMs ?? 0);
+  return matches(resolveMouthVisualSource(character)) ||
+    Boolean(character.mouthPoseSet?.poses.some(pose => pose.target.kind === 'face' && matches(pose.source)));
+}
 
 /** A two-state cue can drive a separate mouth without a whole-face open image. */
 export function independentMouthPair(character: Character) {

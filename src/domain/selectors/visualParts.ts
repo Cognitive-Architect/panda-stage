@@ -94,6 +94,7 @@ import { animationTargetIdentity } from '../models/animationCore';
 import {
   resolveCharacterFaceSource,
   resolveCharacterFaceSourceOrNull,
+  isWholeFaceMouthSource,
   findTalkingAnimation,
   listCharacterTalkingSources,
   listTalkingAnimationImageIds,
@@ -1020,12 +1021,7 @@ function projectAdaptivePartsFaceVisual(input: {
   const replaceSet = new Set(independentTarget ? [] : faceBinding?.replacePartIds ?? []);
   if (input.preservePartId) replaceSet.delete(input.preservePartId);
   if (!independentTarget && faceBinding?.keepBase && character.mouthPoseSet) {
-    // A source explicitly registered as a whole face already carries its own mouth.
-    const wholeFace = chosenKind === 'mouth' || character.mouthPoseSet.poses.some(({ source, target }) =>
-      target.kind === 'face' && (source.kind === 'image'
-        ? chosenSource?.kind === 'image' && source.assetId === chosenSource.assetId
-        : chosenSource?.kind === 'fla-graphic' && source.animationId === chosenSource.animationId &&
-          source.firstFrame === chosenSource.firstFrame && !source.internalTimeMs));
+    const wholeFace = chosenKind === 'mouth' || (chosenSource && isWholeFaceMouthSource(character, chosenSource));
     for (const { target } of character.mouthPoseSet.poses) {
       if (target.kind !== 'mouth') continue;
       if (wholeFace || (input.preservePartId && target.partId !== input.preservePartId)) replaceSet.add(target.partId);

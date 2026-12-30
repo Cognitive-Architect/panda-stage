@@ -4,6 +4,7 @@ import {
   type ImageAsset, type MouthPose, type MouthPoseCategory, type MouthPoseSet, type MouthPoseSource,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { isWholeFaceMouthSource } from '../../../domain/selectors/characterFaceSource';
 import { isFlaGraphicDefinition } from '../../../domain';
 import { GraphicFacePicker, GraphicFacePreview } from './GraphicFacePicker';
 import { ImageAssetPicker } from './ImageAssetPicker';
@@ -126,7 +127,7 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
     save({ ...set, poses: set.poses.map((item) => item.id === pose.id ? { ...pose, ...update } : item) });
   }
 
-  function addPose() {
+  function addPose(wholeFace?: { name: string; source: MouthPoseSource }) {
     if (!character || (needsMouthTarget && !mouthPart) || (needsExplicitSource && !validExplicitSource)) return;
     const expression = character.expressions?.find((item) => item.id === character.defaultExpressionId);
     const graphic = snapshot?.project.animations.find(isFlaGraphicDefinition);
@@ -135,15 +136,15 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
       partSource?.kind === 'fla-graphic'
         ? { kind: 'fla-graphic' as const, animationId: partSource.animationId, firstFrame: partSource.poseFrameOrdinal ?? 0 }
         : undefined;
-    const source = pose?.source ?? initialSource ?? (
+    const source = wholeFace?.source ?? pose?.source ?? initialSource ?? (
       expression ? resolveExpressionVisualSource(expression) :
       images[0] ? { kind: 'image' as const, assetId: images[0].id } :
         graphic ? { kind: 'fla-graphic' as const, animationId: graphic.id, firstFrame: 0 } : null);
     if (!source) { setError('请先导入一张嘴部或表情图片，或一个 Graphic 元件。'); return; }
     const id = crypto.randomUUID();
-    const target = pose?.target ?? (mouthPart
+    const target = wholeFace ? { kind: 'face' as const } : pose?.target ?? (mouthPart
       ? { kind: 'mouth' as const, partId: mouthPart.partId } : { kind: 'face' as const });
-    const newPose: MouthPose = { id, name: set ? `姿态 ${set.poses.length + 1}` : '静止', source, target };
+    const newPose: MouthPose = { id, name: wholeFace?.name ?? (set ? `姿态 ${set.poses.length + 1}` : '静止'), source, target };
     save(set ? { ...set, poses: [...set.poses, newPose] } : {
       poses: [newPose], restPoseId: id, driveMode: 'mouth-poses',
       analyzerMapping: { rest: id, open: id, wide: id, round: id, closed: id },
@@ -151,6 +152,9 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
     setSelectedId(id);
   }
 
+  const expressions = character.mode === 'adaptive-parts' && character.faceBinding?.keepBase &&
+    set?.poses.some(item => item.target.kind === 'mouth')
+    ? character.expressions?.filter(item => !isWholeFaceMouthSource(character, resolveExpressionVisualSource(item))) : undefined;
   const mapped = Boolean(pose && set && Object.values(set.analyzerMapping).includes(pose.id));
   const inUse = Boolean(pose && snapshot.project.shots.some((shot) => shot.timelineEvents.some((event) =>
     event.type === 'mouth-pose' && event.poseId === pose.id)));
@@ -220,9 +224,17 @@ export function MouthPoseSetEditor({ characterId, defaultOpen = false, disabled,
         <p>请在下方选择一张独立的嘴部图片，或选择只包含嘴部的元件及对应帧。</p>
         {sourcePicker}
       </> : null}
-      <button type="button" onClick={addPose}
+      <button type="button" onClick={() => addPose()}
         disabled={(needsMouthTarget && !mouthPart) || (needsExplicitSource && !validExplicitSource) ||
           (set?.poses.length ?? 0) >= 64}>添加姿态</button>
+      {expressions?.length ? <select aria-label="添加自带嘴表情" value="" disabled={set?.poses.length === 64}
+        onChange={event => {
+          const expression = expressions.find(item => item.id === event.currentTarget.value);
+          if (expression) addPose({ name: expression.name, source: resolveExpressionVisualSource(expression) });
+        }}>
+        <option value="" disabled>添加自带嘴表情</option>
+        {expressions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+      </select> : null}
       {set && pose ? <>
         {expanded ? <div aria-label="口型姿态" className="character-mouth-pose-list" role="group">
           {set.poses.map((item) => <CharacterCompactObjectRow

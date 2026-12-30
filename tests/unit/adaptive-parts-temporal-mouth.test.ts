@@ -347,11 +347,12 @@ it.each([false, true])('uses one independent mouth for open/rest cues and restor
     characters: project.characters.map(character => character.id === characterId && character.mode === 'adaptive-parts'
       ? { ...character, faceBinding: { ...character.faceBinding, keepBase: true, replacePartIds: [mouthId] },
         parts: [...character.parts, originalMouth],
+        ...(subtree && { mouthOpenVisualSource: faceSource(1) }),
         mouthPoseSet: {
           poses: [
             { id: rest, name: '闭嘴', target, source: { kind: 'image', assetId: closedAsset } },
             { id: open, name: '开口', target, source: { kind: 'image', assetId: MOUTH_OPEN_ASSET } },
-            { id: crypto.randomUUID(), name: '整脸', target: { kind: 'face' }, source: faceSource(1) },
+            ...(!subtree ? [{ id: crypto.randomUUID(), name: '整脸', target: { kind: 'face' }, source: faceSource(1) }] : []),
           ],
           driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open, wide: open, closed: rest, round: open },
         } } : character),
@@ -442,7 +443,8 @@ it.each(['whole image', 'cropped image', 'bound face'])('preserves the first ind
   const project = ProjectSchema.parse({
     ...setup.project,
     characters: setup.project.characters.map(character => character.id === setup.characterId && character.mode === 'adaptive-parts'
-      ? { ...character, parts: [...character.parts, mouth] }
+      ? { ...character, parts: [...character.parts, mouth],
+        ...(bound && { faceBinding: { ...character.faceBinding, keepBase: true } }) }
       : character),
   });
   editorProjectStore.open('C:/temp/unbound-mouth.pandastage', project);
@@ -497,6 +499,22 @@ it.each(['whole image', 'cropped image', 'bound face'])('preserves the first ind
     imageTransform: beforeVisual.parts.find(part => part.assetId === MOUTH_OPEN_ASSET)?.imageTransform,
     localRect: beforeVisual.parts.find(part => part.assetId === MOUTH_OPEN_ASSET)?.localRect,
   });
+  if (bound) {
+    const register = details.querySelector<HTMLSelectElement>('[aria-label="添加自带嘴表情"]')!;
+    act(() => {
+      register.value = setup.smileExprId;
+      register.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const marked = editorProjectStore.getSnapshot()!.project;
+    const updated = marked.characters.find(item => item.id === setup.characterId)!;
+    expect(updated.mouthPoseSet?.poses[1]).toMatchObject({
+      target: { kind: 'face' }, source: { kind: 'image', assetId: EXPR_SMILE_ASSET },
+    });
+    expect(updated.mouthPoseSet?.analyzerMapping).toEqual(character.mouthPoseSet?.analyzerMapping);
+    const whole = resolveLayerVisualParts(marked, shot, evaluated.layers.find(layer => layer.id === setup.layerId)!, 0);
+    expect(whole.parts.filter(part => part.visible).map(part => part.assetId))
+      .toEqual([PART_BODY_ASSET, PART_FACE_ASSET, EXPR_SMILE_ASSET]);
+  }
 });
 
 it('blocks a scoped Graphic from becoming a whole-Graphic pose and waits for an independent source', () => {
