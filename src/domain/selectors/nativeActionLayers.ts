@@ -1,9 +1,11 @@
 import { invertAffineMatrix, multiplyAffineMatrices as multiply, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { collectRetainedResourceIds, isStrictPrefixPath, sameNodePath } from '../fla-graphic-subtree';
-import { blendsWithBackdrop, evaluateFlaGraphicNodeCompositePlan, type EvaluatedFlaGraphicNode as Node,
+import { blendsWithBackdrop, evaluateFlaGraphicVisual, evaluateFlaGraphicNodeCompositePlan, type EvaluatedFlaGraphicNode as Node,
   type EvaluatedFlaGraphicLayer as Row, type EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
 import type { AdaptivePartsCharacter, Project } from '../models';
+import { isFlaGraphicDefinition } from '../models/animation';
 import { nativeActionFaceFromVisual } from './nativeActionFace';
+import { nativeFaceRegion } from './nativeFaceRegion';
 import type { LayerVisualPart, LayerVisualParts } from './visualParts';
 
 const translation = (tx: number, ty: number): AffineMatrix2D => ({ a: 1, b: 0, c: 0, d: 1, tx, ty });
@@ -89,7 +91,30 @@ export function projectNativeActionFace(
     const current = nativeActionFaceFromVisual(graphic, project.assets, original,
       sameFrame(part) ? path : undefined);
     if (!current) continue;
-    return compose(part.imageTransform, reference, original.matrix, current.matrix, current.path, sameFrame(part));
+    // The assembly preview is already fitted. Measure both complete poses,
+    // including occluders outside the bound subtree, and apply only the change.
+    let sourceMatrix = original.matrix, currentMatrix = current.matrix;
+    // An animated fringe within a held pose must not drag the eyes along.
+    const heldSkin = onBase && actionSource?.kind === 'animation-frame' &&
+      actionSource.animationId === bound.animationId && original.assetId && original.assetId === current.assetId;
+    if (!heldSkin && binding?.keepBase && onBase && actionSource?.kind === 'animation-frame') {
+      const definition = project.animations.find(item => item.id === bound.animationId);
+      const target = project.animations.find(item => item.id === actionSource.animationId);
+      if (!definition || !isFlaGraphicDefinition(definition) || !target || !isFlaGraphicDefinition(target)) continue;
+      const full = evaluateFlaGraphicVisual({
+        definition, mode: 'instance', frameOrdinal: reference.frameOrdinal,
+        instanceTransformOverrides: bound.instanceTransformOverrides,
+      });
+      if (full && full !== graphic) {
+        const from = nativeFaceRegion(full, original, definition.structure);
+        const to = nativeFaceRegion(graphic, current, target.structure);
+        if (from && to && (from.a !== to.a || from.tx !== to.tx || from.ty !== to.ty)) {
+          sourceMatrix = multiply(sourceMatrix, from);
+          currentMatrix = multiply(currentMatrix, to);
+        }
+      }
+    }
+    return compose(part.imageTransform, reference, sourceMatrix, currentMatrix, current.path, sameFrame(part));
   }
 
   function compose(referenceTransform: AffineMatrix2D, reference: Graphic, sourceMatrix: AffineMatrix2D,
@@ -131,7 +156,19 @@ export function projectNativeActionFace(
         hide.push(source.nodePath);
         continue;
       }
-      const name = original?.flaGraphic?.layers?.[0]?.name;
+      const originalRow = original?.flaGraphic?.layers?.[0];
+      const name = originalRow?.name;
+      // A profile eye may live between hair drawings. Replace only the
+      // explicitly grouped symbol, even when later frames suffix its path.
+      const eye = originalRow?.nodes.find(node => sameNodePath(node.path, source.nodePath!))?.source;
+      if (binding?.replacePartIds.includes(part.partId) && eye?.type === 'symbol') {
+        const matches = graphic.layers?.flatMap(row => row.nodes.filter(node =>
+          node.source.type === 'symbol' && node.source.symbolRef === eye.symbolRef));
+        if (matches?.length === 1) {
+          hide.push(matches[0]!.path);
+          continue;
+        }
+      }
       if (name && /^(五官|表情|eyes)$/iu.test(name)) {
         const matches = graphic.layers?.filter(row => row.name === name);
         if (matches?.length === 1 && matches[0]!.nodes.length === 1) hide.push(matches[0]!.nodes[0]!.path);

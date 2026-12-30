@@ -532,6 +532,10 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       { name: '嘴', nodes: [makeSubtreeGroupNode('mouth-' + x, '嘴', 0, x, 45),
         ...(x === 20 ? [] : [makeSubtreeGroupNode('teeth', '牙', 1, x, 46)])] },
       { name: '帽檐', nodes: [makeSubtreeGroupNode(x === 20 ? 'cap' : 'original-mouth', '帽檐', 0, x, 10)] },
+      { name: '后头发', nodes: [{
+        type: 'symbol' as const, id: 'eye-' + x, symbolRef: '原始人-侧面眼',
+        drawOrder: 0, localTransform: matrix(x, 28), children: [makeSubtreeGroupNode('lid-' + x, '眼', 0, 0, 0)],
+      }] },
     ];
     // A node id is unique within a definition, but reusable in another pose.
     const restLayers = layers(20);
@@ -575,7 +579,7 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     const expressionId = crypto.randomUUID();
     hero.expressions = [{ id: expressionId, name: '笑', assetId: IDS.assetChar }];
     hero.defaultExpressionId = expressionId;
-    hero.faceBinding = { targetPartId: faceId, keepBase: true, replacePartIds: [],
+    hero.faceBinding = { targetPartId: faceId, keepBase: true, replacePartIds: [hero.parts[3]!.partId],
       anchorRect: { x: 20, y: 15, width: 80, height: 90 },
       placement: { scale: 0.8, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } };
     const staged = new LayerService().createFromAdaptiveCharacter(created, IDS.shot, hero.id, { x: 400, y: 200 }).project;
@@ -615,6 +619,36 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     const hidden = atNext(service.setAppearance(moved, target, { visible: false }));
     expect(hidden.parts.flatMap(part => part.flaGraphic?.layers?.map(l => l.name) ?? [part.assetId]))
       .toEqual(['脸', IDS.assetChar, '帽檐']);
+
+    // A lower brim leaves only the bottom half of the second face available.
+    // Both controls follow the smaller rectangle, still behind the brim.
+    const lowered = structuredClone(staged);
+    const cover = (group: FlaGraphicStructureNode, contour: string) => {
+      const leaf = group.type === 'group' && group.children[0];
+      if (!leaf || leaf.type !== 'opaque') throw Error('Expected a native fill');
+      leaf.coveragePathData = [contour];
+    };
+    for (const animation of lowered.animations) {
+      if (!('structure' in animation) || !animation.structure) continue;
+      for (const pose of animation.structure.frames) {
+        cover(pose.layers[0]!.nodes[0]!, 'M 0 0 H 80 V 90 H 0 Z');
+        const hat = pose.layers[2]!.nodes[0]!;
+        const brim = hat.type === 'group' && hat.children[0];
+        if (!brim || brim.type !== 'opaque') throw Error('Expected hat');
+        brim.fallbackAssetId = BITMAP_ASSET_ID;
+        if (pose.ordinal === 1) cover(hat, 'M 0 5 H 80 V 50 H 0 Z');
+      }
+    }
+    const fitted = atNext(lowered);
+    expect(fitted.parts.flatMap(p => p.flaGraphic?.layers?.map(l => l.name) ?? [p.assetId]))
+      .toEqual(['脸', IDS.assetChar, BITMAP_ASSET_ID, '帽檐']);
+    for (const index of [1, 2]) {
+      const before = next.parts[index]!.imageTransform!;
+      const after = fitted.parts[index]!.imageTransform!;
+      expect(after.a).toBeCloseTo(before.a / 2);
+      expect(after.d).toBeCloseTo(before.d / 2);
+      expect(after.ty).toBeGreaterThan(before.ty);
+    }
   });
 
   it.each(['structured', 'playback-only first', 'playback-only last'])(

@@ -1,5 +1,6 @@
 import { FLA_SOURCE_LAYER_EVIDENCE_LIMIT, type FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import crypto from 'node:crypto';
+import { faceLabel, isFaceOccluder } from '../../domain/selectors/nativeActionFace';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { retainGraphicDrawing } from './fla-graphic-frame-storage';
 import { decodePngBufferToRgba } from './autorig/RgbaImageCodec';
@@ -2646,23 +2647,29 @@ export class FlaPartPreviewService {
               }
             }
           };
+          const faceShapes = new WeakSet<FlaResolvedDisplayNode>();
           const collectClipShapeIds = (
             nodes: readonly FlaResolvedDisplayNode[],
             frameIndex: number,
+            retainFace: boolean,
           ): void => {
             for (const node of nodes) {
               if (node.kind === 'group') {
                 addClipPathShapeIds(node.instanceFilterClips, frameIndex);
                 addClipPathShapeIds(node.inheritedClipPaths, frameIndex);
-                collectClipShapeIds(node.children, frameIndex);
+                collectClipShapeIds(node.children, frameIndex, retainFace);
               } else {
+                if (retainFace && node.kind === 'shape') faceShapes.add(node);
                 addClipPathShapeIds(node.clipPaths, frameIndex);
               }
             }
           };
           for (const capturedFrame of capturedFrames) {
-            for (const resolvedLayer of capturedFrame.displayList.layers) {
-              collectClipShapeIds(resolvedLayer.children, capturedFrame.displayList.frameIndex);
+            const layers = capturedFrame.displayList.layers;
+            const hasFace = layers.some(layer => faceLabel(layer.name));
+            for (const resolvedLayer of layers) {
+              const retainFace = hasFace && (!!faceLabel(resolvedLayer.name) || isFaceOccluder(resolvedLayer.name));
+              collectClipShapeIds(resolvedLayer.children, capturedFrame.displayList.frameIndex, retainFace);
             }
           }
           const clipPathShapePathData = new Map<string, readonly string[]>();
@@ -2682,7 +2689,7 @@ export class FlaPartPreviewService {
           // local XML, however, often stays identical for the whole walk.
           const isolatedShapes = new Map<string, { bounds: SubtreeBounds; art: FlaGraphicBatchFallback }>();
           const shapeCoverage = new Map<string, ReturnType<typeof extractFlaGraphicShapeCoverage>>();
-          // Additional coverage paths only paint positive alpha offsets.
+          // Full coverage paths are only needed to paint positive alpha offsets.
           // Do not repeat the contours of an ordinary fully opaque costume
           // in every frame. Keep them for the existing single-pose path,
           // effects and any occurrence with a per-channel transformation.
@@ -2735,11 +2742,14 @@ export class FlaPartPreviewService {
                 return bounds;
               },
               resolveShapeCoverage: (node) => {
-                if (!needsCoverage) return undefined;
+                // Cross-pose fitting needs skin and foreground contours even on an opaque walk cycle.
+                if (!needsCoverage && !faceShapes.has(node)) return undefined;
                 const nodeShapeBlocks = shapeBlocksByNode.get(node) ?? allShapeBlocks;
                 const shapeBlock = nodeShapeBlocks.get(node.shapeId);
                 if (!shapeBlock) return undefined;
-                if (shapeCoverage.has(shapeBlock)) return shapeCoverage.get(shapeBlock);
+                // An isolated drawing keeps one asset id across held frames.
+                // Store its fitting contour once, leaving alpha effects untouched.
+                if (shapeCoverage.has(shapeBlock)) return needsCoverage ? shapeCoverage.get(shapeBlock) : undefined;
                 const coverage = extractFlaGraphicShapeCoverage({
                   shapeBlock,
                   shapeId: node.shapeId,
@@ -2760,6 +2770,7 @@ export class FlaPartPreviewService {
           // A long cycle may exhaust the aggregate structure budget. Keep
           // the original editable first pose instead of losing it too.
           if (!structure && capturedFrames.length > 1 && !anyFrameHasPartialFidelityFeatures && !hasFilteredLayer) {
+            if (!needsCoverage) shapeCoverage.clear();
             structure = capture(1);
           }
         }

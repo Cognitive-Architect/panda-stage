@@ -14,10 +14,14 @@ export interface NativeActionFace {
   readonly assetId?: string;
 }
 
-function faceLabel(name: string): number {
+export function isFaceOccluder(name: string): boolean {
+  return /胡[子须鬚]|鬍|刘海|瀏海|前发|头发|帽|beard|bangs|hat|fringe/iu.test(name);
+}
+
+export function faceLabel(name: string): number {
   const label = name.split(/[\\/]/u).at(-1)?.replace(/[\s_.-]+/gu, '').replace(/\d+$/u, '') ?? '';
   if (/^(?:脸底|脸型|臉底|facebase|faceskin)$/iu.test(label)) return 3;
-  if (/^(?:脸|臉|脸部|臉部|face)$/iu.test(label)) return 2;
+  if (/^(?:[左右]?[侧側斜正]?面?[脸臉](?:部|底)?|(?:left|right|side)?face|profile)$/iu.test(label)) return 2;
   return /^(?:头|頭|头部|頭部|head)$/iu.test(label) ? 1 : 0;
 }
 
@@ -35,7 +39,7 @@ export function nativeActionFace(
   return locateFace(frame.layers, assets, reference, nodePath);
 }
 
-type LocatedFace = NativeActionFace & { readonly path: readonly string[] };
+export type LocatedFace = NativeActionFace & { readonly path: readonly string[] };
 type Node = FlaGraphicStructureNode | EvaluatedFlaGraphicNode;
 
 /** Use the resolved timeline, visibility and symbol hierarchy in actual paint order. */

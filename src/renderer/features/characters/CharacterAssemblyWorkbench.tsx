@@ -1979,7 +1979,14 @@ function AdaptivePartsAssemblyWorkbench({
     const index = canvasParts.findIndex(part => adaptiveCharacterPartIdOf(part) === targetPartId);
     const base = canvasParts[index];
     if (!original || !base?.imageTransform) return;
-    const foreground = canvasParts.slice(index + 1).filter(part => adaptiveCharacterPartIdOf(part) !== targetPartId);
+    // Fit against the face and actual occluders, never the controls being fitted.
+    const controls = new Set([targetPartId, ...activeFaceBinding.replacePartIds]);
+    if (assemblyCharacter?.mode === 'adaptive-parts') {
+      for (const { target } of assemblyCharacter.mouthPoseSet?.poses ?? []) {
+        if (target.kind === 'mouth') controls.add(target.partId);
+      }
+    }
+    const foreground = canvasParts.slice(index + 1).filter(part => !controls.has(adaptiveCharacterPartIdOf(part) ?? ''));
     const placement = fitVisibleFacePlacement([base, ...foreground], hitSurfaces, anchorRect,
       stripCropTransformFromAdaptivePartMatrix(original, base.imageTransform), activeFaceBinding.placement.rotationDeg);
     if (placement) updateFacePlacementDraft(placement);

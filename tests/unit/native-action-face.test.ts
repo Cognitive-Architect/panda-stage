@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { nativeFaceRegion } from '../../src/domain/selectors/nativeFaceRegion';
 import { nativeActionFace, nativeActionFaceFromVisual } from '../../src/domain/selectors/nativeActionFace';
 import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
 import { isFlaGraphicDefinition } from '../../src/domain/models/animation';
@@ -23,6 +24,33 @@ function frame(name: string, ...nodes: FlaGraphicStructureNode[]): FlaGraphicStr
 }
 
 describe('native action face placement', () => {
+  it('fits the uncovered profile in face space before applying rotation, mirror and viewBox once', () => {
+    const project = graphicFaceProject();
+    const definition = project.animations.find(isFlaGraphicDefinition)!;
+    const turn = { a: 0, b: -1, c: -1, d: 0, tx: 200, ty: 100 };
+    const profile = shape('skin', 100, 100, 'M 10 -20 H 85 V 80 H 10 Z');
+    const beard = shape('beard', 100, 100, 'M 10 30 H 110 V 80 H 10 Z');
+    const full = shape('back', 100, 100, 'M 10 -20 H 110 V 80 H 10 Z');
+    const pose = frame('右侧脸', group('head', [profile], turn));
+    pose.layers.unshift({ name: '头发', nodes: [group('hair', [full], turn)] });
+    pose.layers.push({ name: '胡子', nodes: [group('chin', [beard], turn)] });
+    definition.structure!.frames[0] = pose;
+    const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' })!;
+    const face = nativeActionFaceFromVisual(visual, project.assets)!;
+    expect(face.path).toEqual(['head', 'skin']);
+    // Back hair cannot occlude. The beard covers the bottom half, not the side.
+    expect(nativeFaceRegion(visual, face)).toEqual({ a: 0.5, b: 0, c: 0, d: 0.5, tx: 0.25, ty: 0 });
+    expect(nativeFaceRegion({ ...visual, layers: visual.layers!.slice(0, 2) }, face))
+      .toEqual({ a: 0.75, b: 0, c: 0, d: 0.75, tx: 0, ty: 0.125 });
+    const held = structuredClone(visual);
+    for (const layer of held.layers!) {
+      const leaf = layer.nodes[0]!.children[0]!.source;
+      if (leaf.type === 'opaque') delete leaf.coveragePathData;
+    }
+    const heldFace = nativeActionFaceFromVisual(held, project.assets, face)!;
+    expect(nativeFaceRegion(held, heldFace, definition.structure)).toEqual(nativeFaceRegion(visual, face));
+  });
+
   it('locates the face base inside a named layer before the same-layer occluder and hat', () => {
     const pose = frame('脸', group('base', [shape('skin')], { ...identity, tx: 50, ty: 30 }),
       { ...shape('fringe', 100, 10, 'M 0 0 L 100 0 L 0 10 Z'), drawOrder: 1 });

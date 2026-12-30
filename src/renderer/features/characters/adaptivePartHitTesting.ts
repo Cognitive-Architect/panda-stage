@@ -5,6 +5,7 @@ import type {
   VisualLocalRect,
 } from '../../../domain';
 import { transformVisualRectByPart } from '../../../domain';
+import { FACE_GRID_SIZE, visibleFaceArea } from '../../../domain/geometry/visibleFaceArea';
 import { invertAffineMatrix, projectAffinePoint, type AffineMatrix2D } from '../../../shared/affine-matrix';
 
 export type AdaptivePartAlphaHitMode = 'alpha' | 'transparent' | 'list-only';
@@ -262,31 +263,13 @@ export function fitVisibleFacePlacement(
     const surface = surfaces.get(part.partId);
     return !surface || surface.alpha.mode === 'list-only';
   })) return null;
-  // Largest square in normalised face coordinates, using one row of storage.
-  // A fixed grid bounds the work even for very large FLA drawings.
-  const size = 48;
-  const side = new Uint8Array(size + 1);
-  let best = 0, dx = 0, dy = 0;
-  for (let y = 1; y <= size; y++) {
-    let diagonal = 0;
-    for (let x = 1; x <= size; x++) {
-      const point = projectAffinePoint(sourceToStage, {
-        x: anchor.x + (x - 0.5) * anchor.width / size,
-        y: anchor.y + (y - 0.5) * anchor.height / size,
-      });
-      const above = side[x]!;
-      const length = hitInDrawOrder(visible, surfaces, point) === drawings[0]
-        ? 1 + Math.min(above, side[x - 1]!, diagonal) : 0;
-      diagonal = above;
-      side[x] = length;
-      const cx = x - (size + length) / 2, cy = y - (size + length) / 2;
-      if (length > best || (length === best && cx * cx + cy * cy < dx * dx + dy * dy)) {
-        best = length;
-        dx = cx;
-        dy = cy;
-      }
-    }
-  }
+  const { size, best, dx, dy } = visibleFaceArea((x, y) => {
+    const point = projectAffinePoint(sourceToStage, {
+      x: anchor.x + (x + 0.5) * anchor.width / FACE_GRID_SIZE,
+      y: anchor.y + (y + 0.5) * anchor.height / FACE_GRID_SIZE,
+    });
+    return hitInDrawOrder(visible, surfaces, point) === drawings[0];
+  });
   // The expression is fitted into the local anchor before the director's
   // rotation. Keep its rotated envelope inside the unobstructed rectangle.
   const rotated = transformVisualRectByPart(anchor, { localRect: anchor, rotationDeg, flipX: false });
