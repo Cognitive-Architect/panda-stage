@@ -1,12 +1,13 @@
 import { AudioClipService, DialogueService, integerFrameSpanMs, resolveTimelineFrameTime, type AudioClip, type Dialogue, type Project } from '../../domain';
 import { deleteMouthCueEvent, upsertMouthCueEventAtTime } from '../../domain/services/MouthCueEventService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { editorProjectStore } from '../stores/EditorProjectStore';
 
 type SoundCommand = Extract<DesktopAutomationRendererRequest['command'], {
   name: 'audio.place' | 'audio.edit' | 'dialogue.create' | 'dialogue.edit' | 'mouth.cue';
 }>;
 const clips = new AudioClipService();
-const dialogues = new DialogueService();
+const dialogues = new DialogueService({ ownsValidatedSnapshot: editorProjectStore.ownsValidatedSnapshot });
 
 type SoundEditResult = { project: Project; label: string; value: Record<string, unknown> };
 

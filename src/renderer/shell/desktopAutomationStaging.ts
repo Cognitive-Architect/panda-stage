@@ -7,9 +7,12 @@ import { editShotApproval, shotApproval } from '../../domain/services/ShotFinalS
 import { editShotTake, listShotTakes } from '../../domain/services/ShotTakeService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
-const layers = new LayerService();
+import { editorProjectStore } from '../stores/EditorProjectStore';
+
+const { ownsValidatedSnapshot } = editorProjectStore;
+const layers = new LayerService({ ownsValidatedSnapshot });
 const shots = new ShotService();
-const positions = new PositionProjectService();
+const positions = new PositionProjectService({ ownsValidatedSnapshot });
 type StagingCommand = Extract<DesktopAutomationRendererRequest['command'], {
   name: 'layer.place' | 'layer.edit' | 'layer.controller.create-and-bind' | 'shot.edit' | 'shot.from-template';
 }>;
