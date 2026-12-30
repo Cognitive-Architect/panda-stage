@@ -4,10 +4,12 @@ import { QueueCommandError, type ExportQueue } from '../services/ExportQueue';
 type JobControl = Extract<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>;
 type QueueJob = NonNullable<Awaited<ReturnType<ExportQueue['lookup']>>>;
 
-export function liveJobReceipt(jobType: 'export' | 'observation', result: DesktopAutomationResult): DesktopAutomationResult {
+export function liveJobReceipt(jobType: 'export' | 'observation', result: DesktopAutomationResult, operationId?: string): DesktopAutomationResult {
   if (!result.ok) return result;
   const { data } = result;
   const phase = data.phase ?? (data.queued ? 'queued' : data.status);
+  if (operationId) return { ok: true, data: { ...data, jobType, phase, operationId,
+    nextActions: ['production.status'], recovery: 'Check production.status for the original operation. Production controls this export.' } };
   const nextActions = phase === 'prepared' || (phase === 'preparing' && data.startRequested === false && !data.cancelling)
     ? ['export.start', 'job.cancel']
     : data.status === 'failed' && data.snapshotAvailable && data.error !== 'PROJECT_SNAPSHOT_CHANGED' ? ['export.start']
@@ -25,11 +27,14 @@ function queueReceipt(item: QueueJob, command: JobControl, cancellation?: 'accep
     : (state === 'running' || state === 'queued') && phase !== 'committing' ? ['pause'] : [];
   const nextActions = ['job.status'];
   if (queueActions.length) nextActions.push('export.queue');
-  if (state === 'attention' && reason === 'SUBMIT_AGAIN') nextActions.push('export.enqueue');
+  const resubmit = state === 'attention' && !queueActions.length &&
+    (reason === 'SUBMIT_AGAIN' || reason === 'PREPARATION_FAILED');
+  if (resubmit) nextActions.push('export.enqueue');
   if (!settled && phase !== 'committing') nextActions.push('job.cancel');
   const concise = command.name === 'job.status' && (command.receiptMode === 'brief' || command.receiptMode === 'diagnostic');
   const data = concise ? { jobId, projectId, revision, reason, state, completedFrames, totalFrames, queuePaused, storageError } : item;
   return { ok: true, data: { ...data, jobType: 'queue', status: state, phase, nextActions, queueActions,
+    ...(resubmit && { recovery: 'Check source and target, then submit export.enqueue with a new jobId.' }),
     ...(command.name === 'job.cancel' && { accepted: cancellation === 'accepted' }) } };
 }
 

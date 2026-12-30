@@ -177,7 +177,9 @@ export class ExportQueue {
     void work;
     void deliveryRangeReview;
     void signature;
-    return { ...result, ...(sourceIdentity && item.media && { canReview: true }), ...(live && item.state === 'running' && { phase: live.phase,
+    return { ...result, ...(sourceIdentity && item.media && { canReview: true }),
+      ...(item.state === 'running' && this.current?.id === item.jobId && this.current.publishing && { phase: 'committing' as const }),
+      ...(live && item.state === 'running' && { phase: live.phase,
       totalFrames: live.totalFrames, completedFrames: live.completedFrames }) };
   }
 

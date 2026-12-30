@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { claimQueueProfile, ExportQueue } from '../../src/main/services/ExportQueue';
-import { controlQueueJob } from '../../src/main/ipc/desktop-automation-jobs';
+import { controlQueueJob, liveJobReceipt } from '../../src/main/ipc/desktop-automation-jobs';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { SeriesDeliveryActionSchema } from '../../src/shared/series-delivery-api';
 import type { FrozenExportInput, TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
-import type { ExportJobRecord, FullProbeExportResult } from '../../src/main/services/ExportService';
+import type { ExportJobRecord, FullProbeExportResult, ExportService } from '../../src/main/services/ExportService';
 import { QueueIndexSchema, QueuePageSchema, QueueReceiptSchema, type QueueIndex, type QueueSubmission } from '../../src/shared/export-queue';
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -61,7 +61,8 @@ function queueHarness() {
       };
     }) };
   };
-  const exporter = { getJob: () => stats || phase ? { exportStats: stats, status: 'running', phase, totalFrames: 72, completedFrames: phase ? 24 : 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: (input: FrozenExportInput) => startFormalExport(input),
+  const renderSeriesAudio = vi.fn<ExportService['renderSeriesAudio']>();
+  const exporter = { renderSeriesAudio, getJob: () => stats || phase ? { exportStats: stats, status: 'running', phase, totalFrames: 72, completedFrames: phase ? 24 : 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: (input: FrozenExportInput) => startFormalExport(input),
     interruptIdle: async () => undefined, cancelJob: () => { if (canCancel) process?.cancel(); return canCancel; } };
   const activity = vi.fn();
   const make = () => new ExportQueue(store, exporter, () => busy, undefined, undefined, undefined, undefined, undefined, activity);
@@ -86,7 +87,7 @@ function queueHarness() {
     acceptProof: (input: FrozenExportInput) => queue.accept(input, undefined, ['proof']),
     submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
-    action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
+    renderSeriesAudio, action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
     control: async (jobId: string, name: 'job.status' | 'job.cancel' = 'job.status') => {
       const item = await queue.lookup(jobId);
       return item && controlQueueJob(queue, item, { name, jobId });
@@ -95,6 +96,38 @@ function queueHarness() {
     reopen: async () => { queue.close(); await tick(); queue = make(); await queue.open(); },
   };
 }
+
+it('shows a publishing stem as committing before any pause or cancellation request', async () => {
+  const q = queueHarness(), job = seriesOrder(randomUUID(), 0);
+  const stem = { bus: 'dialogue' as const, durationMs: 1000, originMs: 0 };
+  let finish!: () => void;
+  const release = new Promise<void>(resolve => { finish = resolve; });
+  q.renderSeriesAudio.mockImplementation(async (_, outputPath, _bus, _signal, publishing) => {
+    publishing();
+    await release;
+    return { outputPath, media: { ...stem, sampleRate: 48000, channels: 2, codec: 'pcm_s16le', silence: false } };
+  });
+  await q.submit({ ...job, outputPath: job.outputPath.replace('.mp4', '.wav'), series: { ...job.series!, audioStem: stem } });
+  await tick();
+  expect(await q.control(job.jobId)).toMatchObject({ data: { phase: 'committing', queueActions: [], nextActions: ['job.status'] } });
+  finish();
+  await vi.waitFor(async () => expect(await q.control(job.jobId)).toMatchObject({ data: { status: 'completed' } }));
+});
+
+it('directs failed initial preparation to a fresh queue id instead of retrying a nonexistent snapshot', async () => {
+  const q = queueHarness(), job = order();
+  q.store.freeze.mockRejectedValueOnce(Error('missing source'));
+  await q.submit(job);
+  await tick();
+  expect(await q.control(job.jobId)).toMatchObject({ data: { reason: 'PREPARATION_FAILED', queueActions: [],
+    nextActions: expect.arrayContaining(['export.enqueue']), recovery: expect.stringContaining('new jobId') } });
+});
+
+it('directs a production-owned ready job back to its production operation', () => {
+  const operationId = randomUUID();
+  expect(liveJobReceipt('export', { ok: true, data: { phase: 'prepared', status: 'pending' } }, operationId))
+    .toMatchObject({ data: { operationId, nextActions: ['production.status'] } });
+});
 
 it('reserves only one production worker for the Windows profile', async () => {
   vi.useRealTimers();

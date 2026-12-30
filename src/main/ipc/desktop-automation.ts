@@ -110,7 +110,7 @@ type ProductionReceipt = {
   generation?: string;
   write?: ProductionWriteReceipt;
   activeImportRequestId?: string;
-  activeExportJobId?: string;
+  activeExport?: { jobId: string; operationId: string };
   session: ScriptApplyCommand['session'];
   revision: number;
   stagedDigest?: string;
@@ -802,6 +802,7 @@ export async function startDesktopAutomation(options: {
   const sockets = new Set<Socket | WorkbenchTurn>();
   const videoImports = new Map<string, VideoImportJob>();
   const production = new Map<string, ProductionReceipt>();
+  const exportOwner = (jobId: string) => [...production.values()].find(job => job.activeExport?.jobId === jobId)?.activeExport;
   const recoveryStore = createProductionRecoveryStore(options.userData);
   const recoveryReservations = new Set<string>();
   let productionGeneration: string | undefined;
@@ -1651,7 +1652,7 @@ export async function startDesktopAutomation(options: {
             onOutcome({ ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
               message: 'The formal output could not be verified. Check this export job before retrying.' });
           };
-          const release = () => { if (job.activeExportJobId === jobId) job.activeExportJobId = undefined; };
+          const release = () => { if (job.activeExport?.jobId === jobId) job.activeExport = undefined; };
           const reportFailure = (result: DesktopAutomationResult) => {
             if (!result.ok || !matches(result.data)) {
               onOutcome(failure('COMMAND_FAILED', 'The formal prepared snapshot is no longer available.')); return;
@@ -1680,7 +1681,7 @@ export async function startDesktopAutomation(options: {
               return;
             }
             step.exportJobId = jobId;
-            job.activeExportJobId = jobId;
+            job.activeExport = { jobId, operationId };
             const preparation = jobs.whenPrepared(jobId);
             if (!preparation) {
               jobs.inspect({ name: 'job.cancel', jobId });
@@ -2427,7 +2428,7 @@ export async function startDesktopAutomation(options: {
             return new Promise<boolean>(resolve => readObservationScope(editor, session, revision, scope =>
               resolve(scope.ok && scope.root === root && scope.dirty === dirty)));
           }) : jobs.inspect(command)));
-        } else if (single) reply(liveJobReceipt('export', single.inspect(command)));
+        } else if (single) reply(liveJobReceipt('export', single.inspect(command), exportOwner(jobId)?.operationId));
         else reply(failure('NOT_FOUND', 'No matching desktop job. Check the original jobId, jobType and desktop session.'));
         return;
       }
@@ -2763,7 +2764,7 @@ export async function startDesktopAutomation(options: {
                 return;
               }
             }
-            if (prior.activeExportJobId) options.exportJobs?.inspect({ name: 'job.cancel', jobId: prior.activeExportJobId });
+            if (prior.activeExport) options.exportJobs?.inspect({ name: 'job.cancel', jobId: prior.activeExport.jobId });
             if (prior.activeImportRequestId && pending.get(prior.activeImportRequestId)?.fileCommand) {
               complete(prior.activeImportRequestId, failure('COMMAND_FAILED', 'Media import was cancelled before the file grant was used.'));
             }
@@ -3621,7 +3622,7 @@ export async function startDesktopAutomation(options: {
         if (!jobs) reply(failure('UNAVAILABLE', 'Formal export is unavailable.'));
         else authorizeProject(readyWindow, command.session, 'expectedRevision' in command ? command.expectedRevision : undefined,
           root => options.frameObservation?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to frame observation.')
-            : command.name === 'export.start' && [...production.values()].some(job => job.activeExportJobId === command.jobId)
+            : command.name === 'export.start' && exportOwner(command.jobId)
               ? failure('INVALID_REQUEST', 'Production owns this export. Use production.status to check its progress.')
             : jobs.request(command, root, false, canSealPackage, command.name === 'project.save-as' && command.sourceOperationId
               ? async () => capturePortableProductionProgress(recoveryStore, command.sourceOperationId!, root,
