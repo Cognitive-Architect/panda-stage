@@ -414,6 +414,38 @@ it.each([false, true])('uses one independent mouth for open/rest cues and restor
   }
 });
 
+it('allows missing Graphic mouth artwork at export but still requires its shared body and original mouth', () => {
+  const { project, characterId, layerId } = buildPhaseBProject({ includeMouth: false });
+  const graphic = project.animations[0]!;
+  if (!('kind' in graphic) || graphic.kind !== 'fla-graphic' || !graphic.structure) throw Error('Missing Graphic fixture');
+  const nodes = graphic.structure.frames[1]!.layers[0]!.nodes;
+  const bitmap = nodes[0]!;
+  if (bitmap.type !== 'bitmap') throw Error('Missing bitmap fixture');
+  nodes.push({ ...bitmap, id: 'shared-body', drawOrder: 1, assetId: PART_BODY_ASSET });
+  const mouthId = crypto.randomUUID(), rest = crypto.randomUUID();
+  const edited = ProjectSchema.parse({
+    ...project,
+    characters: project.characters.map(character => character.id === characterId && character.mode === 'adaptive-parts'
+      ? { ...character, faceBinding: { ...character.faceBinding, keepBase: true },
+        parts: [...character.parts, makeWholePart(mouthId, '原嘴', MOUTH_OPEN_ASSET, 100, 100, 2, -10, -30)],
+        mouthPoseSet: {
+          poses: [{ id: rest, name: '闭口', target: { kind: 'mouth', partId: mouthId }, source: faceSource(1) }],
+          driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open: rest, closed: rest, round: rest, wide: rest },
+        } } : character),
+  });
+  const shot = edited.shots[0]!;
+  const layer = evaluateExportShotAtTime(edited, shot, 0).layers.find(entry => entry.id === layerId)!;
+  const restored = resolveLayerVisualParts(edited, shot, layer, 0, id => id === IDS.assetChar2);
+  expect(restored.parts.find(part => part.partId === `${layerId}:${mouthId}`)?.assetId).toBe(MOUTH_OPEN_ASSET);
+  const media = collectExportPreparationMedia(edited);
+  expect(media.find(entry => entry.asset.id === IDS.assetChar2)?.optionalExpression).toBe(true);
+  for (const id of [PART_BODY_ASSET, MOUTH_OPEN_ASSET]) {
+    const required = media.find(entry => entry.asset.id === id);
+    expect(required).toBeDefined();
+    expect(required?.optionalExpression).toBeUndefined();
+  }
+});
+
 let mountedRoot: Root | null = null;
 let mountedContainer: HTMLDivElement | null = null;
 

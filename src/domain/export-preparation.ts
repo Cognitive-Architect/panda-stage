@@ -301,17 +301,17 @@ function addShotVisualAssets(
         timeMs,
       );
       const pose = evaluatedLayer.mouthPose;
-      let optionalMouthId: string | undefined;
-      if (pose?.target.kind === 'mouth' && pose.source.kind === 'image' &&
-        visual.activeFace?.source === 'mouth' && visual.activeFace.assetId === pose.source.assetId) {
-        // Only tolerate a missing pose when the renderer actually restores the original mouth.
-        const { assetId } = pose.source;
+      let optionalMouthIds: Set<string> | undefined;
+      if (pose?.target.kind === 'mouth' && visual.activeFace?.source === 'mouth') {
+        // A missing Graphic dependency restores the whole mouth. Keep any shared
+        // artwork that the original mouth or the rest of the actor still uses.
+        const mouthIds = new Set(visual.activeFace.mouthResourceAssetIds ?? [visual.activeFace.assetId]);
         const partId = `${evaluatedLayer.id}:${pose.target.partId}`;
         const restored = resolveLayerVisualParts(project, shot, evaluatedLayer, timeMs,
-          id => id === assetId, { collectCandidates: false });
-        if (restored.parts.some(part => part.partId === partId && part.visible) &&
-          !restored.resources.required.some(resource => resource.assetId === assetId)) {
-          optionalMouthId = assetId;
+          id => mouthIds.has(id), { collectCandidates: false });
+        if (restored.parts.some(part => part.partId === partId && part.visible)) {
+          for (const resource of restored.resources.required) mouthIds.delete(resource.assetId);
+          optionalMouthIds = mouthIds;
         }
       }
       for (const resource of [
@@ -330,7 +330,7 @@ function addShotVisualAssets(
         const face = visual.activeFace;
         addUsage(
           entries, asset, labels.length > 0 ? labels : fallbackUsage,
-          optionalMouthId === asset.id || Boolean(
+          optionalMouthIds?.has(asset.id) || Boolean(
             face?.originalPartsFallback &&
             face.currentExpressionAssetId === asset.id &&
             (face.source === 'expression' || face.assetId !== asset.id),
