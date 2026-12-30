@@ -177,13 +177,14 @@ describe('Issue #495 Character visual identity parity', () => {
     // CharacterIdentityPicker. The Character identity owner did not change.
     expect(inspector.match(/<DialogueSpeakerControl/gu)).toHaveLength(4);
     // Allow only the existing stage-instance / style-scope and FLASHCUT
-    // per-line voice controls. A new native Character selector would fail
+    // per-line voice and speech-performance controls. A new native Character selector would fail
     // this exact binding allowlist, even if another select were removed.
-    expect(inspector.match(/<select\b/gu)).toHaveLength(4);
+    expect(inspector.match(/<select\b/gu)).toHaveLength(5);
     expect([...inspector.matchAll(/<select\b[\s\S]*?<\/select>/gu)]
       .map(([control]) => control.match(/\bvalue=\{([^}]+)\}/u)?.[1]).sort())
       .toEqual([
         "dialogue.speakerLayerId === null ? 'missing' : dialogue.speakerLayerId ?? 'auto'",
+        "dialogue.speechPerformance ?? 'calm'",
         "dialogue.voiceContext ?? 'speech'",
         "dialogue.voiceProfileInherits ? 'inherit' : dialogue.voiceProfileId",
         "subtitleEditScope === 'character' && !character ? 'shared' : subtitleEditScope",
