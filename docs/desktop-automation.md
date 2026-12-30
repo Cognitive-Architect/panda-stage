@@ -41,6 +41,8 @@ Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用�
 
 串行请求开启 `timings:true` 后，`timing.command / wireRequestId / timeoutMs / transport` 分别记录命令名、传输追踪号、等待上限和通信结果。只读查询如 `job.status` 断线后最多再查一次，首轮耗时和追踪号保留在 `timing.retry`。收到回执只代表通信完成，受理与成片发布以正式任务状态为准。
 
+回执丢失时，可向原桌面发 `{"name":"session.info","wireRequestId":"<原传输追踪号>"}`。当前会话只记最近 256 个非 session.info 流请求的命令名和通信状态。`accepted` 表示已收到，`replied` 表示服务端已有答复，`unknown` 表示找不到或编号有歧义。重启后记录清空。查真实产物仍用任务号或操作号，切勿依据通信状态重放写入。
+
 5. 要持续接收正式任务回执，同一 stream 可发送 `{"id":"export-watch","command":{"name":"watch","status":{"name":"job.status","jobId":"<id>"}}}`；也支持传入含原 `session / operationId / generation?` 的 `production.status` 摘要。普通响应确认开始观察；之后用同一个 `id` 单独输出 `{event:"receipt",state,result}`。每次只报告正式状态变化，`progress` 包含实际进度字段（若正式回执有提供），`settled` 原样携带完成、失败、部分成功、取消或未知的回执。 重开原工程后，用当前 session 观察原持久操作号；如果正式状态是 `interrupted`，观察以同名状态结束并原样返回 `eligible`、`conditional` 和各单元证据，不会自行续作。`unavailable` 或 `expired` 是观察结束，不等于任务失败；按原身份直接查询或调用正式 `production.reconcile`。观察不会阻塞前台命令或重放请求；最多 4 个活跃观察，默认每 500 ms 查询、5 分钟到期。发送 `{"id":"stop","command":{"name":"unwatch","watchId":"export-watch"}}`、重新绑定或关闭 stdin 均可释放观察，不会取消正式任务。
 
 `timings:true` 按毫秒报告本次 CLI 收发（`elapsedMs`）、是否复用连接（冷连接另报 `connectMs`）、Main 验证和分派前耗时（`mainAuthenticateMs / mainDispatchMs`）、可信编辑器回执往返（`rendererRoundTripMs`）和之后 Main 整理回执（`mainReceiptMs`）。未收到编辑器回执只报告 `rendererAwaitMs`，不当作编辑成功或 Renderer 的执行耗时。首条另报当前 CLI 进程启动到就绪与会话发现（`startupToReadyMs / discoveryMs`，不含外部 Windows 启动器前置耗时）；显式探查或重绑可报告 `selectionDiscoveryMs`。Renderer 往返包含其排队及处理，尚不能拆成独立领域执行、提交时间，也不测量退出。旧的一次性入口及文件分块提交、分镜联系表封装仍有效。

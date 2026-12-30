@@ -71,8 +71,15 @@ it('reads a fragmented UTF-8 command, then a complete command on the same connec
       await new Promise(resolve => setTimeout(resolve, 15));
       socket.write(packet.subarray(-1));
       expect(await readJsonLine(lines)).toMatchObject({ id, result: { ok: true } });
-      socket.write(frame(nextId, { name: 'session.info' }));
-      expect(await readJsonLine(lines)).toMatchObject({ id: nextId, result: { ok: true } });
+      socket.write(frame(nextId, { name: 'session.info', wireRequestId: id }));
+      const receipt = await readJsonLine(lines);
+      expect(receipt).toMatchObject({ id: nextId, result: { ok: true, data: {
+        wireReceipt: { command: 'library.search', state: 'replied', ok: true },
+      } } });
+      expect(JSON.stringify(receipt)).not.toContain('中文');
+      expect(JSON.stringify(receipt)).not.toContain('panda-stream-fragments');
+      socket.write(frame(randomUUID(), { name: 'session.info', wireRequestId: randomUUID() }));
+      expect(await readJsonLine(lines)).toMatchObject({ result: { ok: true, data: { wireReceipt: { state: 'unknown' } } } });
     } finally {
       socket.destroy();
     }

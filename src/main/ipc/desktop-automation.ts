@@ -1888,6 +1888,9 @@ export async function startDesktopAutomation(options: {
     };
   }
   const projects = changeSignal(), deliveries = changeSignal(), productions = changeSignal();
+  // Session-local transport evidence only. Never retain command bodies or replay results.
+  type WireReceipt = { command: string; state: 'accepted' | 'replied' | 'unknown'; ok?: boolean; outcomeUnknown?: boolean };
+  const wireReceipts = new Map<string, WireReceipt>();
   const tracked = new WeakSet<Promise<void>>();
   const server = createServer(wire => bindConnection(wire));
   function bindConnection(socket: Socket | WorkbenchTurn, localCommand?: z.infer<typeof DesktopAutomationSocketCommandSchema>) {
@@ -1997,6 +2000,16 @@ export async function startDesktopAutomation(options: {
     async function dispatchAuthenticated(command: z.infer<typeof DesktopAutomationSocketCommandSchema>,
       received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>) {
       const authenticated = stream?.timings ? performance.now() : undefined;
+      let wireReceipt: WireReceipt | undefined;
+      if (stream && command.name !== 'session.info') {
+        if (wireReceipts.has(stream.id)) {
+          wireReceipts.set(stream.id, { command: command.name, state: 'unknown' });
+        } else {
+          if (wireReceipts.size >= 256) wireReceipts.delete(wireReceipts.keys().next().value!);
+          wireReceipt = { command: command.name, state: 'accepted' };
+          wireReceipts.set(stream.id, wireReceipt);
+        }
+      }
       const captureFrameSnapshot = command.name === 'observe.frames';
       const projecting = command.name === 'query' && command.snapshot &&
         ['shot', 'object', 'production-context'].includes(command.target.kind);
@@ -2052,6 +2065,11 @@ export async function startDesktopAutomation(options: {
           if (!selectedSource || !mayReadMotion(selectedSource)) result = motionAccessDenied();
         }
         if (result.ok && inspectSource && !libraryShelf.mayPreviewPath(inspectSource)) result = previewDisabled();
+        if (wireReceipt) {
+          wireReceipt.state = 'replied';
+          wireReceipt.ok = result.ok;
+          if (!result.ok && result.outcomeUnknown) wireReceipt.outcomeUnknown = true;
+        }
         activeRequestId = undefined;
         if (socket.destroyed) return;
         if (socket instanceof WorkbenchTurn) { socket.destroy(result); return; }
@@ -2144,6 +2162,7 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'session.info') {
         const editor = options.getWindow();
         reply({ ok: true, data: { ...identity, processId: process.pid,
+          ...(command.wireRequestId && { wireReceipt: wireReceipts.get(command.wireRequestId) ?? { state: 'unknown' } }),
           editorReady: Boolean(editor && !editor.isDestroyed() &&
             !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true } : {}),
           changeSubscriptions: ['production.status', ...(options.exportJobs?.subscribe || options.frameObservation ? ['job.status'] : []),
