@@ -50,7 +50,22 @@ try {
 
 async function speak(sheet: EpisodeSheet, directory: string) {
   const executable = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const lines = sheet.shots.map(({ text, voice }) => ({ text, ...voice }));
+  // A single already-authorized local SAPI invocation selects one installed
+  // voice, zh-CN and WAV. Never reuse across operations or voice installations.
+  // Exact text, role, speech context and parameters are still distinct even
+  // when the current engine happens to return byte-identical recordings.
+  const lines: Array<{ text: string; rate: number; pitch: number }> = [];
+  const requests = new Map<string, number>();
+  const requestOrdinals = sheet.shots.map(({ text, voice, speaker, thought }) => {
+    const key = JSON.stringify([sheet.voice, speaker, !!thought, text, voice.rate, voice.pitch]);
+    let ordinal = requests.get(key);
+    if (ordinal === undefined) {
+      ordinal = lines.length;
+      requests.set(key, ordinal);
+      lines.push({ text, ...voice });
+    }
+    return ordinal;
+  });
   await new Promise<void>((resolve, reject) => {
     const child = spawn(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(speechScript, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
@@ -59,7 +74,8 @@ async function speak(sheet: EpisodeSheet, directory: string) {
     child.on('close', code => code === 0 ? resolve() : reject(Error('本地配音失败，请检查 Windows 中文语音。')));
     child.stdin.end(Buffer.from(JSON.stringify({ directory, voice: sheet.voice, lines })).toString('base64'));
   });
-  return lines.map((_, index) => path.join(directory, index + '.wav'));
+  return { requestOrdinals, requestCount: lines.length,
+    recordings: requestOrdinals.map(ordinal => path.join(directory, ordinal + '.wav')) };
 }
 
 async function importMedia(root: string, sheet: EpisodeSheet, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void) {
@@ -87,7 +103,10 @@ async function importMedia(root: string, sheet: EpisodeSheet, recordings: string
   } });
   const importer = new AssetImportService({ projectService, audioProbe,
     getCurrentProjectSnapshot: r => r === created.projectRoot ? active : null });
-  const paths = [...recordings, ...staged];
+  // Import each generated file only once. Map back by exact retained path,
+  // not by the order in which the user sees separate shot/dialogue identities.
+  const uniqueRecordings = [...new Set(recordings)];
+  const paths = [...uniqueRecordings, ...staged];
   const ids: string[] = [];
   for (let i = 0; i < paths.length; i += 100) {
     assertAccess();
@@ -113,8 +132,10 @@ async function importMedia(root: string, sheet: EpisodeSheet, recordings: string
       asset.durationMs = Math.floor(timing.durationSeconds * 1000);
     }
   }
-  const media = new Map(Object.keys(sheet.media).map((key, i) => [key, ids[i + recordings.length]!]));
-  return { projectRoot: created.projectRoot, project: active.project, voices: ids.slice(0, recordings.length), media };
+  const media = new Map(Object.keys(sheet.media).map((key, i) => [key, ids[i + uniqueRecordings.length]!]));
+  const voiceIds = new Map(uniqueRecordings.map((file, index) => [file, ids[index]!]));
+  const voices = recordings.map(file => voiceIds.get(file)!);
+  return { projectRoot: created.projectRoot, project: active.project, voices, media };
 }
 
 export class EpisodeProductionService {
@@ -235,7 +256,7 @@ export class EpisodeProductionService {
     try {
       assertAccess();
       progress.phase = '本机配音';
-      const recordings = await speak(sheet, staging);
+      const { recordings, requestOrdinals, requestCount } = await speak(sheet, staging);
       progress.phase = '导入和测量';
       const { projectRoot, project, voices, media } = await importMedia(staging, sheet, recordings, this.services.audioProbe, assertAccess, assertProductionSource);
       const cast = new Map<string, EpisodeActor>();
@@ -265,11 +286,14 @@ export class EpisodeProductionService {
       project.shots = episodeTimeline(project, sheet, cast, media, voices);
       const shots = project.shots.map((shot, index) => ({
         key: sheet.shots[index]!.id, shotId: shot.id, dialogueId: shot.dialogues[0]!.id, voiceId: voices[index],
+        voiceRequestOrdinal: requestOrdinals[index]!,
         audioMs: shot.dialogues[0]!.endMs - shot.dialogues[0]!.startMs, durationMs: shot.durationMs,
         layers: shot.layers.map(layer => layer.id),
       }));
       progress.phase = '交付';
-      const receipt = { hash, projectId: project.id, actors, voice: sheet.voice, media: Object.fromEntries(media), shots };
+      const receipt = { hash, projectId: project.id, actors, voice: sheet.voice, media: Object.fromEntries(media),
+        voiceBatch: { source: 'windows-sapi', locale: 'zh-CN', format: 'wav', lineCount: sheet.shots.length,
+          requestCount, reusedLineCount: sheet.shots.length - requestCount }, shots };
       assertAccess();
       const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, JSON.stringify(receipt, null, 2), assertAccess);
       Object.assign(progress, { status: 'completed', phase: '完工', projectRoot: saved.projectRoot,
