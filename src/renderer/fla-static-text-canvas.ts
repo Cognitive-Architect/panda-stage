@@ -7,7 +7,9 @@ import {
   type FlaStaticTextMeasurer,
 } from '../shared/fla-static-text';
 
-export function createCanvasStaticTextMeasurer(measureCtx: CanvasRenderingContext2D): FlaStaticTextMeasurer {
+type Canvas2DLike = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+export function createCanvasStaticTextMeasurer(measureCtx: Canvas2DLike): FlaStaticTextMeasurer {
   let currentMeasureFont = '';
   return (text, run) => {
     const font = buildCanvasFontSpec(run);
@@ -33,7 +35,7 @@ export function createCanvasStaticTextMeasurer(measureCtx: CanvasRenderingContex
 }
 
 export function drawCanvasStaticText(
-  ctx: CanvasRenderingContext2D, layout: FlaStaticTextLayoutResult, fillOverride?: string,
+  ctx: Canvas2DLike, layout: FlaStaticTextLayoutResult, fillOverride?: string,
 ): void {
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';

@@ -46,8 +46,32 @@ type ParsedSvgGradient =
 
 const parsedGradientDefsCache = new Map<string, ReadonlyMap<string, ParsedSvgGradient>>();
 
+export type FlaGraphicCanvasSurface = HTMLCanvasElement | OffscreenCanvas;
+export type FlaGraphicCanvas2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+function createFlaCanvas(width: number, height: number): {
+  canvas: FlaGraphicCanvasSurface;
+  context: FlaGraphicCanvas2D;
+} | null {
+  const w = Math.max(1, Math.ceil(width));
+  const h = Math.max(1, Math.ceil(height));
+  if (typeof document !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const context = canvas.getContext('2d');
+    return context ? { canvas, context } : null;
+  }
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(w, h);
+    const context = canvas.getContext('2d');
+    return context ? { canvas, context } : null;
+  }
+  return null;
+}
+
 function replaySvgPathDToContext(
-  target: CanvasRenderingContext2D,
+  target: FlaGraphicCanvas2D,
   pathD: string,
 ): void {
   const tokens = pathD.match(/[MLQCZ]|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?/giu);
@@ -204,7 +228,7 @@ function replayVectorCommands(
 }
 
 function resolveRegionCanvasFillStyle(
-  target: CanvasRenderingContext2D,
+  target: FlaGraphicCanvas2D,
   svgPaint: string | undefined,
   defsSvg: string | undefined,
 ): string | CanvasGradient | null {
@@ -224,7 +248,7 @@ function resolveRegionCanvasFillStyle(
 }
 
 function drawEditableStrokeToContext(
-  target: CanvasRenderingContext2D,
+  target: FlaGraphicCanvas2D,
   stroke: FlaEditableStroke,
   Path2DConstructor: typeof Path2D | undefined,
 ): void {
@@ -249,7 +273,7 @@ function drawEditableStrokeToContext(
 
 /** Draws editable `vectorVisual` fill pass first and stroke pass second to match Animate/SVG order. */
 export function drawFlaVectorVisualToContext(
-  target: CanvasRenderingContext2D,
+  target: FlaGraphicCanvas2D,
   vectorVisual: EvaluatedFlaGraphicVectorVisual,
 ): void {
   const Path2DConstructor = globalThis.Path2D;
@@ -305,12 +329,18 @@ export interface FlaGraphicRaster {
   readonly visibleRect: FlaGraphicRaster['rect'] | null;
 }
 
+export interface FlaGraphicSurfaceRaster {
+  readonly canvas: FlaGraphicCanvasSurface;
+  readonly rect: FlaGraphicRaster['rect'];
+  readonly visibleRect: FlaGraphicRaster['rect'] | null;
+}
+
 const MAX_RENDER_EDGE = 4_096;
 const MAX_RENDER_PIXELS = 4_194_304;
 const MAX_COMPOSITE_DEPTH = 8;
 interface RenderedCanvasCacheEntry {
   readonly imageSources: readonly (CanvasImageSource | undefined)[];
-  readonly raster: FlaGraphicRaster | null;
+  readonly raster: FlaGraphicSurfaceRaster | null;
 }
 
 const renderedCanvasCache = new WeakMap<
@@ -353,10 +383,10 @@ function validTransform(
 }
 
 function applyGraphicColor(
-  target: CanvasRenderingContext2D,
-  { width, height }: Pick<HTMLCanvasElement, 'width' | 'height'>,
+  target: FlaGraphicCanvas2D,
+  { width, height }: Pick<FlaGraphicCanvasSurface, 'width' | 'height'>,
   color: FlaInstanceColor,
-  coverageCanvas?: HTMLCanvasElement | null,
+  coverageCanvas?: FlaGraphicCanvasSurface | null,
 ): boolean {
   const rgba = normalizeFlaInstanceColorToRgba(color);
   const [rm, gm, bm, am] = rgba.multipliers;
@@ -424,15 +454,13 @@ function renderColoredBakedFrame(
   source: CanvasImageSource,
   color: FlaInstanceColor,
   requestedScale: number,
-): FlaGraphicRaster | null {
+): FlaGraphicSurfaceRaster | null {
   const { width, height } = visual.frameViewport;
   const scale = boundedRasterScale(width, height, requestedScale);
   if (!Number.isFinite(scale) || scale <= 0 || width <= 0 || height <= 0) return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.ceil(width * scale));
-  canvas.height = Math.max(1, Math.ceil(height * scale));
-  const context = canvas.getContext('2d');
-  if (!context) return null;
+  const surface = createFlaCanvas(Math.max(1, Math.ceil(width * scale)), Math.max(1, Math.ceil(height * scale)));
+  if (!surface) return null;
+  const { canvas, context } = surface;
   context.drawImage(source, 0, 0, canvas.width, canvas.height);
   applyGraphicColor(context, canvas, color);
   const rect = {
@@ -445,15 +473,14 @@ function renderColoredBakedFrame(
 }
 
 /**
- * Raster adapter shared by the editor Stage, hidden export Stage, Definition
- * preview, and Shot thumbnail. Evaluation stays pure in src/domain; this file
- * only interprets its display data with browser Canvas primitives.
+ * Worker-safe raster adapter returning HTMLCanvasElement on the main thread
+ * and OffscreenCanvas inside dedicated Web Workers.
  */
-export function renderFlaGraphicCanvas(
+export function renderFlaGraphicSurface(
   visual: EvaluatedFlaGraphicVisual,
   images: FlaGraphicImageMap,
   requestedScale = 1,
-): FlaGraphicRaster | null {
+): FlaGraphicSurfaceRaster | null {
   const imageSources = visual.resourceAssetIds.map((assetId) => images.get(assetId));
   let cacheByScale = renderedCanvasCache.get(visual);
   const cached = cacheByScale?.get(requestedScale);
@@ -473,12 +500,29 @@ export function renderFlaGraphicCanvas(
   return raster;
 }
 
+/**
+ * DOM-typed raster adapter shared by the editor Stage, hidden export Stage,
+ * Definition preview, and Shot thumbnail.
+ */
+export function renderFlaGraphicCanvas(
+  visual: EvaluatedFlaGraphicVisual,
+  images: FlaGraphicImageMap,
+  requestedScale = 1,
+): FlaGraphicRaster | null {
+  const raster = renderFlaGraphicSurface(visual, images, requestedScale);
+  if (!raster) return null;
+  if (typeof HTMLCanvasElement !== 'undefined' && !(raster.canvas instanceof HTMLCanvasElement)) {
+    return null;
+  }
+  return raster as FlaGraphicRaster;
+}
+
 function renderFlaGraphicCanvasUncached(
   visual: EvaluatedFlaGraphicVisual,
   images: FlaGraphicImageMap,
   requestedScale: number,
-): FlaGraphicRaster | null {
-  if (typeof document === 'undefined') return null;
+): FlaGraphicSurfaceRaster | null {
+  if (typeof document === 'undefined' && typeof OffscreenCanvas === 'undefined') return null;
   if (!visual.structureFrame || !visual.layers) {
     const source = visual.instanceColor ? images.get(visual.frameAssetId) : undefined;
     return source && visual.instanceColor
@@ -532,9 +576,9 @@ function renderFlaGraphicCanvasUncached(
       };
       if (node.staticText) {
         if (!measureText) {
-          const measurementContext = document.createElement('canvas').getContext('2d');
-          if (!measurementContext) continue;
-          measureText = createCanvasStaticTextMeasurer(measurementContext);
+          const measurementSurface = createFlaCanvas(1, 1);
+          if (!measurementSurface) continue;
+          measureText = createCanvasStaticTextMeasurer(measurementSurface.context);
         }
         const layout = layoutFlaStaticText(node.staticText, measureText);
         textLayouts.set(node, layout);
@@ -592,11 +636,9 @@ function renderFlaGraphicCanvasUncached(
   if (!Number.isFinite(scale) || scale <= 0) return null;
   const width = Math.max(1, Math.ceil(sourceWidth * scale));
   const height = Math.max(1, Math.ceil(sourceHeight * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext('2d');
-  if (!context) return null;
+  const outputSurface = createFlaCanvas(width, height);
+  if (!outputSurface) return null;
+  const { canvas, context } = outputSurface;
 
   const rootTransform: [number, number, number, number, number, number] = [
     scale,
@@ -612,7 +654,7 @@ function renderFlaGraphicCanvasUncached(
     width: contentRight - contentLeft,
     height: contentBottom - contentTop,
   } : null;
-  const raster: FlaGraphicRaster = { canvas, visibleRect, rect: {
+  const raster: FlaGraphicSurfaceRaster = { canvas, visibleRect, rect: {
     x: left - visual.anchor.x - visual.canvas.width / 2,
     y: top - visual.anchor.y - visual.canvas.height / 2,
     width: sourceWidth,
@@ -621,18 +663,12 @@ function renderFlaGraphicCanvasUncached(
   let renderedNodeCount = 0;
 
   const makeScratch = (): {
-    canvas: HTMLCanvasElement;
-    context: CanvasRenderingContext2D;
-  } | null => {
-    const scratch = document.createElement('canvas');
-    scratch.width = width;
-    scratch.height = height;
-    const scratchContext = scratch.getContext('2d');
-    return scratchContext ? { canvas: scratch, context: scratchContext } : null;
-  };
+    canvas: FlaGraphicCanvasSurface;
+    context: FlaGraphicCanvas2D;
+  } | null => createFlaCanvas(width, height);
 
   const drawLeaf = (
-    target: CanvasRenderingContext2D,
+    target: FlaGraphicCanvas2D,
     node: EvaluatedFlaGraphicNode,
   ): boolean => {
     const source = node.source;
@@ -723,9 +759,9 @@ function renderFlaGraphicCanvasUncached(
   };
 
   const renderContents = (
-    target: CanvasRenderingContext2D,
+    target: FlaGraphicCanvas2D,
     node: EvaluatedFlaGraphicNode,
-    drawNode: (target: CanvasRenderingContext2D, child: EvaluatedFlaGraphicNode) => boolean,
+    drawNode: (target: FlaGraphicCanvas2D, child: EvaluatedFlaGraphicNode) => boolean,
   ): boolean => {
     if (node.source.type === 'group' || node.source.type === 'symbol') {
       let drewChild = false;
@@ -738,7 +774,7 @@ function renderFlaGraphicCanvasUncached(
   };
 
   const applyNodeClips = (
-    targetCanvas: HTMLCanvasElement,
+    targetCanvas: FlaGraphicCanvasSurface,
     node: EvaluatedFlaGraphicNode,
   ): boolean => {
     if (node.clipPaths.length === 0) return true;
@@ -779,7 +815,7 @@ function renderFlaGraphicCanvasUncached(
   };
 
   const drawLeafCoverage = (
-    coverageTarget: CanvasRenderingContext2D,
+    coverageTarget: FlaGraphicCanvas2D,
     node: EvaluatedFlaGraphicNode,
   ): void => {
     const source = node.source;
@@ -856,7 +892,7 @@ function renderFlaGraphicCanvasUncached(
   };
 
   const drawNodeCoverage = (
-    coverageTarget: CanvasRenderingContext2D,
+    coverageTarget: FlaGraphicCanvas2D,
     node: EvaluatedFlaGraphicNode,
   ): void => {
     if (!node.renderable) return;
@@ -883,7 +919,7 @@ function renderFlaGraphicCanvasUncached(
   };
 
   const drawNode = (
-    target: CanvasRenderingContext2D,
+    target: FlaGraphicCanvas2D,
     node: EvaluatedFlaGraphicNode,
     compositeDepth = 0,
   ): boolean => {
@@ -907,7 +943,7 @@ function renderFlaGraphicCanvasUncached(
     if (!drewContent) return false;
     if (compositePlan.hasClips && !applyNodeClips(scratch.canvas, node)) return false;
     if (compositePlan.rgbaTransform) {
-      let coverageCanvas: HTMLCanvasElement | null = null;
+      let coverageCanvas: FlaGraphicCanvasSurface | null = null;
       if (compositePlan.rgbaTransform.offsets[3] > 0) {
         const cov = makeScratch();
         if (cov) {
@@ -945,7 +981,7 @@ function renderFlaGraphicCanvasUncached(
   }
   if (visual.instanceColor) {
     const effectiveRgba: FlaRgbaTransform = normalizeFlaInstanceColorToRgba(visual.instanceColor);
-    let rootCoverage: HTMLCanvasElement | null = null;
+    let rootCoverage: FlaGraphicCanvasSurface | null = null;
     if (effectiveRgba.offsets[3] > 0) {
       const cov = makeScratch();
       if (cov) {

@@ -2666,6 +2666,7 @@ export class ExportService {
             this.emit(record);
           }
           if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
+          let formalFallbackLoaded = false;
           try {
             const directResult = await runDirectWebCodecsBatch({
               jobId: active.jobId,
@@ -2673,7 +2674,7 @@ export class ExportService {
               beforeBatch: () => yieldToObservation(lastDirectCompleted === 0),
               idleOrder: order.layout,
               verifiedSlot: recordSlots(order.predictions),
-              ...(idle ? { maxWorkers: 2 } : {
+              ...(idle ? { maxWorkers: 1 } : {
                 drawingMode: () => {
                   const mode = record.drawing!.mode;
                   const foreground = this.foregroundWork?.();
@@ -2710,6 +2711,60 @@ export class ExportService {
               media: ExportService.formalImageMedia(input.media),
               renderSettings: settings,
               encodeDirectVideoBatch: this.renderer.encodeDirectVideoBatch.bind(this.renderer),
+              ...(!idle && this.renderer.loadFormal && this.renderer.renderFrame ? {
+                renderFallbackSegment: async (spec, _reason, _profile, segSignal) => {
+                  segSignal?.throwIfAborted();
+                  if (!formalFallbackLoaded) {
+                    await loadDrawing();
+                    formalFallbackLoaded = true;
+                  }
+                  const capturedFrames: Uint8Array<ArrayBuffer>[] = [];
+                  let encoding: 'rgba' | 'png' = 'png';
+                  let frameWidth = settings.width;
+                  let frameHeight = settings.height;
+                  for (const frame of spec.frames) {
+                    segSignal?.throwIfAborted();
+                    const rendered = await this.renderer.renderFrame({
+                      jobId: active.jobId,
+                      frameIndex: frame.frameIndex,
+                      timeMs: frame.timeMs,
+                      shotId: frame.shotId,
+                      shotLocalTimeMs: frame.shotLocalTimeMs,
+                      ...(frame.compositionSampleTimeMs !== undefined && {
+                        compositionSampleTimeMs: frame.compositionSampleTimeMs,
+                      }),
+                    });
+                    frameWidth = rendered.width;
+                    frameHeight = rendered.height;
+                    if ('rgbaBytes' in rendered) {
+                      encoding = 'rgba';
+                      capturedFrames.push(new Uint8Array(rendered.rgbaBytes));
+                    } else if ('pngBytes' in rendered) {
+                      encoding = 'png';
+                      capturedFrames.push(new Uint8Array(rendered.pngBytes));
+                    } else {
+                      return null;
+                    }
+                  }
+                  const encoded = await this.renderer.encodeDirectVideoBatch!({
+                    jobId: active.jobId,
+                    cameraMode: input.candidate.cameraMode,
+                    renderSettings: settings,
+                    ...(solidClear ? { solidClear: true } : {}),
+                    bitrateKbps: directBitrateKbps,
+                    segments: [spec],
+                    rawSegment: {
+                      segmentIndex: spec.segmentIndex,
+                      width: frameWidth,
+                      height: frameHeight,
+                      encoding,
+                      frames: capturedFrames,
+                    },
+                  }, segSignal);
+                  if (!encoded.ok || encoded.segments.length !== 1) return null;
+                  return encoded.segments[0]!;
+                },
+              } : {}),
               fs: this.fileSystem,
               signal,
               verifyRoute: () =>
@@ -2766,7 +2821,7 @@ export class ExportService {
               };
               record.diagnostics = [
                 ...(record.diagnostics ?? []),
-                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件优先' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧）。`,
+                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件优先' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧${directResult.fallbackSegments?.length ? `，局部回退 ${directResult.fallbackSegments.length} 段：${directResult.fallbackSegments.map((s) => `seg#${s.segmentIndex}[${s.fromFrame}-${s.endFrameExclusive}:${s.reason}]`).join(', ')}` : ''}）。`,
               ];
               mark('independentSegmentsMs');
             } else {

@@ -134,6 +134,13 @@ export class HiddenWindowManager {
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
   }>();
+  private lastVideoBatchLineage?: {
+    window: BrowserWindow;
+    jobId: string;
+    requestId: string;
+    project: unknown;
+    media: ExportEncodeVideoBatchRequest['media'];
+  };
   private closeAfterPendingWork = false;
 
   constructor(
@@ -1000,16 +1007,35 @@ export class HiddenWindowManager {
       };
     }
     const requestId = randomUUID();
-    const request = ExportEncodeVideoBatchRequestSchema.parse({
-      ...rawRequest,
-      requestId,
-    });
+    const lineage = this.lastVideoBatchLineage;
+    const canElideWirePayload =
+      !rawRequest.rawSegment &&
+      rawRequest.previousRequestId !== undefined &&
+      lineage !== undefined &&
+      lineage.window === window &&
+      lineage.jobId === rawRequest.jobId &&
+      lineage.requestId === rawRequest.previousRequestId &&
+      lineage.project === rawRequest.project &&
+      lineage.media === rawRequest.media;
+    const wireRequest = canElideWirePayload
+      ? {
+          ...rawRequest,
+          project: undefined,
+          media: undefined,
+          requestId,
+        }
+      : {
+          ...rawRequest,
+          requestId,
+        };
+    const request = ExportEncodeVideoBatchRequestSchema.parse(wireRequest);
     const timeoutMs = Math.max(60_000, rawRequest.segments.length * 15_000);
     return new Promise<ExportEncodeVideoBatchResult>((resolve, reject) => {
       const cleanup = () => {
         signal?.removeEventListener('abort', onAbort);
       };
       const sendCancel = () => {
+        this.lastVideoBatchLineage = undefined;
         try {
           if (!window.isDestroyed()) {
             window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId: rawRequest.jobId });
@@ -1038,8 +1064,26 @@ export class HiddenWindowManager {
       timeout.unref();
       this.pendingVideoBatches.set(requestId, {
         jobId: rawRequest.jobId,
-        resolve: (value) => { cleanup(); resolve(value); },
-        reject: (err) => { cleanup(); reject(err); },
+        resolve: (value) => {
+          cleanup();
+          if (value.ok && !rawRequest.rawSegment && rawRequest.project !== undefined && rawRequest.media !== undefined) {
+            this.lastVideoBatchLineage = {
+              window,
+              jobId: rawRequest.jobId,
+              requestId: value.requestId,
+              project: rawRequest.project,
+              media: rawRequest.media,
+            };
+          } else if (!value.ok) {
+            this.lastVideoBatchLineage = undefined;
+          }
+          resolve(value);
+        },
+        reject: (err) => {
+          cleanup();
+          this.lastVideoBatchLineage = undefined;
+          reject(err);
+        },
         timeout,
       });
       signal?.addEventListener('abort', onAbort, { once: true });

@@ -196,10 +196,11 @@ export function selectFlaGraphicSubtreeVisual(
   nodePath: readonly string[],
   regionSelection?: FlaGraphicSubtreeRegionSelection,
 ): EvaluatedFlaGraphicVisual {
-  const useCache = !regionSelection?.regionVector && !regionSelection?.regionRef;
-  const pathKey = useCache ? JSON.stringify(nodePath) : '';
-  const cache = useCache ? subtreeVisualCache.get(visual) : undefined;
-  const cached = useCache ? cache?.get(pathKey) : undefined;
+  const pathKey = regionSelection?.regionRef || regionSelection?.regionVector
+    ? JSON.stringify([nodePath, regionSelection.regionRef ?? null, regionSelection.regionVector ?? null])
+    : JSON.stringify(nodePath);
+  const cache = subtreeVisualCache.get(visual);
+  const cached = cache?.get(pathKey);
   if (cached) return cached;
 
   let selected: EvaluatedFlaGraphicVisual;
@@ -241,14 +242,12 @@ export function selectFlaGraphicSubtreeVisual(
     }
   }
 
-  if (useCache) {
-    let targetCache = cache;
-    if (!targetCache) {
-      targetCache = new Map();
-      subtreeVisualCache.set(visual, targetCache);
-    }
-    if (targetCache.size < 256) targetCache.set(pathKey, selected);
+  let targetCache = cache;
+  if (!targetCache) {
+    targetCache = new Map();
+    subtreeVisualCache.set(visual, targetCache);
   }
+  if (targetCache.size < 256) targetCache.set(pathKey, selected);
   return selected;
 }
 

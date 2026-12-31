@@ -646,7 +646,7 @@ export async function concatIndependentMp4Files(
     readonly outputPath: string;
   },
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<Uint8Array> {
   signal?.throwIfAborted();
   const segments = await Promise.all(
     request.names.map(async (name, i) => {
@@ -701,6 +701,7 @@ export async function concatIndependentMp4Files(
     await writeFile(staged, joined, { flag: 'wx' });
     signal?.throwIfAborted();
     await rename(staged, request.outputPath);
+    return joined;
   } catch (error) {
     await rm(staged, { force: true }).catch(() => undefined);
     throw error;

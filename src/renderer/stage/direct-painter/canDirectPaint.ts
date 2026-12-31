@@ -1,4 +1,4 @@
-import type { EvaluatedPinWarpMesh } from '../../../domain';
+import type { EvaluatedFlaGraphicVisual, EvaluatedPinWarpMesh } from '../../../domain';
 import type { StageRenderLayer, StageRenderModel } from '../../../shared/stage/render-model';
 
 export interface DirectPaintModelOptions {
@@ -14,11 +14,38 @@ export interface DirectPaintModelCheck {
   readonly reason?: string;
 }
 
+const flaGraphicSignatureCache = new WeakMap<EvaluatedFlaGraphicVisual, string>();
+
+/**
+ * Deterministic structural drawing signature for an evaluated FLA Graphic visual.
+ * Memoized by object identity so cached subtrees compute in O(1) per frame.
+ */
+export function buildFlaGraphicSignature(visual: EvaluatedFlaGraphicVisual | undefined): string | null {
+  if (!visual) return null;
+  const cached = flaGraphicSignatureCache.get(visual);
+  if (cached !== undefined) return cached;
+  const sig = JSON.stringify([
+    visual.frameAssetId,
+    visual.frameOrdinal,
+    visual.canvas,
+    visual.anchor,
+    visual.frameViewport,
+    visual.frameOffset,
+    visual.instanceColor ?? null,
+    visual.resourceAssetIds,
+    visual.layers ?? null,
+  ]);
+  flaGraphicSignatureCache.set(visual, sig);
+  return sig;
+}
+
 /**
  * Determine whether a StageRenderModel can be painted directly by the headless
- * DirectStagePainter with full pixel fidelity. Any exotic feature (effect stacks,
- * coverage masks, temporal history trails, particle batches, nested groups,
- * editorial transitions) cleanly falls back to the legacy Konva stage.
+ * DirectStagePainter with full pixel fidelity. Native layered FLA Graphic parts,
+ * FLA Graphic layers (without pinWarp), and character-prop occlusion splits are
+ * supported directly; exotic features (effect stacks, coverage masks, temporal
+ * history trails, particle batches, nested groups, editorial transitions) cleanly
+ * fall back to Konva on a per-segment basis.
  */
 export function canDirectPaintModel(
   model: StageRenderModel,
@@ -26,7 +53,6 @@ export function canDirectPaintModel(
 ): DirectPaintModelCheck {
   if (options.hasTransition) return { supported: false, reason: 'editorial-transition' };
   if (options.hasCoverageMasks) return { supported: false, reason: 'coverage-masks' };
-  if (options.hasOcclusionSplits) return { supported: false, reason: 'occlusion-splits' };
 
   for (const layer of model.layers) {
     if (!layer.render.visible) continue;
@@ -46,12 +72,11 @@ export function canDirectPaintModel(
     if (layer.historyGroups && layer.historyGroups.length > 0) {
       return { supported: false, reason: 'history-groups' };
     }
-    if (layer.visual?.flaGraphic) {
-      return { supported: false, reason: 'fla-graphic-layer' };
+    if (layer.visual?.flaGraphic && layer.pinWarp) {
+      return { supported: false, reason: 'fla-graphic-pin-warp' };
     }
     for (const part of layer.parts) {
       if (!part.render.visible) continue;
-      if (part.flaGraphic) return { supported: false, reason: 'fla-graphic-part' };
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
       if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
       if (part.compositionClips && part.compositionClips.length > 0) {
@@ -97,6 +122,7 @@ export function buildLocalEffectsCacheKey(
       p.render.skewY ?? 0,
       p.render.opacity,
       p.bitmapSkin ?? null,
+      buildFlaGraphicSignature(p.flaGraphic),
     ]);
   const fx = layer.visualEffects
     ? [
@@ -115,5 +141,6 @@ export function buildLocalEffectsCacheKey(
   const cropKey = layer.visual?.compositionCrop
     ? [Boolean(layer.visual.explicitCompositionCrop), layer.visual.compositionCrop]
     : null;
-  return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds]);
+  const layerFlaKey = buildFlaGraphicSignature(layer.visual?.flaGraphic);
+  return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds, layerFlaKey]);
 }

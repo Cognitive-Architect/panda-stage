@@ -3,7 +3,10 @@ import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
-import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
+import {
+  resolveCharacterPropOcclusionSplits,
+  type CharacterPropOcclusionSplit,
+} from '../domain/selectors/propOcclusionSplit';
 import type { ExportRenderSettings } from '../shared/export-output-profile';
 import { applyPngOffsets } from '../shared/export-png-offsets';
 import type {
@@ -143,6 +146,13 @@ export type DirectBatchWorkerOutMessage =
       readonly uniquePngSizes: number[];
     }
   | {
+      readonly type: 'segment-unsupported';
+      readonly jobId: string;
+      readonly segmentIndex: number;
+      readonly fallbackReason: string;
+      readonly error: string;
+    }
+  | {
       readonly type: 'segment-failed';
       readonly jobId: string;
       readonly segmentIndex: number;
@@ -163,6 +173,7 @@ interface EvaluatedUniqueRun {
   readonly model: StageRenderModel;
   readonly camera: CameraView | null;
   readonly captions: readonly ActiveSubtitleCaption[];
+  readonly occlusionSplit: CharacterPropOcclusionSplit | null;
   repeatCount: number;
 }
 
@@ -331,7 +342,10 @@ async function runVideoEncoderPass(
     remainingRuns.set(run.signature, (remainingRuns.get(run.signature) ?? 0) + 1);
   }
   const retained = new Map<string, VideoFrame>();
-  const maxRetained = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
+  const maxRetained = Math.min(24, Math.max(
+    Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4)),
+    Math.floor((64 * 1024 * 1024) / (cfg.width * cfg.height * 4)),
+  ));
   try {
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
@@ -350,6 +364,7 @@ async function runVideoEncoderPass(
           solidClear: currentSolidClear,
           captions: run.captions,
           captionArea: STAGE_CAPTION_SAFE_AREA,
+          occlusionSplit: run.occlusionSplit,
         });
         paintMs += performance.now() - paintT0;
         paintedFrames++;
@@ -524,7 +539,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       });
       if (!check.supported) {
         post({
-          type: 'segment-failed',
+          type: 'segment-unsupported',
           jobId,
           segmentIndex: segment.segmentIndex,
           fallbackReason: check.reason ?? 'unsupported-stage-feature',
@@ -539,12 +554,19 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         derived.captionShot,
         project.characters,
       );
-      const sig = buildDirectFrameSignature(model, camera ?? null, captions);
+      const sig = buildDirectFrameSignature(model, camera ?? null, captions, occlusionSplit ?? null);
       if (sig !== undefined && sig === lastSig && runs.length > 0) {
         runs[runs.length - 1]!.repeatCount++;
       } else {
         lastSig = sig;
-        runs.push({ signature: sig, model, camera: camera ?? null, captions, repeatCount: 1 });
+        runs.push({
+          signature: sig,
+          model,
+          camera: camera ?? null,
+          captions,
+          occlusionSplit: occlusionSplit ?? null,
+          repeatCount: 1,
+        });
       }
     }
 

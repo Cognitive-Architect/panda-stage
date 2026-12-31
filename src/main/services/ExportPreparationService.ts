@@ -185,40 +185,49 @@ export async function readVerifiedExportMedia(candidate: ExportPreparationCandid
   if (!store.readAsset && candidate.mediaManifest.length > 0) {
     throw new Error('FROZEN_MEDIA_UNAVAILABLE');
   }
-  const media: FrozenExportMedia[] = [];
-  for (const entry of candidate.mediaManifest) {
-    const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
-      try {
-        const bytes = await store.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
-        if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-        if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
-          throw new Error('FROZEN_MEDIA_CHANGED');
+  const media: FrozenExportMedia[] = new Array(candidate.mediaManifest.length);
+  const lazy = 'fit' in candidate.renderSettings;
+  const concurrency = Math.min(8, Math.max(1, candidate.mediaManifest.length));
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < candidate.mediaManifest.length) {
+      const idx = cursor++;
+      const entry = candidate.mediaManifest[idx]!;
+      const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
+        try {
+          const bytes = await store.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
+          if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+          if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
+            throw new Error('FROZEN_MEDIA_CHANGED');
+          }
+          return bytes;
+        } catch (error) {
+          const directory = store.getOwnedPath?.(snapshotId);
+          const asset = candidate.project.assets.find(item => item.id === entry.assetId);
+          if (directory && asset?.sha256 === entry.sha256 && asset.relativePath === entry.sourceRelativePath &&
+              asset.kind === entry.kind && asset.mimeType === entry.mimeType) {
+            const restored = await restoreFrozenAssetFile(directory, candidate.projectRoot, entry).catch(() => undefined);
+            if (restored) return restored;
+          }
+          invalidate?.();
+          if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
+          throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
         }
-        return bytes;
-      } catch (error) {
-        const directory = store.getOwnedPath?.(snapshotId);
-        const asset = candidate.project.assets.find(item => item.id === entry.assetId);
-        if (directory && asset?.sha256 === entry.sha256 && asset.relativePath === entry.sourceRelativePath &&
-            asset.kind === entry.kind && asset.mimeType === entry.mimeType) {
-          const restored = await restoreFrozenAssetFile(directory, candidate.projectRoot, entry).catch(() => undefined);
-          if (restored) return restored;
-        }
-        invalidate?.();
-        if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
-        throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
+      };
+      const meta = { assetId: entry.assetId };
+      if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
+        media[idx] = { ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() };
+      } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
+        media[idx] = { ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy
+          ? { readBytes, verifiedOnRead: entry.sha256 } : { bytes: await readBytes() }) };
+      } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
+        media[idx] = { ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) };
+      } else {
+        throw new Error('FROZEN_MEDIA_CHANGED');
       }
-    };
-    const meta = { assetId: entry.assetId };
-    const lazy = 'fit' in candidate.renderSettings;
-    if (entry.kind === 'image' && (entry.mimeType === 'image/png' || entry.mimeType === 'image/jpeg' || entry.mimeType === 'image/svg+xml')) {
-      media.push({ ...meta, kind: 'image', mimeType: entry.mimeType, bytes: await readBytes() });
-    } else if (entry.kind === 'video' && (entry.mimeType === 'video/mp4' || entry.mimeType === 'video/quicktime' || entry.mimeType === 'video/webm')) {
-      media.push({ ...meta, kind: 'video', mimeType: entry.mimeType, ...(lazy
-        ? { readBytes, verifiedOnRead: entry.sha256 } : { bytes: await readBytes() }) });
-    } else if (entry.kind === 'audio' && (entry.mimeType === 'audio/mpeg' || entry.mimeType === 'audio/wav')) {
-      media.push({ ...meta, kind: 'audio', mimeType: entry.mimeType, ...(lazy ? { readBytes } : { bytes: await readBytes() }) });
-    } else throw new Error('FROZEN_MEDIA_CHANGED');
-  }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
   if (media.length !== candidate.mediaManifest.length) {
     throw new Error('FROZEN_MEDIA_UNAVAILABLE');
   }

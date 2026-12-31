@@ -7,6 +7,7 @@ import {
   type ExportEncodeVideoBatchResult,
   type ExportEncodedVideoBatchSegment,
 } from '../shared/export-types';
+import { canExpandAvccWithPSkip, expandAvccGopWithPSkip } from '../shared/h264-pskip';
 import type {
   DirectBatchWorkerEncoderConfig,
   DirectBatchWorkerInMessage,
@@ -36,11 +37,13 @@ async function selectWebCodecsH264Config(
     hardwareAcceleration: 'prefer-hardware' | 'no-preference';
     hardwareAccelerated: boolean;
   }> = [
-    { codec: `avc1.6400${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    { codec: `avc1.4D00${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
     { codec: `avc1.4200${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    { codec: `avc1.6400${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
+    { codec: `avc1.4D00${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
+    { codec: `avc1.6400${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
+    // Prefer CAVLC-guaranteed Baseline ahead of High on software OpenH264 so
+    // H.264 P-Skip succeeds on the very first GOP with zero discarded passes.
     { codec: `avc1.4200${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
+    { codec: `avc1.6400${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
   ];
 
   for (const c of candidates) {
@@ -102,7 +105,13 @@ export class DirectBatchCoordinator {
     projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
     entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>;
   };
-  private videoPool?: { jobId: string; requestId: string; pool: Set<Worker> };
+  private videoPool?: {
+    jobId: string;
+    requestId: string;
+    pool: Set<Worker>;
+    project: NonNullable<ExportEncodeVideoBatchRequest['project']>;
+    workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }>;
+  };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
   private activeJobId: string | null = null;
   private cancelledJobs = new Set<string>();
@@ -194,27 +203,60 @@ export class DirectBatchCoordinator {
       };
     }
 
-    // Prepare worker-safe media (rasterize SVG once on main thread if present).
-    const workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }> = [];
-    for (const entry of request.media) {
-      if (this.cancelledJobs.has(jobId)) {
-        this.cancelledJobs.delete(jobId);
-        return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
-      }
-      if (entry.mimeType === 'image/svg+xml') {
-        const pngBytes = await rasterizeSvgToPngBytes(entry.bytes);
-        if (!pngBytes) {
-          return {
-            requestId,
-            jobId,
-            ok: false,
-            fallbackReason: 'svg-raster-failed',
-            error: `Cannot rasterize SVG asset ${entry.assetId} for worker batch.`,
-          };
+    if (request.rawSegment) {
+      return this.encodeRawFallbackSegment(requestId, jobId, request.rawSegment, encoderConfig);
+    }
+
+    const canReusePrevious =
+      previous?.jobId === jobId &&
+      request.previousRequestId !== undefined &&
+      request.previousRequestId === previous.requestId;
+    const resolvedProject = request.project ?? (canReusePrevious ? previous.project : undefined);
+    if (!resolvedProject) {
+      return {
+        requestId,
+        jobId,
+        ok: false,
+        fallbackReason: 'continuation-expired',
+        error: 'The prior video batch session is no longer resident.',
+      };
+    }
+
+    // Prepare worker-safe media (rasterize SVG once on main thread if present,
+    // or reuse frozen workerMedia from the acknowledged continuation lineage).
+    let workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }>;
+    if (request.media === undefined && canReusePrevious) {
+      workerMedia = previous.workerMedia;
+    } else if (request.media === undefined) {
+      return {
+        requestId,
+        jobId,
+        ok: false,
+        fallbackReason: 'continuation-expired',
+        error: 'The prior video batch media is no longer resident.',
+      };
+    } else {
+      workerMedia = [];
+      for (const entry of request.media) {
+        if (this.cancelledJobs.has(jobId)) {
+          this.cancelledJobs.delete(jobId);
+          return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
         }
-        workerMedia.push({ assetId: entry.assetId, mimeType: 'image/png', bytes: pngBytes });
-      } else {
-        workerMedia.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes: entry.bytes });
+        if (entry.mimeType === 'image/svg+xml') {
+          const pngBytes = await rasterizeSvgToPngBytes(entry.bytes);
+          if (!pngBytes) {
+            return {
+              requestId,
+              jobId,
+              ok: false,
+              fallbackReason: 'svg-raster-failed',
+              error: `Cannot rasterize SVG asset ${entry.assetId} for worker batch.`,
+            };
+          }
+          workerMedia.push({ assetId: entry.assetId, mimeType: 'image/png', bytes: pngBytes });
+        } else {
+          workerMedia.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes: entry.bytes });
+        }
       }
     }
     if (this.cancelledJobs.has(jobId)) {
@@ -239,6 +281,7 @@ export class DirectBatchCoordinator {
     this.activeJobId = jobId;
 
     const results: ExportEncodedVideoBatchSegment[] = [];
+    const unsupportedSegments: Array<{ segmentIndex: number; reason: string }> = [];
     let totalPaintMs = 0;
     let totalEncodeMs = 0;
     let failure: { fallbackReason?: string; error: string } | null = null;
@@ -303,6 +346,14 @@ export class DirectBatchCoordinator {
               dispatchNext(worker);
               return;
             }
+            if (msg.type === 'segment-unsupported') {
+              unsupportedSegments.push({
+                segmentIndex: msg.segmentIndex,
+                reason: msg.fallbackReason,
+              });
+              dispatchNext(worker);
+              return;
+            }
             if (msg.type === 'segment-failed') {
               abortPool({
                 ...(msg.fallbackReason ? { fallbackReason: msg.fallbackReason } : {}),
@@ -333,14 +384,14 @@ export class DirectBatchCoordinator {
 
           // A serial continuation from the same frozen Main invocation may
           // skip loading media again. New workers and interrupted turns reload.
-          if (previous?.jobId === jobId && request.previousRequestId === previous.requestId && previous.pool.has(worker)) {
+          if (canReusePrevious && previous.pool.has(worker)) {
             dispatchNext(worker);
             continue;
           }
           worker.postMessage({
             type: 'init',
             jobId,
-            project: request.project,
+            project: resolvedProject,
             cameraMode: request.cameraMode,
             renderSettings: request.renderSettings,
             dialogueSilence: request.dialogueSilence,
@@ -361,17 +412,34 @@ export class DirectBatchCoordinator {
           error: fail.error,
         };
       }
-      if (results.length !== segments.length) {
+      if (results.length + unsupportedSegments.length !== segments.length) {
         return {
           requestId,
           jobId,
           ok: false,
-          error: `Direct batch returned ${results.length}/${segments.length} segments.`,
+          error: `Direct batch returned ${results.length + unsupportedSegments.length}/${segments.length} segments.`,
+        };
+      }
+      if (results.length === 0) {
+        const firstUnsupported = unsupportedSegments[0];
+        return {
+          requestId,
+          jobId,
+          ok: false,
+          fallbackReason: firstUnsupported?.reason ?? 'unsupported-stage-feature',
+          error: `All ${unsupportedSegments.length} segments unsupported for direct paint (${firstUnsupported?.reason ?? 'unknown'}).`,
         };
       }
 
       results.sort((a, b) => a.segmentIndex - b.segmentIndex);
-      this.videoPool = { jobId, requestId, pool: new Set(pool) };
+      unsupportedSegments.sort((a, b) => a.segmentIndex - b.segmentIndex);
+      this.videoPool = {
+        jobId,
+        requestId,
+        pool: new Set(pool),
+        project: resolvedProject,
+        workerMedia,
+      };
       return {
         requestId,
         jobId,
@@ -382,10 +450,208 @@ export class DirectBatchCoordinator {
         paintMs: totalPaintMs,
         encodeMs: totalEncodeMs,
         segments: results,
+        ...(unsupportedSegments.length > 0 ? { unsupportedSegments } : {}),
       };
     } finally {
       if (this.activeJobId === jobId) this.activeJobId = null;
       this.cancelledJobs.delete(jobId);
+    }
+  }
+
+  private async encodeRawFallbackSegment(
+    requestId: string,
+    jobId: string,
+    rawSegment: NonNullable<ExportEncodeVideoBatchRequest['rawSegment']>,
+    encoderConfig: DirectBatchWorkerEncoderConfig,
+  ): Promise<ExportEncodeVideoBatchResult> {
+    const { segmentIndex, width, height, encoding, frames } = rawSegment;
+    const runs: Array<{ bytes: Uint8Array; repeatCount: number }> = [];
+    for (const frameBytes of frames) {
+      const prev = runs[runs.length - 1];
+      if (prev && prev.bytes.byteLength === frameBytes.byteLength && equalMediaBytes(prev.bytes, frameBytes)) {
+        prev.repeatCount++;
+      } else {
+        runs.push({ bytes: frameBytes, repeatCount: 1 });
+      }
+    }
+
+    const encodePass = async (usePSkip: boolean): Promise<{
+      avcC: Uint8Array<ArrayBuffer>;
+      chunks: Uint8Array[];
+      chunkSizes: number[];
+      chunkFlags: number[];
+      chunkRepeatCounts: number[];
+      encodeMs: number;
+    }> => {
+      const encodedChunks: Uint8Array[] = [];
+      const chunkSizes: number[] = [];
+      const chunkFlags: number[] = [];
+      const chunkRepeatCounts: number[] = [];
+      let avcC: Uint8Array<ArrayBuffer> | null = null;
+      let encodeError: Error | null = null;
+      let lastTs = Number.NEGATIVE_INFINITY;
+      let reordered = false;
+
+      const encoder = new VideoEncoder({
+        output: (chunk, metadata) => {
+          if (metadata?.decoderConfig?.description) {
+            const desc = metadata.decoderConfig.description;
+            const src = ArrayBuffer.isView(desc)
+              ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+              : new Uint8Array(desc);
+            if (!avcC) {
+              avcC = new Uint8Array(src);
+            } else if (src.byteLength !== avcC.byteLength || src.some((b, i) => b !== avcC![i])) {
+              encodeError = new Error('WebCodecs decoder configuration changed within raw fallback segment.');
+              return;
+            }
+          }
+          if (chunk.timestamp <= lastTs) reordered = true;
+          else lastTs = chunk.timestamp;
+          const bytes = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(bytes);
+          encodedChunks.push(bytes);
+          chunkSizes.push(bytes.byteLength);
+          chunkFlags.push(chunk.type === 'key' ? 1 : 0);
+        },
+        error: (err) => {
+          encodeError = err instanceof Error ? err : new Error(String(err));
+        },
+      });
+      const cfg: AvcVideoEncoderConfig = {
+        codec: encoderConfig.codec,
+        width: encoderConfig.width,
+        height: encoderConfig.height,
+        framerate: encoderConfig.fps,
+        bitrate: encoderConfig.bitrateKbps * 1_000,
+        hardwareAcceleration: encoderConfig.hardwareAcceleration,
+        latencyMode: 'realtime',
+        avc: { format: 'avc' },
+      };
+      encoder.configure(cfg);
+      const frameDurationUs = Math.round(1_000_000 / encoderConfig.fps);
+      let encodedIndex = 0;
+      const encStart = performance.now();
+      try {
+        for (const run of runs) {
+          if (this.cancelledJobs.has(jobId) || encodeError) break;
+          let bitmap: ImageBitmap | null = null;
+          if (encoding === 'png') {
+            bitmap = await createImageBitmap(new Blob([run.bytes.slice()], { type: 'image/png' }));
+          }
+          try {
+            const copies = usePSkip ? 1 : run.repeatCount;
+            for (let copy = 0; copy < copies; copy++) {
+              if (this.cancelledJobs.has(jobId) || encodeError) break;
+              if (encoder.encodeQueueSize >= 8) {
+                await new Promise<void>((resolve) => {
+                  encoder.addEventListener('dequeue', () => resolve(), { once: true });
+                  setTimeout(resolve, 15);
+                });
+              }
+              const timestamp = Math.round((encodedIndex * 1_000_000) / encoderConfig.fps);
+              const vf = bitmap
+                ? new VideoFrame(bitmap, { timestamp, duration: frameDurationUs })
+                : new VideoFrame(run.bytes, {
+                    format: 'RGBA',
+                    codedWidth: width,
+                    codedHeight: height,
+                    timestamp,
+                    duration: frameDurationUs,
+                  });
+              try {
+                encoder.encode(vf, { keyFrame: encodedIndex === 0 });
+              } finally {
+                vf.close();
+              }
+              chunkRepeatCounts.push(usePSkip ? run.repeatCount : 1);
+              encodedIndex++;
+            }
+          } finally {
+            bitmap?.close();
+          }
+        }
+        if (this.cancelledJobs.has(jobId)) throw new Error('Raw fallback encoding cancelled.');
+        await encoder.flush();
+        if (encodeError) throw encodeError;
+        if (reordered) throw new Error('WebCodecs emitted out-of-order B-frame timestamps.');
+        if (!avcC) throw new Error('WebCodecs did not emit avcC for raw fallback segment.');
+        return {
+          avcC,
+          chunks: encodedChunks,
+          chunkSizes,
+          chunkFlags,
+          chunkRepeatCounts,
+          encodeMs: performance.now() - encStart,
+        };
+      } finally {
+        try {
+          if (encoder.state !== 'closed') encoder.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+
+    try {
+      const hasRepeats = runs.length < frames.length;
+      let pass = await encodePass(hasRepeats);
+      if (hasRepeats) {
+        let ok = canExpandAvccWithPSkip(pass.avcC);
+        if (ok) {
+          try {
+            ok = Boolean(expandAvccGopWithPSkip(pass.avcC, pass.chunks.map((data, idx) => ({
+              data,
+              isSync: pass.chunkFlags[idx] === 1,
+              repeatCount: pass.chunkRepeatCounts[idx]!,
+            }))));
+          } catch {
+            ok = false;
+          }
+        }
+        if (!ok) pass = await encodePass(false);
+      }
+      let totalBytes = 0;
+      for (const c of pass.chunks) totalBytes += c.byteLength;
+      const packed = new Uint8Array(totalBytes);
+      let off = 0;
+      for (const c of pass.chunks) {
+        packed.set(c, off);
+        off += c.byteLength;
+      }
+      return {
+        requestId,
+        jobId,
+        ok: true,
+        workerCount: 1,
+        hardwareAccelerated: encoderConfig.hardwareAccelerated,
+        codec: encoderConfig.codec,
+        paintMs: 0,
+        encodeMs: pass.encodeMs,
+        segments: [
+          {
+            segmentIndex,
+            avcC: pass.avcC,
+            hardwareAccelerated: encoderConfig.hardwareAccelerated,
+            codec: encoderConfig.codec,
+            totalFrames: frames.length,
+            uniqueFrames: runs.length,
+            paintedFrames: frames.length,
+            chunks: packed,
+            chunkSizes: pass.chunkSizes,
+            chunkFlags: pass.chunkFlags,
+            chunkRepeatCounts: pass.chunkRepeatCounts,
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        requestId,
+        jobId,
+        ok: false,
+        fallbackReason: 'raw-fallback-encode-failed',
+        error: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 
@@ -567,7 +833,7 @@ export class DirectBatchCoordinator {
               dispatchNext(worker);
               return;
             }
-            if (msg.type === 'segment-failed') {
+            if (msg.type === 'segment-failed' || msg.type === 'segment-unsupported') {
               abortPool({
                 ...(msg.fallbackReason ? { fallbackReason: msg.fallbackReason } : {}),
                 error: msg.error,

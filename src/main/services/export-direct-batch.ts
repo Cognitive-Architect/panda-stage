@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { link, lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { setImmediate } from 'node:timers/promises';
 import path from 'node:path';
@@ -78,6 +78,13 @@ export interface DirectBatchRunResult {
   readonly segmentEvidence: ExportSegmentEvidence;
   readonly segmentRecoveryRanges: SegmentRecoveryRange[];
   readonly segmentRedrawReasons: SegmentRedrawReasons;
+  readonly fallbackSegments?: ReadonlyArray<{
+    readonly segmentIndex: number;
+    readonly shotId: string;
+    readonly fromFrame: number;
+    readonly endFrameExclusive: number;
+    readonly reason: string;
+  }>;
   readonly renderedByShot: ReadonlyMap<string, number>;
   readonly intervals: Record<string, number>;
   readonly paintMs: number;
@@ -339,6 +346,12 @@ export async function runDirectWebCodecsBatch(options: {
     request: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
     signal?: AbortSignal,
   ) => Promise<ExportEncodeVideoBatchResult>;
+  readonly renderFallbackSegment?: (
+    spec: ExportVideoBatchSegmentSpec,
+    reason: string,
+    encoderProfile: { readonly codec: string; readonly hardwareAccelerated: boolean },
+    signal?: AbortSignal,
+  ) => Promise<ExportEncodedVideoBatchSegment | null>;
   readonly fs: Pick<FrameFileSystem, 'cleanupFinalOutputStaging'>;
   readonly signal: AbortSignal;
   readonly verifyRoute: () => boolean;
@@ -564,8 +577,15 @@ export async function runDirectWebCodecsBatch(options: {
   let codec = 'avc1';
   let paintMs = 0;
   let encodeMs = 0;
+  const fallbackSegments: Array<{
+    readonly segmentIndex: number;
+    readonly shotId: string;
+    readonly fromFrame: number;
+    readonly endFrameExclusive: number;
+    readonly reason: string;
+  }> = [];
 
-  // 2. Encode only missing segments. The idle plan still seals two at a time.
+  // 2. Encode only missing segments. The idle plan still seals bounded batches.
   if (missingSpecs.length > 0) {
     let previousRequestId: string | undefined;
     for (let batchStart = 0; batchStart < missingSpecs.length;) {
@@ -577,13 +597,13 @@ export async function runDirectWebCodecsBatch(options: {
       // segments. Changing the share never changes the frozen inputs or output order.
       const mode = options.drawingMode?.();
       const cap = mode === 'quiet' ? 1 : mode === 'playback' ? 2 : mode === 'balanced' ? 4 : maxWorkers;
-      const stride = idle ? 2 : mode ? cap ?? 8 : missingSpecs.length;
+      const stride = idle ? Math.min(2, maxWorkers ?? 2) : mode === 'quiet' ? 1 : mode === 'playback' ? 4 : mode ? Math.max(16, (cap ?? 4) * 4) : missingSpecs.length;
       const sliceSpecs = missingSpecs.slice(batchStart, batchStart + stride);
       batchStart += sliceSpecs.length;
-      const batchResult = await encodeDirectVideoBatch(
+      const sendBatch = (continuationId?: string) => encodeDirectVideoBatch(
         {
           jobId,
-          ...(previousRequestId && { previousRequestId }),
+          ...(continuationId && { previousRequestId: continuationId }),
           project: input.candidate.project,
           cameraMode: input.candidate.cameraMode,
           renderSettings,
@@ -596,6 +616,10 @@ export async function runDirectWebCodecsBatch(options: {
         },
         signal,
       );
+      let batchResult = await sendBatch(previousRequestId);
+      if (!batchResult.ok && previousRequestId && batchResult.fallbackReason === 'continuation-expired') {
+        batchResult = await sendBatch(undefined);
+      }
       signal.throwIfAborted();
       if (!verifyRoute()) {
         await cleanupWrittenSegments();
@@ -618,11 +642,43 @@ export async function runDirectWebCodecsBatch(options: {
       encodeMs += batchResult.encodeMs;
 
       const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
+      const unsupportedByIndex = new Map(
+        (batchResult.unsupportedSegments ?? []).map((u) => [u.segmentIndex, u.reason]),
+      );
       for (const spec of sliceSpecs) {
         signal.throwIfAborted();
-        const seg = byIndex.get(spec.segmentIndex);
+        let seg = byIndex.get(spec.segmentIndex);
         const item = slotAssignments[spec.segmentIndex];
-        if (!seg || !item) {
+        if (!item) {
+          await cleanupWrittenSegments();
+          return { status: 'fallback', reason: 'missing-batch-segment' };
+        }
+        const unsupportedReason = unsupportedByIndex.get(spec.segmentIndex);
+        if (!seg && unsupportedReason) {
+          if (!options.renderFallbackSegment) {
+            await cleanupWrittenSegments();
+            return { status: 'fallback', reason: unsupportedReason };
+          }
+          const fallbackSeg = await options.renderFallbackSegment(
+            spec,
+            unsupportedReason,
+            { codec: batchResult.codec, hardwareAccelerated: batchResult.hardwareAccelerated },
+            signal,
+          );
+          if (!fallbackSeg) {
+            await cleanupWrittenSegments();
+            return { status: 'fallback', reason: unsupportedReason };
+          }
+          fallbackSegments.push({
+            segmentIndex: item.plan.segmentIndex,
+            shotId: item.plan.shotId,
+            fromFrame: item.plan.from,
+            endFrameExclusive: item.plan.from + item.plan.count,
+            reason: unsupportedReason,
+          });
+          seg = fallbackSeg;
+        }
+        if (!seg) {
           await cleanupWrittenSegments();
           return { status: 'fallback', reason: 'missing-batch-segment' };
         }
@@ -743,7 +799,7 @@ export async function runDirectWebCodecsBatch(options: {
       if (encodedFramesReused) await stampDeliveryTime(outputPath, await lstat(outputPath));
     }
   } else {
-    await concatIndependentMp4Files({
+    const assembledBytes = await concatIndependentMp4Files({
       directory,
       names: layout.map((s) => s.name),
       frameCounts: layout.map((s) => s.count),
@@ -751,7 +807,6 @@ export async function runDirectWebCodecsBatch(options: {
       outputPath,
     }, signal);
     joinedAt = performance.now();
-    const assembledBytes = await readFile(outputPath, { signal });
     const assembledSig = inspectIndependentMp4Bytes(assembledBytes, {
       fps,
       width,
@@ -781,6 +836,7 @@ export async function runDirectWebCodecsBatch(options: {
   return {
     status: 'completed',
     renderedByShot, segmentEvidence, segmentRecoveryRanges, segmentRedrawReasons,
+    ...(fallbackSegments.length > 0 ? { fallbackSegments } : {}),
     intervals: {
       directRestoreMs: Math.round(restoredAt - started),
       directEncodeAndRetainMs: Math.round(encodedAt - restoredAt),
