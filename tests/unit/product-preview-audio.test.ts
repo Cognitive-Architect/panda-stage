@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ProjectSchema,
+  audioClipSourceTimeMs,
   buildExportAudioMixPlan,
   buildFormalExportAudioMixPlan,
   type Project,
@@ -1490,6 +1491,33 @@ describe('AU-02 bounded future audio preparation', () => {
   });
 });
 
+
+it('keeps the speaking pitch and advances the mouth clock with automatic 5% speedup', async () => {
+  const project = buildAudioProject();
+  const clip = project.shots[0]!.audioClips[0]!;
+  clip.playbackRate = 1.05;
+  clip.preservePitch = true;
+  expect(audioClipSourceTimeMs(clip, clip.startMs + 400)).toBe(clip.offsetMs + 420);
+  const pcm = (data: Float32Array) => ({ duration: data.length / 8000, length: data.length,
+    numberOfChannels: 1, sampleRate: 8000, getChannelData: () => data }) as unknown as AudioBuffer;
+  const context = new FakeContext();
+  context.decodeAudioData.mockResolvedValue(pcm(Float32Array.from({ length: 24000 }, (_, i) => Math.sin(2 * Math.PI * i / 40))));
+  const transport = new ProductPreviewAudioTransport({
+    createContext: () => Object.assign(context.api(), {
+      createBuffer: (_channels: number, length: number) => pcm(new Float32Array(length)),
+    }), readAudio: async request => readyResponse(request),
+  });
+  try {
+    transport.sync(syncInput(project, { timeMs: clip.startMs, seekRevision: 1 }));
+    await flush();
+    const source = context.sources[0]!;
+    expect(source.playbackRate.value).toBe(1);
+    const samples = source.buffer!.getChannelData(0);
+    expect(samples.length).toBe(4000);
+    const crossings = samples.reduce((n, v, i) => n + Number(v > 0 && samples[i - 1]! <= 0), 0);
+    expect(Math.abs(crossings - 100)).toBeLessThanOrEqual(1);
+  } finally { transport.dispose(); }
+});
 
 it('seeks into a reversed composition voice using the same source and rate as playback from its start', async () => {
   const donor = buildAudioProject();

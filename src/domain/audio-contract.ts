@@ -25,10 +25,10 @@ export function isAudioClipActiveAtTime(
 }
 
 export function audioClipSourceTimeMs(
-  clip: Pick<AudioClip, 'startMs' | 'offsetMs'>,
+  clip: Pick<AudioClip, 'startMs' | 'offsetMs' | 'playbackRate'>,
   timeMs: number,
 ): number {
-  return clip.offsetMs + timeMs - clip.startMs;
+  return clip.offsetMs + (timeMs - clip.startMs) * (clip.playbackRate ?? 1);
 }
 
 /** Native product-preview accepts only identified WAV/MP3 assets with a known
