@@ -11,6 +11,7 @@ import { DialogueService, ProjectSchema } from '../../src/domain';
 import { AssetPreviewAudioService } from '../../src/main/services/AssetPreviewAudioService';
 import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { ASSET_PREVIEW_AUDIO_MAX_BYTES, AssetPreviewAudioInfoResponseSchema } from '../../src/shared/asset-preview-audio-api';
+import { AudioMotionControls } from '../../src/renderer/features/actions/AudioMotionControls';
 import { useTimelineAudio } from '../../src/renderer/features/timeline/useTimelineAudio';
 import { DialogueInspector } from '../../src/renderer/features/dialogue/DialogueInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -141,6 +142,20 @@ it('leaves real oversized valid recordings bindable when audition is capped, whi
     expect(host.textContent).toBe('source-capacity');
     expect(getAudioInfo.mock.calls.length).toBe(count + 1);
     expect(readAudio.mock.calls.length).toBe(readCount);
+
+    // The motion panel consumes the same status. It must not look like a waveform still loading.
+    await act(async () => root.render(createElement(AudioMotionControls, {
+      embedded: true, shot: adopted, layer: adopted.layers.find(layer => layer.id === IDS.layerAsset)!, onPreview: vi.fn(),
+    })));
+    const choice = host.querySelector('select')!;
+    await act(async () => {
+      choice.value = selected.id;
+      choice.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => { await vi.waitFor(() => expect(getAudioInfo.mock.settledResults[count + 1]?.type).toBe('fulfilled')); });
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('超过 64 MiB');
+    expect(readAudio.mock.calls.length).toBe(readCount);
+    expect(editorProjectStore.getSnapshot()).toBe(bound);
 
     await act(async () => { editorProjectStore.undo(); });
     expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(project.shots[0]);

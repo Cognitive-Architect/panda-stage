@@ -124,6 +124,7 @@ export function AudioMotionControls({ shot, layer, onPreview, onApplied, embedde
       <Button disabled={!ready} onClick={() => run(false)}>应用动作</Button>
     </> : null}
     {error ? <p role="alert">{error}</p>
+      : audio.status === 'source-capacity' ? <p role="status">音频超过 64 MiB，请选择较小的音源。</p>
       : audio.status === 'capacity' ? <p role="status">音频容量不足，暂时无法读取此片段。</p>
       : audio.status === 'unavailable' ? <p role="alert">无法读取此音频片段。</p>
       : clip && !legal ? <p role="status">请选择音频范围内至少两个不同的帧。</p>
