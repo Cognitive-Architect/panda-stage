@@ -134,12 +134,12 @@ describe('#2707 unified episode sheet O(N) assembly, catalogSummary, and lifted 
     const batchOps = Array.from({ length: 64 }, () => ({
       name: 'shot.edit' as const,
       shotId: IDS.shot,
-      durationMs: 2000,
+      edit: { durationMs: 2000 },
     }));
     expect(() =>
       DesktopAutomationSocketCommandSchema.parse({
         name: 'batch',
-        session: { projectRoot: 'D:/p', openInstanceId: crypto.randomUUID(), projectId: IDS.project },
+        session: { sessionId: crypto.randomUUID(), instanceId: 1, projectId: IDS.project },
         operations: batchOps,
       }),
     ).not.toThrow();
