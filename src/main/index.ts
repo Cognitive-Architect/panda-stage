@@ -131,7 +131,13 @@ import { ExportPreparationService, type ExportPreparationServiceOptions } from '
 import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
 import { claimQueueProfile, ExportQueue, exportQueueForegroundBlocked } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
-import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
+import {
+  ADAPTIVE_IDLE_MEMORY_PAUSE_BYTES,
+  ADAPTIVE_IDLE_MEMORY_START_BYTES,
+  idleRenderer,
+  IdleRenderService,
+  LOW_IDLE_DISK_BYTES,
+} from './services/IdleRenderService';
 import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from './services/ArsenalForegroundActivity';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
@@ -759,7 +765,12 @@ async function initialize(): Promise<void> {
       const cacheBytes = volume && volume.bavail * volume.bsize < LOW_IDLE_DISK_BYTES
         ? await exportService?.reclaimIdlePixels(canContinue) ?? 0 : 0;
       return { expiredCandidates, cacheBytes };
-    }, visualReuse);
+    }, visualReuse, {
+      lowMemoryBytes: ADAPTIVE_IDLE_MEMORY_PAUSE_BYTES,
+      recoverMemoryBytes: ADAPTIVE_IDLE_MEMORY_START_BYTES,
+      defaultEnabled: true,
+      maxConsecutiveFailures: 2,
+    });
   }
   const queueReady = openQueue(projectService, exportService, exportFileSystem);
   async function openQueue(projectService: ProjectService, exporter: ExportService, files: FileSystemService) {
