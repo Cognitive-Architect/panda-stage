@@ -2336,7 +2336,7 @@ export class ExportService {
       const picture = checkpoint;
       const mix = picture && audioMixPlan && encoderIdentity && 'format' in settings && settings.format === 'mp4'
         ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest, encoderIdentity) : undefined;
-      const edition = mix && this.visualIntermediate && picture
+      let edition = mix && this.visualIntermediate && picture
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
           picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes, this.productionCache) : undefined;
       const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
@@ -2867,9 +2867,6 @@ export class ExportService {
             } else {
               record.completedFrames = 0;
               fallbacks.push('direct-batch:' + directResult.reason);
-              encoderIdentity = checkpoint && !h264Encoder
-                ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
-                : undefined;
             }
           } catch (error) {
             this.throwIfCancelled(active);
@@ -2877,14 +2874,17 @@ export class ExportService {
             await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
             record.completedFrames = 0;
             fallbacks.push('direct-batch-error');
-            encoderIdentity = checkpoint && !h264Encoder
-              ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
-              : undefined;
           }
-          if (!usedDirectBatch) {
-            delete record.drawing;
-            foregroundPredictionReads.length = 0;
-          }
+        }
+        if (!usedDirectBatch) {
+          // Even an absent or stale plan switches to FFmpeg. Never publish its
+          // track or completed movie under the WebCodecs checkpoint keys.
+          edition = undefined;
+          encoderIdentity = checkpoint
+            ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
+            : undefined;
+          delete record.drawing;
+          foregroundPredictionReads.length = 0;
         }
       }
       let verifiedWebmPicture: { frames: string[]; keyFrames: number[] } | undefined;
@@ -3356,7 +3356,7 @@ export class ExportService {
       const verified = record.publishedFileIdentity && stagedIdentity === inspectedEdition?.file ? decoded : undefined;
       if ((!restoredEdition || verified) && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
-        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey,
+        this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey: edition ? shortKey : undefined,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
         const rows = inspectedSegments?.rows ?? verified?.packets;
         if (verified && protection && rows && !restoredVideo && encodedToRetain?.verifiedDigest && currentEdition()) {
