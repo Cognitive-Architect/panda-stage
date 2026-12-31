@@ -852,6 +852,8 @@ export class EpisodeProductionService {
           references: row.references.map(item => {
             const original = sheet.shots[index]!.references?.find(ref => ref.key === item.key);
             return { key: item.key, status: item.status, binding: item.binding,
+              ...(original?.kind === 'assembly' && item.kind === 'assembly' && original.id !== item.id &&
+                { sourceId: original.id, assemblyId: item.id }),
               ...(original?.kind === 'asset' && item.kind === 'asset' && original.id !== item.id &&
                 { sourceId: original.id, assetId: item.id }) };
           }),

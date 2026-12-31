@@ -560,13 +560,19 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     await writeFile(path.join(library, 'project.json'), libraryJson);
     const castSource = { projectRoot: library, projectId: project.id, sha256: digest(libraryJson) };
     const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n出场：甲\n对白：\n旁白：开始了。',
-      references: [{ key: 'lead', kind: 'character' as const, id: selected.id }],
+      references: [{ key: 'lead', kind: 'character' as const, id: selected.id },
+        { key: 'assembly', kind: 'assembly' as const, id: selected.id, characterId: selected.id }],
       scene: { cast: { '0': { characterId: selected.id, expressionId: selected.defaultExpressionId } } } };
     const actual = { ...action, castSource, media: { voice: action.media.voice! }, sheet: { ...action.sheet, shots: [shot] } };
     const stale = randomUUID();
     await submit(stale, { ...actual, name: '旧版本', castSource: { ...castSource, sha256: '0'.repeat(64) } });
     expect(await settle(stale)).toMatchObject({ status: 'failed' });
     expect(await readdir(output)).toHaveLength(0);
+    const wrongAssembly = randomUUID();
+    await submit(wrongAssembly, { ...actual, name: '错误装配', sheet: { ...actual.sheet, shots: [
+      { ...shot, references: [{ key: 'assembly', kind: 'assembly', id: pair.characters[1]!.id, characterId: selected.id }] },
+    ] } });
+    expect(await settle(wrongAssembly)).toMatchObject({ status: 'failed', gaps: { shotKeys: ['first'] } });
     const id = randomUUID();
     expect(await submit(id, actual)).toMatchObject({ status: 'running' });
     const result = await settle(id);
@@ -593,6 +599,8 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     expect(await readFile(path.join(result.projectRoot, image.relativePath))).toEqual(png);
     const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
     expect(receipt.cast).toMatchObject([{ sourceId: selected.id, characterId: actor.id }]);
+    expect(receipt.issues[0].references[1]).toMatchObject({ key: 'assembly', status: 'resolved', binding: 'candidate-bound',
+      sourceId: selected.id, assemblyId: actor.id });
     expect(JSON.stringify(receipt)).not.toContain(library);
     await restart();
     expect(await submit(id, actual)).toMatchObject({ status: 'completed', projectId: reopened.id });

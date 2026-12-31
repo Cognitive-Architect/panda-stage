@@ -90,7 +90,11 @@ export async function prepareEpisodeCast(source: NonNullable<Submission['castSou
   for (const row of mapped.shots) {
     for (const ref of row.references ?? []) {
       if (ref.kind === 'character') ref.id = candidate.characterIdMap.get(ref.id) ?? ref.id;
-      if (ref.kind === 'assembly') ref.characterId = candidate.characterIdMap.get(ref.characterId) ?? ref.characterId;
+      if (ref.kind === 'assembly') {
+        const local = candidate.characterIdMap.get(ref.characterId);
+        if (local && ref.id === ref.characterId) ref.id = local;
+        if (local) ref.characterId = local;
+      }
     }
     for (const slot of Object.values(row.scene?.cast ?? {})) {
       if (slot === 'skip') continue;
