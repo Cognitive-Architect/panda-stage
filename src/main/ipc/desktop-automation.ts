@@ -1,3 +1,4 @@
+import { EpisodeCompileCreateCommand } from '../../shared/episode-production';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
 import { OccurrenceKeyReworkInputSchema, type OccurrenceKeyReworkInput } from '../../domain/models/occurrenceKeyRework';
@@ -197,8 +198,9 @@ function sameDeliveryDestination(actual: string, requested: string): boolean {
   catch { return false; }
 }
 type ProductionUnitDetail = Record<string, string | number | boolean | string[] | null>;
+type StagedProductionSession = ProductionReceipt['session'] | { sessionId: string; purpose: 'episode.compile.create' };
 type StagedProduction = {
-  session: ProductionReceipt['session'];
+  session: StagedProductionSession;
   digest: string;
   count: number;
   chunks: Buffer[];
@@ -1907,6 +1909,12 @@ export async function startDesktopAutomation(options: {
     }
   }
 
+  function sameUploadSession(a: StagedProductionSession, b: StagedProductionSession) {
+    if ('purpose' in a || 'purpose' in b)
+      return 'purpose' in a && 'purpose' in b && a.purpose === b.purpose && a.sessionId === b.sessionId;
+    return sameProductionSession(a, b);
+  }
+
   /** Decode a complete upload once, before choosing transient or durable execution.
    * Valid chunks stay available until admission; a declined attempt need not upload them again.
    */
@@ -1919,26 +1927,52 @@ export async function startDesktopAutomation(options: {
       if (stagedProduction.has(key)) return failure('INVALID_REQUEST', 'This operationId already belongs to a staged script.');
       return { ok: true, input: script };
     }
-    const stagedDigest = script.staged;
+    const decoded = readStagedInput(key, command.session, script.staged, ProductionScriptSchema);
+    return decoded.ok ? { ...decoded, stagedDigest: script.staged } : decoded;
+  }
+
+  function readStagedInput<T>(key: string, session: StagedProductionSession, digest: string, schema: z.ZodType<T>):
+    { ok: true; input: T } | Extract<DesktopAutomationResult, { ok: false }> {
+    pruneProductionUploads();
     const upload = stagedProduction.get(key);
-    if (!upload || !sameProductionSession(upload.session, command.session) || upload.digest !== stagedDigest ||
-        upload.chunks.length !== upload.count) {
-      return failure('INVALID_REQUEST', 'The staged script is incomplete, expired, or bound to another Project.');
+    if (!upload || !sameUploadSession(upload.session, session) || upload.digest !== digest || upload.chunks.length !== upload.count) {
+      return failure('INVALID_REQUEST', 'The staged script is incomplete, expired, or bound to another Project or purpose.');
     }
     const bytes = Buffer.concat(upload.chunks, upload.bytes);
-    if (createHash('sha256').update(bytes).digest('hex') !== stagedDigest) {
+    if (createHash('sha256').update(bytes).digest('hex') !== digest) {
       stagedProduction.delete(key);
       return failure('INVALID_REQUEST', 'The staged script digest does not match. Upload again before submitting.');
     }
     const decoded = (() => {
-      try { return ProductionScriptSchema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))); }
+      try { return schema.safeParse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))); }
       catch { return undefined; }
     })();
     if (!decoded?.success) {
       stagedProduction.delete(key);
       return failure('INVALID_REQUEST', 'The staged bytes do not contain a valid script.');
     }
-    return { ok: true, input: decoded.data, stagedDigest };
+    return { ok: true, input: decoded.data };
+  }
+
+  function readEpisodeCompileInput(command: Extract<z.infer<typeof DesktopAutomationSocketCommandSchema>, { name: 'episode.compile'; mode: 'create' }>) {
+    const key = productionKey(command.operationId);
+    pruneProductionUploads();
+    if (command.action.kind !== 'submit-staged') {
+      if (command.action.kind === 'submit' && stagedProduction.has(key))
+        return failure('INVALID_REQUEST', 'This operationId already belongs to a staged input.');
+      const direct = EpisodeCompileCreateCommand.safeParse(command);
+      return direct.success ? { ok: true as const, input: direct.data } : failure('INVALID_REQUEST', 'Invalid episode compilation request.');
+    }
+    const schema = EpisodeCompileCreateCommand.shape.action;
+    const decoded = readStagedInput(key, { sessionId: command.sessionId, purpose: 'episode.compile.create' }, command.action.digest, schema);
+    if (!decoded.ok) return decoded;
+    // Only an actual creation input may be admitted by the staged write route.
+    if (decoded.input.kind !== 'submit') {
+      stagedProduction.delete(key);
+      return failure('INVALID_REQUEST', 'Staged episode compilation requires a submit action.');
+    }
+    stagedProduction.delete(key);
+    return { ok: true as const, input: { ...command, action: decoded.input } };
   }
 
   // A watch keeps exactly one correlated read outstanding. Capture the token
@@ -2541,7 +2575,11 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'episode.compile' && command.mode === 'create') {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', '请重新读取桌面会话。'));
         else if (!options.episodeProduction) reply(failure('NOT_FOUND', '当前会话没有整集制作服务。'));
-        else reply({ ok: true, data: await options.episodeProduction.runCompile(command, libraryShelf, recoveryStore.episodeCompile) });
+        else {
+          const decoded = readEpisodeCompileInput(command);
+          if (!decoded.ok) reply(decoded);
+          else reply({ ok: true, data: await options.episodeProduction.runCompile(decoded.input, libraryShelf, recoveryStore.episodeCompile) });
+        }
         return;
       }
       if (command.name === 'episode.produce') {
@@ -2600,7 +2638,7 @@ export async function startDesktopAutomation(options: {
         }
         const existing = production.get(key);
         if (existing) {
-          reply(sameProductionSession(existing.session, session) && digest === existing.stagedDigest
+          reply(!('purpose' in session) && sameProductionSession(existing.session, session) && digest === existing.stagedDigest
             ? { ok: true, data: { operationId, status: 'submitted' } }
             : failure('INVALID_REQUEST', 'This upload identity is already in use.'));
           return;
@@ -2610,7 +2648,7 @@ export async function startDesktopAutomation(options: {
           return;
         }
         const prior = stagedProduction.get(key);
-        if (prior && (!sameProductionSession(prior.session, session) || prior.digest !== digest || prior.count !== count)) {
+        if (prior && (!sameUploadSession(prior.session, session) || prior.digest !== digest || prior.count !== count)) {
           reply(failure('INVALID_REQUEST', 'The staged upload is bound to different production input.'));
           return;
         }

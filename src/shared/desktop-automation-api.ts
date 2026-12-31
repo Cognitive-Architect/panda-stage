@@ -1,5 +1,5 @@
 import { SpeechArrangementSchema } from '../domain/models/speechPerformance';
-import { EpisodeProductionCommand, EpisodeCompileCreateCommand } from './episode-production';
+import { EpisodeProductionCommand, EpisodeCompileCreateSocketCommand } from './episode-production';
 import { BundleAction } from './arsenal-bundle';
 import { castingPreferences } from '../domain/scene/castingPreference';
 import { ProductionMaterialNeedsSchema } from './production-material-needs';
@@ -2481,7 +2481,7 @@ export const DesktopProjectHandoffWorkbenchSchema = z.discriminatedUnion('kind',
 ]);
 export type DesktopProjectHandoffWorkbenchRequest = z.infer<typeof DesktopProjectHandoffWorkbenchSchema>;
 
-export const EpisodeCompileSocketCommand = z.discriminatedUnion('mode', [EpisodeCompileEditorCommand, EpisodeCompileCreateCommand]);
+export const EpisodeCompileSocketCommand = z.discriminatedUnion('mode', [EpisodeCompileEditorCommand, EpisodeCompileCreateSocketCommand]);
 export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name', [
   EpisodeProductionCommand,
   DesktopProductionFeedbackDraftSchema, DesktopMuseReadingArchiveSchema,
@@ -2547,9 +2547,11 @@ export const DesktopAutomationSocketCommandSchema = z.discriminatedUnion('name',
     offset: TimeMsSchema.max(1_000_000).optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ name: z.literal('fla.inspect.cancel'), jobId: z.uuid() }),
   z.strictObject({ name: z.literal('production.archive'), ...Scene, expectedGeneration: z.uuid().optional() }),
-  z.strictObject({ name: z.literal('production.stage'), ...Scene, operationId: z.uuid(), generation: z.uuid().optional(),
+  z.strictObject({ name: z.literal('production.stage'), session: z.union([SessionSchema,
+    z.strictObject({ sessionId: z.uuid(), purpose: z.literal('episode.compile.create') })]), operationId: z.uuid(), generation: z.uuid().optional(),
     digest: z.string().regex(/^[a-f0-9]{64}$/u), index: z.number().int().min(0).max(15),
-    count: z.number().int().min(1).max(16), chunk: z.base64().min(4).max(32_768) }),
+    count: z.number().int().min(1).max(16), chunk: z.base64().min(4).max(32_768) })
+    .refine(input => !('purpose' in input.session) || input.generation === undefined, 'Headless compilation does not use an editor production generation.'),
   z.strictObject({ name: z.literal('production.submit'), ...Scene, ...ScriptCommandShape,
     script: z.union([ProductionScriptSchema, z.strictObject({ staged: z.string().regex(/^[a-f0-9]{64}$/u) })]),
     expectedRevision: TimeMsSchema, operationId: z.uuid(), generation: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), durable: z.literal(true).optional() }),

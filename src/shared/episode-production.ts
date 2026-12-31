@@ -50,3 +50,10 @@ export const EpisodeCompileCreateCommand = z.strictObject({
     z.strictObject({ kind: z.literal('cancel') })]),
 });
 export type EpisodeCompileCreateRequest = z.infer<typeof EpisodeCompileCreateCommand>;
+
+// Only the authenticated socket may submit a reference to a complete staged
+// action. The service itself continues to accept the original strict command.
+export const EpisodeCompileCreateSocketCommand = EpisodeCompileCreateCommand.extend({
+  action: z.discriminatedUnion('kind', [...EpisodeCompileCreateCommand.shape.action.options,
+    z.strictObject({ kind: z.literal('submit-staged'), digest: z.hash('sha256') })]),
+});
