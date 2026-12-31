@@ -2669,8 +2669,8 @@ export class ExportService {
         );
         intervals.directPlanMs = Math.round(performance.now() - planStarted);
         if (directPlan) {
-          if (!rendererPrepared) await prepareDrawing();
           const batchStartedAt = performance.now();
+          const plannedPath = this.renderer.visualCacheIdentity;
           const memStart = process.memoryUsage();
           const order = segmentSchedule(directPlan, frameSchedule, idle, active.idleHints, active.idlePredictionLimit);
           const sealedIdleSegments: RetainedIdleSegment[] = [];
@@ -2683,10 +2683,18 @@ export class ExportService {
           if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
 
           try {
-            const directResult = await runDirectWebCodecsBatch({
+            // A retake can verify old segments while the hidden window opens.
+            // Wait for both on cancellation and before using a fully restored track.
+            const opening = rendererPrepared ? undefined : prepareDrawing().finally(() => {
+              intervals.directOpenMs = Math.round(performance.now() - batchStartedAt);
+            });
+            const [ready, attempt] = await Promise.allSettled([opening, runDirectWebCodecsBatch({
               jobId: active.jobId,
               idle,
-              beforeBatch: () => yieldToObservation(lastDirectCompleted === 0),
+              beforeBatch: async () => {
+                await opening;
+                await yieldToObservation(lastDirectCompleted === 0);
+              },
               idleOrder: order.layout,
               verifiedSlot: recordSlots(order.predictions),
               ...(idle ? { maxWorkers: 1 } : {
@@ -2794,7 +2802,7 @@ export class ExportService {
               fs: this.fileSystem,
               signal,
               verifyRoute: () =>
-                !this.visualIntermediate?.active || checkpointPath === this.renderer.visualCacheIdentity,
+                !this.visualIntermediate?.active || plannedPath === this.renderer.visualCacheIdentity,
               onProgress: (completed, drawn, workers) => {
                 if (record.drawing && drawn !== undefined && workers !== undefined)
                   record.drawing = { mode: record.drawing.mode, drawn, workers };
@@ -2804,7 +2812,11 @@ export class ExportService {
                 record.completedFrames = Math.min(record.totalFrames, completed);
                 this.emit(record);
               },
-            });
+            })]);
+            if (ready.status === 'rejected') throw ready.reason;
+            if (attempt.status === 'rejected') throw attempt.reason;
+            const directResult = attempt.value;
+            if (plannedPath !== this.renderer.visualCacheIdentity) throw new Error('The renderer changed during restore.');
             if (directResult.status === 'completed') {
               usedDirectBatch = true;
               Object.assign(intervals, directResult.intervals);
@@ -2859,8 +2871,9 @@ export class ExportService {
                 ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
                 : undefined;
             }
-          } catch {
+          } catch (error) {
             this.throwIfCancelled(active);
+            if (!rendererPrepared) throw error;
             await this.fileSystem.cleanupFinalOutputStaging(silentVideoPath);
             record.completedFrames = 0;
             fallbacks.push('direct-batch-error');
@@ -3229,7 +3242,9 @@ export class ExportService {
       const deliveryPath = finalOutputStagingPath;
       let retainedDuringProbe = false;
       const verifyRemix = async () => {
-        const slot = checkedSilentPicture && currentEdition();
+        // Independently closed direct segments use the same private copy.
+        // Commit its marker only once this delivery's probe approves it.
+        const slot = (checkedSilentPicture || (usedDirectBatch && closedStarts)) && currentEdition();
         const start = performance.now();
         const check = probeDelivery(deliveryPath);
         if (!slot) return check;
