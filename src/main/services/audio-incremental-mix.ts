@@ -122,7 +122,7 @@ function windowClipDescriptor(
     clip.volume,
     clipGainEnvelopeToWindow(clip.gainEnvelope, clip.startMs, windowStartMs, clampedEndMs),
     rate,
-    preservePitchDefault,
+    clip.preservePitch ?? preservePitchDefault,
     reverse,
   ];
 }
@@ -205,6 +205,7 @@ export function analyzeAudioMixImpact(
           p.sourceOffsetMs === n.sourceOffsetMs &&
           p.sourceEndMs === n.sourceEndMs &&
           (p.playbackRate ?? 1) === (n.playbackRate ?? 1) &&
+          Boolean(p.preservePitch) === Boolean(n.preservePitch) &&
           Boolean(p.reverse) === Boolean(n.reverse)
         );
       });
@@ -400,7 +401,8 @@ export class IncrementalAudioMixCache {
       const clipCacheKeyFor = (clip: ExportAudioMixPlanClip): string => {
         const base = contentKeys?.get(clip.sourcePath) ?? clip.sourcePath;
         const rate = clip.playbackRate ?? 1;
-        return `${base}@r=${rate}@p=${preservePitchDefault ? 1 : 0}`;
+        const pitch = clip.preservePitch ?? preservePitchDefault;
+        return `${base}@r=${rate}@p=${pitch ? 1 : 0}`;
       };
 
       for (const w of missedWindows) {
@@ -413,7 +415,7 @@ export class IncrementalAudioMixCache {
             neededClips.set(key, {
               sourcePath: clip.sourcePath,
               playbackRate: clip.playbackRate ?? 1,
-              preservePitch: preservePitchDefault,
+              preservePitch: clip.preservePitch ?? preservePitchDefault,
             });
           }
         }

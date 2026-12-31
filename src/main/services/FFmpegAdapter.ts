@@ -1132,7 +1132,9 @@ export class FFmpegAdapter {
       );
       // Rate-shifted editorial clips fall back to canonical FFmpeg graph unless pitch preservation is opted in.
       const hasRateShift = request.audioMixPlan.clips.some(clip => (clip.playbackRate ?? 1) !== 1);
-      if ((canMixWav || canMixAac) && !hasRateShift) {
+      const segmentedRequested = timing?.parallel && outputExt === '.m4a' && !videoPath &&
+        request.audioMixPlan.preserveSilentTail && request.audioMixPlan.durationMs >= 60_000;
+      if ((canMixWav || canMixAac) && !hasRateShift && !segmentedRequested) {
         const plan = {
           ...request.audioMixPlan,
           preserveSilentTail: request.audioMixPlan.preserveSilentTail === true || exactStereo,

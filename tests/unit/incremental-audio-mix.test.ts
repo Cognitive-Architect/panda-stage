@@ -213,7 +213,7 @@ describe('#2705 incremental audio mix, revision range coalescing, and skin-aware
     } as unknown as Parameters<typeof visualManifest>[0];
     const visual = visualManifest(candidate, [shot], 'font-v1');
     expect('common' in visual).toBe(true);
-    if (!('common' in visual)) return;
+    if (visual.common === undefined) throw Error('Expected a reusable visual manifest');
     const scoped = shotVisualCommon(candidate, visual, shot);
     expect(scoped).toBeDefined();
     expect(typeof scoped).toBe('string');
