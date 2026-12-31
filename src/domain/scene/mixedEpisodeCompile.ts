@@ -20,6 +20,18 @@ import { applyGenesisScriptUpdate, captureGenesisScriptSource, genesisScriptUpda
 
 type SheetRow = EpisodeCompileMixedSheet['shots'][number];
 
+function rememberEpisodeKeys(project: Project, sourceId: string, sheet: EpisodeCompileMixedSheet,
+  accepted: ReadonlyMap<string, string>): Project {
+  if (!accepted.size) return project;
+  return { ...project, genesisScriptSources: project.genesisScriptSources?.map(source =>
+    source.id !== sourceId ? source : { ...source, shots: source.shots.map(shot => {
+      const shotKey = accepted.get(shot.shotId);
+      return shotKey ? { ...shot, episodeBinding: {
+        sourceKey: sheet.source.key, shotKey, version: sheet.source.version,
+      } } : shot;
+    }) }) };
+}
+
 function projectUsePermission(project: Project, asset: Asset) {
   return asset.kind === 'image' ? readImageSourceEvidence(project, asset.id, 'project-use').status
     : asset.kind === 'audio' ? recordingPermission(project, asset) : 'unknown';
@@ -89,7 +101,11 @@ function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
     const entry = plan.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
     return entry?.status === 'add' && entry.shotId ? [{ key: row.key, shotId: entry.shotId }] : [];
   });
-  const candidate = applyGenesisScriptUpdate(project, plan);
+  const acceptedKeys = new Map(createdShots.map(row => [row.shotId, row.key]));
+  for (const row of sheet.shots) {
+    if (row.targetShotId && plan.changedShotIds.includes(row.targetShotId)) acceptedKeys.set(row.targetShotId, row.key);
+  }
+  const candidate = rememberEpisodeKeys(applyGenesisScriptUpdate(project, plan), plan.sourceId, sheet, acceptedKeys);
   const { shots: before, genesisScriptSources: oldSources, updatedAt: oldTime, ...original } = project;
   const { shots: after, genesisScriptSources: nextSources, updatedAt: nextTime, ...edited } = candidate;
   // Only the selected provenance owner may differ; timestamps are bookkeeping.
@@ -303,6 +319,18 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const summarizeMatch = (match: { queryName: string | null; status: string; selectedRef: unknown }) =>
     ({ requested: match.queryName, status: match.status, selected: match.selectedRef });
   const nativeShotRow = (index: number) => updatePlan?.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+  if (source && updatePlan) {
+    if (source.shots.some(row => row.episodeBinding && row.episodeBinding.sourceKey !== sheet.source.key))
+      problems.push({ message: '制作单来源与已采纳的镜头不一致。' });
+    for (const [index, row] of rows.entries()) {
+      // A null target can only refer to an existing key when the native
+      // planner recognized the original creation receipt for that same shot.
+      const id = row.targetShotId ?? nativeShotRow(index)?.shotId;
+      if (source.shots.some(saved => saved.episodeBinding &&
+          (saved.episodeBinding.shotKey === row.key) !== (saved.shotId === id)))
+        problems.push({ shotKey: row.key, message: '镜头短键与已采纳的镜头不一致，请核对原映射。' });
+    }
+  }
   const finalProject = update ? updatePlan?.project : mapped?.candidateProject;
   const shots = rows.map((row, index) => {
     const block = mapped?.blocks[index];
@@ -465,6 +493,10 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const previewBlocked = previewIndex >= 0 && !!shots[previewIndex] && hasRestriction(shots[previewIndex]!);
   const previewProject = finalProject;
   const previewId = update ? nativeShotRow(previewIndex)?.shotId : mapped?.blocks[previewIndex]?.scene.createdShotId;
+  const creationSourceId = creationAudio && !update && mapped?.candidateProject && !problems.length ? crypto.randomUUID() : undefined;
+  const created = creationSourceId && mapped ? captureGenesisScriptSource(mapped, creationSourceId, JSON.stringify(sheet.source)) : undefined;
+  const createdShots = created && mapped ? mapped.blocks.map((block, index) =>
+    ({ key: sheet.shots[index]!.key, shotId: block.scene.createdShotId })) : [];
   return {
     receipt: { status: 'planned', version: 2, source: sheet.source, operation: sheet.operation,
       productionMode: sheet.productionMode, executionSupported: !!localUpdate, complete, strictReady: sheet.productionMode === 'strict' && complete,
@@ -476,9 +508,10 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       impact: { projectId: project.id, requestedShots: rows.length, existingTargets: rows.filter(row => row.targetShotId).length,
         candidateNewShots: update ? updatePlan?.createdShotIds.length ?? 0 : mapped?.createdShotIds.length ?? 0, writtenShots: 0, externalOrders: 0, planRequests: 1, humanIdLookups: 'not-measured' } },
     ...(localUpdate && { localUpdate }),
-    ...(creationAudio && !update && mapped && mapped.candidateProject && !problems.length ? { creation: {
-      project: captureGenesisScriptSource(mapped, undefined, JSON.stringify(sheet.source)),
-      shots: mapped.blocks.map((block, index) => ({ key: sheet.shots[index]!.key, shotId: block.scene.createdShotId })),
+    ...(created && mapped && creationSourceId ? { creation: {
+      project: rememberEpisodeKeys(created, creationSourceId, sheet,
+        new Map(createdShots.flatMap(row => row.shotId ? [[row.shotId, row.key] as const] : []))),
+      shots: createdShots,
       dialogues: mapped.dialogues.map(line => ({ ordinal: line.ordinal, shotId: line.shotId, dialogueId: line.dialogueId,
         audioClipId: line.audioClipId, audioAssetId: finalProject?.shots.find(shot => shot.id === line.shotId)?.audioClips
           .find(clip => clip.id === line.audioClipId)?.assetId ?? null, status: line.status })),

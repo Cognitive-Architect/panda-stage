@@ -32,7 +32,7 @@ function setup(project = buildProject()) {
     command: DesktopAutomationSocketCommandSchema.parse({ name: 'episode.compile', mode, session: state.data.session,
       expectedRevision: store.getSnapshot()!.revision, sheet: input }),
   }), preview);
-  return { before, sheet, run, preview };
+  return { before, sheet, run, preview, state: state.data };
 }
 afterEach(() => store.clear());
 
@@ -592,6 +592,38 @@ it('retains a director reorder when the submission asks for a different order an
   expect(updated.genesisScriptSources![0]!.shots.map(row => row.shotId)).toEqual(base.shots.map(row => row.id));
 });
 
+it('retains explicit sheet identities through creation and refuses to silently reassign a key or add it twice', () => {
+  const initial = buildProject();
+  const creation = mixedEpisode.planMixedEpisodeSheet({ ...initial, shots: [] }, {
+    version: 2, source: { key: 'ep', version: 'a' }, operation: 'create', productionMode: 'strict',
+    authorizationRefs: [], deliveryChecks: [], shots: [
+      { key: 'opening', fidelity: 'script-cast', script: '镜头：甲\n时长：2000ms' },
+      { key: 'closing', fidelity: 'script-cast', script: '镜头：乙\n时长：2000ms' },
+    ],
+  }, {}).creation!;
+  const original = ProjectSchema.parse(creation.project);
+  const source = original.genesisScriptSources![0]!;
+  const { run, before, sheet } = setup(original);
+  const [a, b] = creation.shots;
+  const request = { ...sheet, source: { key: 'ep', version: 'b' }, operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: source.id }, productionMode: 'draft', deliveryChecks: [], shots: [
+      { key: 'opening', fidelity: 'script-cast', targetShotId: a!.shotId, script: '镜头：重命名\n时长：2000ms' },
+    ] };
+  const wrong = { ...request.shots[0], targetShotId: b!.shotId };
+  for (const input of [{ ...request, shots: [wrong] }, { ...request, source: { key: 'another', version: 'a' } },
+    { ...request, shots: [{ ...request.shots[0], key: 'other' }] },
+    { ...request, shots: [{ ...request.shots[0], targetShotId: null }] }]) {
+    expect(run(input, 'apply')).toMatchObject({ ok: false });
+    expect(store.getSnapshot()).toBe(before);
+  }
+  expect(source.shots.map(shot => shot.episodeBinding)).toEqual([
+    { sourceKey: 'ep', shotKey: 'opening', version: 'a' }, { sourceKey: 'ep', shotKey: 'closing', version: 'a' },
+  ]);
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  const accepted = store.getSnapshot()!.project.genesisScriptSources![0]!;
+  expect(accepted.shots.map(shot => shot.episodeBinding?.version)).toEqual(['b', 'a']);
+});
+
 it('adopts whole shot additions and explicit clean removals together with a durable ID only after apply', () => {
   const { current, keep, drop, run, before, request } = structuralUpdate();
   expect(run(request)).toMatchObject({ ok: true, data: { changed: false, strictReady: true, executionSupported: true,
@@ -606,6 +638,9 @@ it('adopts whole shot additions and explicit clean removals together with a dura
   expect(added.id).not.toBe(drop.id);
   expect(saved.project.shots[0]).toEqual(keep);
   expect(saved.project.genesisScriptSources![0]!.shots.map(shot => shot.shotId)).toEqual([keep.id, added.id]);
+  expect(saved.project.genesisScriptSources![0]!.shots[1]!.episodeBinding).toEqual({
+    sourceKey: request.source.key, shotKey: 'newShot', version: request.source.version,
+  });
   expect(result).toMatchObject({ ok: true, data: { status: 'applied', impact: { writtenShots: 2 },
     createdShots: [{ key: 'newShot', shotId: added.id }], removedShotIds: [drop.id] } });
   expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false } });
@@ -721,7 +756,14 @@ it('applies only the unambiguous existing generated edit, preserves a conflictin
     await service.save(root, after.project);
     const reopened = (await service.open(root)).project;
     expect(reopened.id).toBe(after.project.id);
+    expect(reopened.genesisScriptSources![0]!.shots.map(row => row.episodeBinding)).toEqual([
+      { sourceKey: request.source.key, shotKey: 'first', version: request.source.version }, undefined,
+    ]);
     const reopenedSetup = setup(reopened);
+    expect(reopenedSetup.state).toMatchObject({ scriptSources: [{ id: source.id, shots: [
+      { id: a!.id, episodeBinding: { sourceKey: request.source.key, shotKey: 'first', version: request.source.version } },
+      { id: b!.id },
+    ] }] });
     const reopenedBefore = store.getSnapshot()!;
     expect(reopenedSetup.run(request, 'apply')).toMatchObject({ ok: true, data: { changed: false, status: 'reused',
       originalCompletion: 'unknown', currentPlan: { complete: false, updateRows: expect.arrayContaining([

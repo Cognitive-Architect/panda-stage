@@ -227,6 +227,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     recipes: project.actionRecipes ?? [],
     scriptSources: project.genesisScriptSources?.map(source => ({ id: source.id, name: source.name, lastOperationId: source.lastOperationId ?? null,
       shots: source.shots.map(shot => ({ id: shot.shotId, name: shot.name,
+        ...(shot.episodeBinding && { episodeBinding: shot.episodeBinding }),
         dialogues: shot.dialogues.map(line => ({ id: line.dialogueId, text: line.text })),
         performances: shot.performances.map(row => ({ id: row.id, dialogueId: row.dialogueId, layerId: row.layerId })),
       })),

@@ -187,6 +187,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 补拍整镜用 `targetShotId:null`，新镜内有对白或表演时在 `update.dialogues` 和 `update.performances` 将对应项明确写为 `null`。新镜追加到末尾，使用工程内已有素材和角色。省略原镜默认保留，明确撤镜时在 `update.removals` 逐个列出本来源中未在本单编辑的镜头 ID。原镜存在手修或剪辑引用冲突时保留。确认采纳后的 `createdShots` 给出补拍行的 `key` 和正式 `shotId`，`removedShotIds` 只列实际删除的镜头。
 
+新建和采纳过实际内容修改的镜头，在 `state.data.scriptSources[].shots[]` 的正式 `id` 旁保留 `episodeBinding`（`sourceKey`、`shotKey`、`version`）。重新打开后用这份映射填写 `targetShotId`。改名和移动位置沿用原短键，补拍使用新短键。短键与已保存的镜头不符时，计划指出冲突。旧工程仍可直接用正式编号。没有采纳的内容不推进版本。
+
 更新单可在 `sheet.shotOrder` 写出要调序的镜头短键，例如 `["opening","pickup","ending"]`。同时指明补拍行即可将新镜排到中间。只交换点名的镜头在源镜列表中占用的位置，未点名的镜头和剪辑序列保持原样。仅改变输入行顺序不会移动原镜。若已手调的顺序与新要求冲突，`order.status` 为 `conflict`，严格单不写入，草稿保留现有顺序并可采纳独立改名。
 
 同一镜头在剪辑中出现多次时，用 `sheet.moveOccurrence` 只移动其中一次。`shotKey` 指向已选中的原镜行，`referenceKey` 指向该行 `references` 中一个 `kind: "occurrence"` 的出场，须同时核对 `id`、`sequenceId` 和 `shotId`。`expectedOrder` 按当前顺序列出该序列全部出场 ID，`beforeOccurrenceId` 填要插到哪次出场之前，填 `null` 移到末尾。顺序过期、同单改写这条共享源镜或会截断跨镜声音时先处理冲突。计划看 `occurrenceMove`，落地后看 `impact.movedOccurrence`，位置 `fromIndex` 和 `toIndex` 从 0 起算。单次调序不计入源镜写入数，改共享源时 `impact.affectedOccurrences` 列出受影响的出场。
