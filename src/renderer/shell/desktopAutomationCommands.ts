@@ -163,6 +163,7 @@ import { transformActionPresetApplication } from '../features/actions/actionPres
 import { clampTime, snapToFrame } from '../features/timeline/timeGeometry';
 import { timelineUiStore, rememberTimelineLayerGroup, recallTimelineLayerGroup } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
+import { rememberEpisodePlan } from '../stores/episodePlanStore';
 import { repeatCommandStore } from '../stores/repeatCommandStore';
 import { selectionStore } from '../stores/selectionStore';
 import { shotStore } from '../stores/shotStore';
@@ -656,6 +657,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
           const previewed = !!(draft && shot && previewDraft(
             { ...draft.project, shots: [shot], activeEditorialSequenceId: undefined }, shot.id, 'shot',
             { width: draft.project.width, height: draft.project.height, fit: 'contain', readOnlySource: current.project }));
+          rememberEpisodePlan({ snapshot: current, instanceId: command.session.instanceId, receipt: plan.receipt });
           return outcome(current.revision, { ...plan.receipt, previewed });
         }
         if (!plan.localUpdate || sheet.productionMode === 'strict' && !plan.receipt.complete)
