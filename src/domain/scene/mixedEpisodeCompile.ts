@@ -72,16 +72,20 @@ function referenceStatus(project: Project, ref: NonNullable<SheetRow['references
   }
 }
 
-/** The local apply lane has no file/materialization authority. Admit only edits
- * to existing generated shot names and unrecorded dialogue text. Verify the
- * actual native candidate rather than promising support for scratch slots. */
+/** This lane cannot materialize files. Whole shots come from the native
+ * source planner, and must use only resources already in the project. */
 function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
   plan: ReturnType<typeof planGenesisScriptUpdate> | undefined) {
-  if (!plan || !sheet.update || sheet.update.scope || sheet.update.sourceRevision ||
-      sheet.update.removals?.length || sheet.shots.some(row => !row.targetShotId) ||
-      Object.values(sheet.update.dialogues ?? {}).some(id => id === null) ||
-      Object.values(sheet.update.performances ?? {}).some(id => id === null) ||
-      plan.createdShotIds.length) return undefined;
+  if (!plan || !sheet.update || sheet.update.scope || sheet.update.sourceRevision) return undefined;
+  const removals = sheet.update.removals ?? [];
+  if (new Set(removals).size !== removals.length || removals.some(id =>
+    !plan.rows.some(row => row.kind === 'shot' && row.key === 'remove:' + id && row.shotId === id))) return undefined;
+  const removedShotIds = plan.rows.flatMap(row => row.kind === 'shot' && row.status === 'remove' && row.shotId ? [row.shotId] : []);
+  const createdShots = sheet.shots.flatMap((row, index) => {
+    if (row.targetShotId !== null) return [];
+    const entry = plan.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+    return entry?.status === 'add' && entry.shotId ? [{ key: row.key, shotId: entry.shotId }] : [];
+  });
   const candidate = applyGenesisScriptUpdate(project, plan);
   const { shots: before, genesisScriptSources: oldSources, updatedAt: oldTime, ...original } = project;
   const { shots: after, genesisScriptSources: nextSources, updatedAt: nextTime, ...edited } = candidate;
@@ -90,10 +94,12 @@ function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
   if (!areJsonValuesEqual(original, edited) ||
       !areJsonValuesEqual(oldSources?.filter(source => source.id !== plan.sourceId),
         nextSources?.filter(source => source.id !== plan.sourceId)) ||
-      before.length !== after.length) return undefined;
+      !areJsonValuesEqual(createdShots.map(row => row.shotId), plan.createdShotIds)) return undefined;
+  const kept = before.filter(shot => !removedShotIds.includes(shot.id));
+  if (!areJsonValuesEqual([...kept.map(shot => shot.id), ...plan.createdShotIds], after.map(shot => shot.id))) return undefined;
   const targets = new Set(sheet.shots.map(row => row.targetShotId));
-  const changedShotIds: string[] = [];
-  for (const [index, shot] of before.entries()) {
+  const changedShotIds = [...plan.createdShotIds, ...removedShotIds];
+  for (const [index, shot] of kept.entries()) {
     const next = after[index]!;
     if (areJsonValuesEqual(shot, next)) continue;
     if (!targets.has(shot.id) || shot.id !== next.id ||
@@ -110,7 +116,7 @@ function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
     if (!areJsonValuesEqual({ ...shot, name: next.name, dialogues: expectedDialogues }, next)) return undefined;
     changedShotIds.push(shot.id);
   }
-  return { project: changedShotIds.length ? candidate : project, changedShotIds };
+  return { project: changedShotIds.length ? candidate : project, changedShotIds, createdShots, removedShotIds };
 }
 
 export function mixedEpisodeUpdateOperationId(project: Project, sheet: EpisodeCompileMixedSheet): string {
@@ -173,6 +179,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const mapped = plan?.blocks.length === sheet.shots.length ? plan : undefined;
   if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
   let updatePlan: ReturnType<typeof planGenesisScriptUpdate> | undefined;
+  let addsToExistingShot = false;
   if (mapped && update && !problems.length) {
     const missing = mapped.dialogues.filter(row => !Object.hasOwn(update.dialogues ?? {}, String(row.ordinal)) &&
       !Object.hasOwn(update.dialogues ?? {}, row.draftRowId));
@@ -185,7 +192,17 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       problems.push({ message: '找不到对白映射项：' + key });
     for (const key of Object.keys(update.performances ?? {})) if (!performanceKeys.has(key))
       problems.push({ message: '找不到表演映射项：' + key });
+    const checkNewBinding = (blockIndex: number, id: string | null | undefined, label: string) => {
+      const shot = rows[blockIndex - 1];
+      if (shot?.targetShotId === null && id)
+        problems.push({ shotKey: shot.key, message: '新增镜头的' + label + '需要用 null 新建，不能指向既有编号。' });
+      if (shot?.targetShotId && id === null) addsToExistingShot = true;
+    };
+    for (const row of mapped.performances)
+      checkNewBinding(row.blockIndex, update.performances?.[row.directiveId], '表演 ' + row.directiveId);
     for (const row of mapped.dialogues) {
+      checkNewBinding(row.blockIndex, Object.hasOwn(update.dialogues ?? {}, row.draftRowId)
+        ? update.dialogues?.[row.draftRowId] : update.dialogues?.[String(row.ordinal)], '对白 ' + row.ordinal);
       if (Object.hasOwn(update.dialogues ?? {}, row.draftRowId) && Object.hasOwn(update.dialogues ?? {}, String(row.ordinal)) &&
           update.dialogues?.[row.draftRowId] !== update.dialogues?.[String(row.ordinal)])
         problems.push({ shotKey: rows[row.blockIndex - 1]?.key, message: '对白映射冲突：' + row.draftRowId });
@@ -350,7 +367,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     !!updatePlan?.rows.some(row => row.status === 'retained' || row.status === 'remove-candidate');
   const complete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
     (!update || !!updatePlan && !updatePlan.hasIssues) && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
-  const localUpdate = !problems.length && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
+  const localUpdate = !problems.length && !addsToExistingShot && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
     !shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
       row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
       row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
