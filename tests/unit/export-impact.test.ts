@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
@@ -72,6 +72,42 @@ it('invalidates only the segment containing changed picture samples when moving 
   delayed.shots[0]!.timelineEvents = [{ ...cue, startMs: 1083, endMs: 1083 }];
   const crossing = await direct(delayed);
   expect(crossing.filter((chunk, i) => chunk.cacheKey !== prior[i]!.cacheKey).map(chunk => chunk.from)).toEqual([0, 24]);
+});
+
+it('reuses only unchanged bitmap drawing keys and keeps the cold plan after a camera or subtitle edit', async () => {
+  const project = sample();
+  for (const shot of project.shots) {
+    shot.layers = shot.layers.filter(layer => layer.source.kind === 'asset');
+    shot.camera = { mode: 'manual', keys: [
+      { timeMs: 0, centerX: 900, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+      { timeMs: 3000, centerX: 1010, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+    ] };
+  }
+  const media = project.assets.map(a => ({ assetId: a.id, kind: a.kind, mimeType: a.mimeType,
+    bytes: encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(90) }) }));
+  const previous = new Map<string, string>();
+  async function direct(cache?: Map<string, string>, fonts = 'same') {
+    const p = structuredClone(project);
+    const candidate = { project: p, projectId: p.id, projectRoot: 'test-root', dirtyAtCapture: false,
+      cameraMode: 'static', renderSettings: configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4'),
+      mediaManifest: media.map(({ bytes, ...row }) => ({ ...row, sha256: createHash('sha256').update(bytes).digest('hex') })) };
+    const frames = [...iterateFormalProjectFrameSchedule(p, 24)];
+    return (await planDirectBatchSegments({ candidate, media } as unknown as FrozenExportInput, p.shots,
+      frames, frames.length, 'gpu', 'encoder', fonts, undefined, cache))!.map(row => row.cacheKey);
+  }
+  const before = await direct(previous);
+  expect(previous.size).toBe(before.length);
+  const reads = vi.spyOn(previous, 'get');
+  expect(await direct(previous)).toEqual(before);
+  expect(reads.mock.results.filter(r => r.value)).toHaveLength(before.length);
+  reads.mockClear();
+  project.shots[0]!.dialogues[0]!.text = '换一句';
+  project.shots[0]!.camera!.keys[0]!.centerX += 30;
+  const after = await direct(previous);
+  expect(after).toEqual(await direct());
+  expect(after[0]).not.toBe(before[0]);
+  expect(reads.mock.results.filter(r => r.value)).toHaveLength(before.length / 2);
+  expect(await direct(previous, 'new')).toEqual(await direct(undefined, 'new'));
 });
 
 it('keeps the same encoded shots when a saved review drawing is added', async () => {

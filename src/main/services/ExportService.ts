@@ -407,6 +407,7 @@ export class ExportService {
   private rangeIdle?: NodeJS.Timeout;
   private previousMp4?: PublishedMp4 & { expiresAt: number };
   private readonly verifiedSegments = new Map<string, SegmentDecoderProof>();
+  private readonly directDrawingKeys = new Map<string, string>();
   private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
   private lastDecodedSegments?: DecodedMp4Segments;
   private cacheChange?: Promise<unknown>;
@@ -2664,6 +2665,7 @@ export class ExportService {
           directEncoderIdentity!,
           this.visualIntermediate?.subtitleEnvironment,
           signal,
+          this.directDrawingKeys,
         );
         intervals.directPlanMs = Math.round(performance.now() - planStarted);
         if (directPlan) {

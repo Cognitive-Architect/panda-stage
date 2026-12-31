@@ -161,6 +161,7 @@ export async function planDirectBatchSegments(
   encoderIdentity: string,
   fontEnvironment?: string,
   signal?: AbortSignal,
+  drawingKeys?: Map<string, string>,
 ): Promise<DirectBatchSegmentPlan[] | undefined> {
   const { candidate } = input;
   const settings = pictureSettings(candidate.renderSettings);
@@ -170,6 +171,8 @@ export async function planDirectBatchSegments(
   const visual = frozenVisualInputs(input, [...shots], fontEnvironment);
   const cacheableAll = !visual.reason;
   const images = cacheableAll ? Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')])) : undefined;
+  const assets = drawingKeys && new Map(candidate.project.assets.map(asset => [asset.id, asset]));
+  let shotFingerprint: string | undefined;
   let drawingAt: ReturnType<typeof prepareRepeatFrame>;
   const sources = new Map((visual.visualShots ?? []).map((s) => [s.id, s]));
   const originals = new Map(candidate.project.shots.map((s) => [s.id, s]));
@@ -199,19 +202,25 @@ export async function planDirectBatchSegments(
       const times = group.map((f) => f.shotLocalTimeMs);
       const compositionTimes = group.some(f => f.compositionSampleTimeMs !== undefined)
         ? group.map(f => f.compositionSampleTimeMs ?? f.shotLocalTimeMs) : undefined;
-      let drawings: (string | undefined)[] | undefined;
-      if (drawingAt) {
-        signal?.throwIfAborted();
+      signal?.throwIfAborted();
+      const memoKey = shotFingerprint && hash([shotFingerprint, times, compositionTimes]);
+      let drawingKey = memoKey ? drawingKeys?.get(memoKey) : undefined;
+      if (!drawingKey && drawingAt) {
+        let drawings: (string | undefined)[] | undefined;
         try { drawings = times.map(drawingAt); }
         catch { drawingAt = undefined; }
+        if (drawings?.every(Boolean)) {
+          drawingKey = hash(['direct-webcodecs-drawings-v1', currentCommon, drawings, compositionTimes]);
+          if (memoKey && drawingKeys) {
+            if (drawingKeys.size >= MAX_EXPORT_SEGMENTS) drawingKeys.delete(drawingKeys.keys().next().value!);
+            drawingKeys.set(memoKey, drawingKey);
+          }
+        }
         await setImmediate();
       }
-      // Share the formal bitmap projection with the independent MP4 route.
       // Unsupported effects or incomplete samples retain the authored inputs.
       const cacheKey = cacheableAll && keyFor
-        ? drawings?.every(Boolean)
-          ? hash(['direct-webcodecs-drawings-v1', currentCommon, drawings, compositionTimes])
-          : hash(['direct-webcodecs-seg-v2', currentCommon, keyFor(times), compositionTimes])
+        ? drawingKey ?? hash(['direct-webcodecs-seg-v2', currentCommon, keyFor(times), compositionTimes])
         : hash(['direct-webcodecs-ephemeral', currentShotId, segmentIndex, times]);
       layout.push({
         segmentIndex,
@@ -260,6 +269,12 @@ export async function planDirectBatchSegments(
       keyFor = shotSegmentInputs(sourceShot, candidate.cameraMode);
       try { drawingAt = images ? prepareRepeatFrame(candidate, originalShot, images, visual.fontSession) : undefined; }
       catch { drawingAt = undefined; }
+      // Reuse only successful drawing digests for self-contained bitmap shots.
+      // Keep the original shot and its voice evidence, not the normalized mix.
+      shotFingerprint = drawingAt && assets && scoped && originalShot.layers.every(l => l.source.kind === 'asset')
+        ? hash([currentCommon, visual.common, originalShot, originalShot.audioClips.map(({ assetId }) =>
+          [assets.get(assetId), candidate.dialogueSilence?.[assetId]])])
+        : undefined;
     }
     const bucket = Math.floor(frameIndexForTimeMs(frame.shotLocalTimeMs, fps) / gopSize);
     const active = shotGroups[shotGroups.length - 1];
