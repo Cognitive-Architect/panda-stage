@@ -70,13 +70,36 @@ type LegacyAdmission = {
   operationId: string; projectId?: string; bindProject: (projectId: string) => Promise<void>;
 };
 const pathKey = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
+function canonicalSourceParent(file: string) {
+  // Canonicalize only the parent, never an unconfirmed cloud leaf.
+  try { return realpathSync.native(path.dirname(file)); }
+  catch { throw new EpisodeAccessDenied(4); }
+}
 function assertLexicalEpisodeSource(access: Access, file: string, projectId?: string) {
   if (!access.canOperateLexical(file, 4, projectId)) throw new EpisodeAccessDenied(4);
-  // Canonicalize only the parent, never an unconfirmed cloud leaf.
-  let canonicalParent: string;
-  try { canonicalParent = realpathSync.native(path.dirname(file)); }
-  catch { throw new EpisodeAccessDenied(4); }
+  const canonicalParent = canonicalSourceParent(file);
   if (!access.canOperateLexical(path.join(canonicalParent, path.basename(file)), 4, projectId)) throw new EpisodeAccessDenied(4);
+}
+function assertCompileSources(access: Access, sources: string[]) {
+  // Only this synchronous guard shares a subtree decision. Recheck both
+  // spellings after every await, falling back to leaves on any exception.
+  const covered = new Map<string, boolean>();
+  for (const file of new Set(sources)) {
+    if (path.resolve(file) !== file || !path.basename(file)) {
+      assertLexicalEpisodeSource(access, file);
+      continue;
+    }
+    const parent = path.dirname(file);
+    if (!covered.has(parent)) {
+      let allowed = access.canOperateLexical(parent, 4, undefined, true);
+      if (allowed) {
+        const canonical = canonicalSourceParent(file);
+        allowed = canonical === parent || access.canOperateLexical(canonical, 4, undefined, true);
+      }
+      covered.set(parent, allowed);
+    }
+    if (!covered.get(parent)) assertLexicalEpisodeSource(access, file);
+  }
 }
 function destinationExists(file: string) {
   try { lstatSync(file); return true; }
@@ -698,7 +721,7 @@ export class EpisodeProductionService {
       assertOwned();
       if (cancelled()) throw new EpisodeCancelled();
       scope.assertGrant(access, 4); scope.assertGrant(access, 5); scope.assertCurrent();
-      for (const source of [...Object.values(media), ...confirmedSources]) assertLexicalEpisodeSource(access, source);
+      assertCompileSources(access, [...Object.values(media), ...confirmedSources]);
     };
     const assertSource = (source: string, lexicalOnly: boolean) => {
       assertAccess();

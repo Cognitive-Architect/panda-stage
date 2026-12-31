@@ -654,6 +654,78 @@ it('rechecks the selected actor subfolder after reading through an authorized di
   });
 });
 
+it('checks a shared source directory on each guard without rescanning every sibling during each read', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, submit, settle, shelf }) => {
+    const permission = vi.spyOn(shelf, 'canOperateLexical');
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, media: { ...action.media, second: action.media.bg! } });
+      const result = await settle(id);
+      expect(result.status).toBe('completed');
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      expect(receipt.media.map((item: { key: string }) => item.key)).toEqual(['bg', 'voice', 'second']);
+      expect(receipt.media[2].assetId).toBe(receipt.media[0].assetId);
+      const scopes = permission.mock.calls.filter(([file, level, , subtree]) => file === source && level === 4 && subtree);
+      const individual = permission.mock.calls.filter(([file]) => file === action.media.voice);
+      expect(individual.length).toBeGreaterThan(0);
+      expect(scopes.length).toBeGreaterThan(individual.length);
+    } finally { permission.mockRestore(); }
+  });
+});
+
+it('falls back to allowed siblings when the same directory contains a restricted file', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, output, wave, submit, settle, shelf }) => {
+    await shelf.setAgentAccess(source, { level: 5 });
+    // A restricted directory has been replaced by a file at its exact name.
+    const restricted = path.join(source, 'private.wav');
+    await mkdir(restricted);
+    await shelf.setAgentAccess(restricted, { level: 3 });
+    await rename(restricted, path.join(source, 'old'));
+    await writeFile(restricted, wave);
+    expect(shelf.canOperateLexical(source, 4, undefined, true)).toBe(false);
+    expect(shelf.canOperateLexical(restricted, 4)).toBe(false);
+    const allowed = randomUUID();
+    await submit(allowed, action);
+    expect(await settle(allowed)).toMatchObject({ status: 'completed' });
+    const denied = randomUUID();
+    await submit(denied, { ...action, name: '受限', media: { ...action.media, voice: restricted } });
+    expect(await settle(denied)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(await readdir(output)).toEqual([action.name + '.pandastage']);
+  });
+});
+
+it.each(['downgrade', 'project-only', 'retarget'])('rechecks a prepared source after a child permission or path change: %s', async change => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, wave, submit, settle, shelf }) => {
+    await shelf.setAgentAccess(source, { level: 5 });
+    const child = path.join(source, 'voices'), blocked = path.join(root, 'blocked');
+    const alias = path.join(root, 'selected');
+    await mkdir(child); await mkdir(blocked);
+    await writeFile(path.join(child, 'line.wav'), wave);
+    await writeFile(path.join(blocked, 'line.wav'), wave);
+    await shelf.setAgentAccess(blocked, { level: 3 });
+    if (change === 'retarget') await symlink(child, alias, 'junction');
+    const voice = path.join(change === 'retarget' ? alias : child, 'line.wav');
+    const original = AssetImportService.prototype.importCandidates;
+    const importing = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      if (change === 'retarget') {
+        await rm(alias, { force: true });
+        await symlink(blocked, alias, 'junction');
+      } else {
+        await shelf.setAgentAccess(child, change === 'project-only' ? { level: 4, projectId: randomUUID() } : { level: 3 });
+      }
+      return original.apply(this, args);
+    });
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, media: { ...action.media, voice } });
+      expect(await settle(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+      expect(importing).toHaveBeenCalledOnce();
+      expect(shelf.canOperateLexical(action.media.bg!, 4)).toBe(true);
+      expect(await readdir(output)).toEqual([]);
+    } finally { importing.mockRestore(); }
+  });
+});
+
 it('keeps a compile operation bound to its original delivery after a service restart', async () => {
   await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {
     const id = randomUUID();
