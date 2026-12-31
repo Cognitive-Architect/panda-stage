@@ -136,12 +136,12 @@ it('uses exact local speech requests once and maps their native recordings to ea
     // The already-published original may be manually moved while the
     // service is stopped. A new process cannot infer safe retry from absence.
     await connection.stop(); connection = undefined;
-    const moved = path.join(output, '保留原工程');
+    const moved = path.join(output, '保留原工程.pandastage');
     await rename(root, moved);
     connection = await start();
     expect(await submit()).toMatchObject({ data: { status: 'unknown' } });
     expect(payloads).toHaveLength(1);
-    expect(await readdir(output)).toEqual(['保留原工程']);
+    expect(await readdir(output)).toEqual(['保留原工程.pandastage']);
     // Lost acknowledgement after the real native publish cannot be
     // mistaken for a failure which occurred before the publication call.
     const uncertainId = randomUUID();
@@ -167,8 +167,28 @@ it('uses exact local speech requests once and maps their native recordings to ea
       await connection.stop(); connection = await start();
       expect(await submitUncertain()).toMatchObject({ data: { status: 'unknown' } });
       expect(payloads).toHaveLength(2);
-      expect(new Set(await readdir(output))).toEqual(new Set(['保留原工程', '发布后保留.pandastage']));
+      expect(new Set(await readdir(output))).toEqual(new Set(['保留原工程.pandastage', '发布后保留.pandastage']));
     } finally { publish.mockRestore(); }
+
+    // Same contents, same output name, different order. The old ticket cannot
+    // claim the new project, even though its receipt matches its own files.
+    const replacementId = randomUUID();
+    const replacement = (action: object) => connection!.run('episode.produce', {
+      operationId: replacementId, sessionId: connection!.sessionId, action,
+    });
+    await replacement({ kind: 'submit', parentDirectory: output, sheet });
+    await vi.waitFor(async () => expect(await replacement({ kind: 'status' })).toMatchObject({
+      data: { status: 'completed' },
+    }), { timeout: 6000 });
+    const replacementProject = (await new ProjectService().openReadOnly(root)).project;
+    expect(replacementProject.id).not.toBe(project.id);
+    await connection.stop(); connection = await start();
+    await submit();
+    await vi.waitFor(async () => expect((await status()).data.status).not.toBe('running'));
+    expect((await status()).data).toMatchObject({ status: 'failed' });
+    expect(payloads).toHaveLength(3);
+    expect((await new ProjectService().openReadOnly(moved)).project.id).toBe(project.id);
+    expect((await new ProjectService().openReadOnly(root)).project.id).toBe(replacementProject.id);
   } finally {
     await connection?.stop(); shelf.close(); cast.mockRestore(); locality.mockRestore(); speech.spawn.mockReset();
     await rm(directory, { recursive: true, force: true });

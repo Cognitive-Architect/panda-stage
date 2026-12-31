@@ -920,6 +920,31 @@ it('uses the original durable project identity for project-scoped recovery and d
   });
 });
 
+it('allows the original legacy job to retry after permission was revoked during admission', async () => {
+  await withCompileRecoveryFixture(async ({ output, source, shelf, restart, call }) => {
+    const operationId = randomUUID(), action = unavailableLegacySubmission(source, output);
+    const submit = () => call('episode.produce', { operationId, action });
+    const { link } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      await link(...args);
+      if (String(args[1]).endsWith(path.join('episode-compile', operationId + '.json')))
+        await shelf.setAgentAccess(output, { level: 4 });
+    });
+    try {
+      expect(await submit()).toMatchObject({ status: 'failed', phase: '权限暂停', message: 'AGENT_ACCESS_REQUIRED_L5' });
+      expect(await readdir(output)).toEqual([]);
+    } finally { probe.mockRestore(); }
+    await shelf.setAgentAccess(output, { level: 5 });
+    await restart();
+    expect(await call('episode.produce', { operationId, action: { ...action, sheet: { ...action.sheet, name: '另一单' } } }))
+      .toMatchObject({ status: 'conflict' });
+    expect(await submit()).toMatchObject({ status: 'running' });
+    // The deliberately absent source stops the retry before speech, as for a fresh submission.
+    await vi.waitFor(async () => expect(await call('episode.produce', { operationId, action: { kind: 'status' } }))
+      .toMatchObject({ status: 'failed' }));
+  });
+});
+
 it('retains the legacy-first operation identity across failed production and a fresh automation service', async () => {
   await withCompileRecoveryFixture(async ({ root, source, output, action, submit, restart, call }) => {
     const legacyOutput = path.join(root, 'legacy-output');
@@ -941,12 +966,13 @@ it('retains the legacy-first operation identity across failed production and a f
 });
 
 it('cancels a running compile before an unrelated completed receipt read finishes', async () => {
-  await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, call, shelf }) => {
+  await withCompileRecoveryFixture(async ({ output, source, action, submit, settle, status, call, shelf, restart }) => {
     const old = randomUUID(), fresh = randomUUID();
     await submit(old, action);
     const original = await settle(old);
     expect(original).toMatchObject({ status: 'completed' });
     const oldBytes = await readFile(original.receiptPath);
+    await restart();
     let enteredImport = false, enteredRead = false;
     let releaseImport!: () => void, releaseRead!: () => void;
     const importGate = new Promise<void>(resolve => { releaseImport = resolve; });
@@ -967,6 +993,8 @@ it('cancels a running compile before an unrelated completed receipt read finishe
     try {
       expect(await submit(fresh, { ...action, name: '被取消新单' })).toMatchObject({ status: 'running' });
       await vi.waitFor(() => expect(enteredImport).toBe(true));
+      expect(await call('episode.produce', { operationId: old, action: unavailableLegacySubmission(source, output) }))
+        .toMatchObject({ status: 'conflict' });
       previousQuery = status(old);
       await vi.waitFor(() => expect(enteredRead).toBe(true));
       // Even while the unrelated history read is blocked, scoped cancellation

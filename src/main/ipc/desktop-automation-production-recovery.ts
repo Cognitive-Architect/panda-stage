@@ -92,7 +92,7 @@ type EpisodeCompileCheckpoint = z.infer<typeof episodeCompileCheckpointSchema>;
 export interface EpisodeCompileRecoveryStore {
   read(operationId: string): Promise<EpisodeCompileCheckpoint | null>;
   reserve(checkpoint: EpisodeCompileCheckpoint): Promise<void>;
-  bindProject(operationId: string, hash: string, destination: string, projectId: string): Promise<void>;
+  bindProject(operationId: string, hash: string, destination: string, projectId: string, kind?: 'compile' | 'legacy'): Promise<void>;
   setLegacyRetryable(operationId: string, hash: string, destination: string, retryable: boolean): Promise<void>;
 }
 
@@ -117,11 +117,12 @@ export function createProductionRecoveryStore(userData: string) {
         writeDurableJsonFile(record, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
           maxBytes, label: 'Episode compile checkpoint', replaceExisting: false }));
     },
-    bindProject: (operationId, hash, destination, projectId) => {
+    bindProject: (operationId, hash, destination, projectId, kind = 'compile') => {
       const targetPath = compileFile(operationId);
       return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
         const prior = await readBoundedJsonFile(targetPath, maxBytes, episodeCompileCheckpointSchema, 'Episode compile checkpoint');
-        if (!prior || prior.kind === 'legacy' || prior.operationId !== operationId || prior.hash !== hash || prior.destination !== destination)
+        if (!prior || (prior.kind ?? 'compile') !== kind || prior.operationId !== operationId || prior.hash !== hash || prior.destination !== destination ||
+            (kind === 'legacy' && prior.projectId && prior.projectId !== projectId))
           throw Error('Episode compile checkpoint identity mismatch.');
         if (prior.projectId === projectId) return;
         const record = episodeCompileCheckpointSchema.parse({ ...prior, projectId });

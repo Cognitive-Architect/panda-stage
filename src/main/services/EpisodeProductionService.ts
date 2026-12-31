@@ -63,7 +63,10 @@ const compileReceiptSchema = z.object({ version: z.literal(2), hash: z.string().
 
 type Submission = Extract<EpisodeProductionRequest['action'], { kind: 'submit' }>;
 type CompileSubmission = Extract<EpisodeCompileCreateRequest['action'], { kind: 'submit' }>;
-type LegacyAdmission = { destination: string; replayOnly: boolean; observedExisting: boolean };
+type LegacyAdmission = {
+  destination: string; replayOnly: boolean; observedExisting: boolean;
+  operationId: string; projectId?: string; bindProject: (projectId: string) => Promise<void>;
+};
 const pathKey = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
 function assertLexicalEpisodeSource(access: Access, file: string, projectId?: string) {
   if (!access.canOperateLexical(file, 4, projectId)) throw new EpisodeAccessDenied(4);
@@ -428,11 +431,11 @@ export class EpisodeProductionService {
       const conflict = { status: 'conflict', message: '此编号已用于另一份制作单。' };
       if (live && (live.compile || live.hash !== hash)) return conflict;
       if (live?.progress.status === 'running') return live.progress;
-      if ([...this.jobs.values()].some(item => item.progress.status === 'running')) return { status: 'busy' };
       let checkpoint;
       try { checkpoint = await recovery.read(operationId); }
       catch { return { status: 'failed', message: '原制作单身份无法核对，请勿重复提交。' }; }
       if (checkpoint && (checkpoint.kind !== 'legacy' || checkpoint.hash !== hash)) return conflict;
+      if ([...this.jobs.values()].some(item => item.progress.status === 'running')) return { status: 'busy' };
       try {
         const destination = legacyDestination(action, access);
         if (checkpoint && checkpoint.destination !== destination) return conflict;
@@ -448,8 +451,19 @@ export class EpisodeProductionService {
           // is not mistaken for another proved pre-publication failure.
           await recovery.setLegacyRetryable(operationId, hash, destination, false);
         }
-        if (legacyDestination(action, access) !== destination) throw new OwnedDirectoryChangedError();
-        return this.runJob(request, access, undefined, recovery, { destination, replayOnly, observedExisting: exists });
+        try {
+          if (legacyDestination(action, access) !== destination) throw new OwnedDirectoryChangedError();
+        } catch (error) {
+          // Reservation (or retry consumption) succeeded but nothing was dispatched.
+          // Never open an earlier or uncertain publication for a new attempt.
+          if (!replayOnly && !checkpoint?.projectId)
+            await recovery.setLegacyRetryable(operationId, hash, destination, true);
+          throw error;
+        }
+        return this.runJob(request, access, undefined, recovery, {
+          destination, replayOnly, observedExisting: exists, operationId, projectId: checkpoint?.projectId,
+          bindProject: projectId => recovery.bindProject(operationId, hash, destination, projectId, 'legacy'),
+        });
       } catch (error) {
         const progress: Progress = { status: 'failed', phase: error instanceof EpisodeAccessDenied ? '权限暂停' : '准备',
           message: error instanceof EpisodeAccessDenied ? error.message : '原制作单身份无法核对，请勿重复提交。' };
@@ -781,6 +795,10 @@ export class EpisodeProductionService {
       if (!prior || typeof prior !== 'object' || !Array.isArray(prior.shots) || !Array.isArray(prior.actors))
         throw Error('原单回执不完整。');
       if (prior.hash !== hash) throw Error('目标工程已有其他制作单，请另存副本。');
+      // Identical input and destination can belong to a later production.
+      // An older receipt without an operation ID needs an already bound project.
+      if (legacy && ((prior.operationId !== undefined ? prior.operationId !== legacy.operationId : !legacy.projectId) ||
+          (legacy.projectId && prior.projectId !== legacy.projectId))) throw Error('无法确认是原制作单的工程，请核对回执。');
       const projectFile = await readDocument(path.join(dest, 'project.json'));
       const saved = await new ProjectService().openReadOnly(dest, projectFile.bytes).catch(error => {
         throw new Error('原工程格式无效。', { cause: error });
@@ -797,6 +815,7 @@ export class EpisodeProductionService {
         if (!line || !shot?.audioClips.some(c => c.id === line.audioClipId && c.assetId === row.voiceId))
           throw Error('原单的台词或录音已变更，保留现有工程。');
       }
+      if (legacy && !legacy.projectId) await legacy.bindProject(saved.project.id);
       await receipt.assertCurrent();
       await projectFile.assertCurrent();
       assertReuse(receiptPath);
@@ -846,9 +865,11 @@ export class EpisodeProductionService {
         layers: shot.layers.map(layer => layer.id),
       }));
       progress.phase = '交付';
-      const receipt = { hash, projectId: project.id, actors, voice: sheet.voice, media: Object.fromEntries(media),
+      const receipt = { hash, operationId: legacy?.operationId, projectId: project.id, actors, voice: sheet.voice, media: Object.fromEntries(media),
         voiceBatch: { source: 'windows-sapi', locale: 'zh-CN', format: 'wav', lineCount: sheet.shots.length,
           requestCount, reusedLineCount: sheet.shots.length - requestCount }, shots };
+      assertAccess();
+      await legacy?.bindProject(project.id);
       assertAccess();
       const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, JSON.stringify(receipt, null, 2), assertAccess);
       Object.assign(progress, { status: 'completed', phase: '完工', projectRoot: saved.projectRoot,
