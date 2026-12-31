@@ -53,7 +53,10 @@ export type AutonomousRepairDecision =
 export function evaluateAutonomousRepairEligibility(
   input: AutonomousRepairEligibilityInput,
 ): AutonomousRepairDecision {
-  const used = Math.max(0, Math.floor(input.consecutiveRoundsUsed));
+  const used =
+    Number.isSafeInteger(input.consecutiveRoundsUsed) && input.consecutiveRoundsUsed >= 0
+      ? input.consecutiveRoundsUsed
+      : MAX_AUTONOMOUS_REPAIR_ROUNDS;
 
   if (!input.authorized) {
     return { allowed: false, reason: 'not-authorized', maxRounds: MAX_AUTONOMOUS_REPAIR_ROUNDS, roundsUsed: used };
@@ -70,7 +73,7 @@ export function evaluateAutonomousRepairEligibility(
   if (input.hasActiveCreativeException) {
     return { allowed: false, reason: 'creative-exception-active', maxRounds: MAX_AUTONOMOUS_REPAIR_ROUNDS, roundsUsed: used };
   }
-  if (input.candidateFixCount <= 0) {
+  if (!Number.isSafeInteger(input.candidateFixCount) || input.candidateFixCount <= 0) {
     return { allowed: false, reason: 'no-deterministic-fix', maxRounds: MAX_AUTONOMOUS_REPAIR_ROUNDS, roundsUsed: used };
   }
   if (input.candidateFixCount > 1) {

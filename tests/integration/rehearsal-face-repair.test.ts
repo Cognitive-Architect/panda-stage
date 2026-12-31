@@ -61,13 +61,13 @@ it('does not dispatch a face candidate when the missing source reappears during 
     const request = { kind: 'repair-derive', setId: start.setId, attemptId: randomUUID(), attempt: { cause: 'restore-original-face' } };
     try {
       expect(await call(request)).toMatchObject({ status: 'repair-no-candidate', admission: 'not-dispatched',
-        durableBudget: { consumed: 1, known: 1, limit: 3 } });
+        durableBudget: { consumed: 1, known: 1, limit: 2 } });
     } finally { intercept.mockRestore(); }
     expect(nativeDerives).toBe(0);
     expect(editor.getSnapshot()).toBe(before);
     await rm(missing);
     expect(await call(request)).toMatchObject({ status: 'repair-attempt-recorded', outcome: 'no-candidate', admission: 'not-dispatched',
-      durableBudget: { consumed: 1, known: 1, limit: 3 } });
+      durableBudget: { consumed: 1, known: 1, limit: 2 } });
     expect(nativeDerives).toBe(0);
   } finally { stop?.(); editor.clear(); await rm(dir, { recursive: true, force: true }); }
 });
