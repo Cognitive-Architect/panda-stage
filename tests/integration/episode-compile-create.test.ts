@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
+import { CharacterService } from '../../src/domain/services/CharacterService';
+import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
@@ -535,6 +537,70 @@ it('binds explicit media keys and versions to real new IDs without granting righ
     expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: { shotKeys: ['first'] } });
   });
 });
+
+it('imports an explicitly cast actor from an exact local project and reopens without borrowing its files', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, submit, settle, restart, status, output }) => {
+    const library = path.join(source, '演员库.pandastage');
+    const { project } = await new ProjectService().create(library, { name: '演员库' });
+    const png = await readFile(action.media.bg!), assetId = randomUUID();
+    const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+    const relativePath = 'assets/actor.png';
+    await writeFile(path.join(library, relativePath), png);
+    const actors = new CharacterService();
+    const first = actors.create({ ...project, assets: [{ id: assetId, name: '原画', relativePath, kind: 'image', mimeType: 'image/png',
+      width: png.readUInt32BE(16), height: png.readUInt32BE(20), sha256: digest(png), usage: 'character', keywords: [] }] },
+    { name: '甲', expressions: [{ name: '严肃', assetId }] });
+    const selected = first.characters[0]!;
+    if (selected.mode !== 'single-image') throw Error('Expected an expression.');
+    const pair = actors.create(first, { name: '乙', expressions: [{ name: '默认', assetId }] });
+    const restricted = recordPartSourceEvidence(pair, assetId, digest(png),
+      { use: 'external-distribution', decision: 'restricted', basis: '限内部使用' });
+    const libraryJson = JSON.stringify(restricted);
+    await writeFile(path.join(library, 'project.json'), libraryJson);
+    const castSource = { projectRoot: library, projectId: project.id, sha256: digest(libraryJson) };
+    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n出场：甲\n对白：\n旁白：开始了。',
+      references: [{ key: 'lead', kind: 'character' as const, id: selected.id }],
+      scene: { cast: { '0': { characterId: selected.id, expressionId: selected.defaultExpressionId } } } };
+    const actual = { ...action, castSource, media: { voice: action.media.voice! }, sheet: { ...action.sheet, shots: [shot] } };
+    const stale = randomUUID();
+    await submit(stale, { ...actual, name: '旧版本', castSource: { ...castSource, sha256: '0'.repeat(64) } });
+    expect(await settle(stale)).toMatchObject({ status: 'failed' });
+    expect(await readdir(output)).toHaveLength(0);
+    const id = randomUUID();
+    expect(await submit(id, actual)).toMatchObject({ status: 'running' });
+    const result = await settle(id);
+    expect(result).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    const blocked = JSON.stringify(recordPartSourceEvidence(restricted, assetId, digest(png),
+      { use: 'project-use', decision: 'restricted', basis: '该图禁止使用' }));
+    await writeFile(path.join(library, 'project.json'), blocked);
+    const denied = randomUUID();
+    await submit(denied, { ...actual, name: '禁用演员', castSource: { ...castSource, sha256: digest(blocked) } });
+    expect(await settle(denied)).toMatchObject({ status: 'failed', gaps: { shotKeys: ['first'] } });
+    expect(await readdir(output)).toEqual([path.basename(result.projectRoot)]);
+    await rename(library, library + '.offline');
+    const reopened = (await new ProjectService().openReadOnly(result.projectRoot)).project;
+    expect(reopened.characters.map(item => item.name)).toEqual(['甲']);
+    const actor = reopened.characters[0]!;
+    expect(actor.id).not.toBe(selected.id);
+    if (actor.mode !== 'single-image') throw Error('Expected a copied expression.');
+    expect(actor.defaultExpressionId).not.toBe(selected.defaultExpressionId);
+    expect(reopened.shots[0]!.layers[0]!.source).toMatchObject({ characterId: actor.id, expressionId: actor.defaultExpressionId });
+    const image = reopened.assets.find(asset => asset.kind === 'image')!;
+    expect(image.id).not.toBe(assetId);
+    expect(readImageSourceEvidence(reopened, image.id, 'external-distribution').status).toBe('restricted');
+    expect(readImageSourceEvidence(reopened, image.id, 'project-use').status).toBe('unknown');
+    expect(await readFile(path.join(result.projectRoot, image.relativePath))).toEqual(png);
+    const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+    expect(receipt.cast).toMatchObject([{ sourceId: selected.id, characterId: actor.id }]);
+    expect(JSON.stringify(receipt)).not.toContain(library);
+    await restart();
+    expect(await submit(id, actual)).toMatchObject({ status: 'completed', projectId: reopened.id });
+    await rm(path.join(result.projectRoot, image.relativePath));
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { shotKeys: ['first'], failedMedia: [expect.objectContaining({ code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' })] } });
+  });
+}, 15000);
 
 it('keeps a compile operation bound to its original delivery after a service restart', async () => {
   await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {

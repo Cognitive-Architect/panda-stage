@@ -7,6 +7,8 @@ import path from 'node:path';
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
+import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
+import { prepareEpisodeCast } from './EpisodeCompileCast';
 import { parseScriptPerformanceInput } from '../../domain/scene/scriptPerformanceInput';
 import { ProjectService } from './ProjectService';
 import { AtomicWriteCommitRejectedError, ProjectFileSystemService } from './ProjectFileSystemService';
@@ -241,10 +243,11 @@ async function recoverCompile(destination: string, hash: string, operationId: st
     for (const evidence of verified.values()) { evidence.authorize(); evidence.assertCurrent?.(); }
     receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget(); assertAssets();
   };
-  // A restored directory can still lack individual backgrounds. Only inspect
-  // original images still used by the saved shots, never offline import sources.
-  const referenced = new Set(saved.project.shots.flatMap(shot =>
-    shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : [])));
+  // Verify direct images and the actor parts still referenced by saved shots,
+  // without going back to the source library or using temporary preparation.
+  const shotAssets = saved.project.shots.map(shot => ({ shotId: shot.id,
+    ids: projectShotAssetClosure(saved.project, shot.id)!.assetIds }));
+  const referenced = new Set(shotAssets.flatMap(shot => [...shot.ids]));
   const missingOriginalAssetIds = new Set<string>();
   const missingImages: z.infer<typeof failedMediaSchema>[] = [];
   for (const row of prior.media) {
@@ -260,9 +263,8 @@ async function recoverCompile(destination: string, hash: string, operationId: st
     missingImages.push({ key: row.key ?? asset.id, sourceName: path.basename(row.sourceName ?? asset.relativePath), code });
   }
   assertCurrent();
-  const missingAssetShots = missingOriginalAssetIds.size ? new Set(saved.project.shots.filter(shot =>
-    shot.layers.some(layer => layer.source.kind === 'asset' && missingOriginalAssetIds.has(layer.source.assetId)) ||
-    shot.audioClips.some(clip => missingOriginalAssetIds.has(clip.assetId))).map(shot => shot.id)) : undefined;
+  const missingAssetShots = missingOriginalAssetIds.size ? new Set(shotAssets.filter(shot =>
+    [...shot.ids].some(id => missingOriginalAssetIds.has(id))).map(shot => shot.shotId)) : undefined;
   const hasNewGaps = recordingIssues.length > 0 || assetsDirectoryMissing || missingImages.length > 0;
   const gaps = hasNewGaps ? {
     ...prior.gaps, missingRecordings: [...new Set([...(prior.gaps?.missingRecordings ?? []), ...recordingIssues.map(row => row.ordinal)])].sort((a, b) => a - b),
@@ -718,6 +720,9 @@ export class EpisodeProductionService {
       progress.phase = '导入和测量';
       const prepared = await importMedia(staging, { name, media }, [], this.services.audioProbe, assertAccess, assertSource, assertOwned, stageLedger, true);
       assertAccess();
+      const cast = action.castSource && await prepareEpisodeCast(action.castSource, sheet, prepared, stageLedger,
+        assertAccess, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
+      if (cast) prepared.project = cast.project;
       const script = sheet.shots.map(row => row.script).join('\n---\n');
       const parsed = parseScriptPerformanceInput(script, prepared.project.characters);
       const ordinals = new Set(parsed.dialogues.map(row => row.ordinal));
@@ -734,7 +739,7 @@ export class EpisodeProductionService {
         audio[Number(ordinal)] = asset.id;
       }
       progress.phase = '排镜';
-      const plan = planMixedEpisodeSheet(prepared.project, bindPreparedMedia(sheet, prepared), audio);
+      const plan = planMixedEpisodeSheet(prepared.project, bindPreparedMedia(cast?.sheet ?? sheet, prepared), audio);
       const creation = plan.creation;
       if (!creation?.project || !creation.project.shots.length) throw new EpisodeCompileRejected('制作单无法生成合法镜头。');
       if (plan.receipt.shots.some(row => row.materialAuthorization.some(item => item.authorization === 'restricted'))) throw new EpisodeCompileRejected('制作单包含受限素材。');
@@ -754,14 +759,15 @@ export class EpisodeProductionService {
       if (sheet.productionMode === 'strict' && !complete) throw new EpisodeCompileRejected('严格制作单有缺项，未发布新工程。');
       const delivery = complete ? 'editable-project' : 'editable-project-with-gaps';
       const receipt = { version: 2, hash, operationId, source: sheet.source, projectId: creation.project.id, delivery,
-        media: Object.keys(media).map((key, index) => {
+        ...(cast && { cast: cast.cast, castSource: { projectId: action.castSource!.projectId, sha256: action.castSource!.sha256 } }),
+        media: [...Object.keys(media).map((key, index) => {
           const result = prepared.imports[index]!;
           const id = prepared.media.get(key);
           if (!id) return { key, sourceName: result.sourceName, importStatus: result.status, code: result.code };
           const asset = prepared.project.assets.find(item => item.id === id)!;
           return { key, assetId: id, sha256: asset.sha256, kind: asset.kind,
             sourceName: result.sourceName, importStatus: result.status };
-        }),
+        }), ...(cast?.media ?? [])],
         shots: creation.shots, dialogues: creation.dialogues,
         issues: plan.receipt.shots.map((row, index) => ({ key: row.key, proposed: row.proposed,
           materialAuthorization: row.materialAuthorization, sceneIssues: row.missingOrConflicts,
