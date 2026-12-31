@@ -782,3 +782,85 @@ it('does not allow a legacy submit to claim a previously admitted compile identi
     expect(await readdir(output)).toEqual(['第一次.pandastage']);
   });
 });
+
+it('rejects a header-only required background in strict mode and identifies the editable draft gap', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, restart, status }) => {
+    const background = action.media.bg!;
+    const originalImage = await readFile(background);
+    await writeFile(background, originalImage.subarray(0, 24));
+    const strict = randomUUID();
+    await submit(strict, action);
+    expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: {
+      shotKeys: ['first'], missingRecordings: [], failedMedia: [{ key: 'bg', sourceName: '背景.png', code: 'ASSET_IMPORT_INVALID_CONTENT' }],
+    } });
+    expect(await readdir(output)).toEqual([]);
+    const draftId = randomUUID();
+    await submit(draftId, { ...action, name: '背景缺项', sheet: { ...action.sheet, productionMode: 'draft' } });
+    const draft = await settle(draftId);
+    expect(draft).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps: {
+      shotKeys: ['first'], failedMedia: [{ key: 'bg', sourceName: '背景.png' }],
+    } });
+    const saved = (await new ProjectService().openReadOnly(draft.projectRoot)).project;
+    expect(saved.shots[0]!.backgroundLayerId).toBeFalsy();
+    expect(saved.shots[0]!.dialogues[0]!.audioClipId).toBeTruthy();
+    await restart();
+    expect(await status(draftId)).toMatchObject({ status: 'completed', gaps: draft.gaps });
+    await writeFile(background, originalImage);
+    const rebuilt = randomUUID();
+    await submit(rebuilt, { ...action, name: '已换回有效背景' });
+    expect(await settle(rebuilt)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+  });
+});
+
+it('isolates the empty authorized spare image without changing the valid background or recording binding', async () => {
+  await withCompileRecoveryFixture(async ({ source, wave, action, submit, settle, restart, status }) => {
+    const empty = path.join(source, '空备用.png');
+    await writeFile(empty, '');
+    const id = randomUUID();
+    await submit(id, { ...action, media: { empty, ...action.media },
+      sheet: { ...action.sheet, productionMode: 'draft' } });
+    const draft = await settle(id);
+    expect(draft).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [], failedMedia: [{ key: 'empty', sourceName: '空备用.png', code: 'ASSET_IMPORT_INVALID_CONTENT' }] } });
+    const saved = (await new ProjectService().openReadOnly(draft.projectRoot)).project;
+    const shot = saved.shots[0]!;
+    expect(shot.backgroundLayerId).toBeTruthy();
+    const voice = saved.assets.find(asset => asset.id === shot.audioClips.find(clip => clip.id === shot.dialogues[0]!.audioClipId)?.assetId)!;
+    expect(await readFile(path.join(draft.projectRoot, voice.relativePath))).toEqual(wave);
+    const receipt = JSON.parse(await readFile(draft.receiptPath, 'utf8'));
+    expect(receipt.media).toEqual(expect.arrayContaining([{ key: 'empty', sourceName: '空备用.png', importStatus: 'rejected', code: 'ASSET_IMPORT_INVALID_CONTENT' },
+      expect.objectContaining({ key: 'bg', kind: 'image' }), expect.objectContaining({ key: 'voice', kind: 'audio' })]));
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'completed', gaps: draft.gaps });
+  });
+});
+
+it('does not classify a real staging read failure as an optional malformed image', async () => {
+  await withCompileRecoveryFixture(async ({ source, output, action, submit, settle }) => {
+    const spare = path.join(source, '备用读取失败.png');
+    await writeFile(spare, await readFile(action.media.bg!));
+    const originalImport = AssetImportService.prototype.importCandidates;
+    const { open: originalOpen } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let failed = false;
+    const wrapped = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      const read = vi.spyOn(fsPromises, 'open').mockImplementation(async (file, flags, mode) => {
+        if (path.basename(String(file)) === path.basename(spare) && flags === 'r') {
+          failed = true;
+          throw Object.assign(Error('staging file read failed'), { code: 'EIO' });
+        }
+        return originalOpen(file, flags, mode);
+      });
+      try { return await originalImport.apply(this, args); }
+      finally { read.mockRestore(); }
+    });
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, media: { spare, ...action.media },
+        sheet: { ...action.sheet, productionMode: 'draft' } });
+      const result = await settle(id);
+      expect(failed).toBe(true);
+      expect(result).toMatchObject({ status: 'failed' });
+      expect(await readdir(output)).toEqual([]);
+    } finally { wrapped.mockRestore(); }
+  });
+});

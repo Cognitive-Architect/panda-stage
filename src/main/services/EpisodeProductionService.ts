@@ -13,6 +13,7 @@ import { AtomicWriteCommitRejectedError, ProjectFileSystemService } from './Proj
 import { SelectedSourceAccessDenied, SelectedSourceChangedError, copyScopedSelectedSource, readScopedSelectedSourceBytes, verifyScopedSelectedSourceDigest } from './selected-source-version';
 import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { AssetImportService } from './AssetImportService';
+import { MediaInspectionService } from './MediaInspectionService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { EpisodeCompileRecoveryStore } from '../ipc/desktop-automation-production-recovery';
 import { isInsideDirectory } from './project-asset-path';
@@ -308,6 +309,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
     active = { ...active, project, revision: revision ?? active.revision + 1 };
   } });
   const importer = new AssetImportService({ projectService, audioProbe,
+    ...(allowInvalidMedia ? { inspectionService: new MediaInspectionService(true) } : {}),
     ...(assertOwned ? { fileSystem: new AssetImportFileSystemService({}, {
       write: () => { assertImportedRoot(); assertInputs(); assertAccess(); }, cleanup: assertImportedRoot,
       ...(ledger ? { trackFile: ledger.trackFile.bind(ledger), assertFile: ledger.assertFile.bind(ledger) } : {}),

@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { initWasm, Resvg } from '@resvg/resvg-wasm';
 import { resolveMediaToolPaths } from './production-resources';
 import { SelectedSourceChangedError } from './selected-source-version';
+import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
+import { SPRITE_SHEET_MAX_PIXELS } from '../../shared/export-types';
 
 const execFileAsync = promisify(execFile);
 
@@ -182,6 +184,40 @@ export async function renderSvgPng(sourcePath: string, outputPath: string, maxEd
       return { width: image.width, height: image.height };
     } finally { image.free(); }
   } finally { drawing.free(); }
+}
+
+/**
+ * Verify an inspected still raster can produce pixels without changing its bytes.
+ * The caller owns the staging file and validates its version across the decode.
+ */
+export async function verifyStillRasterImage(sourcePath: string, width: number, height: number): Promise<void> {
+  const electron = process.versions.electron ? await import('electron') : undefined;
+  // Avoid a second process on the normal Electron path. Very large images
+  // use the existing independent media process rather than allocating them
+  // synchronously in Main. This is a routing choice, not a format limit.
+  if (electron?.nativeImage && width * height <= SPRITE_SHEET_MAX_PIXELS && (await stat(sourcePath)).size <= CANVAS_IMAGE_MAX_BYTES) {
+    const bytes = await readFile(sourcePath);
+    const image = electron.nativeImage.createFromBuffer(bytes);
+    const size = image.getSize();
+    if (!image.isEmpty() && size.width === width && size.height === height) return;
+  }
+  const { ffmpegPath } = resolveMediaToolPaths({
+    isPackaged: Boolean(electron?.app?.isPackaged), resourcesPath: process.resourcesPath ?? '',
+  });
+  try {
+    // Decode one actual frame, including its compressed pixels. A successful
+    // probe of the file header or an empty output is not evidence of a frame.
+    await execFileAsync(ffmpegPath, ['-v', 'error', '-xerror', '-nostdin', '-f', 'image2', '-pattern_type', 'none',
+      '-i', sourcePath, '-frames:v', '1', '-abort_on', 'empty_output', '-f', 'null', '-'], { timeout: 15_000, windowsHide: true });
+  } catch (error) {
+    const failure = error as { code?: unknown; killed?: boolean; signal?: string; stderr?: string };
+    if (typeof failure.code === 'number' && !failure.killed && !failure.signal &&
+        /invalid data|error while decoding|decoding error|chunk too big|(?:missing|invalid) .*?(?:jpeg|png)|(?:output file is empty)|no packets|could not find codec parameters/iu.test(failure.stderr ?? '') &&
+        !/permission denied|access is denied|no such file|i\/o error|cannot allocate memory/iu.test(failure.stderr ?? '')) {
+      throw new UnsafeImageConversionError('The inspected raster does not contain a decodable image.', { cause: error });
+    }
+    throw error;
+  }
 }
 
 /**

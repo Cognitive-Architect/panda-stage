@@ -11,6 +11,8 @@ import {
   MAX_SAFE_CONVERTED_IMAGE_DIM,
   webpAnimationFlag,
   sanitizeAndValidateSvg,
+  UnsafeImageConversionError,
+  verifyStillRasterImage,
 } from './SafeImageConversionService';
 
 export type SupportedMediaKind = 'image' | 'audio' | 'video';
@@ -108,6 +110,8 @@ export function declaredMimeTypeForPath(filePath: string): string | null {
 }
 
 export class MediaInspectionService {
+  constructor(private readonly verifyRasterContent = false) {}
+
   async inspect(
     sourcePath: string,
     declaredMimeType: string,
@@ -135,8 +139,8 @@ export class MediaInspectionService {
     let size: number;
     try {
       const sourceStats = await stat(sourcePath);
-      if (!sourceStats.isFile() || sourceStats.size === 0) {
-        throw new Error('Source is not a non-empty regular file.');
+      if (!sourceStats.isFile()) {
+        throw new Error('Source is not a regular file.');
       }
       size = sourceStats.size;
     } catch (error) {
@@ -146,6 +150,8 @@ export class MediaInspectionService {
         { cause: error },
       );
     }
+
+    if (size === 0) throw new MediaInspectionError('ASSET_IMPORT_INVALID_CONTENT', `The file ${path.basename(sourcePath)} is empty.`);
 
     try {
       if (definition.kind === 'video') {
@@ -178,7 +184,7 @@ export class MediaInspectionService {
         };
       }
       if (extension === '.svg') {
-        const rawSvg = await readFile(sourcePath, 'utf8');
+        const rawSvg = await readFile(sourcePath, 'utf8').catch(error => { throw this.unreadable(sourcePath, error); });
         const validated = sanitizeAndValidateSvg(rawSvg);
         return {
           ...definition,
@@ -219,7 +225,10 @@ export class MediaInspectionService {
         webpHeader = await this.readRange(sourcePath, 0, 64);
         const dimensions = inspectWebpDimensions(webpHeader);
         inspected = { kind: 'image', extension: '.webp', mimeType: 'image/webp', ...dimensions, requiresDerivedPngConversion: true };
-      } catch { throw error; }
+      } catch (fallbackError) {
+        if (fallbackError instanceof MediaInspectionError && fallbackError.code === 'ASSET_IMPORT_SOURCE_UNREADABLE') throw fallbackError;
+        throw error;
+      }
     }
     if (inspected.extension === '.webp' &&
       webpAnimationFlag(webpHeader ?? await this.readRange(sourcePath, 0, 30))) {
@@ -233,6 +242,16 @@ export class MediaInspectionService {
     if (inspected.extension === '.webp' &&
         (inspected.width! > MAX_SAFE_CONVERTED_IMAGE_DIM || inspected.height! > MAX_SAFE_CONVERTED_IMAGE_DIM)) {
       throw new MediaInspectionError('ASSET_IMPORT_UNSUPPORTED_TYPE', 'WebP 尺寸超过安全转换上限。');
+    }
+    // Full raster verification is reserved for callers delivering an editable
+    // assembled product; lightweight library inspection remains header-only.
+    if (this.verifyRasterContent && inspected.kind === 'image' && !inspected.requiresDerivedPngConversion) {
+      try { await verifyStillRasterImage(sourcePath, inspected.width!, inspected.height!); }
+      catch (error) {
+        if (error instanceof UnsafeImageConversionError) throw new MediaInspectionError(
+          'ASSET_IMPORT_INVALID_CONTENT', `The contents of ${path.basename(sourcePath)} cannot be decoded.`, { cause: error });
+        throw new MediaInspectionError('ASSET_IMPORT_SOURCE_UNREADABLE', `Cannot verify source raster: ${sourcePath}.`, { cause: error });
+      }
     }
     return inspected;
   }
@@ -350,23 +369,28 @@ export class MediaInspectionService {
     throw new Error('MP3 frame header was not found.');
   }
 
+  private unreadable(sourcePath: string, cause: unknown) {
+    return new MediaInspectionError('ASSET_IMPORT_SOURCE_UNREADABLE',
+      `Cannot read source asset: ${sourcePath}.`, { cause });
+  }
+
   private async readRange(
     sourcePath: string,
     position: number,
     length: number,
   ): Promise<Buffer> {
-    const handle = await open(sourcePath, 'r');
     try {
-      const buffer = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(
-        buffer,
-        0,
-        length,
-        position,
-      );
-      return buffer.subarray(0, bytesRead);
-    } finally {
-      await handle.close();
-    }
+      const handle = await open(sourcePath, 'r');
+      try {
+        const buffer = Buffer.alloc(length);
+        let offset = 0;
+        while (offset < length) {
+          const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset);
+          if (!bytesRead) break;
+          offset += bytesRead;
+        }
+        return buffer.subarray(0, offset);
+      } finally { await handle.close(); }
+    } catch (error) { throw this.unreadable(sourcePath, error); }
   }
 }
