@@ -42,10 +42,12 @@ function planCuts(pcm: Float32Array, channels: number, count: number, peak: numb
       }
       if (cut !== undefined) break;
     }
-    if (cut === undefined) return;
-    cuts.push(cut);
+    // Merge only the neighbours of a newly loud section on the fixed
+    // grid. The original four-way split still needs all three seams.
+    if (cut !== undefined) cuts.push(cut);
+    else if (count <= groups) return;
   }
-  return [...cuts, frames];
+  if (cuts.length > 1) return [...cuts, frames];
 }
 
 /** Divide the *mix* only between complete clips. No recording, fade or
@@ -203,12 +205,12 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
       while (next < cuts.length - 1) {
         const i = next++;
         signal.throwIfAborted();
-        if (i >= lanes && canStartEncoders?.() === false) {
+        const track = i >= lanes && canStartEncoders?.() === false
+          ? undefined : await encode(cuts[i + 1]!, i).catch(() => undefined);
+        if (!track) {
           next = cuts.length;
           return false;
         }
-        const track = await encode(cuts[i + 1]!, i);
-        if (!track) return false;
         tracks[i] = track;
       }
       return true;

@@ -14,22 +14,25 @@ const binary = (name: string) => process.platform === 'win32'
   ? path.resolve('node_modules/@' + name + '-installer/win32-x64/' + name + '.exe') : name;
 const ffmpegPath = binary('ffmpeg'), ffprobePath = binary('ffprobe');
 
-it('decodes independent MP3 voices together without exchanging their samples or clocks', async () => {
+it('decodes independent MP3 and PCM voices together without exchanging their samples or clocks', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-mp3-voices-'));
   try {
-    const lines = [path.join(root, '低.mp3'), path.join(root, '高.mp3')];
+    const lines = [path.join(root, '低.mp3'), path.join(root, '高.mp3'), path.join(root, '中.wav')];
     await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=f=320:r=24000:d=0.6',
-      '-f', 'lavfi', '-i', 'sine=f=810:r=44100:d=0.6', '-map', '0:a', lines[0]!, '-map', '1:a', lines[1]!]);
+      '-f', 'lavfi', '-i', 'sine=f=810:r=44100:d=0.6',
+      '-f', 'lavfi', '-i', 'sine=f=540:r=32000:d=0.6', '-map', '0:a', lines[0]!, '-map', '1:a', lines[1]!,
+      '-map', '2:a', '-fflags', '+bitexact', lines[2]!]);
+    expect((await readFile(lines[2]!)).toString('ascii', 36, 40)).toBe('data');
     const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
     const clips = lines.map((sourcePath, i) => ({
       clipId: randomUUID(), assetId: randomUUID(), sourcePath, volume: 1, role: 'dialogue' as const,
       sourceOffsetMs: 0, startMs: i * 500, endMs: (i + 1) * 500,
     }));
     const output = path.join(root, 'voices.wav');
-    await adapter.renderAlignedSoundtrack({ durationMs: 1000, clips }, output, new AbortController().signal);
+    await adapter.renderAlignedSoundtrack({ durationMs: 1500, clips }, output, new AbortController().signal);
     const wave = await readFile(output);
     // Count rising edges in the middle 300 ms of each PCM16 stereo voice.
-    for (const [i, frequency] of [320, 810].entries()) {
+    for (const [i, frequency] of [320, 810, 540].entries()) {
       const start = 44 + (i * 500 + 100) * 48 * 4;
       let edges = 0;
       for (let at = start; at < start + 300 * 48 * 4; at += 4) {

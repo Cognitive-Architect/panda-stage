@@ -495,7 +495,9 @@ export class FFmpegAdapter {
       ];
       const res = await this.runProcess(this.ffmpegPath, args, { signal });
       signal?.throwIfAborted();
-      if (res.code !== 0) return null;
+      // A successful sibling can mask a damaged stream in FFmpeg's
+      // aggregate error rate. Fall back to the original individual reads.
+      if (res.code !== 0 || (files.length > 1 && res.stderr.trim())) return null;
       const decoded: DecodedStereoClip[] = [];
       for (const file of files) {
         const info = await lstat(file);
@@ -1178,7 +1180,8 @@ export class FFmpegAdapter {
                     if (!raw || typeof raw !== 'object') return false;
                     return ('inProcessMp3' in raw && raw.inProcessMp3 === true) ||
                       (probe.codecName === 'pcm_s16le' && probe.sampleRate !== 48000 &&
-                        'inProcessWavHeader' in raw && raw.inProcessWavHeader === true);
+                        (('inProcessWavHeader' in raw && raw.inProcessWavHeader === true) ||
+                          ('canonicalPcmChunks' in raw && raw.canonicalPcmChunks === true)));
                   },
                   decode: (files, childSignal) => this.decodeAudioClipsToStereo48k(
                     files, { playbackRate: 1, preservePitch: false }, childSignal),

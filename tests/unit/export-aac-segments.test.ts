@@ -41,9 +41,9 @@ describe('formal AAC packet boundaries', () => {
     expect(before.length).toBeGreaterThan(5);
     expect(before.slice(0, -1)).toEqual(after.slice(0, -1));
     expect(after.slice(1, -1).every(t => t % 1024 === 0)).toBe(true);
-    // A loud stretch over a fine cut still allows the original four sections.
+    // Only join neighbours of an unsafe cut. All later cuts stay reusable.
     pcm.fill(0.6, 17 * 48_000, 31 * 48_000);
-    expect(planQuietAacCuts(pcm, 1)).toHaveLength(5);
+    expect(planQuietAacCuts(pcm, 1)).toEqual([0, ...after.slice(2)]);
   });
 
   it('can surround a quiet continuous bed but avoids transients on either channel', () => {
