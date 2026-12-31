@@ -70,12 +70,12 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         width: 320,
         height: 180,
         fps: 24,
-        shots: [{ id: shotId, name: 'Shot 1', durationMs: 2000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
+        shots: [{ id: shotId, name: 'Shot 1', durationMs: 3000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
         assets: [],
         characters: [],
         subtitleStyles: [],
       } as unknown as Project;
-      const layout: DirectBatchSegmentPlan[] = [0, 1].map((segIdx) => ({
+      const segment = (segIdx: number): DirectBatchSegmentPlan => ({
         segmentIndex: segIdx,
         from: segIdx * 24,
         count: 24,
@@ -93,7 +93,8 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
             shotLocalTimeMs: Math.round(((segIdx * 24 + k) * 1000) / 24),
           })),
         },
-      }));
+      });
+      const layout = [0, 1].map(segment);
 
       const fakeInput = {
         candidate: {
@@ -252,8 +253,7 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
           outputPath: path.join(root, 'retake.mp4'), cacheRoot, cachePlan: { slotLimit: 8, writes: 0 },
           layout: [
             { ...layout[0]!, imageIds: ['face'] }, { ...layout[1]!, imageIds: ['saved'] },
-            { ...layout[0]!, from: 48, segmentIndex: 2, name: 'edited.mp4', cacheKey: 'edited',
-              spec: { ...layout[0]!.spec, segmentIndex: 2 }, imageIds: ['mouth'] },
+            { ...segment(2), cacheKey: 'edited', imageIds: ['mouth'] },
           ],
           bitrateKbps: 1500, solidClear: true, renderSettings: fakeInput.candidate.renderSettings,
           media: ['face', 'mouth', 'saved'].map(assetId => ({ assetId, mimeType: 'image/png', bytes: new Uint8Array([1]) })),
@@ -261,6 +261,7 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
           verifiedSlot: () => { order.push('verified'); },
           encodeDirectVideoBatch: req => {
             order.push('encode ' + req.segments.map(s => s.segmentIndex).join());
+            expect(req.segments[0]!.frames[0]!.frameIndex).toBe(order.length === 1 ? 48 : 0);
             expect(req.previousRequestId).toBeUndefined();
             expect(req.media?.map(m => m.assetId)).toContain(req.segments[0]!.segmentIndex === 2 ? 'mouth' : 'face');
             expect(req.media?.map(m => m.assetId)).not.toContain('saved');
