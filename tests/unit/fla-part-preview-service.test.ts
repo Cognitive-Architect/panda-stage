@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createElement } from 'react';
@@ -16,7 +16,13 @@ import type {
   FlaStaticSnapshotRasterizer,
 } from '../../src/main/services/fla-static-snapshot-render-session';
 import { stableRenderTargetId } from '../../src/main/services/fla-static-snapshot-svg-builder';
-import type { FlaImportService } from '../../src/main/services/FlaImportService';
+import { FlaImportService } from '../../src/main/services/FlaImportService';
+import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
+import { FlaParserOperationError } from '../../src/main/services/fla-parser-operation-error';
+import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-window-manager';
+import { FLA_PARSER_COMMIT, FLA_PARSER_PACKAGE, FLA_PARSER_ENTRYPOINT,
+  type FlaBitmapMedia, type FlaInspectionIR, type FlaWorkerStartRequest, type FlaWorkerHydrateRequest } from '../../src/shared/fla-import-api';
+import { decodePngBufferToRgba } from '../../src/main/services/autorig/RgbaImageCodec';
 import { LayerStore } from '../../src/renderer/stores/layerStore';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { calculateViewportTransform, LayerService, evaluateFlaGraphicVisual, migrateProject, ProjectSchema, evaluateShotAtTime, resolveLayerVisualParts, reconstructFlaGraphicStructure, scanAssetReferences, type Project } from '../../src/domain';
@@ -1221,6 +1227,173 @@ describe('F1-02 Main part preview service', () => {
       }
     } finally {
       previewService.close();
+    }
+  });
+
+  it('imports every selected Graphic frame with only its nested bitmap dependencies from a preflighted FLA', async () => {
+    const zip = new JSZip();
+    const bitmap = (name: string) => `<DOMBitmapInstance libraryItemName="${name}"/>`;
+    const symbol = (name: string) => `<DOMSymbolInstance libraryItemName="${name}" symbolType="graphic" firstFrame="0" loop="loop"/>`;
+    const frame = (index: number, elements: string) => `<DOMFrame index="${index}"><elements>${elements}</elements></DOMFrame>`;
+    const graphic = (name: string, frames: string) =>
+      `<DOMSymbolItem name="${name}" symbolType="graphic"><timeline><DOMTimeline name="${name}"><layers><DOMLayer name="Art"><frames>${frames}</frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>`;
+    const names = ['shared.png', 'later.png', 'paint.png', 'unrelated.png'];
+    zip.file('DOMDocument.xml', `<DOMDocument width="320" height="240" frameRate="24"><media>${names.map(name =>
+      `<DOMBitmapItem name="${name}" href="${name}"/>`).join('')}</media><timelines><DOMTimeline name="Scene"><layers>
+      <DOMLayer name="Host"><frames>${frame(0, symbol('MyGraphic'))}</frames></DOMLayer>
+      </layers></DOMTimeline></timelines></DOMDocument>`);
+    const painted = '<DOMShape><fills><FillStyle index="1"><BitmapFill bitmapPath="paint.png"/></FillStyle></fills>' +
+      '<edges><Edge fillStyle1="1" edges="!0 0|160 0|160 160|0 160|0 0"/></edges></DOMShape>';
+    const maskShape = '<DOMShape><fills><FillStyle index="1"><SolidColor color="#ffffff"/></FillStyle></fills>' +
+      '<edges><Edge fillStyle1="1" edges="!0 0|320 0|320 320|0 320|0 0"/></edges></DOMShape>';
+    zip.file('LIBRARY/MyGraphic.xml', graphic('MyGraphic', frame(0, symbol('Shared')) +
+      frame(1, symbol('Shared') + bitmap('later.png') + painted)).replace('<DOMLayer name="Art">',
+        `<DOMLayer name="Mask" layerType="mask"><frames>${frame(0, maskShape)}${frame(1, maskShape)}</frames></DOMLayer><DOMLayer name="Art" parentLayerIndex="0">`));
+    zip.file('LIBRARY/Shared.xml', graphic('Shared', frame(0, bitmap('shared.png'))));
+    zip.file('LIBRARY/Unrelated.xml', graphic('Unrelated', frame(0, bitmap('unrelated.png'))));
+    for (const [index, name] of names.entries()) {
+      zip.file('LIBRARY/' + name, index === 3 ? Buffer.from('not a PNG') : makePng(8, 8, 20 + index * 40));
+    }
+    let bytes = await zip.generateAsync({ type: 'uint8array' });
+    const metadata = names.map((name, index) => ({
+      id: 'fla-media-selected-' + index, name, sourceReference: name, bitmapDataReference: null, sourceFormat: 'png' as const,
+      width: 8, height: 8,
+    }));
+    const parent = await mkdtemp(path.join(os.tmpdir(), 'panda-graphic-selected-media-'));
+    const sourcePath = path.join(parent, 'selected.fla');
+    await writeFile(sourcePath, bytes);
+    const decode = async (source: Uint8Array, bitmap: FlaWorkerHydrateRequest['bitmap']): Promise<FlaBitmapMedia> => {
+      reads.push(bitmap.name);
+      const archive = await JSZip.loadAsync(source);
+      const pngBytes = await archive.file('LIBRARY/' + bitmap.name)!.async('uint8array');
+      try {
+        const image = decodePngBufferToRgba(Buffer.from(pngBytes));
+        return { ...bitmap, width: image.width, height: image.height,
+          payload: { mimeType: 'image/png', width: image.width, height: image.height, bytes: pngBytes,
+            alpha: { kind: 'opaque', zeroAlphaPixels: 0, partialAlphaPixels: 0 } } };
+      } catch {
+        throw new FlaParserOperationError('MEDIA_DECODE_FAILED', 'The selected bitmap could not be decoded.');
+      }
+    };
+    const reads: string[] = [];
+    const inspect = vi.fn(async (worker: FlaWorkerStartRequest): Promise<FlaInspectionIR> => {
+      const media = worker.mode === 'raster-compatibility'
+        ? (await Promise.all(metadata.map(async item => {
+            try { return await decode(worker.source.bytes, item); }
+            catch (error) {
+              if (error instanceof FlaParserOperationError && error.code === 'MEDIA_DECODE_FAILED') return null;
+              throw error;
+            }
+          }))).filter((entry): entry is FlaBitmapMedia => entry !== null) : metadata;
+      return { source: { format: 'fla', basename: worker.source.basename, byteLength: worker.source.byteLength,
+          sha256: worker.source.sha256, parser: { package: FLA_PARSER_PACKAGE, entrypoint: FLA_PARSER_ENTRYPOINT, commit: FLA_PARSER_COMMIT } },
+        document: { width: 320, height: 240, frameRate: 24, backgroundColor: '#fff' },
+        media, timelines: [], compatibility: [], summary: { placedInstanceCount: 0, libraryOnlyMediaCount: names.length } };
+    });
+    const hydrate = vi.fn((worker: FlaWorkerHydrateRequest) => decode(worker.source.bytes, worker.bitmap));
+    const manager = { inspect, hydrate, cancel: vi.fn() } as unknown as FlaParserWindowManager;
+    const build = async (legacy: boolean) => {
+      const importService = new FlaImportService(manager);
+      const authorizedPaths = new Set([sourcePath, await realpath(sourcePath)]);
+      const response = await importService.inspectSource(sourcePath, randomUUID(), undefined, undefined, source => {
+        if (!authorizedPaths.has(source)) throw new Error('Out-of-scope source');
+      });
+      if (!response.ok) throw new Error(response.error.message);
+      expect(response.trace?.originalStrictResult).toBe('pass');
+      const nativeGetSession = importService.getSession.bind(importService);
+      if (legacy) {
+        vi.spyOn(importService, 'getSession').mockImplementation(id => {
+          const session = nativeGetSession(id);
+          return session && { ...session, hydrateMedia: undefined };
+        });
+      }
+      const rasterizer: FlaStaticSnapshotRasterizer = {
+        async rasterize(input) {
+          return { pngBytes: makePng(input.width, input.height, 31), width: input.width,
+            height: input.height, pixelCount: input.pixelCount };
+        }, cancel: vi.fn(() => true), close: vi.fn(),
+      };
+      const renderSession = new FlaStaticSnapshotRenderSession({ rasterizer,
+        sourceLookup: { getSource: id => {
+          const session = importService.getSession(id);
+          return session?.sourceBytes ? { bytes: session.sourceBytes, basename: session.ir.source.basename,
+            sha256: session.ir.source.sha256, archiveEntries: session.archiveEntries, media: session.ir.media,
+            loadMedia: session.loadMedia, hydrateMedia: session.hydrateMedia } : null;
+        } },
+      });
+      const previewService = new FlaPartPreviewService({ flaImportService: importService, renderSession,
+        rasterizer, wallTimeMs: 10_000 });
+      try {
+        const targetId = stableRenderTargetId(bytes, 'scene\u0000timeline\u00000');
+        const preview = await previewService.preview({ ...request(1, response.sessionId), purpose: 'graphic-instance',
+          target: { renderTargetId: targetId, selectedFrameIndex: 0 } });
+        if (!preview.ok || preview.capability !== 'GRAPHIC_INSTANCES_READY') throw new Error(JSON.stringify(preview));
+        const unit = previewService.getPlan(preview.planId, response.sessionId, 1)!.units[0]!;
+        const identity = { sessionId: response.sessionId, planId: preview.planId, generation: 1,
+          poseIdentity: preview.poseIdentity, unitId: unit.unitId };
+        const result = await previewService.buildGraphicDefinitionFrameBatch(identity);
+        if (!result.ok) throw new Error(result.message);
+        expect(result.batch.frames).toHaveLength(2);
+        expect(result.batch.frames.map(({ sourceFrameIndex }) => sourceFrameIndex)).toEqual([0, 1]);
+        expect(result.batch.structure?.frames).toHaveLength(2);
+        expect(result.batch.bitmaps?.map(({ libraryItemName }) => libraryItemName).sort()).toEqual(['later.png', 'shared.png']);
+        expect(result.batch.frames[1]?.svg).toContain('<pattern');
+        expect(result.batch.frames.every(({ svg }) => svg.includes('<clipPath'))).toBe(true);
+        if (!legacy) {
+          const current = { project: undefined as unknown as Project, revision: 0, openInstanceId: 1 };
+          const projectRoot = path.join(parent, 'selected.pandastage');
+          const projectService = new ProjectService({ onProjectSaved: (_root, project, revision) => {
+            current.project = project;
+            if (revision !== undefined) current.revision = revision;
+          } });
+          const created = await projectService.create(projectRoot, { name: 'Selected Graphic' });
+          const shotId = randomUUID();
+          await projectService.save(projectRoot, ProjectSchema.parse({ ...created.project, shots: [{
+            id: shotId, name: 'Shot', durationMs: 5000, defaultSubtitleStyleId: created.project.subtitleStyles[0]!.id,
+            dialogues: [], audioClips: [], timelineEvents: [], layers: [], backgroundLayerId: null,
+          }] }), 0);
+          const commit = new FlaGraphicInstanceCommitService({
+            projectService, partPreviewService: previewService, getCurrentProjectSnapshot: () => current,
+          });
+          const imported = await commit.commit({
+            format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot,
+            projectId: current.project.id, baseRevision: current.revision, openInstanceId: 1,
+            shotId, startTimeMs: 0, plan: identity,
+          });
+          if (!imported.ok) throw new Error(imported.error.message);
+          const reopened = (await projectService.open(projectRoot)).project;
+          const bitmapAssets = reopened.assets.filter(asset => asset.kind === 'image' && asset.mimeType === 'image/png');
+          expect(bitmapAssets.map(asset => asset.sha256).sort()).toEqual(result.batch.bitmaps!.map(item => item.sha256).sort());
+          expect(reopened.shots[0]!.layers[0]?.id).toBe(imported.layerId);
+        }
+        return result.batch;
+      } finally {
+        previewService.close();
+        renderSession.close();
+        importService.releaseSession(response.sessionId);
+      }
+    };
+    try {
+      const selected = await build(false);
+      expect(reads).toEqual(['shared.png', 'later.png', 'paint.png']);
+      expect(inspect.mock.calls.map(([worker]) => worker.mode)).toEqual(['structure']);
+      const full = await build(true);
+      expect(reads).toContain('unrelated.png');
+      expect(selected.frames.map(frame => frame.svg)).toEqual(full.frames.map(frame => frame.svg));
+      expect(selected.frames.map(frame => frame.sha256)).toEqual(full.frames.map(frame => frame.sha256));
+      expect(selected.structure).toEqual(full.structure);
+      expect(selected.bitmaps).toEqual(full.bitmaps);
+
+      // A bad dependency in frame 1 must not be hidden by a successful frame 0
+      // preview, nor cause the unaffected archive entry to be decoded.
+      reads.length = 0;
+      zip.file('LIBRARY/later.png', Buffer.from('broken selected bitmap'));
+      bytes = await zip.generateAsync({ type: 'uint8array' });
+      await writeFile(sourcePath, bytes);
+      await expect(build(false)).rejects.toThrow('Graphic frame 1 could not be rendered');
+      expect(reads).toEqual(['shared.png', 'later.png', 'paint.png']);
+    } finally {
+      await rm(parent, { recursive: true, force: true });
     }
   });
 

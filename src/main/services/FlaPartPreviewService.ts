@@ -2037,6 +2037,14 @@ export class FlaPartPreviewService {
       },
       yieldToEventLoop: () => new Promise<void>((resolve) => setImmediate(resolve)),
     };
+    const interrupted = (): FlaGraphicDefinitionFrameBatchResult => {
+      const timedOut = Date.now() - startedAt >= FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs;
+      return {
+        ok: false,
+        code: timedOut ? 'RENDER_TIMEOUT' : 'STALE_PLAN',
+        message: timedOut ? 'Graphic frame rendering exceeded its bounded time.' : 'The FLA Part plan changed during frame rendering.',
+      };
+    };
     const prepared = await this.renderSession.prepareDisplaySourceForPartPreview(identity.sessionId, execution,
       held.selectedSymbol === unit.sourceSymbolId ? held.selectedSymbol : undefined);
     if (!prepared.ok) {
@@ -2046,9 +2054,7 @@ export class FlaPartPreviewService {
         message: prepared.message,
       };
     }
-    if (!execution.shouldContinue()) {
-      return { ok: false, code: 'RENDER_TIMEOUT', message: 'Graphic frame rendering exceeded its bounded time.' };
-    }
+    if (!execution.shouldContinue()) return interrupted();
     const sourceName = unit.sourceSymbolId!;
     const descriptors = prepared.source.graphicSymbols.filter(
       (candidate) => candidate.sourceLibraryItemName === sourceName,
@@ -2070,8 +2076,11 @@ export class FlaPartPreviewService {
       source.bytes,
       `graphic-symbol\u0000${descriptor.sourceLibraryItemName}\u0000${descriptor.userLabel}`,
     );
-    const media = source.loadMedia ? await source.loadMedia() : source.media;
-    const mediaLookup = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
+    // Resolve each authored frame before hydrating its exact bitmap instances
+    // and used fills. The inspection session owns retained pixels and budgets;
+    // older in-process callers without hydration keep the compatibility path.
+    const mediaLoader = createFlaSelectedBitmapMediaLoader(source, execution.shouldContinue);
+    const mediaLookup = mediaLoader.lookup;
     const frames: FlaGraphicDefinitionFrameBatch['frames'][number][] = [];
     const sourceLayerEvidence: FlaGraphicSourceLayerEvidence = { rows: [], omitted: 0 };
     const lastEvidence = new Map<string, number>();
@@ -2104,14 +2113,7 @@ export class FlaPartPreviewService {
     let failedIsolationFrameIndex: number | undefined;
     let anyFrameHasPartialFidelityFeatures = false;
     for (let ordinal = 0; ordinal < frameCount; ordinal += 1) {
-      if (!execution.shouldContinue()) {
-        const timedOut = Date.now() - startedAt >= FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs;
-        return {
-          ok: false,
-          code: timedOut ? 'RENDER_TIMEOUT' : 'STALE_PLAN',
-          message: timedOut ? 'Graphic frame rendering exceeded its bounded time.' : 'The FLA Part plan changed during frame rendering.',
-        };
-      }
+      if (!execution.shouldContinue()) return interrupted();
       const target: FlaRenderTarget = {
         renderTargetId,
         kind: 'graphic-symbol',
@@ -2126,7 +2128,9 @@ export class FlaPartPreviewService {
         target,
         mediaLookup,
         prepared.source,
+        { prepareBitmapMedia: mediaLoader.prepare },
       );
+      if (!execution.shouldContinue()) return interrupted();
       if (!rendered.ok) {
         return { ok: false, code: 'RENDER_FAILED', message: `Graphic frame ${ordinal} could not be rendered: ${rendered.message}`.slice(0, 1_000) };
       }
@@ -2546,6 +2550,11 @@ export class FlaPartPreviewService {
 
         for (const capturedFrame of capturedFrames) {
           if (partialIsolationFailed) break;
+          // Structural capture has its own tolerant nested resolution and
+          // isolated artwork path. Include its resolved dependencies before
+          // any synchronous crop, bounds, or fallback rendering.
+          await mediaLoader.prepare(collectFlaResolvedBitmapReferences(capturedFrame.displayList, capturedFrame.shapeBlocks));
+          if (!execution.shouldContinue()) return interrupted();
           for (const [shapeId, xml] of capturedFrame.shapeBlocks) {
             if (!allShapeBlocks.has(shapeId)) allShapeBlocks.set(shapeId, xml);
           }
@@ -2805,6 +2814,9 @@ export class FlaPartPreviewService {
           symbols: prepared.source.symbols,
         });
         if (resolvedForPreview.ok) {
+          const previewShapeBlocks = new Map(prepared.source.shapeBlocks);
+          await mediaLoader.prepare(collectFlaResolvedBitmapReferences(resolvedForPreview.displayList, previewShapeBlocks));
+          if (!execution.shouldContinue()) return interrupted();
           groupEditPreview = buildGroupEditPreview({
             displayList: resolvedForPreview.displayList,
             sourceBytes: source.bytes,
@@ -2814,7 +2826,7 @@ export class FlaPartPreviewService {
             graphicSymbolName: descriptor.sourceLibraryItemName,
             frameOrigin: { x: firstFrame.sourceViewport.x, y: firstFrame.sourceViewport.y },
             frameCanvas: { width: firstFrame.sourceViewport.width, height: firstFrame.sourceViewport.height },
-            shapeBlocks: prepared.source.shapeBlocks,
+            shapeBlocks: previewShapeBlocks,
             resolveBitmapMedia: mediaLookup,
             stageWidth: prepared.source.stageWidth,
             stageHeight: prepared.source.stageHeight,
@@ -2844,6 +2856,8 @@ export class FlaPartPreviewService {
           walk(layer.nodes);
         }
       }
+      await mediaLoader.prepare(referencedBitmapNames);
+      if (!execution.shouldContinue()) return interrupted();
       for (const name of referencedBitmapNames) {
         const lookup = mediaLookup(name);
         if (lookup.ok) {
@@ -2861,6 +2875,7 @@ export class FlaPartPreviewService {
       }
     }
 
+    if (!execution.shouldContinue()) return interrupted();
     return {
       ok: true,
       batch: {
