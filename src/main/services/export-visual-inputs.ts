@@ -95,7 +95,7 @@ export function shotVisualCommon(
     if (layer.source.kind !== 'character') continue;
     const character = charactersById.get(layer.source.characterId);
     const skins = character && 'skins' in character ? character.skins : undefined;
-    if (!skins?.length) continue;
+    if (!character || !skins?.length) continue;
     const activeSkinIds = new Set<string>();
     const defaultSkinId = 'defaultSkinId' in character ? character.defaultSkinId : undefined;
     if (typeof defaultSkinId === 'string' && defaultSkinId) activeSkinIds.add(defaultSkinId);
