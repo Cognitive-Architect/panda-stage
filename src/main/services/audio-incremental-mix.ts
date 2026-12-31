@@ -73,6 +73,28 @@ function mixDurationOf(plan: ExportAudioMixPlan): number {
     : plan.clips.reduce((latest, clip) => Math.max(latest, clip.endMs), 0);
 }
 
+function clipGainEnvelopeToWindow(
+  points: ReadonlyArray<{ readonly timeMs: number; readonly gain: number }> | undefined,
+  clipStartMs: number,
+  windowStartMs: number,
+  windowEndMs: number,
+): ReadonlyArray<readonly [number, number]> | null {
+  if (!points || points.length === 0) return null;
+  if (points.length === 1) return [[0, points[0]!.gain]];
+  const localStart = Math.max(0, windowStartMs - clipStartMs);
+  const localEnd = Math.max(localStart, windowEndMs - clipStartMs);
+  const out: Array<readonly [number, number]> = [
+    [localStart, evaluateEnvelopeGain(points, localStart)],
+  ];
+  for (const pt of points) {
+    if (pt.timeMs > localStart && pt.timeMs < localEnd) {
+      out.push([pt.timeMs, pt.gain]);
+    }
+  }
+  out.push([localEnd, evaluateEnvelopeGain(points, localEnd)]);
+  return out;
+}
+
 function windowClipDescriptor(
   clip: ExportAudioMixPlanClip,
   contentKey: string,
@@ -98,7 +120,7 @@ function windowClipDescriptor(
     clip.sourceOffsetMs,
     effectiveSourceEndMs,
     clip.volume,
-    clip.gainEnvelope ?? null,
+    clipGainEnvelopeToWindow(clip.gainEnvelope, clip.startMs, windowStartMs, clampedEndMs),
     rate,
     preservePitchDefault,
     reverse,
@@ -134,8 +156,10 @@ export function analyzeAudioMixImpact(
   previousPlan: ExportAudioMixPlan,
   nextPlan: ExportAudioMixPlan,
   windowMs = DEFAULT_WINDOW_MS,
-  contentKeys?: ReadonlyMap<string, string>,
+  previousContentKeys?: ReadonlyMap<string, string>,
+  nextContentKeys?: ReadonlyMap<string, string>,
 ): AudioMixImpact {
+  const resolvedNextKeys = nextContentKeys ?? previousContentKeys;
   const prevDur = mixDurationOf(previousPlan);
   const nextDur = mixDurationOf(nextPlan);
   const totalWindows = Math.max(1, Math.ceil(nextDur / windowMs));
@@ -148,8 +172,8 @@ export function analyzeAudioMixImpact(
       affectedWindowIndices.push(w);
       continue;
     }
-    const prevKey = buildWindowHash(previousPlan, startMs, prevEndMs, contentKeys);
-    const nextKey = buildWindowHash(nextPlan, startMs, nextEndMs, contentKeys);
+    const prevKey = buildWindowHash(previousPlan, startMs, prevEndMs, previousContentKeys);
+    const nextKey = buildWindowHash(nextPlan, startMs, nextEndMs, resolvedNextKeys);
     if (prevKey !== nextKey) affectedWindowIndices.push(w);
   }
   const unchangedWindowCount = totalWindows - affectedWindowIndices.length;
@@ -174,7 +198,8 @@ export function analyzeAudioMixImpact(
       previousPlan.clips.every((p, i) => {
         const n = nextPlan.clips[i]!;
         return (
-          (contentKeys?.get(p.sourcePath) ?? p.sourcePath) === (contentKeys?.get(n.sourcePath) ?? n.sourcePath) &&
+          (previousContentKeys?.get(p.sourcePath) ?? p.sourcePath) ===
+            (resolvedNextKeys?.get(n.sourcePath) ?? n.sourcePath) &&
           p.startMs === n.startMs &&
           p.endMs === n.endMs &&
           p.sourceOffsetMs === n.sourceOffsetMs &&
@@ -282,7 +307,7 @@ export class IncrementalAudioMixCache {
     signal?.throwIfAborted();
     if (playbackRate === 1) {
       try {
-        const raw = Uint8Array.from(await readFile(sourcePath));
+        const raw = await readFile(sourcePath, { signal });
         const info = probeWavBytes(raw);
         if (info.channels <= 2 && info.sampleRate === TARGET_SAMPLE_RATE) {
           const stereo = decodeWavToStereoFloat32(raw, info);
@@ -294,7 +319,8 @@ export class IncrementalAudioMixCache {
           this.clipCache.set(cacheKey, decoded, stereo.byteLength);
           return { clip: decoded, hit: false };
         }
-      } catch {
+      } catch (error) {
+        if (signal?.aborted) throw error;
         // Non-WAV or non-48kHz WAV — delegate to non-WAV decoder if available.
       }
     }
@@ -310,10 +336,17 @@ export class IncrementalAudioMixCache {
     plan: ExportAudioMixPlan,
     options: MixPlanIncrementallyOptions = {},
   ): Promise<IncrementalAudioMixResult | null> {
-    const { contentKeys, preservePitchDefault = true, signal } = options;
+    const { contentKeys, preservePitchDefault = false, signal } = options;
     signal?.throwIfAborted();
+    // Preserve canonical FFmpeg varispeed parity for rate-shifted editorial clips
+    // unless caller explicitly opts into rate-shifted decoding.
+    if (plan.clips.some((clip) => (clip.playbackRate ?? 1) !== 1 && !this.decodeNonWav)) {
+      return null;
+    }
     const mixDurationMs = mixDurationOf(plan);
     const totalFrames = Math.max(0, Math.round(mixDurationMs * (TARGET_SAMPLE_RATE / 1000)));
+    // Cap full-track in-memory stereo Float32 allocation at 256 MiB (~11.6 minutes @ 48kHz).
+    if (totalFrames * 8 > 256 * 1024 * 1024) return null;
     const out = new Float32Array(totalFrames * 2);
 
     if (totalFrames === 0 || plan.clips.length === 0) {
@@ -387,33 +420,42 @@ export class IncrementalAudioMixCache {
       }
 
       const decodedByKey = new Map<string, DecodedStereoClip>();
-      // Decode needed clips with bounded parallelism (up to 4).
+      // Decode needed clips with bounded parallelism (up to 4) and linked sibling abort.
       const entries = [...neededClips.entries()];
       const concurrency = Math.min(4, Math.max(1, entries.length));
+      const localAbort = new AbortController();
+      const onParentAbort = () => localAbort.abort(signal?.reason);
+      signal?.addEventListener('abort', onParentAbort, { once: true });
       let cursor = 0;
       let decodeFailed = false;
-      await Promise.all(
-        Array.from({ length: concurrency }, async () => {
-          while (cursor < entries.length && !decodeFailed) {
-            const idx = cursor++;
-            const [key, spec] = entries[idx]!;
-            const res = await this.decodeClip(
-              spec.sourcePath,
-              key,
-              spec.playbackRate,
-              spec.preservePitch,
-              signal,
-            );
-            if (!res) {
-              decodeFailed = true;
-              return;
+      try {
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (cursor < entries.length && !decodeFailed && !localAbort.signal.aborted) {
+              const idx = cursor++;
+              const [key, spec] = entries[idx]!;
+              const res = await this.decodeClip(
+                spec.sourcePath,
+                key,
+                spec.playbackRate,
+                spec.preservePitch,
+                localAbort.signal,
+              );
+              if (!res) {
+                decodeFailed = true;
+                localAbort.abort();
+                return;
+              }
+              if (res.hit) decodedCacheHits++;
+              else decodedCacheMisses++;
+              decodedByKey.set(key, res.clip);
             }
-            if (res.hit) decodedCacheHits++;
-            else decodedCacheMisses++;
-            decodedByKey.set(key, res.clip);
-          }
-        }),
-      );
+          }),
+        );
+      } finally {
+        signal?.removeEventListener('abort', onParentAbort);
+      }
+      signal?.throwIfAborted();
       if (decodeFailed) return null;
 
       for (const w of missedWindows) {

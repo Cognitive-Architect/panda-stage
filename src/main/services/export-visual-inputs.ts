@@ -89,29 +89,42 @@ export function shotVisualCommon(
     }
     shotImageIds.add(entry.asset.id);
   }
+  // Collect image assets for skins actually active in this shot so skinned/layered
+  // characters keep shot-scoped segment cache keys without cross-shot over-invalidation.
   for (const layer of shot.layers) {
     if (layer.source.kind !== 'character') continue;
     const character = charactersById.get(layer.source.characterId);
     const skins = character && 'skins' in character ? character.skins : undefined;
     if (!skins?.length) continue;
-    const addSkinAsset = (entry: string | { readonly assetId?: string } | undefined) => {
+    const activeSkinIds = new Set<string>();
+    const defaultSkinId = 'defaultSkinId' in character ? character.defaultSkinId : undefined;
+    if (typeof defaultSkinId === 'string' && defaultSkinId) activeSkinIds.add(defaultSkinId);
+    if (layer.characterAppearance?.skinId) activeSkinIds.add(layer.characterAppearance.skinId);
+    for (const ev of shot.timelineEvents ?? []) {
+      if (ev.type === 'character-skin' && ev.layerId === layer.id && ev.skinId) {
+        activeSkinIds.add(ev.skinId);
+      }
+    }
+    const activeSkins = skins.filter((skin) => activeSkinIds.has(skin.id));
+    const addSkinAsset = (entry: string | { readonly assetId?: string } | undefined, optional = false) => {
       const assetId = typeof entry === 'string' ? entry : entry?.assetId;
       if (!assetId) return true;
-      if (!visual.images.has(assetId)) return false;
+      if (!visual.images.has(assetId)) return optional;
       shotImageIds.add(assetId);
       return true;
     };
-    for (const skin of skins) {
-      if (!addSkinAsset(skin.whole?.assetId)) return undefined;
-      if (!addSkinAsset(skin.mouthOpenAssetId)) return undefined;
+    const shotHasDialogue = shot.dialogues.some((d) => d.characterId === character.id);
+    for (const skin of activeSkins) {
+      if (!addSkinAsset(skin.whole?.assetId, false)) return undefined;
+      if (!addSkinAsset(skin.mouthOpenAssetId, !shotHasDialogue)) return undefined;
       for (const entry of Object.values(skin.partImages ?? {})) {
-        if (!addSkinAsset(entry)) return undefined;
+        if (!addSkinAsset(entry, false)) return undefined;
       }
       for (const entry of Object.values(skin.expressionImages ?? {})) {
-        if (!addSkinAsset(entry)) return undefined;
+        if (!addSkinAsset(entry, true)) return undefined;
       }
       for (const entry of Object.values(skin.poseImages ?? {})) {
-        if (!addSkinAsset(entry)) return undefined;
+        if (!addSkinAsset(entry, true)) return undefined;
       }
     }
   }

@@ -442,6 +442,10 @@ export class FFmpegAdapter {
     });
   }
 
+  clearAudioMixCache(): void {
+    this.incrementalAudioCache.clear();
+  }
+
   private async decodeAudioClipToStereo48k(
     sourcePath: string,
     opts: { readonly playbackRate: number; readonly preservePitch: boolean },
@@ -469,7 +473,9 @@ export class FFmpegAdapter {
             filters.push(`atempo=${remaining.toFixed(6)}`);
           }
         } else {
-          filters.push(`asetrate=${Math.round(48_000 * rate)}`);
+          // Match canonical buildMuxAudioMixArguments: normalize to 48 kHz BEFORE asetrate
+          // so non-48 kHz sources (24 kHz / 44.1 kHz) never compound sample-rate drift.
+          filters.push('aresample=48000', `asetrate=${Math.round(48_000 * rate)}`);
         }
       }
       filters.push('aresample=48000');
@@ -1115,30 +1121,41 @@ export class FFmpegAdapter {
     const outputExt = path.extname(outputPath).toLowerCase();
     if (!this.customRunner && process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO !== '0') {
       const startedInProcess = performance.now();
-      // The in-process writer is stereo-only. Observation WAVs must retain
-      // the mono channel layout and gain of an all-mono dialogue mix.
-      const canMixWav = !videoPath && outputExt === '.wav' &&
-        (exactStereo || audioInputs.some(input => input.channels !== 1));
-      const canMixAac = audioInputs.length > 0 &&
-        (outputExt === '.m4a' || (outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4'))));
-      if (canMixWav || canMixAac) {
+      // The in-process mixer is stereo-only. Preserve all-mono layouts & unity gain
+      // whenever exactStereo is false and every input clip is mono.
+      const isStereoTarget = exactStereo || audioInputs.some(input => input.channels !== 1);
+      const canMixWav = !videoPath && outputExt === '.wav' && isStereoTarget;
+      const canMixAac = isStereoTarget && audioInputs.length > 0 && (
+        outputExt === '.m4a' ||
+        (Boolean(this.aacEncoder) && outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4')))
+      );
+      // Rate-shifted editorial clips fall back to canonical FFmpeg graph unless pitch preservation is opted in.
+      const hasRateShift = request.audioMixPlan.clips.some(clip => (clip.playbackRate ?? 1) !== 1);
+      if ((canMixWav || canMixAac) && !hasRateShift) {
         const plan = {
           ...request.audioMixPlan,
           preserveSilentTail: request.audioMixPlan.preserveSilentTail === true || exactStereo,
         };
         const contentKeys = new Map<string, string>();
-        await Promise.all(
-          [...new Set(plan.clips.map((c) => c.sourcePath))].map(async (srcPath) => {
-            const info = await stat(srcPath).catch(() => null);
-            if (info) {
-              contentKeys.set(srcPath, `${srcPath}:${info.size}:${info.mtimeMs}`);
-            }
-          }),
-        );
-        const mixed = await this.incrementalAudioCache
-          .mixPlan(plan, { contentKeys, signal })
-          .catch(() => null);
-        signal?.throwIfAborted();
+        const uniquePaths = [...new Set(plan.clips.map((c) => c.sourcePath))];
+        let hashComplete = true;
+        try {
+          await Promise.all(
+            uniquePaths.map(async (srcPath) => {
+              const bytes = await readFile(srcPath, { signal });
+              contentKeys.set(srcPath, createHash('sha256').update(bytes).digest('hex'));
+            }),
+          );
+        } catch {
+          if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+          hashComplete = false;
+        }
+        const mixed = hashComplete
+          ? await this.incrementalAudioCache
+              .mixPlan(plan, { contentKeys, preservePitchDefault: false, signal })
+              .catch(() => null)
+          : null;
+        if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
         if (mixed) {
           const tempPath = createTemporaryOutputPath(outputPath);
           const syntheticResult: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };
@@ -1149,7 +1166,7 @@ export class FFmpegAdapter {
               handled = true;
             } else if (canMixAac && this.aacEncoder) {
               const encoded = await this.aacEncoder(mixed, 192_000, signal);
-              signal?.throwIfAborted();
+              if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
               if (encoded) {
                 if (outputExt === '.m4a') {
                   await writeFile(tempPath, buildFaststartAudioM4a(encoded));
@@ -1158,7 +1175,7 @@ export class FFmpegAdapter {
                 }
                 handled = true;
               }
-            } else if (canMixAac && outputExt === '.m4a') {
+            } else if (canMixAac && outputExt === '.m4a' && mixed.interleaved.byteLength <= 256 * 1024 * 1024) {
               // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
               // (bypasses opening N source files and constructing a multi-input filter_complex graph).
               const pcmTemp = `${tempPath}.f32`;
@@ -1178,7 +1195,7 @@ export class FFmpegAdapter {
                   ],
                   { signal },
                 );
-                signal?.throwIfAborted();
+                if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
                 if (encRes.code === 0) handled = true;
               } finally {
                 await rm(pcmTemp, { force: true }).catch(() => undefined);
@@ -1195,6 +1212,7 @@ export class FFmpegAdapter {
                 stderr: '',
               };
             }
+            await rm(tempPath, { force: true }).catch(() => undefined);
           } catch (error) {
             await this.cleanupTemporaryOutput(tempPath, error);
             if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
@@ -1673,32 +1691,44 @@ export class FFmpegAdapter {
         return { decoded: false, candidate };
       }
       const rangeConcurrency = Math.min(4, Math.max(1, ranges.length));
+      const localAbort = new AbortController();
+      const onParentAbort = () => localAbort.abort(signal.reason);
+      signal.addEventListener('abort', onParentAbort, { once: true });
       let rangeCursor = 0;
       let rangeValid = true;
-      await Promise.all(
-        Array.from({ length: rangeConcurrency }, async () => {
-          while (rangeCursor < ranges.length && rangeValid) {
-            const idx = rangeCursor++;
-            const { from, count } = ranges[idx]!;
-            signal.throwIfAborted();
-            const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
-              '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
-              '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
-              'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal });
-            signal.throwIfAborted();
-            if (result.code !== 0 || result.stderr.trim()) {
-              rangeValid = false;
-              return;
+      try {
+        await Promise.all(
+          Array.from({ length: rangeConcurrency }, async () => {
+            while (rangeCursor < ranges.length && rangeValid && !localAbort.signal.aborted) {
+              const idx = rangeCursor++;
+              const { from, count } = ranges[idx]!;
+              const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+                '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
+                '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
+                'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal: localAbort.signal });
+              if (localAbort.signal.aborted) return;
+              if (result.code !== 0 || result.stderr.trim()) {
+                rangeValid = false;
+                localAbort.abort();
+                return;
+              }
+              const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
+              // Verify EVERY closed-GOP start inside this coalesced range decoded as key_frame === 1.
+              const interiorStarts = starts.filter((s) => s >= from && s < from + count);
+              if (decoded?.length !== count ||
+                  interiorStarts.some((s) => decoded[s - from]?.key_frame !== 1) ||
+                  decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) {
+                rangeValid = false;
+                localAbort.abort();
+                return;
+              }
             }
-            const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
-            if (decoded?.length !== count || decoded[0]?.key_frame !== 1 ||
-                decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) {
-              rangeValid = false;
-              return;
-            }
-          }
-        }),
-      );
+          }),
+        );
+      } finally {
+        signal.removeEventListener('abort', onParentAbort);
+      }
+      signal.throwIfAborted();
       if (!rangeValid) return { decoded: false, candidate };
       return { decoded: true, candidate };
     } catch {
