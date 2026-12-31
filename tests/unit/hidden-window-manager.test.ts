@@ -875,9 +875,21 @@ it('keeps only a short direct retake window and gives it up under memory pressur
     enough = false;
     await vi.advanceTimersByTimeAsync(1_001);
     expect(manager.getWindow()).toBeNull();
+    const queued = manager.beginBoundedFormalReuse();
     await deliver(true);
+    queued();
     expect(manager.getWindow()).toBeNull();
     enough = true;
+    await deliver(true);
+    const borrowed = manager.beginBoundedFormalReuse();
+    await manager.prepareJob('formal');
+    const jobId = randomUUID();
+    const load = manager.loadFormal({ jobId, cameraMode: 'static', project, media: [] });
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await load;
+    manager.releaseJob(jobId);
+    borrowed();
+    expect(manager.getWindow()).toBeNull();
     await deliver(true);
     await vi.advanceTimersByTimeAsync(14_000);
     const observation = manager.beginBoundedFormalReuse();
@@ -886,6 +898,26 @@ it('keeps only a short direct retake window and gives it up under memory pressur
     await vi.advanceTimersByTimeAsync(1_001);
     expect(manager.getWindow()).toBeNull();
     await deliver(false);
+    expect(manager.getWindow()).toBeNull();
+
+    await deliver(true);
+    await vi.advanceTimersByTimeAsync(14_000);
+    const audio = manager.encodeAacAudio(new Uint8Array(8), 48_000, 2, 192_000);
+    const { requestId } = FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)![1];
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(manager.getWindow()).not.toBeNull();
+    manager.markAacEncoded(42, { requestId, ok: true, sampleRate: 48_000, channels: 2,
+      audioSpecificConfig: new Uint8Array([17, 144]), sampleDurations: [1024], sampleSizes: [1], payload: new Uint8Array(1) });
+    expect(await audio).toMatchObject({ ok: true });
+    expect(manager.getWindow()).toBeNull();
+
+    await deliver(true);
+    const cancellation = new AbortController();
+    const aborted = manager.encodeAacAudio(new Uint8Array(8), 48_000, 2, 192_000, cancellation.signal);
+    enough = false;
+    await vi.advanceTimersByTimeAsync(1_001);
+    cancellation.abort();
+    expect(await aborted).toBeNull();
     expect(manager.getWindow()).toBeNull();
   } finally { manager.close(); vi.useRealTimers(); }
 });

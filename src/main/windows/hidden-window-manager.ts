@@ -87,6 +87,7 @@ export class HiddenWindowManager {
     drawMode: ExportDrawMode;
     pngMode: ExportPngMode;
     kind: 'probe' | 'formal';
+    borrowedRetake: boolean;
   } | null = null;
   private windowDrawMode: ExportDrawMode | null = null;
   private windowPngMode: ExportPngMode | null = null;
@@ -248,10 +249,11 @@ export class HiddenWindowManager {
     }
     // Do not change the legacy probe's window/handshake lifecycle.
     if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
+    const borrowedRetake = !!this.retakePressure || this.closeAfterPendingWork;
     this.clearFormalReuseIdle();
     this.closeAfterPendingWork = false;
     this.canRetainDirectBatchWindow = false;
-    const jobModeLock = { drawMode, pngMode, kind };
+    const jobModeLock = { drawMode, pngMode, kind, borrowedRetake };
     this.jobModeLock = jobModeLock;
     try {
       await this.create(drawMode, pngMode);
@@ -270,17 +272,16 @@ export class HiddenWindowManager {
     const window = this.getWindow();
     const retake = allowRetake && !!jobId && this.canRetainDirectBatchWindow &&
       this.lastVideoBatchLineage?.jobId === jobId && this.retakeFits();
-    const retain = (retake || this.formalReuseScopes > 0) && lock?.kind === 'formal' && window &&
+    // A queued observation may borrow the workers, but cannot extend their
+    // lifetime to the much longer observation timeout.
+    const mayStay = allowRetake || lock?.borrowedRetake ? retake : this.formalReuseScopes > 0;
+    const retain = mayStay && lock?.kind === 'formal' && window &&
       !window.webContents.isCrashed?.() &&
       ((this.canRetainLoadedWindow && Boolean(this.loadedJobId)) || this.canRetainDirectBatchWindow) &&
       !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame && !this.hasPendingAsyncWork();
     this.canRetainDirectBatchWindow = false;
     if (!retain) {
-      if (this.hasPendingAsyncWork()) {
-        this.closeAfterPendingWork = true;
-        return;
-      }
-      this.close();
+      this.retireWhenQuiet();
       return;
     }
     this.retiredWindowJobId = this.loadedJobId;
@@ -289,7 +290,7 @@ export class HiddenWindowManager {
     this.cancelledJobIds.clear();
     this.clearFormalReuseIdle();
     const expire = () => {
-      if (!this.jobModeLock && this.getWindow() === window) this.close();
+      if (!this.jobModeLock && this.getWindow() === window) this.retireWhenQuiet();
     };
     if (retake) {
       // Keep the window and workers only. A different export must provide
@@ -1000,7 +1001,10 @@ export class HiddenWindowManager {
         }
       }
     }).catch(() => null);
-    if (!response || !response.ok) return null;
+    if (!response || !response.ok) {
+      this.maybeCloseAfterPendingWork();
+      return null;
+    }
     return response;
   }
 
@@ -1277,6 +1281,12 @@ export class HiddenWindowManager {
       this.pendingVideoBatches.size > 0 ||
       this.pendingPngBatches.size > 0
     );
+  }
+
+  private retireWhenQuiet(): void {
+    this.clearFormalReuseIdle();
+    this.closeAfterPendingWork = true;
+    this.maybeCloseAfterPendingWork();
   }
 
   private maybeCloseAfterPendingWork(): void {
