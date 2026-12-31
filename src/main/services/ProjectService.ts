@@ -50,6 +50,7 @@ import type { DesktopProjectHandoffWorkbenchRequest } from '../../shared/desktop
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 import { claimLocalProfileLease } from './local-profile-lease';
+import type { EditorSaveOwner } from './AutosaveService';
 
 /** A copy may have reached its exact destination. It must be inspected, not replayed. */
 export class ProtectedCopyOutcomeUnknownError extends Error {}
@@ -85,7 +86,7 @@ function portableCreativeKnowledge(sealed: Project, current: Project): PortableC
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
-type SaveBase = { project: Project; version: string | undefined };
+type SaveBase = { project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
 
 export interface ProjectServiceOptions {
   fileSystem?: ProjectFileSystemService;
@@ -96,7 +97,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
     project: Project,
     revision?: number,
-    context?: { source: ProjectSaveSource; previous?: Project; editorRoot?: string },
+    context?: { source: ProjectSaveSource; previous?: Project; editorRoot?: string; owner?: EditorSaveOwner | null },
   ) => void | SavedPerformanceIssue[] | Promise<void | SavedPerformanceIssue[]>;
   onProjectOpened?: (
     projectRoot: string,
@@ -109,7 +110,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
   ) => ProjectRevisionSnapshot | null;
   borrowTrackedProjectForSave?: (request: ProjectTrackedSaveRequest) => Project | null;
-  borrowSavedProject?: (projectRoot: string) => Project | null;
+  borrowSaveOwner?: (projectRoot: string) => EditorSaveOwner | null;
   canRestorePortableDependency?: () => boolean;
 }
 
@@ -168,7 +169,7 @@ export class ProjectService {
     | null;
 
   private readonly borrowTrackedProjectForSave: ProjectServiceOptions['borrowTrackedProjectForSave'];
-  private readonly borrowSavedProject: ProjectServiceOptions['borrowSavedProject'];
+  private readonly borrowSaveOwner: ProjectServiceOptions['borrowSaveOwner'];
   private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
   private lastTrackedWrite?: { root: string; version: string; project: WeakRef<Project> };
@@ -187,7 +188,7 @@ export class ProjectService {
     this.getCurrentProjectSnapshot =
       options.getCurrentProjectSnapshot ?? null;
     this.borrowTrackedProjectForSave = options.borrowTrackedProjectForSave;
-    this.borrowSavedProject = options.borrowSavedProject;
+    this.borrowSaveOwner = options.borrowSaveOwner;
     this.canRestorePortableDependency = options.canRestorePortableDependency;
   }
 
@@ -781,6 +782,7 @@ export class ProjectService {
         );
       };
       if (!project) throw stale();
+      const owner = this.borrowSaveOwner?.(projectRoot);
       const version = await this.fileSystem.projectFileVersion(projectRoot);
       const last = this.lastTrackedWrite;
       const previous = last?.root === projectRoot ? last.project.deref() : undefined;
@@ -793,7 +795,7 @@ export class ProjectService {
       }
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
-        projectRoot, project, request.revision, 'explicit-save', { project: existingDocument.project, version },
+        projectRoot, project, request.revision, 'explicit-save', { project: existingDocument.project, version, owner },
         () => {
           if (this.borrowTrackedProjectForSave?.(proof) !== project) throw stale();
         },
@@ -821,9 +823,10 @@ export class ProjectService {
     // spellings that resolve to the same key must never acquire it twice.
     const roots = [...new Set([projectRoot, ...(editorRoot ? [this.pathService.resolve(editorRoot)] : [])])].sort();
     const run = async () => {
+      const owner = this.borrowSaveOwner?.(editorRoot ?? projectRoot);
       const version = await this.fileSystem.projectFileVersion(projectRoot);
       const existingDocument = await this.open(projectRoot);
-      const base = { project: existingDocument.project, version };
+      const base = { project: existingDocument.project, version, owner };
       return operation({
         projectRoot,
         existingDocument,
@@ -856,6 +859,7 @@ export class ProjectService {
     editorRoot?: string,
   ): Promise<ProjectDocument> {
     const base = knownBase ?? {
+      owner: this.borrowSaveOwner?.(projectRoot),
       version: await this.fileSystem.projectFileVersion(projectRoot),
       project: (await this.open(projectRoot)).project,
     };
@@ -915,14 +919,20 @@ export class ProjectService {
   ): Promise<ProjectDocument> {
     try {
       this.assertNoCompositionProjection(projectRoot, project);
-      const { project: previous, version } = base;
+      const { project: previous, version, owner } = base;
       const liveRoot = editorRoot ?? projectRoot;
-      const baseline = this.borrowSavedProject?.(liveRoot);
-      if (baseline && !areJsonValuesEqual(previous, baseline)) throw this.diskChanged(projectRoot);
+      if (owner && !areJsonValuesEqual(previous, owner.project)) throw this.diskChanged(projectRoot);
       const serialized = tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project);
       // Pin I/O to the physical directory. All local instances and aliases share
       // the short replacement lease, including writers without an editor.
       const physicalRoot = await realpath(projectRoot);
+      const checkOwner = () => {
+        if (this.borrowSaveOwner?.(liveRoot) !== owner) throw this.diskChanged(projectRoot);
+        if (!owner) return;
+        if (!owner.directory || !this.pathService.same(physicalRoot, owner.directory.root)) throw this.diskChanged(projectRoot);
+        try { owner.directory.check(); } catch { throw this.diskChanged(projectRoot); }
+      };
+      checkOwner();
       const release = await claimLocalProfileLease('project-save', this.pathService.comparisonKey(physicalRoot)).catch(error => {
         if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE')
           throw new ProjectServiceError('PROJECT_SAVE_STALE_REVISION', projectRoot, '其他窗口正在保存这个工程。请稍后重试。');
@@ -931,6 +941,7 @@ export class ProjectService {
       try {
         await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, () => {
           commitGuard?.();
+          checkOwner();
           if (!version || !this.fileSystem.matchesProjectVersion(physicalRoot, version) ||
             (!this.pathService.same(liveRoot, physicalRoot) && !this.fileSystem.matchesProjectVersion(liveRoot, version)))
             throw this.diskChanged(projectRoot);
@@ -945,7 +956,9 @@ export class ProjectService {
       }
       let savedPerformanceIssues: void | SavedPerformanceIssue[] = undefined;
       try {
-        savedPerformanceIssues = await this.onProjectSaved?.(projectRoot, project, revision, { source, previous, ...(editorRoot ? { editorRoot } : {}) });
+        savedPerformanceIssues = await this.onProjectSaved?.(projectRoot, project, revision, {
+          source, previous, ...(editorRoot ? { editorRoot } : {}), ...(owner !== undefined && { owner }),
+        });
       } catch (error) {
         this.onPostSaveError(error);
       }

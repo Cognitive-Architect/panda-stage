@@ -621,7 +621,7 @@ async function initialize(): Promise<void> {
     canRestorePortableDependency: () => autosaveService?.trackedProjectCount() === 0,
     borrowTrackedProjectForSave: (request) =>
       autosaveService?.borrowTrackedProjectForSave(request) ?? null,
-    borrowSavedProject: root => autosaveService?.borrowSavedProject(root) ?? null,
+    borrowSaveOwner: root => autosaveService?.borrowSaveOwner(root) ?? null,
     onProjectOpened: async (projectRoot, project) => {
       await flaAssetCommitService?.recoverProjectArtifacts(projectRoot, project);
       await flaCharacterCreateService?.recoverProjectArtifacts(projectRoot, project);
@@ -631,18 +631,22 @@ async function initialize(): Promise<void> {
       // The transaction may write a pinned physical root while an editor is
       // tracked under an alias. Only memory bookkeeping uses the alias.
       const editorRoot = context?.editorRoot ?? projectRoot;
+      const ownsSave = () => autosaveService?.borrowSaveOwner(editorRoot) === context?.owner;
       try {
+        if (!ownsSave()) return;
         const settled = autosaveService?.getSettledRecoveryFileNames(
           editorRoot,
           source,
         );
         if (settled) {
           if (settled.size > 0) {
+            context?.owner?.directory?.check();
             const protectedNames = await recoveryService.cleanupAfterFormalSave(
-              projectRoot,
+              context?.owner?.directory?.root ?? projectRoot,
               project.id,
               { onlyFileNames: settled },
             );
+            if (!ownsSave()) return;
             autosaveService?.markRecoverySettled(editorRoot, new Set([...settled].filter(name => !protectedNames.has(name))));
             autosaveService?.retainHistoricalRecoveryFiles(editorRoot, protectedNames);
           }
@@ -660,6 +664,7 @@ async function initialize(): Promise<void> {
             editorRoot,
             project,
             revision,
+            context?.owner,
           );
         }
       }
@@ -673,7 +678,7 @@ async function initialize(): Promise<void> {
   });
   let seriesDelivery: SeriesDeliveryService | undefined;
   const seriesProduction = new SeriesProductionService(path.join(app.getPath('userData'), 'series-production'), projectService,
-    root => !!autosaveService?.getProjectSnapshotIdentity(root), projectOperationCoordinator, app.getPath('userData'),
+    root => autosaveService?.editorOwns(root) ?? false, projectOperationCoordinator, app.getPath('userData'),
     async () => { await queueReady; return seriesDelivery; }, ffmpegAdapter);
   const arsenalStorage = await createArsenalStorage(app.getPath('userData'), undefined, true);
   const localResourceLibrary = new LocalResourceLibraryService(projectService, undefined, undefined, undefined, app.getPath('userData'), arsenalStorage.resultDirectory);
@@ -778,7 +783,7 @@ async function initialize(): Promise<void> {
       await queue.open();
       if (quitting) { queue.close(); return; }
       seriesDelivery = new SeriesDeliveryService(projectService, queue, root =>
-        autosaveService?.getProjectSnapshotIdentity(root)?.dirty === true);
+        autosaveService?.editorOwns(root, true) ?? false);
       productionQueue = queue;
       releaseQueueProfile = release;
       release = undefined;

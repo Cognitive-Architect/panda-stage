@@ -2,6 +2,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -22,6 +23,7 @@ import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOper
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
+import { ProjectSessionController } from '../../src/renderer/features/recovery/ProjectSessionController';
 import { EditorShellSession } from '../../src/renderer/shell/EditorShell';
 import type { AutosaveShotUpdateRequest } from '../../src/shared/recovery-api';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -324,6 +326,142 @@ describe('generic project save Main-side CAS', () => {
 
 
 describe('formal tracked Project save', () => {
+  it('keeps the original physical directory reserved for the editor while a background writer checks it', async () => {
+    const root = await createRoot(), other = await createRoot();
+    const { project } = await new ProjectService().create(root, { name: 'Open editor' });
+    await new ProjectService().create(other, { name: 'Separate target' });
+    const alias = path.join(path.dirname(root), 'editor.pandastage');
+    await symlink(root, alias, 'junction');
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const editorOwns = (file: string) => autosave.editorOwns(file);
+    const initial = { projectRoot: alias, project, revision: 0, openInstanceId: 1, dirty: false };
+    autosave.track(initial);
+    expect(editorOwns(root)).toBe(true);
+    expect(autosave.editorOwns(root, true)).toBe(false);
+    autosave.update({ ...initial, project: revision(project, 1), revision: 1, dirty: true });
+    await rm(alias, { force: true });
+    await symlink(other, alias, 'junction');
+    expect(editorOwns(root)).toBe(true);
+    expect(autosave.editorOwns(root, true)).toBe(true);
+    expect(editorOwns(other)).toBe(false);
+    await autosave.stop(alias);
+    expect(editorOwns(root)).toBe(false);
+  });
+
+  it.each(['directory', 'alias'])('pins the tracked %s before an identical copy replaces the editor path', async kind => {
+    const root = await createRoot(), other = await createRoot();
+    const base = new ProjectService();
+    const { project } = await base.create(root, { name: 'Source' });
+    await base.create(other, { name: 'Copy' });
+    const content = await readFile(path.join(root, 'project.json'));
+    await writeFile(path.join(other, 'project.json'), content);
+    const parked = path.join(path.dirname(root), 'parked.pandastage');
+    const live = kind === 'alias' ? path.join(path.dirname(root), 'editor.pandastage') : root;
+    if (kind === 'alias') await symlink(root, live, 'junction');
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const initial = { projectRoot: live, project, revision: 0, openInstanceId: 1, dirty: false };
+    autosave.track(initial);
+    const draft = revision(project, 1);
+    autosave.update({ ...initial, project: draft, revision: 1, dirty: true });
+    const service = new ProjectService({
+      getCurrentProjectSnapshot: file => autosave.borrowValidatedSnapshot(file),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+    });
+    if (kind === 'alias') {
+      await rm(live, { force: true });
+      await symlink(other, live, 'junction');
+    } else {
+      await rename(root, parked);
+      await rename(other, root);
+    }
+    await expect(service.save(live, draft, 1)).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+    for (const file of [live, kind === 'alias' ? root : parked]) expect(await readFile(path.join(file, 'project.json'))).toEqual(content);
+    if (kind === 'alias') {
+      await autosave.tick(live);
+      expect(await readdir(path.join(root, 'recovery'))).toHaveLength(1);
+    } else await expect(autosave.tick(live)).rejects.toMatchObject({ code: 'RECOVERY_CONTEXT_CHANGED' });
+    expect(await readdir(path.join(live, 'recovery'))).toEqual([]);
+    expect(autosave.getProjectSnapshot(live)?.dirty).toBe(true);
+    await autosave.stopAll();
+  });
+
+  it('does not settle a late tracked save into a reopened editor of the same project', async () => {
+    const root = await createRoot();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const cleanup = deferred(), resume = deferred();
+    const service = new ProjectService({
+      getCurrentProjectSnapshot: file => autosave.borrowValidatedSnapshot(file),
+      borrowTrackedProjectForSave: proof => autosave.borrowTrackedProjectForSave(proof),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+      onProjectSaved: async (file, saved, number, context) => {
+        cleanup.resolve();
+        await resume.promise;
+        autosave.markFormalSaved(file, saved, number!, context?.owner);
+      },
+    });
+    const { project } = await service.create(root, { name: 'Late reply' });
+    const original = { projectRoot: root, project, openInstanceId: 3, revision: 0, dirty: false };
+    autosave.track(original);
+    const updateToken = autosave.update({ ...original, project: revision(project, 8), revision: 8, dirty: true });
+    const saving = service.saveTracked({ projectRoot: root, projectId: project.id, openInstanceId: 3, revision: 8, updateToken });
+    await cleanup.promise;
+    await autosave.stop(root);
+    const reopened = { ...original, project: (await service.open(root)).project, openInstanceId: 8 };
+    autosave.track(reopened);
+    const draft = { ...reopened, project: revision(project, 1), revision: 1, dirty: true };
+    autosave.update(draft);
+    resume.resolve();
+    await saving;
+    expect(autosave.getProjectSnapshot(root)).toMatchObject(draft);
+    expect(autosave.getSavedProjectForRoot(root)).toEqual(reopened.project);
+    await autosave.stopAll();
+  });
+
+  it.each(['close', 'switch'])('keeps the last formal baseline through a cancelled %s without accepting an external edit', async action => {
+    const root = await createRoot(), next = await createRoot();
+    const other = new ProjectService();
+    const { project } = await other.create(root, { name: 'Original' });
+    await other.create(next, { name: 'Temporary target' });
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const service = new ProjectService({
+      getCurrentProjectSnapshot: file => autosave.borrowValidatedSnapshot(file),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+      onProjectSaved: (file, saved, number) => autosave.markFormalSaved(file, saved, number!),
+    });
+    const store = new EditorProjectStore();
+    const controller = new ProjectSessionController({
+      open: async file => ({ ok: true, value: await service.open(file) }),
+      openRecent: vi.fn(), detect: async () => ({ ok: true, candidate: null }),
+      track: async request => { autosave.track(request); return { ok: true }; },
+      stop: async file => { await autosave.stop(file); return { ok: true }; },
+      confirmSwitch: async request => {
+        await autosave.discard(request.projectRoot, request.project.id);
+        return { outcome: 'discarded' };
+      },
+    }, store);
+    await controller.switchProject(root);
+    const check = () => { if (!autosave.borrowValidatedSnapshot(root)) throw new Error('cancel after teardown'); };
+    const rollback = async (number: number) => {
+      store.updateProject(revision(project, number));
+      autosave.update({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId()! });
+      await expect(action === 'close' ? controller.closeProject(check) :
+        controller.switchProject(next, { check, choice: 'discard' })).rejects.toThrow('cancel after teardown');
+      expect(autosave.getProjectSnapshot(root)).toMatchObject({ dirty: true, revision: number });
+    };
+    await rollback(1);
+    expect(await saveCurrentProject(responseApi(service), store)).toMatchObject({ ok: true, acknowledgement: 'current' });
+    expect((await other.open(root)).project.name).toBe('Revision 1');
+    await other.save(root, revision(project, 3));
+    await rollback(2);
+    expect(await saveCurrentProject(responseApi(service), store)).toMatchObject({
+      ok: false, error: { code: 'PROJECT_SAVE_STALE_REVISION' },
+    });
+    expect(autosave.getSavedProjectForRoot(root)?.name).toBe('Revision 1');
+    expect((await other.open(root)).project.name).toBe('Revision 3');
+    expect(store.getSnapshot()?.dirty).toBe(true);
+    await autosave.stopAll();
+  });
+
   it('keeps a second editor’s saved version and the first dirty draft across a directory alias', async () => {
     const root = await createRoot();
     const alias = path.join(path.dirname(root), 'alias.pandastage');
@@ -342,7 +480,7 @@ describe('formal tracked Project save', () => {
     const service = new ProjectService({
       borrowTrackedProjectForSave: request => autosave.borrowTrackedProjectForSave(request),
       getCurrentProjectSnapshot: file => autosave.borrowValidatedSnapshot(file),
-      borrowSavedProject: file => autosave.borrowSavedProject(file),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
       onProjectSaved: saved,
     });
     // Same identity and timestamp. The other process has committed different content.
@@ -364,15 +502,20 @@ describe('formal tracked Project save', () => {
     await autosave.stopAll();
   });
 
-  it('advances only the saved baseline when a newer edit precedes acknowledgement, then permits another save and rollback', async () => {
+  it.each([false, true])('keeps the formal baseline through a late reply and allows the next save (stopped: %s)', async stopped => {
     const root = await createRoot();
     const autosave = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
     const service = new ProjectService({
       getCurrentProjectSnapshot: file => autosave.borrowValidatedSnapshot(file),
-      borrowSavedProject: file => autosave.borrowSavedProject(file),
-      onProjectSaved: (file, saved, number) => {
-        if (number === 1) autosave.update({ projectRoot: file, project: revision(saved, 2), revision: 2, dirty: true });
-        autosave.markFormalSaved(file, saved, number!);
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+      onProjectSaved: async (file, saved, number, context) => {
+        const draft = { projectRoot: file, project: revision(saved, 2), revision: 2, openInstanceId: 3, dirty: true };
+        if (number === 1) {
+          autosave.update(draft);
+          if (stopped) await autosave.stop(file);
+        }
+        autosave.markFormalSaved(file, saved, number!, context?.owner);
+        if (number === 1 && stopped) autosave.track(draft);
       },
     });
     const { project } = await service.create(root, { name: 'Late acknowledgement' });
@@ -381,7 +524,7 @@ describe('formal tracked Project save', () => {
     autosave.update({ projectRoot: root, project: first, revision: 1, dirty: true });
     await service.save(root, first, 1);
     expect(autosave.getProjectSnapshot(root)).toMatchObject({ dirty: true, revision: 2 });
-    expect(autosave.borrowSavedProject(root)).toEqual(first);
+    expect(autosave.getSavedProjectForRoot(root)).toEqual(first);
     await service.save(root, revision(project, 2), 2);
     expect(autosave.getProjectSnapshot(root)).toMatchObject({ dirty: false, revision: 2 });
     await service.transact(root, async tx => {
@@ -428,7 +571,7 @@ describe('formal tracked Project save', () => {
     const service = new ProjectService({
       coordinator,
       getCurrentProjectSnapshot: projectRoot => autosave.getProjectSnapshot(projectRoot),
-      borrowSavedProject: file => autosave.borrowSavedProject(file),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
       borrowTrackedProjectForSave: request => {
         const borrowed = autosave.borrowTrackedProjectForSave(request);
         if (borrowed && !immutableUntouchedShot) immutableUntouchedShot = borrowed.shots[1];
