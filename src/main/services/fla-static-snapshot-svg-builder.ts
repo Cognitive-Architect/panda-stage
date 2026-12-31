@@ -1179,8 +1179,11 @@ function matchesEvidenceBoundLinearStroke(
 // parseLinearGradientPaint, including the held color after the last stop.
 function isSimpleFixedWidthGradientStroke(solidStrokeXml: string, gradientBlock: string): boolean {
   const ink = xmlAttributes(solidStrokeXml.match(/<SolidStroke\b[^>]*>/u)?.[0]);
-  if (!ink || !hasExactAttributeNames(ink, ['scaleMode', 'weight']) ||
-      ink.scaleMode !== 'normal' || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
+  if (!ink || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
+  const normal = hasExactAttributeNames(ink, ['scaleMode', 'weight']) && ink.scaleMode === 'normal';
+  const rounded = hasExactAttributeNames(ink, ['weight', 'caps', 'joints']) &&
+    ink.caps === 'round' && ink.joints === 'round';
+  if (!normal && !rounded) return false;
   if (!hasExactAttributeNames(xmlAttributes(gradientBlock.match(/<LinearGradient\b[^>]*>/u)?.[0]), [])) return false;
   const matrix = xmlAttributes(gradientBlock.match(/<Matrix\b[^>]*>/u)?.[0]);
   if (!hasExactAttributeNames(matrix, ['a', 'd', 'tx', 'ty']) &&
@@ -1959,7 +1962,7 @@ function parseSolidStrokeStyle(
     const hasCompletePaintStructure = (gradientBlock.match(/<matrix\b/gu) ?? []).length === 1 &&
       matrixBlocks.length === 1 && matrixTags.length === 1 &&
       rawStopCount >= 2 && stopTags.length === rawStopCount;
-    if (!closedStructure || (!matchesEvidence && !supportedPaint && !hasCompletePaintStructure)) {
+    if (!closedStructure || (!matchesEvidence && !supportedPaint)) {
       if (hasCompletePaintStructure) {
         const validation = parseLinearGradientPaint(
           style, shapeId, renderTargetId, frameIndex, 'StrokeStyle',

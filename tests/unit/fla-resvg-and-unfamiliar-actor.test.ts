@@ -170,7 +170,7 @@ describe('#2708 windowless resvg rasterizer, linear gradient stroke lifting, and
       renderTargetId: 'rt-unfamiliar-grad',
       selectedFrameIndex: 0,
       frameCount: 1,
-      compatibility: ['native'],
+      compatibility: ['exact'],
     });
     expect(res.ok).toBe(true);
     if (!res.ok) return;

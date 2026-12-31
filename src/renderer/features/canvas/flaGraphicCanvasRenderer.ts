@@ -511,7 +511,7 @@ export function renderFlaGraphicCanvas(
 ): FlaGraphicRaster | null {
   const raster = renderFlaGraphicSurface(visual, images, requestedScale);
   if (!raster) return null;
-  if (typeof HTMLCanvasElement !== 'undefined' && !(raster.canvas instanceof HTMLCanvasElement)) {
+  if (typeof OffscreenCanvas !== 'undefined' && raster.canvas instanceof OffscreenCanvas) {
     return null;
   }
   return raster as FlaGraphicRaster;
