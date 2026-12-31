@@ -342,10 +342,7 @@ async function runVideoEncoderPass(
     remainingRuns.set(run.signature, (remainingRuns.get(run.signature) ?? 0) + 1);
   }
   const retained = new Map<string, VideoFrame>();
-  const maxRetained = Math.min(24, Math.max(
-    Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4)),
-    Math.floor((64 * 1024 * 1024) / (cfg.width * cfg.height * 4)),
-  ));
+  const maxRetained = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
   try {
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
@@ -755,7 +752,9 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         derived.captionShot,
         project.characters,
       );
-      const sig = sigToUnique ? buildDirectFrameSignature(model, camera ?? null, captions) : undefined;
+      const sig = sigToUnique
+        ? buildDirectFrameSignature(model, camera ?? null, captions, occlusionSplit ?? null)
+        : undefined;
       let uniqueIdx = sig === undefined ? undefined : sigToUnique?.get(sig);
       if (uniqueIdx === undefined) {
         await ensureFontsLoaded(captions);
@@ -766,6 +765,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
           solidClear: currentSolidClear,
           captions,
           captionArea: STAGE_CAPTION_SAFE_AREA,
+          occlusionSplit: occlusionSplit ?? null,
         });
         paintMs += performance.now() - paintT0;
 

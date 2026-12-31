@@ -351,6 +351,7 @@ export class HiddenWindowManager {
     window.once('closed', () => {
       if (this.window !== window) return;
       this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
       this.window = null;
       this.windowDrawMode = null;
       this.windowPngMode = null;
@@ -359,6 +360,7 @@ export class HiddenWindowManager {
       this.canRetainLoadedWindow = false;
       this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
+      this.lastVideoBatchLineage = undefined;
       this.clearFormalReuseIdle();
       this.rejectReady(new Error('Hidden window closed before ready.'));
       this.rejectPendingRequests(
@@ -811,6 +813,7 @@ export class HiddenWindowManager {
       this.canRetainLoadedWindow = false;
       this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
+      this.lastVideoBatchLineage = undefined;
     }
     this.cancelledJobIds.add(jobId);
 
@@ -877,6 +880,7 @@ export class HiddenWindowManager {
     this.cancelledJobIds.clear();
     const window = this.getWindow();
     this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
     this.window = null;
     if (window) {
       window.destroy();
@@ -1091,6 +1095,7 @@ export class HiddenWindowManager {
         // Direct video takes over the PNG workers even when the encoder
         // subsequently declines. The next observation needs a full input.
         this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
         window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH, request);
       } catch (error) {
         const entry = this.pendingVideoBatches.get(requestId);
@@ -1151,6 +1156,7 @@ export class HiddenWindowManager {
     const requestId = randomUUID();
     const previous = this.lastStill;
     this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
     const continuation: PngOffsetRequest | undefined =
       observationRepair && previous && rawRequest.frames.length === 1
         ? extractPngOffsetContinuation(previous, rawRequest, requestId, Buffer.compare)

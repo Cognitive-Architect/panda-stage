@@ -2067,7 +2067,7 @@ export class ExportService {
       );
       const directBitrateKbps = mayUseDirectBatch ? resolveDirectBatchBitrateKbps(settings) : 0;
       const directEncoderIdentity = mayUseDirectBatch
-        ? `direct-webcodecs-h264-v1:${directBitrateKbps}`
+        ? `direct-webcodecs-h264-v2:${directBitrateKbps}`
         : undefined;
       // Session evidence is only a scheduling hint. Each staged segment must
       // still pass the usual byte, timing and renderer checks before reuse.
@@ -2713,56 +2713,65 @@ export class ExportService {
               encodeDirectVideoBatch: this.renderer.encodeDirectVideoBatch.bind(this.renderer),
               ...(!idle && this.renderer.loadFormal && this.renderer.renderFrame ? {
                 renderFallbackSegment: async (spec, _reason, _profile, segSignal) => {
-                  segSignal?.throwIfAborted();
-                  if (!formalFallbackLoaded) {
-                    await loadDrawing();
-                    formalFallbackLoaded = true;
-                  }
-                  const capturedFrames: Uint8Array<ArrayBuffer>[] = [];
-                  let encoding: 'rgba' | 'png' = 'png';
-                  let frameWidth = settings.width;
-                  let frameHeight = settings.height;
-                  for (const frame of spec.frames) {
+                  try {
                     segSignal?.throwIfAborted();
-                    const rendered = await this.renderer.renderFrame({
-                      jobId: active.jobId,
-                      frameIndex: frame.frameIndex,
-                      timeMs: frame.timeMs,
-                      shotId: frame.shotId,
-                      shotLocalTimeMs: frame.shotLocalTimeMs,
-                      ...(frame.compositionSampleTimeMs !== undefined && {
-                        compositionSampleTimeMs: frame.compositionSampleTimeMs,
-                      }),
-                    });
-                    frameWidth = rendered.width;
-                    frameHeight = rendered.height;
-                    if ('rgbaBytes' in rendered) {
-                      encoding = 'rgba';
-                      capturedFrames.push(new Uint8Array(rendered.rgbaBytes));
-                    } else if ('pngBytes' in rendered) {
-                      encoding = 'png';
-                      capturedFrames.push(new Uint8Array(rendered.pngBytes));
-                    } else {
-                      return null;
+                    if (spec.frames.length > 300) return null;
+                    if (!formalFallbackLoaded) {
+                      await loadDrawing();
+                      formalFallbackLoaded = true;
                     }
+                    const capturedFrames: Uint8Array<ArrayBuffer>[] = [];
+                    let encoding: 'rgba' | 'png' | undefined;
+                    let totalBytes = 0;
+                    for (const frame of spec.frames) {
+                      segSignal?.throwIfAborted();
+                      const rendered = await this.renderer.renderFrame({
+                        jobId: active.jobId,
+                        frameIndex: frame.frameIndex,
+                        timeMs: frame.timeMs,
+                        shotId: frame.shotId,
+                        shotLocalTimeMs: frame.shotLocalTimeMs,
+                        ...(frame.compositionSampleTimeMs !== undefined && {
+                          compositionSampleTimeMs: frame.compositionSampleTimeMs,
+                        }),
+                      });
+                      if (rendered.width !== settings.width || rendered.height !== settings.height) {
+                        return null;
+                      }
+                      const frameKind = 'rgbaBytes' in rendered ? 'rgba' : 'pngBytes' in rendered ? 'png' : undefined;
+                      if (!frameKind || (encoding !== undefined && encoding !== frameKind)) {
+                        return null;
+                      }
+                      encoding = frameKind;
+                      const bytes = 'rgbaBytes' in rendered
+                        ? new Uint8Array(rendered.rgbaBytes)
+                        : new Uint8Array((rendered as { pngBytes: Uint8Array }).pngBytes);
+                      totalBytes += bytes.byteLength;
+                      if (totalBytes > 256 * 1024 * 1024) return null;
+                      capturedFrames.push(bytes);
+                    }
+                    if (!encoding || capturedFrames.length !== spec.frames.length) return null;
+                    const encoded = await this.renderer.encodeDirectVideoBatch!({
+                      jobId: active.jobId,
+                      cameraMode: input.candidate.cameraMode,
+                      renderSettings: settings,
+                      ...(solidClear ? { solidClear: true } : {}),
+                      bitrateKbps: directBitrateKbps,
+                      segments: [spec],
+                      rawSegment: {
+                        segmentIndex: spec.segmentIndex,
+                        width: settings.width,
+                        height: settings.height,
+                        encoding,
+                        frames: capturedFrames,
+                      },
+                    }, segSignal);
+                    if (!encoded.ok || encoded.segments.length !== 1) return null;
+                    return encoded.segments[0]!;
+                  } catch {
+                    if (segSignal?.aborted) throw segSignal.reason;
+                    return null;
                   }
-                  const encoded = await this.renderer.encodeDirectVideoBatch!({
-                    jobId: active.jobId,
-                    cameraMode: input.candidate.cameraMode,
-                    renderSettings: settings,
-                    ...(solidClear ? { solidClear: true } : {}),
-                    bitrateKbps: directBitrateKbps,
-                    segments: [spec],
-                    rawSegment: {
-                      segmentIndex: spec.segmentIndex,
-                      width: frameWidth,
-                      height: frameHeight,
-                      encoding,
-                      frames: capturedFrames,
-                    },
-                  }, segSignal);
-                  if (!encoded.ok || encoded.segments.length !== 1) return null;
-                  return encoded.segments[0]!;
                 },
               } : {}),
               fs: this.fileSystem,
@@ -2819,9 +2828,14 @@ export class ExportService {
                   rssEnd: memEnd.rss,
                 },
               };
+              if (directResult.fallbackSegments?.length) {
+                for (const fb of directResult.fallbackSegments) {
+                  fallbacks.push(`direct-batch-segment:${fb.shotId}#${fb.segmentIndex}[${fb.fromFrame}-${fb.endFrameExclusive}]:${fb.reason}`);
+                }
+              }
               record.diagnostics = [
                 ...(record.diagnostics ?? []),
-                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件优先' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧${directResult.fallbackSegments?.length ? `，局部回退 ${directResult.fallbackSegments.length} 段：${directResult.fallbackSegments.map((s) => `seg#${s.segmentIndex}[${s.fromFrame}-${s.endFrameExclusive}:${s.reason}]`).join(', ')}` : ''}）。`,
+                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件优先' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧${directResult.fallbackSegments?.length ? `，局部回退 ${directResult.fallbackSegments.length} 段：${directResult.fallbackSegments.map((s) => `${s.shotId}#${s.segmentIndex}[${s.fromFrame}-${s.endFrameExclusive}:${s.reason}]`).join(', ')}` : ''}）。`,
               ];
               mark('independentSegmentsMs');
             } else {

@@ -1,5 +1,8 @@
-import type { EvaluatedFlaGraphicVisual, EvaluatedPinWarpMesh } from '../../../domain';
+import type { EvaluatedPinWarpMesh } from '../../../domain';
+import { buildFlaGraphicSignature } from '../../../shared/stage/fla-graphic-signature';
 import type { StageRenderLayer, StageRenderModel } from '../../../shared/stage/render-model';
+
+export { buildFlaGraphicSignature };
 
 export interface DirectPaintModelOptions {
   readonly hasTransition?: boolean;
@@ -12,31 +15,6 @@ export interface DirectPaintModelOptions {
 export interface DirectPaintModelCheck {
   readonly supported: boolean;
   readonly reason?: string;
-}
-
-const flaGraphicSignatureCache = new WeakMap<EvaluatedFlaGraphicVisual, string>();
-
-/**
- * Deterministic structural drawing signature for an evaluated FLA Graphic visual.
- * Memoized by object identity so cached subtrees compute in O(1) per frame.
- */
-export function buildFlaGraphicSignature(visual: EvaluatedFlaGraphicVisual | undefined): string | null {
-  if (!visual) return null;
-  const cached = flaGraphicSignatureCache.get(visual);
-  if (cached !== undefined) return cached;
-  const sig = JSON.stringify([
-    visual.frameAssetId,
-    visual.frameOrdinal,
-    visual.canvas,
-    visual.anchor,
-    visual.frameViewport,
-    visual.frameOffset,
-    visual.instanceColor ?? null,
-    visual.resourceAssetIds,
-    visual.layers ?? null,
-  ]);
-  flaGraphicSignatureCache.set(visual, sig);
-  return sig;
 }
 
 /**
@@ -77,6 +55,9 @@ export function canDirectPaintModel(
     }
     for (const part of layer.parts) {
       if (!part.render.visible) continue;
+      if (part.flaGraphic && (layer.pinWarp || part.bitmapSkin)) {
+        return { supported: false, reason: 'fla-graphic-part-warp' };
+      }
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
       if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
       if (part.compositionClips && part.compositionClips.length > 0) {

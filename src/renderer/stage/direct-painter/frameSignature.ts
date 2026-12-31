@@ -18,11 +18,14 @@ export function buildDirectFrameSignature(
   captions: readonly ActiveSubtitleCaption[],
   occlusionSplit?: CharacterPropOcclusionSplit | null,
 ): string | undefined {
+  let finite = true;
   const layers = [];
   for (const layer of model.layers) {
     if (!layer.render.visible || layer.render.opacity <= 0 || layer.coverageMask?.role === 'mask-layer') continue;
     const pinWarpPlan = resolvePinWarpDrawPlan(layer, layer.visual, { isBackground: layer.render.isBackground });
     const pinWarp = pinWarpPlan.kind === 'pin-warp' ? pinWarpPlan.mesh : null;
+    const layerFlaSig = buildFlaGraphicSignature(layer.visual?.flaGraphic);
+    if (layer.visual?.flaGraphic && layerFlaSig === undefined) finite = false;
     layers.push([
       layer.render,
       resolveLayerCameraTransform(layer, camera ?? undefined, model.width, model.height),
@@ -31,17 +34,22 @@ export function buildDirectFrameSignature(
       pinWarp,
       // Background and structural compatibility paint the first part even
       // when its own visibility is false. Include all parts in source order.
-      layer.parts.map(part => [part.id, part.asset.id, part.asset.sha256, part.sourceUrl,
-        part.drawOrder, part.render, part.bitmapSkin, buildFlaGraphicSignature(part.flaGraphic)]),
+      layer.parts.map(part => {
+        const partFlaSig = buildFlaGraphicSignature(part.flaGraphic);
+        if (part.flaGraphic && partFlaSig === undefined) finite = false;
+        return [part.id, part.asset.id, part.asset.sha256, part.sourceUrl,
+          part.drawOrder, part.render, part.bitmapSkin, partFlaSig];
+      }),
       layer.visual && {
         head: layer.visual.headGroup,
         bounds: layer.visual.combinedLocalBounds,
         explicitCrop: layer.visual.explicitCompositionCrop,
         crop: layer.visual.compositionCrop,
-        flaGraphic: buildFlaGraphicSignature(layer.visual.flaGraphic),
+        flaGraphic: layerFlaSig,
       },
     ]);
   }
+  if (!finite) return undefined;
   const occlusionKey = occlusionSplit && (
     occlusionSplit.hiddenPartIdsByCharacterId.size > 0 ||
     occlusionSplit.frontOverlaysAfterPropId.size > 0
@@ -54,7 +62,6 @@ export function buildDirectFrameSignature(
         ]),
       ]
     : null;
-  let finite = true;
   const signature = JSON.stringify([model.width, model.height, camera, layers,
     captions.map(caption => [caption.text, caption.anchorY, caption.style]), occlusionKey], (_key, value: unknown) => {
     if (typeof value === 'number' && !Number.isFinite(value)) finite = false;

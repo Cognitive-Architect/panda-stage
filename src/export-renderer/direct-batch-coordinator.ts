@@ -37,9 +37,9 @@ async function selectWebCodecsH264Config(
     hardwareAcceleration: 'prefer-hardware' | 'no-preference';
     hardwareAccelerated: boolean;
   }> = [
-    { codec: `avc1.4200${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    { codec: `avc1.4D00${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
     { codec: `avc1.6400${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
+    { codec: `avc1.4D00${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
+    { codec: `avc1.4200${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
     // Prefer CAVLC-guaranteed Baseline ahead of High on software OpenH264 so
     // H.264 P-Skip succeeds on the very first GOP with zero discarded passes.
     { codec: `avc1.4200${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
@@ -170,8 +170,6 @@ export class DirectBatchCoordinator {
 
   private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
     this.pngMedia = undefined;
-    const previous = this.videoPool;
-    this.videoPool = undefined;
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
@@ -203,9 +201,13 @@ export class DirectBatchCoordinator {
       };
     }
 
+    // Encode a single Konva-rendered fallback segment WITHOUT discarding the live worker videoPool.
     if (request.rawSegment) {
       return this.encodeRawFallbackSegment(requestId, jobId, request.rawSegment, encoderConfig);
     }
+
+    const previous = this.videoPool;
+    this.videoPool = undefined;
 
     const canReusePrevious =
       previous?.jobId === jobId &&
@@ -420,16 +422,6 @@ export class DirectBatchCoordinator {
           error: `Direct batch returned ${results.length + unsupportedSegments.length}/${segments.length} segments.`,
         };
       }
-      if (results.length === 0) {
-        const firstUnsupported = unsupportedSegments[0];
-        return {
-          requestId,
-          jobId,
-          ok: false,
-          fallbackReason: firstUnsupported?.reason ?? 'unsupported-stage-feature',
-          error: `All ${unsupportedSegments.length} segments unsupported for direct paint (${firstUnsupported?.reason ?? 'unknown'}).`,
-        };
-      }
 
       results.sort((a, b) => a.segmentIndex - b.segmentIndex);
       unsupportedSegments.sort((a, b) => a.segmentIndex - b.segmentIndex);
@@ -465,6 +457,7 @@ export class DirectBatchCoordinator {
     encoderConfig: DirectBatchWorkerEncoderConfig,
   ): Promise<ExportEncodeVideoBatchResult> {
     const { segmentIndex, width, height, encoding, frames } = rawSegment;
+    this.activeJobId = jobId;
     const runs: Array<{ bytes: Uint8Array; repeatCount: number }> = [];
     for (const frameBytes of frames) {
       const prev = runs[runs.length - 1];
@@ -576,6 +569,11 @@ export class DirectBatchCoordinator {
         if (encodeError) throw encodeError;
         if (reordered) throw new Error('WebCodecs emitted out-of-order B-frame timestamps.');
         if (!avcC) throw new Error('WebCodecs did not emit avcC for raw fallback segment.');
+        if (encodedChunks.length !== chunkRepeatCounts.length) {
+          throw new Error(
+            `WebCodecs raw fallback chunk count mismatch: emitted ${encodedChunks.length} vs expected ${chunkRepeatCounts.length}.`,
+          );
+        }
         return {
           avcC,
           chunks: encodedChunks,
@@ -652,6 +650,9 @@ export class DirectBatchCoordinator {
         fallbackReason: 'raw-fallback-encode-failed',
         error: error instanceof Error ? error.message : String(error),
       };
+    } finally {
+      if (this.activeJobId === jobId) this.activeJobId = null;
+      this.cancelledJobs.delete(jobId);
     }
   }
 

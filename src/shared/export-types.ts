@@ -441,7 +441,29 @@ export const ExportEncodeVideoBatchRequestSchema = z
   })
   .strict()
   .superRefine((request, context) => {
-    if (!request.rawSegment && !request.previousRequestId && (request.project === undefined || request.media === undefined)) {
+    if (request.rawSegment) {
+      if (request.segments.length !== 1 || request.segments[0]!.segmentIndex !== request.rawSegment.segmentIndex) {
+        context.addIssue({
+          code: 'custom',
+          message: 'rawSegment must match a single segment spec with the same segmentIndex.',
+          path: ['rawSegment'],
+        });
+      } else if (request.rawSegment.frames.length !== request.segments[0]!.frames.length) {
+        context.addIssue({
+          code: 'custom',
+          message: 'rawSegment frame count must match segment spec frame count.',
+          path: ['rawSegment', 'frames'],
+        });
+      }
+      if (request.rawSegment.width !== request.renderSettings.width ||
+          request.rawSegment.height !== request.renderSettings.height) {
+        context.addIssue({
+          code: 'custom',
+          message: 'rawSegment dimensions must match renderSettings.',
+          path: ['rawSegment', 'width'],
+        });
+      }
+    } else if (!request.previousRequestId && (request.project === undefined || request.media === undefined)) {
       context.addIssue({
         code: 'custom',
         message: 'Initial video batch request must supply project and media.',
@@ -533,10 +555,14 @@ export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
       codec: z.string().min(1).max(64),
       paintMs: z.number().nonnegative(),
       encodeMs: z.number().nonnegative(),
-      segments: z.array(ExportEncodedVideoBatchSegmentSchema).min(1),
+      segments: z.array(ExportEncodedVideoBatchSegmentSchema),
       unsupportedSegments: z.array(ExportUnsupportedBatchSegmentSchema).optional(),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (res) => res.segments.length > 0 || (res.unsupportedSegments?.length ?? 0) > 0,
+      'Successful batch result must return at least one encoded or unsupported segment.',
+    ),
   z
     .object({
       requestId: JobIdSchema,

@@ -617,37 +617,57 @@ export class DirectStagePainter {
       const fx = layer.visualEffects;
       const rendered = renderFlaGraphicSurface(structuredVisual, this.imageSourceMap);
       if (rendered) {
-        if (fx) {
-          const cacheKey = buildLocalEffectsCacheKey(layer, null);
-          const cached = this.effectsPool.renderAndCacheLocal(cacheKey, rendered.rect, fx, (localCtx) => {
-            localCtx.drawImage(
+        const sourceClip =
+          layer.visual.compositionCrop && !layer.visual.explicitCompositionCrop
+            ? layer.visual.compositionCrop
+            : null;
+        if (sourceClip) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(sourceClip.x, sourceClip.y, sourceClip.width, sourceClip.height);
+          ctx.clip();
+        }
+        try {
+          if (fx) {
+            if (!structuredVisual.resourceAssetIds.every((id) => this.hasAsset(id))) {
+              ctx.restore();
+              return;
+            }
+            const cacheKey = buildLocalEffectsCacheKey(layer, null);
+            const cached = this.effectsPool.renderAndCacheLocal(cacheKey, rendered.rect, fx, (localCtx) => {
+              localCtx.drawImage(
+                rendered.canvas,
+                rendered.rect.x,
+                rendered.rect.y,
+                rendered.rect.width,
+                rendered.rect.height,
+              );
+            });
+            if (cached) {
+              ctx.globalAlpha *= render.opacity;
+              if (fx.blend && fx.blend !== 'normal') {
+                ctx.globalCompositeOperation = DIRECT_BLEND_MODES[fx.blend];
+              }
+              ctx.drawImage(cached.canvas, cached.offsetX, cached.offsetY);
+            }
+          } else {
+            ctx.globalAlpha *= render.opacity;
+            ctx.drawImage(
               rendered.canvas,
               rendered.rect.x,
               rendered.rect.y,
               rendered.rect.width,
               rendered.rect.height,
             );
-          });
-          if (cached) {
-            ctx.globalAlpha *= render.opacity;
-            if (fx.blend && fx.blend !== 'normal') {
-              ctx.globalCompositeOperation = DIRECT_BLEND_MODES[fx.blend];
-            }
-            ctx.drawImage(cached.canvas, cached.offsetX, cached.offsetY);
           }
-        } else {
-          ctx.globalAlpha *= render.opacity;
-          ctx.drawImage(
-            rendered.canvas,
-            rendered.rect.x,
-            rendered.rect.y,
-            rendered.rect.width,
-            rendered.rect.height,
-          );
+        } finally {
+          if (sourceClip) ctx.restore();
         }
+        ctx.restore();
+        return;
       }
-      ctx.restore();
-      return;
+      // Baked FLA Graphic frames without structureFrame/instanceColor return null
+      // from renderFlaGraphicSurface and fall through to orderedParts (matching StageRenderer).
     }
 
     const sourceParts = hiddenPartIds
@@ -689,7 +709,13 @@ export class DirectStagePainter {
       }
     } else {
       ctx.globalAlpha *= render.opacity;
-      this.paintPartsLocal(ctx, layer, visibleParts, pinWarp, cacheLayerId, render.opacity === 1);
+      // Avoid 1x local pre-composite blur when outer transform (camera zoom / layer scale) upscales significantly.
+      const effectiveScale = Math.max(
+        Math.abs(projection.scaleX ?? 1) * Math.abs(render.scaleX),
+        Math.abs(projection.scaleY ?? 1) * Math.abs(render.scaleY),
+      );
+      const allowStaticRun = render.opacity === 1 && effectiveScale <= 1.05;
+      this.paintPartsLocal(ctx, layer, visibleParts, pinWarp, cacheLayerId, allowStaticRun);
     }
     ctx.restore();
   }
@@ -915,7 +941,10 @@ export class DirectStagePainter {
   }
 
   clearCaches(retainEffects = false): void {
-    if (!retainEffects) this.effectsPool.clear();
+    if (!retainEffects) {
+      this.effectsPool.clear();
+      this.prevPartKeysByLayerId.clear();
+    }
     this.subtitles.clear();
   }
 
