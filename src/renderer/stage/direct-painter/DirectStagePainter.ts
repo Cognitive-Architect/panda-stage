@@ -79,6 +79,22 @@ function transformPointByKonva(
   return { x: px + (t.x ?? 0), y: py + (t.y ?? 0) };
 }
 
+function applyLayerTransform(ctx: DirectCanvas2D, projection: KonvaTransformLike, layer: StageRenderLayer) {
+  const { render } = layer;
+  applyKonvaTransform(ctx, projection);
+  if (layer.parentSpace) {
+    const { a, b, c, d, tx, ty } = layer.parentSpace;
+    ctx.transform(a, b, c, d, tx, ty);
+  }
+  // A background uses the layer bounds. Other bitmaps are parts in group space.
+  if ((render.isBackground && layer.visual?.kind !== 'fla-graphic') || !layer.visual) {
+    applyKonvaTransform(ctx, render);
+  } else {
+    const { x, y, rotationDeg, scaleX, scaleY } = render;
+    applyKonvaTransform(ctx, { x, y, rotationDeg, scaleX, scaleY });
+  }
+}
+
 function buildSinglePartRunKey(part: StageRenderPart): string {
   return JSON.stringify([
     part.id,
@@ -447,6 +463,47 @@ export class DirectStagePainter {
     );
   }
 
+  /** Feed plain bitmap layers to the software encoder in existing stage order.
+   * Return false for the entire frame if any layer needs normal canvas drawing. */
+  tryPaintBitmaps(
+    ctx: OffscreenCanvasRenderingContext2D, model: StageRenderModel, options: DirectPaintFrameOptions,
+    target: { draw(image: CanvasImageSource, x: number, y: number, width: number, height: number, background: boolean): boolean },
+  ): boolean {
+    const view = options.directOutput;
+    const split = options.occlusionSplit;
+    if (!view || view.x || view.y || view.fill || options.showStageLabel || options.pixelRatio ||
+        split?.frontOverlaysAfterPropId.size || split?.hiddenPartIdsByCharacterId.size ||
+        Math.abs(view.scale * model.width - view.width) > 1e-6 ||
+        Math.abs(view.scale * model.height - view.height) > 1e-6) return false;
+
+    let first = true;
+    for (const layer of model.layers) {
+      const { render, parts, visual } = layer;
+      if (!render.visible || render.opacity <= 0) continue;
+      const part = parts[0];
+      if (render.opacity !== 1 || render.isBackground !== first || visual?.kind !== 'ordinary-image' ||
+          layer.coverageMask || layer.visualEffects || visual.compositionCrop || visual.headGroup ||
+          !part || parts.length !== 1 || !part.render.visible || part.render.opacity !== 1 ||
+          part.bitmapSkin || part.flaGraphic ||
+          resolvePinWarpDrawPlan(layer, visual, { isBackground: first }).kind !== 'plain') return false;
+      const image = this.imagesByAssetId.get(part.asset.id)?.image;
+      const projection = resolveLayerCameraTransform(layer, options.camera ?? undefined, model.width, model.height);
+      if (!image || !projection) return false;
+      ctx.setTransform(view.scale, 0, 0, view.scale, 0, 0);
+      applyLayerTransform(ctx, projection, layer);
+      if (!first) applyKonvaTransform(ctx, part.render);
+      const { a, b, c, d, e, f } = ctx.getTransform();
+      const bounds = first ? render : part.render;
+      if (b || c || !target.draw(image, e, f, a * bounds.width, d * bounds.height, first)) return false;
+      first = false;
+    }
+    if (first) return false;
+    const subtitle = options.captions?.length && this.subtitles.overlay(
+      model.width, model.height, options.captions, options.captionArea, options.defaultAnchorY, view.scale);
+    return !subtitle || target.draw(subtitle.canvas, subtitle.offsetX * view.scale, subtitle.offsetY * view.scale,
+      subtitle.width * view.scale, subtitle.height * view.scale, false);
+  }
+
   /** Paint one complete StageRenderModel frame directly onto the target surface in a single pass. */
   paintFrame(
     target: DirectCanvasSurface,
@@ -612,16 +669,11 @@ export class DirectStagePainter {
     const pinWarp = pinWarpPlan.kind === 'pin-warp' ? pinWarpPlan.mesh : null;
 
     ctx.save();
-    applyKonvaTransform(ctx, projection);
-    if (layer.parentSpace) {
-      const { a, b, c, d, tx, ty } = layer.parentSpace;
-      ctx.transform(a, b, c, d, tx, ty);
-    }
+    applyLayerTransform(ctx, projection, layer);
 
     if ((render.isBackground && layer.visual?.kind !== 'fla-graphic') || !layer.visual) {
       const img = primaryPart ? this.imagesByAssetId.get(primaryPart.asset.id)?.image : undefined;
       if (img) {
-        applyKonvaTransform(ctx, render);
         ctx.globalAlpha *= render.opacity;
         if (!(cacheBackground && render.isBackground && ctx.globalAlpha === 1 &&
             this.paintBackground(ctx, img, render.width, render.height))) {
@@ -632,14 +684,7 @@ export class DirectStagePainter {
       return;
     }
 
-    // Layer group transform (x, y, rotation, scale) — parts live in local coordinates.
-    applyKonvaTransform(ctx, {
-      x: render.x,
-      y: render.y,
-      rotationDeg: render.rotationDeg,
-      scaleX: render.scaleX,
-      scaleY: render.scaleY,
-    });
+
     if (layer.visual.explicitCompositionCrop && layer.visual.compositionCrop) {
       const crop = layer.visual.compositionCrop;
       ctx.beginPath();

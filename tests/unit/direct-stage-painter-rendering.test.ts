@@ -33,6 +33,34 @@ function bitmap() {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('keeps rotations, incomplete layers and overlays on the full canvas', () => {
+  const { model, assetId } = singleImageModel();
+  const layer = model.layers[0]!;
+  const render = { ...layer.render, isBackground: true, opacity: 1 };
+  const frame = { ...model, layers: [{ ...layer, render }] };
+  const painter = new DirectStagePainter();
+  const image = bitmap() as unknown as ImageBitmap;
+  painter.setAssetBitmap(assetId, image);
+  const { ctx } = frameTarget();
+  const matrix = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  Object.assign(ctx, { getTransform: () => matrix });
+  const target = { draw: vi.fn(() => true) };
+  const directOutput = { width: model.width, height: model.height, x: 0, y: 0, scale: 1, fill: null };
+  const draw = () => painter.tryPaintBitmaps(ctx as unknown as OffscreenCanvasRenderingContext2D,
+    frame, { directOutput }, target);
+  expect(draw()).toBe(true);
+  matrix.b = 0.001;
+  expect(draw()).toBe(false);
+  matrix.b = 0;
+  render.opacity = 0.9;
+  expect(draw()).toBe(false);
+  render.opacity = 1;
+  frame.layers[0]!.parts = [];
+  expect(draw()).toBe(false);
+  expect(target.draw).toHaveBeenCalledOnce();
+  painter.dispose();
+});
+
 it('uses the same projected backdrop only at exactly the same camera transform', () => {
   const { model, assetId } = singleImageModel();
   const layer = model.layers[0]!;

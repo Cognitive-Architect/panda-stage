@@ -1,4 +1,5 @@
 import type { CameraView, Project, Shot } from '../domain';
+import { createMotionRaster, MOTION_RASTER_BYTES } from './motion-raster';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
@@ -192,6 +193,7 @@ const shotCache = new Map<string, ShotDerivedCache>();
 const loadedFontKeys = new Set<string>();
 const painter = new DirectStagePainter();
 let surface: OffscreenCanvas | null = null;
+let motionRaster: ReturnType<typeof createMotionRaster>;
 
 function getShotCache(shot: Shot): ShotDerivedCache {
   let entry = shotCache.get(shot.id);
@@ -347,13 +349,25 @@ async function runVideoEncoderPass(
   // Skip moving-camera segments before consulting any canvas transforms.
   const first = runs[0]!;
   const camera = first.camera;
-  const cacheBackground = slots >= 4 && runs.length > 2 &&
-    first.model.layers.some(layer => layer.render.isBackground && layer.render.opacity === 1) &&
-    runs.every(run => run.camera?.centerX === camera?.centerX && run.camera?.centerY === camera?.centerY &&
-      run.camera?.zoom === camera?.zoom && run.camera?.rotationDeg === camera?.rotationDeg) &&
-    [...remainingRuns.values()].filter(count => count > 1).length < slots;
+  const repeated = [...remainingRuns.values()].filter(count => count > 1).length;
+  const stationary = runs.every(run => run.camera?.centerX === camera?.centerX &&
+    run.camera?.centerY === camera?.centerY && run.camera?.zoom === camera?.zoom &&
+    run.camera?.rotationDeg === camera?.rotationDeg);
+  const cacheBackground = stationary && slots >= 4 && runs.length > 2 && repeated < slots &&
+    first.model.layers.some(layer => layer.render.isBackground && layer.render.opacity === 1);
   if (!cacheBackground) painter.clearBackground();
-  const maxRetained = slots - (cacheBackground ? 1 : 0);
+
+  // Prefer complete snapshots over the optional moving-camera scratch space.
+  const moving = !stationary && runs.length > 2 && !cfg.hardwareAccelerated;
+  const bytesPerFrame = cfg.width * cfg.height * 4;
+  const budget = MAX_RAW_EXPORT_FRAME_BYTES - (cacheBackground ? bytesPerFrame : 0);
+  if (repeated * bytesPerFrame + MOTION_RASTER_BYTES > budget) motionRaster = undefined;
+  else if (moving) motionRaster ??= createMotionRaster(cfg.width, cfg.height);
+  let raster = moving ? motionRaster : undefined;
+  raster?.startSegment();
+  const maxRetained = Math.floor((budget - (motionRaster?.byteLength ?? 0)) / bytesPerFrame);
+  const context = raster && canvas.getContext('2d');
+  let localFrame: VideoFrame | undefined;
   try {
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
@@ -366,7 +380,7 @@ async function runVideoEncoderPass(
       if (!retainedFrame) {
         await ensureFontsLoaded(run.captions);
         const paintT0 = performance.now();
-        painter.paintFrame(canvas, run.model, {
+        const options = {
           cacheBackground,
           camera: run.camera,
           directOutput: currentViewport,
@@ -374,12 +388,23 @@ async function runVideoEncoderPass(
           captions: run.captions,
           captionArea: STAGE_CAPTION_SAFE_AREA,
           occlusionSplit: run.occlusionSplit,
-        });
+        };
+        if (raster && context) {
+          try {
+            if (painter.tryPaintBitmaps(context, run.model, options, raster)) {
+              localFrame = new VideoFrame(raster.pixels, {
+                format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
+              });
+            }
+          } catch { raster = undefined; }
+        }
+        if (!localFrame) painter.paintFrame(canvas, run.model, options);
         paintMs += performance.now() - paintT0;
         paintedFrames++;
         if (signature !== undefined && remaining > 0 && retained.size < maxRetained) {
           try {
-            retainedFrame = new VideoFrame(canvas, { timestamp: 0 });
+            retainedFrame = localFrame ?? new VideoFrame(canvas, { timestamp: 0 });
+            localFrame = undefined;
             retained.set(signature, retainedFrame);
           } catch { /* no optional snapshot: submit from the freshly painted canvas */ }
         }
@@ -390,7 +415,7 @@ async function runVideoEncoderPass(
         if (cancelledJobId === jobId || encodeError) break;
         await waitEncoderBackpressure(encoder);
         const encT0 = performance.now();
-        const vf = new VideoFrame(retainedFrame ?? canvas, {
+        const vf = new VideoFrame(retainedFrame ?? localFrame ?? canvas, {
           timestamp: Math.round((encodedIndex * 1_000_000) / cfg.fps),
           duration: frameDurationUs,
         });
@@ -403,6 +428,8 @@ async function runVideoEncoderPass(
         chunkRepeatCounts.push(usePSkip ? run.repeatCount : 1);
         encodedIndex++;
       }
+      localFrame?.close();
+      localFrame = undefined;
       if (signature !== undefined && retainedFrame && remaining === 0) {
         retainedFrame.close();
         retained.delete(signature);
@@ -439,6 +466,7 @@ async function runVideoEncoderPass(
       encodeMs,
     };
   } finally {
+    localFrame?.close();
     for (const frame of retained.values()) frame.close();
     try {
       if (encoder.state !== 'closed') encoder.close();
@@ -579,7 +607,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       }
     }
 
-    // 2. Encode unique frames via zero-copy OffscreenCanvas -> VideoFrame -> WebCodecs VideoEncoder.
+    // 2. Encode unique frames locally. Only the compressed stream leaves the worker.
     const hasRepeats = runs.length < segment.frames.length;
     const capKey = `${cfg.codec}:${cfg.hardwareAcceleration}:${cfg.width}x${cfg.height}@${cfg.fps}:${cfg.bitrateKbps}`;
     const knownPSkip = pskipCapabilityCache.get(capKey);
@@ -835,6 +863,7 @@ async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<vo
       currentDialogueSilence = msg.dialogueSilence;
       currentSolidClear = Boolean(msg.solidClear);
       currentEncoderConfig = msg.encoderConfig;
+      motionRaster = undefined;
       shotCache.clear();
       // The PNG coordinator compares the complete bytes. Any removed asset
       // also invalidates local rasters in releaseAsset during loadMediaEntries.
