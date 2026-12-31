@@ -13,6 +13,48 @@ const binary = (name: string) => process.platform === 'win32'
   ? path.resolve('node_modules/@' + name + '-installer/win32-x64/' + name + '.exe') : name;
 const ffmpegPath = binary('ffmpeg'), ffprobePath = binary('ffprobe');
 
+it('keeps a one-sided stereo effect separate when a mono voice is the first input', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-mixed-channels-'));
+  try {
+    const voice = path.join(root, 'voice.mp3'), effect = path.join(root, 'left.wav');
+    await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=f=510:r=24000:d=0.4', voice]);
+    await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=f=800:r=44100:d=0.4',
+      '-af', 'pan=stereo|FL=c0|FR=0*c0', effect]);
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const mono = { clipId: randomUUID(), assetId: randomUUID(), role: 'dialogue' as const, sourcePath: voice,
+      sourceOffsetMs: 0, startMs: 0, endMs: 400, volume: 1 };
+    const stereo = { clipId: randomUUID(), assetId: randomUUID(), role: 'sfx' as const, sourcePath: effect,
+      sourceOffsetMs: 0, startMs: 500, endMs: 900, volume: 1 };
+    for (const { clips, channels } of [
+      { clips: [mono, stereo], channels: 2 },
+      { clips: [stereo, mono], channels: 2 },
+      { clips: [mono], channels: 1 },
+    ]) {
+      const file = path.join(root, randomUUID() + '.m4a');
+      await adapter.renderFormalMp4Soundtrack({ durationMs: 1000, clips, preserveSilentTail: true },
+        file, new AbortController().signal);
+      const { stdout: layout } = await run(ffprobePath, ['-v', 'error', '-select_streams', 'a:0',
+        '-show_entries', 'stream=channels', '-of', 'csv=p=0', file]);
+      expect(Number(layout.trim())).toBe(channels);
+      const { stdout } = await run(ffmpegPath, ['-v', 'error', '-i', file, '-f', 's16le', '-'], { encoding: 'buffer' });
+      const peak = (ms: number, channel: number) => {
+        let value = 0;
+        for (let i = ms * 48; i < (ms + 100) * 48; i++)
+          value = Math.max(value, Math.abs(stdout.readInt16LE((i * channels + channel) * 2)));
+        return value;
+      };
+      if (channels === 1) {
+        expect(peak(150, 0)).toBeGreaterThan(3400);
+      } else {
+        expect(peak(150, 0)).toBeGreaterThan(2000);
+        expect(peak(150, 1)).toBeGreaterThan(2000);
+        expect(peak(600, 0)).toBeGreaterThan(3000);
+        expect(peak(600, 1)).toBeLessThan(50);
+      }
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
 it.each([1, 2])('keeps one AAC delay, digital silence and sample clock with %s channel(s)', async channels => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-aac-'));
   try {

@@ -728,10 +728,10 @@ describe('FFmpegAdapter single-audio mux', () => {
     expect(args).toContain(audioPath);
     expect(args).toContain(secondAudioPath);
     expect(graph).toContain(
-      '[1:a:0]atrim=start=0.2:duration=0.6,asetpts=PTS-STARTPTS,volume=0.25,aresample=48000,adelay=400|400,apad=whole_len=48000[clip_0]',
+      '[1:a:0]atrim=start=0.2:duration=0.6,asetpts=PTS-STARTPTS,volume=0.25,aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,adelay=400|400,apad=whole_len=48000[clip_0]',
     );
     expect(graph).toContain(
-      '[2:a:0]atrim=start=0.5:duration=0.35,asetpts=PTS-STARTPTS,volume=1.8,aresample=48000,adelay=550|550,apad=whole_len=48000[clip_1]',
+      '[2:a:0]atrim=start=0.5:duration=0.35,asetpts=PTS-STARTPTS,volume=1.8,aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,adelay=550|550,apad=whole_len=48000[clip_1]',
     );
     expect(graph).toContain(
       '[clip_0][clip_1]amix=inputs=2:duration=longest:dropout_transition=0,volume=2,asetpts=N/SR/TB[mixed]',
