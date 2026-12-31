@@ -370,6 +370,53 @@ function buildSourceProjectWithTwoCharacters(): {
 }
 
 describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (#1441)', () => {
+  it('reuses a remapped wardrobe only while its named skins, default and images still match', () => {
+    const src = buildSourceProjectWithTwoCharacters();
+    const actor = src.project.characters.find(c => c.id === src.charAId)!;
+    if (actor.mode !== 'adaptive-parts') throw new Error('Expected an adaptive character');
+    const extra = makeImageAsset({ id: randomUUID(), name: 'Costume', sha256: SHA_D });
+    src.project.assets.push(extra);
+    const expression = actor.expressions![0]!.id;
+    actor.skins = [
+      { id: randomUUID(), name: '开心', expressionImages: { [expression]: extra.id } },
+      { id: randomUUID(), name: '狡猾', expressionImages: { [expression]: src.bitmapAssetId },
+        partImages: { [src.charAPartHeadId]: { kind: 'image', assetId: extra.id, imageMapping: {
+          sourceWidth: 128, sourceHeight: 128, crop: { x: 0, y: 0, width: 128, height: 128 }, exportScale: 1,
+        } } } },
+    ];
+    actor.defaultSkinId = actor.skins[0]!.id;
+    const selections = [{ kind: 'character' as const, id: actor.id }];
+    const closure = collectProjectResourceClosure(src.project, selections);
+    const target = buildImportedProjectCandidate({
+      targetProject: makeBaseProject(), sourceProject: src.project, closure, selections,
+      plannedAssets: planFreshAssets(closure.assets), createId: randomUUID,
+      updatedAtIso: '2026-11-28T01:00:00.000Z',
+    }).project;
+    const copy = target.characters[0]!;
+    if (copy.mode !== 'adaptive-parts') throw new Error('Expected an adaptive character');
+    const mapped = copy.expressions![0]!.id;
+    const image = copy.skins![0]!.expressionImages![mapped]!;
+    expect(mapped).not.toBe(expression);
+    expect(image).not.toBe(extra.id);
+    const preview = () => buildProjectResourceImportPreview(src.project, target, selections, true,
+      [{ kind: 'character', sourceId: actor.id, targetId: copy.id }]);
+    expect(preview()).toMatchObject({ reusedCharacterCount: 1, characterCount: 0 });
+    const head = copy.importProvenance!.partIdMap![src.charAPartHeadId]!;
+    const crop = copy.skins![1]!.partImages![head]!.imageMapping.crop;
+    crop.width = 110;
+    expect(preview().reusedCharacterCount).toBe(0);
+    crop.width = 128;
+    expect(preview().reusedCharacterCount).toBe(1);
+    copy.defaultSkinId = copy.skins![1]!.id;
+    expect(preview().reusedCharacterCount).toBe(0);
+    copy.defaultSkinId = actor.defaultSkinId;
+    copy.skins![0]!.expressionImages![mapped] = copy.skins![1]!.expressionImages![mapped]!;
+    expect(preview().reusedCharacterCount).toBe(0);
+    copy.skins![0]!.expressionImages![mapped] = image;
+    copy.skins![1]!.name = '本集精修';
+    expect(preview().reusedCharacterCount).toBe(0);
+  });
+
   it('migrates, imports and reuses native Graphic exposures without placeholder media', () => {
     const { project, graphicId, bitmapAssetId } = buildSourceProjectWithTwoCharacters();
     const source = project.animations[0] as FlaGraphicDefinition;
