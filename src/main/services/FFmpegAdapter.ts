@@ -2929,6 +2929,10 @@ export class FFmpegAdapter {
     // FFmpeg needs an explicit delay per negotiated channel (no all= option).
     const mixChannels = request.exactStereo ? 2 : request.audioInputs.reduce(
       (max, input) => Math.max(max, input.channels), 1);
+    // A mono first input can make amix fold later stereo sources down to mono.
+    // Resolve mixed mono/stereo layouts before delay and lane concatenation.
+    const stereo = request.exactStereo || (mixChannels === 2 && request.audioInputs.some(input => input.channels === 1))
+      ? ',aformat=sample_rates=48000:channel_layouts=stereo' : '';
     const filters = request.audioInputs.map(({ clip }, index) => {
       const inputIndex = (request.reuseWaveInputs ? readers.get(request.audioInputs[index]!.sourcePath)! : index) + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
@@ -2944,7 +2948,6 @@ export class FFmpegAdapter {
         ? `apad=whole_len=${span.samples},atrim=end_sample=${span.samples},asetpts=N/SR/TB`
         : `apad=whole_len=${durationSamples}`;
       const place = `adelay=${channelDelays},${padding}[clip_${index}]`;
-      const stereo = request.exactStereo ? ',aformat=sample_rates=48000:channel_layouts=stereo' : '';
       const points = clip.gainEnvelope;
       const gainExpression = points && points.length > 1 ? (() => {
         const decimal = (value: number) => Number(value.toFixed(6)).toString();

@@ -1,3 +1,5 @@
+import type { EvaluatedShot } from '../domain/evaluate-shot-at-time';
+import type { ExportDrawMode } from '../shared/export-draw-mode';
 import type { ExportRenderFrameRequest } from '../shared/export-types';
 
 export interface ExportStageReadinessSnapshot {
@@ -63,4 +65,17 @@ export function isExactExportFrameReady(
     (request.shotId === undefined || stage.stageShotId === request.shotId) &&
     stage.renderToken === exportFrameRenderToken(request)
   );
+}
+
+export function isOutgoingExportFrameReady(
+  stage: ExportStageReadinessSnapshot,
+  request: ExportRenderFrameRequest,
+  outgoing: Pick<EvaluatedShot, 'shotId' | 'timeMs'>,
+  drawMode: ExportDrawMode,
+): boolean {
+  // Both stages share one output frame, but each has its own source Shot and clock.
+  const source = { ...request, shotId: outgoing.shotId, shotLocalTimeMs: outgoing.timeMs };
+  return drawMode === 'explicit-sync'
+    ? isExactExportFrameDrawn(stage, source)
+    : isExactExportFrameReady(stage, source);
 }

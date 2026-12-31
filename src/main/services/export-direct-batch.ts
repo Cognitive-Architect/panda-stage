@@ -32,7 +32,7 @@ import {
   segmentReadBatchSize,
   SEGMENT_CACHE_BYTES,
 } from './export-cache-budget';
-import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { EncodedExportCheckpoint, stageTrack, stampDeliveryTime } from './export-encoded-checkpoint';
 import { frozenVisualInputs, pictureSettings, shotVisualCommon } from './export-visual-inputs';
 import { inspectIndependentMp4Bytes } from './mp4-inspector';
 import { buildFaststartMp4, concatIndependentMp4Files } from './mp4-muxer';
@@ -726,14 +726,22 @@ export async function runDirectWebCodecsBatch(options: {
     return { status: 'fallback', reason: 'route-changed' };
   }
 
-  // 3. Single-pass in-process +faststart concat (or direct move for 1 segment) + strict verify.
+  // 3. Stage a single segment or concatenate and verify the independent segments.
   const encodedAt = performance.now();
   let joinedAt = encodedAt;
   const closedStarts = layout.map((s) => s.from);
   if (layout.length === 1) {
     const singlePath = path.join(directory, layout[0]!.name);
-    await rename(singlePath, outputPath);
-    writtenSegmentPaths.delete(singlePath);
+    if (path.dirname(outputPath) === directory) {
+      // The silent intermediate for a later mix stays inside the job.
+      await rename(singlePath, outputPath);
+      writtenSegmentPaths.delete(singlePath);
+    } else {
+      // Delivery staging may be on another volume. A retained segment can
+      // also be a hard link to the cache and must never become the movie.
+      await stageTrack(singlePath, outputPath, true);
+      if (encodedFramesReused) await stampDeliveryTime(outputPath, await lstat(outputPath));
+    }
   } else {
     await concatIndependentMp4Files({
       directory,

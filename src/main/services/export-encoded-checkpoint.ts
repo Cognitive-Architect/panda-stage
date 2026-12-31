@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
+import { constants, createReadStream, type Stats } from 'node:fs';
 import { copyFile, link, lstat, open, readFile, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -36,6 +36,20 @@ export async function stageTrack(source: string, destination: string, independen
     await copyFile(source, destination, constants.COPYFILE_EXCL);
     return 'copy';
   }
+}
+
+// On Windows copyFile preserves the cache's mtime. Only stamp an independent
+// delivery, never a private hard link or the original cached track.
+export async function stampDeliveryTime(destination: string, staged: Stats) {
+  const delivery = await open(destination, 'r+');
+  try {
+    const live = await delivery.stat();
+    if (!staged.isFile() || live.dev !== staged.dev || live.ino !== staged.ino) {
+      throw new Error('Staged delivery changed before publication.');
+    }
+    const now = new Date();
+    await delivery.utimes(now, now);
+  } finally { await delivery.close(); }
 }
 
 /** One complete independent video track, never partial GOPs or the final user output. */
@@ -102,17 +116,7 @@ export class EncodedExportCheckpoint {
         if (bytes.byteLength !== staged.size || createHash('sha256').update(bytes).digest('hex') !== parsed.digest) return false;
         inspectSegment(bytes);
       } else if (await digestFile(destination, signal) !== parsed.digest) return false;
-      if (independent) {
-        // On Windows copyFile preserves the cache's mtime. Only stamp a new
-        // delivery, never a private hard link or the original cached track.
-        const delivery = await open(destination, 'r+');
-        try {
-          const live = await delivery.stat();
-          if (live.dev !== staged.dev || live.ino !== staged.ino) return false;
-          const now = new Date();
-          await delivery.utimes(now, now);
-        } finally { await delivery.close(); }
-      }
+      if (independent) await stampDeliveryTime(destination, staged);
       ownsDestination = false;
       // A verified hit keeps a frequently used segment warm. Never refresh on
       // an estimate or touch a different file that raced the marker read.

@@ -3,6 +3,7 @@ import {
   exportFrameRenderToken,
   isExactExportFrameDrawn,
   isExactExportFrameReady,
+  isOutgoingExportFrameReady,
   readExportStageReadiness,
 } from '../../src/export-renderer/export-frame-readiness';
 import type { ExportRenderFrameRequest } from '../../src/shared/export-types';
@@ -19,6 +20,24 @@ const requestB: ExportRenderFrameRequest = {
 };
 
 describe('hidden Export exact frame readiness', () => {
+  it('captures the outgoing dissolve image at its own Shot time on the same output frame', () => {
+    const request = { ...requestB, frameIndex: 255, timeMs: 10_625,
+      shotId: '50000000-0000-4000-8000-000000000020', shotLocalTimeMs: 39 };
+    const outgoing = { shotId: '50000000-0000-4000-8000-000000000019', timeMs: 5_081 };
+    const stage = {
+      stageReady: true, stageError: false, stageShotId: outgoing.shotId, stageTimeMs: outgoing.timeMs,
+      renderToken: exportFrameRenderToken(request), drawnRenderToken: exportFrameRenderToken(request),
+    };
+    expect(isExactExportFrameReady(stage, request)).toBe(false);
+    expect(isOutgoingExportFrameReady(stage, request, outgoing, 'explicit-sync')).toBe(true);
+    const ready = (change: Partial<typeof stage>) =>
+      isOutgoingExportFrameReady({ ...stage, ...change }, request, outgoing, 'explicit-sync');
+    expect(ready({ stageShotId: request.shotId })).toBe(false);
+    expect(ready({ stageTimeMs: request.shotLocalTimeMs })).toBe(false);
+    expect(ready({ renderToken: exportFrameRenderToken(requestA) })).toBe(false);
+    expect(ready({ drawnRenderToken: exportFrameRenderToken(requestA) })).toBe(false);
+  });
+
   it('does not capture drawable fallback A and captures only committed requested frame B', () => {
     const sentFrames: ExportRenderFrameRequest[] = [];
     const tryCapture = (stage: ReturnType<typeof readExportStageReadiness>) => {

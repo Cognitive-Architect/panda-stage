@@ -24,6 +24,13 @@ it('binds an ordered mix to verified media, clocks, gain and encoder, ignoring t
   const voice = { ...clip, role: 'dialogue' as const };
   expect(soundtrackKey({ ...plan, clips: [clip, voice] }, manifest, 'ffmpeg'))
     .not.toBe(soundtrackKey({ ...plan, clips: [voice, clip] }, manifest, 'ffmpeg'));
+
+  // Saved mp4-mix-2 receipt for this plan. Its first mono voice could collapse stereo music.
+  const mono = { ...voice, clipId: randomUUID(), assetId: randomUUID(), sourcePath: 'voice.mp3' };
+  const sources = [...manifest, { ...manifest[0]!, assetId: mono.assetId, sha256: '2'.repeat(64) }];
+  const voiceFirst = soundtrackKey({ ...plan, clips: [mono, clip] }, sources, 'ffmpeg');
+  expect(voiceFirst).toBeDefined();
+  expect(voiceFirst).not.toBe('e918be4b259b4b44a8fa4bd81686c8d8bc27516fac6a1a14c2cf626cef0ceae3');
 });
 
 it('still checks the short tail beyond a large read when restoring a movie', async () => {
