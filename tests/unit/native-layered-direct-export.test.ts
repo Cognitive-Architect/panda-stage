@@ -455,9 +455,10 @@ describe('#2704 native layered FLA direct export seams', () => {
     vi.stubGlobal('OffscreenCanvas', class {});
 
     let initCount = 0;
+    let retired = 0;
     vi.stubGlobal('Worker', class {
       onmessage?: (event: { data: unknown }) => void;
-      terminate() {}
+      terminate() { retired++; }
       postMessage(message: DirectBatchWorkerInMessage) {
         const { jobId } = message;
         if (message.type === 'init') {
@@ -520,5 +521,20 @@ describe('#2704 native layered FLA direct export seams', () => {
     });
     expect(second.ok).toBe(true);
     expect(initCount).toBe(1);
+
+    const run = (previousRequestId: string, maxWorkers: number) => coordinator.encodeBatch({
+      requestId: crypto.randomUUID(), previousRequestId, jobId, maxWorkers,
+      cameraMode: 'static',
+      renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1280, height: 720, fps: 24 },
+      bitrateKbps: 4800,
+      segments: [2, 3].map(segmentIndex => ({ segmentIndex, frames: [{ ...frame, frameIndex: segmentIndex }] })),
+    });
+    const wide = await run(second.requestId, 2);
+    expect(wide.ok).toBe(true);
+    expect(initCount).toBe(2);
+    const narrow = await run(wide.requestId, 1);
+    expect(narrow.ok).toBe(true);
+    expect(retired).toBe(1);
+    expect(initCount).toBe(2);
   });
 });

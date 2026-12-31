@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { availableParallelism } from 'node:os';
+import { availableParallelism, freemem } from 'node:os';
 import { setImmediate } from 'node:timers/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -589,6 +589,7 @@ export async function runDirectWebCodecsBatch(options: {
   // 2. Encode only missing segments. The idle plan still seals bounded batches.
   if (missingSpecs.length > 0) {
     let previousRequestId: string | undefined;
+    let balancedLimit = 4;
     for (let batchStart = 0; batchStart < missingSpecs.length;) {
       signal.throwIfAborted();
       const yieldPromise = beforeBatch?.();
@@ -597,7 +598,11 @@ export async function runDirectWebCodecsBatch(options: {
       // Serve foreground requests only between complete, independently decodable
       // segments. Changing the share never changes the frozen inputs or output order.
       const mode = options.drawingMode?.();
-      const cap = mode === 'quiet' ? 1 : mode === 'playback' ? 2 : mode === 'balanced' ? 4 : maxWorkers;
+      // Each worker holds decoded images and native symbol surfaces. Once under
+      // pressure, stay at the playback share for the rest of this export so
+      // releasing those copies doesn't immediately trigger another reload.
+      if (mode === 'balanced' && freemem() < 4 * 1024 ** 3) balancedLimit = 2;
+      const cap = mode === 'quiet' ? 1 : mode === 'playback' ? 2 : mode === 'balanced' ? balancedLimit : maxWorkers;
       const stride = idle ? Math.min(2, maxWorkers ?? 2) : mode === 'quiet' ? 1 : mode === 'playback' ? 4 : mode ? Math.max(16, (cap ?? 4) * 4) : missingSpecs.length;
       const sliceSpecs = missingSpecs.slice(batchStart, batchStart + stride);
       batchStart += sliceSpecs.length;

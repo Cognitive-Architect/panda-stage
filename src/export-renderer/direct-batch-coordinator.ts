@@ -278,6 +278,11 @@ export class DirectBatchCoordinator {
     const maxWorkers = request.maxWorkers
       ? Math.min(defaultMaxWorkers, request.maxWorkers)
       : defaultMaxWorkers;
+    // An explicit lower limit is a request to give memory back as well as CPU.
+    // A short final batch alone does not retire the warm pool.
+    if (request.maxWorkers && this.workers.length > maxWorkers) {
+      this.terminateWorkers(this.workers.slice(maxWorkers));
+    }
     const workerCount = Math.max(1, Math.min(maxWorkers, segments.length));
     const pool = this.ensureWorkers(workerCount);
     this.activeJobId = jobId;
