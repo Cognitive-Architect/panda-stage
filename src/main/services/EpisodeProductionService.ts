@@ -539,7 +539,11 @@ export class EpisodeProductionService {
           if (action.kind === 'cancel' && !access.canOperateLexical(checkpoint.destination, 5, undefined, true)) throw new EpisodeAccessDenied(5);
           // If the live owner still has the original root pin, retain it.
           job?.scope?.assertCurrent();
-          if (!destinationExists(checkpoint.destination)) return { status: 'unknown', operationId, message: '原制作单结果待核对，不会自动重新建工程。' };
+          if (!destinationExists(checkpoint.destination)) {
+            if (checkpoint.cancelled) return { status: 'cancelled', phase: '已取消', operationId,
+              ...(action.kind === 'cancel' && { cancelAccepted: false }) };
+            return { status: 'unknown', operationId, message: '原制作单结果待核对，不会自动重新建工程。' };
+          }
           const { progress, assertCurrent } = await recoverCompile(checkpoint.destination, checkpoint.hash, operationId, access, checkpoint.projectId);
           if (!checkpoint.projectId) {
             assertCurrent();
@@ -610,6 +614,7 @@ export class EpisodeProductionService {
     if (job?.progress.status === 'running') return job.progress;
     if (compile && job?.progress.cleanupPending && job.progress.status !== 'completed')
       return { status: 'failed', cleanupPending: true, message: '本次操作有未核实残留，请先核对原操作。' };
+    if (compile && job?.progress.status === 'cancelled') return job.progress;
     if ([...this.jobs.values()].some(item => item.progress.status === 'running')) return { status: 'busy' };
     const progress: Progress = { status: 'running', phase: '准备', ...(compile ? { operationId } : {}) };
     let scope: CompileScope | undefined;
@@ -632,7 +637,16 @@ export class EpisodeProductionService {
             await recovery.setLegacyRetryable(operationId, hash, legacy.destination, true);
         } catch { /* The durable admission remains non-retryable. */ }
       }
-      if (denial instanceof EpisodeCancelled) { progress.status = 'cancelled'; progress.phase = '已取消'; return; }
+      if (denial instanceof EpisodeCancelled) {
+        // Only the live owner can distinguish a clean cancellation from a lost publication.
+        if (compile && scope && recovery && !progress.cleanupPending && progress.phase !== '交付') {
+          try {
+            scope.assertCurrent();
+            if (!destinationExists(scope.destination)) await recovery.markCancelled(operationId, hash, scope.destination);
+          } catch { progress.message = '未能保存取消结果，重开后请核对原任务。'; }
+        }
+        progress.status = 'cancelled'; progress.phase = '已取消'; return;
+      }
       if (compile && denial instanceof OwnedDirectoryChangedError) { progress.cleanupPending = true; progress.message = denial.message; }
       progress.status = 'failed';
       if (denial instanceof EpisodeAccessDenied) {

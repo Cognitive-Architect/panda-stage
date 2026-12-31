@@ -139,6 +139,8 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
       expect(await readFile(path.join(stageWithUnknown, 'independent-user-file.txt'), 'utf8')).toBe('not created by this task');
       expect(await readdir(stageWithUnknown)).toEqual(['independent-user-file.txt']);
       expect(await run('episode.compile', { ...unknownOp, action: { kind: 'status' } })).toMatchObject({ data: { cleanupPending: true } });
+      expect(await restarted.runCompile({ ...request, operationId: unknownOp.operationId, action: { kind: 'status' } },
+        shelf, compileRecovery)).toMatchObject({ status: 'unknown' });
     } finally { releaseUnknown(); unknownProbe.mockRestore(); if (stageWithUnknown) await rm(stageWithUnknown, { recursive: true, force: true }); }
 
     // Cancellation must never recursively clean up a different directory at
@@ -1056,6 +1058,17 @@ it('cancels a running compile before an unrelated completed receipt read finishe
       await settle(fresh).catch(() => undefined);
       importProbe.mockRestore(); readProbe.mockRestore();
     }
+    // A duplicate submit must not undo the user's cancellation, before or after restarting.
+    expect(await submit(fresh, { ...action, name: '被取消新单' })).toMatchObject({ status: 'cancelled' });
+    await restart();
+    expect(await status(fresh)).toMatchObject({ status: 'cancelled', operationId: fresh });
+    expect(await submit(fresh, { ...action, name: '被取消新单' })).toMatchObject({ status: 'cancelled' });
+    expect(await submit(fresh, action)).toMatchObject({ status: 'conflict' });
+    expect(await call('episode.compile', { mode: 'create', operationId: fresh, action: { kind: 'cancel' } }))
+      .toMatchObject({ status: 'cancelled', cancelAccepted: false });
+    await shelf.setAgentAccess(output, { level: 3 });
+    expect(await status(fresh)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(await readdir(output)).toEqual(['第一次.pandastage']);
   });
 });
 

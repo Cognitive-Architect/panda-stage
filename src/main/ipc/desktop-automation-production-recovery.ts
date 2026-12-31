@@ -87,12 +87,14 @@ const episodeCompileCheckpointSchema = z.strictObject({
   version: z.literal(1), operationId: z.uuid(), hash: z.string().regex(/^[0-9a-f]{64}$/u),
   destination: z.string().min(1), projectId: z.uuid().optional(),
   kind: z.enum(['compile', 'legacy']).optional(), legacyRetryable: z.literal(true).optional(),
+  cancelled: z.literal(true).optional(),
 });
 type EpisodeCompileCheckpoint = z.infer<typeof episodeCompileCheckpointSchema>;
 export interface EpisodeCompileRecoveryStore {
   read(operationId: string): Promise<EpisodeCompileCheckpoint | null>;
   reserve(checkpoint: EpisodeCompileCheckpoint): Promise<void>;
   bindProject(operationId: string, hash: string, destination: string, projectId: string, kind?: 'compile' | 'legacy'): Promise<void>;
+  markCancelled(operationId: string, hash: string, destination: string): Promise<void>;
   setLegacyRetryable(operationId: string, hash: string, destination: string, retryable: boolean): Promise<void>;
 }
 
@@ -127,6 +129,16 @@ export function createProductionRecoveryStore(userData: string) {
         if (prior.projectId === projectId) return;
         const record = episodeCompileCheckpointSchema.parse({ ...prior, projectId });
         await writeDurableJsonFile(record, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+          maxBytes, label: 'Episode compile checkpoint' });
+      });
+    },
+    markCancelled: (operationId, hash, destination) => {
+      const targetPath = compileFile(operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
+        const prior = await readBoundedJsonFile(targetPath, maxBytes, episodeCompileCheckpointSchema, 'Episode compile checkpoint');
+        if (!prior || prior.kind === 'legacy' || prior.operationId !== operationId || prior.hash !== hash || prior.destination !== destination)
+          throw Error('Episode compile checkpoint identity mismatch.');
+        await writeDurableJsonFile({ ...prior, cancelled: true }, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
           maxBytes, label: 'Episode compile checkpoint' });
       });
     },
