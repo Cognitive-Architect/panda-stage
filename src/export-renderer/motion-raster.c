@@ -14,7 +14,7 @@ static inline v128_t divide255(v128_t value) {
   return wasm_u16x8_shr(wasm_i16x8_add(rounded, wasm_u16x8_shr(rounded, 8)), 8);
 }
 
-static inline v128_t mul(v128_t pixels, v128_t weight) {
+static inline v128_t mulDiv255Rounded(v128_t pixels, v128_t weight) {
   v128_t low = divide255(wasm_u16x8_extmul_low_u8x16(weight, pixels));
   v128_t high = divide255(wasm_u16x8_extmul_high_u8x16(weight, pixels));
   return wasm_u8x16_narrow_i16x8(low, high);
@@ -38,7 +38,7 @@ int prepare(Byte *pixels, Index size) {
     v128_t v = wasm_v128_load(pixels + i);
     if (!opaque4(v)) {
       opaque = 0;
-      v = mul(v, wasm_v128_or(alphas(v), wasm_i32x4_splat(0xff000000)));
+      v = mulDiv255Rounded(v, wasm_v128_or(alphas(v), wasm_i32x4_splat(0xff000000)));
     }
     wasm_v128_store(pixels + i, wasm_v128_xor(v, wasm_i8x16_splat(-128)));
   }
@@ -71,7 +71,7 @@ static inline v128_t sample(const Byte *row, Index stride, Pair pair, v128_t wei
 }
 
 static inline v128_t over(v128_t src, v128_t dst) {
-  return wasm_u8x16_add_sat(src, mul(dst, wasm_v128_not(alphas(src))));
+  return wasm_u8x16_add_sat(src, mulDiv255Rounded(dst, wasm_v128_not(alphas(src))));
 }
 
 static inline v128_t weights(Index right) {

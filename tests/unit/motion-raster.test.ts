@@ -1,6 +1,7 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createMotionRaster } from '../../src/export-renderer/motion-raster';
 
+beforeEach(() => { vi.stubGlobal('OffscreenCanvas', Tile); });
 afterEach(() => vi.unstubAllGlobals());
 
 class Tile {
@@ -13,7 +14,6 @@ function sprite(width: number, ...row: number[]) {
 }
 
 it('preserves sub-pixel camera motion, premultiplied edges and the final partial group of pixels', () => {
-  vi.stubGlobal('OffscreenCanvas', Tile);
   const frame = createMotionRaster(6, 2)!;
   const bg = sprite(2, 0, 0, 0, 255, 160, 0, 0, 255);
   expect(frame.draw(bg, 0, 0, 6, 2, true)).toBe(true);
@@ -31,14 +31,13 @@ it('preserves sub-pixel camera motion, premultiplied edges and the final partial
 });
 
 it('composites a shared straight-alpha tile over two backgrounds without darkening it twice', () => {
-  vi.stubGlobal('OffscreenCanvas', Tile);
   const row = [255, 255, 255, 0, 240, 160, 40, 128, 0, 0, 0, 255, 0, 0, 0, 0, 120, 80, 40, 64];
   const data = new Uint8ClampedArray([...row, ...row]);
   const shared = new Tile(5, 2, data);
   shared.getContext = () => ({ getImageData: () => ({ data }) });
   for (const level of [0, 255]) {
     const frame = createMotionRaster(5, 2)!;
-    const bg = sprite(2, ...Array(2).fill([level, level, level, 255]).flat());
+    const bg = sprite(2, level, level, level, 255, level, level, level, 255);
     expect(frame.draw(bg, 0, 0, 5, 2, true)).toBe(true);
     expect(frame.draw(shared as unknown as OffscreenCanvas, 0, 0, 5, 2, false)).toBe(true);
     expect([...frame.pixels.slice(4, 8)]).toEqual(level ? [247, 207, 147, 255] : [120, 80, 20, 255]);
@@ -47,7 +46,6 @@ it('composites a shared straight-alpha tile over two backgrounds without darkeni
 });
 
 it('samples both ends when enlarging a clipped background or skipping several source pixels', () => {
-  vi.stubGlobal('OffscreenCanvas', Tile);
   const frame = createMotionRaster(3, 2)!;
   const strip = sprite(9, ...Array.from({ length: 9 }, (_, i) => [i * 30, 255, 0, 255]).flat());
   expect(frame.draw(strip, 0, 0, 3, 2, true)).toBe(true);
