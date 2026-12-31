@@ -72,16 +72,10 @@ export function shotVisualCommon(
 ): string | undefined {
   const { project } = candidate;
   if (editorialSequence(project)) return undefined;
-  // collectExportPreparationMedia omits skin mouthOpen overrides and silent
-  // audioDurationMode talking-animation frames; stay conservative in those cases.
+  // Collect skin image assets explicitly for characters used in this shot so
+  // skinned/layered characters keep shot-scoped segment cache keys instead of
+  // falling back to whole-project invalidation.
   const charactersById = new Map(project.characters.map(character => [character.id, character]));
-  if (shot.layers.some(layer => {
-    if (layer.source.kind !== 'character') return false;
-    const character = charactersById.get(layer.source.characterId);
-    return Boolean(character && 'skins' in character && character.skins?.length);
-  })) {
-    return undefined;
-  }
   if (shot.dialogues.some(dialogue => !dialogue.audioClipId && Boolean(dialogue.audioDurationMode) && !dialogue.autoSpeechDisabled)) {
     return undefined;
   }
@@ -94,6 +88,32 @@ export function shotVisualCommon(
       return undefined;
     }
     shotImageIds.add(entry.asset.id);
+  }
+  for (const layer of shot.layers) {
+    if (layer.source.kind !== 'character') continue;
+    const character = charactersById.get(layer.source.characterId);
+    const skins = character && 'skins' in character ? character.skins : undefined;
+    if (!skins?.length) continue;
+    const addSkinAsset = (entry: string | { readonly assetId?: string } | undefined) => {
+      const assetId = typeof entry === 'string' ? entry : entry?.assetId;
+      if (!assetId) return true;
+      if (!visual.images.has(assetId)) return false;
+      shotImageIds.add(assetId);
+      return true;
+    };
+    for (const skin of skins) {
+      if (!addSkinAsset(skin.whole?.assetId)) return undefined;
+      if (!addSkinAsset(skin.mouthOpenAssetId)) return undefined;
+      for (const entry of Object.values(skin.partImages ?? {})) {
+        if (!addSkinAsset(entry)) return undefined;
+      }
+      for (const entry of Object.values(skin.expressionImages ?? {})) {
+        if (!addSkinAsset(entry)) return undefined;
+      }
+      for (const entry of Object.values(skin.poseImages ?? {})) {
+        if (!addSkinAsset(entry)) return undefined;
+      }
+    }
   }
   const sortedIds = [...shotImageIds].sort((a, b) => a.localeCompare(b));
   const assetsById = new Map(project.assets.map(asset => [asset.id, asset]));

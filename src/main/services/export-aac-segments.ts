@@ -97,7 +97,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
   const frames = durationMs * 48;
   const expectedBytes = frames * channels * 4;
   const codec = args.indexOf('-c:a');
-  if (durationMs < 60_000 || expectedBytes > 64 * 1024 * 1024 || ![1, 2].includes(channels) ||
+  if (durationMs < 60_000 || expectedBytes > 256 * 1024 * 1024 || ![1, 2].includes(channels) ||
       codec < 0 || args[codec + 1] !== 'aac') return;
   const output = args.at(-1)!;
   const root = await mkdtemp(path.join(path.dirname(output), 'aac-'));

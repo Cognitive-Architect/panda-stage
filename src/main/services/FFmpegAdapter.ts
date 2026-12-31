@@ -28,9 +28,9 @@ import {
 } from './mp4-muxer';
 import {
   encodeStereoPcm16Wav,
-  mixWavAudioPlanToStereoFloat32,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
+import { IncrementalAudioMixCache } from './audio-incremental-mix';
 import {
   decodeWavMouthPosePcm,
   detectWavSilences,
@@ -383,6 +383,24 @@ function planMixLanes(inputs: readonly { clip: { startMs: number; endMs: number 
   return { lanes, spans };
 }
 
+/** Merge contiguous changed closed-GOP segments into minimal ffprobe verification ranges. */
+export function coalesceChangedSegmentRanges(
+  changed: ReadonlyArray<{ readonly from: number; readonly count: number }>,
+): Array<{ readonly from: number; readonly count: number }> {
+  if (changed.length <= 1) return changed.map((c) => ({ from: c.from, count: c.count }));
+  const sorted = [...changed].sort((a, b) => a.from - b.from);
+  const merged: Array<{ from: number; count: number }> = [];
+  for (const item of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.from + prev.count === item.from) {
+      prev.count += item.count;
+    } else {
+      merged.push({ from: item.from, count: item.count });
+    }
+  }
+  return merged;
+}
+
 export class FFmpegAdapter {
   processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
     return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
@@ -392,6 +410,7 @@ export class FFmpegAdapter {
   readonly ffprobePath: string;
   private readonly runner: ProcessRunner;
   private readonly customRunner: boolean;
+  private readonly incrementalAudioCache: IncrementalAudioMixCache;
   private aacEncoder?: (
     pcm: MixedStereoPcm,
     bitrateBps: number,
@@ -417,6 +436,68 @@ export class FFmpegAdapter {
     );
     this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? new NodeProcessRunner();
+    this.incrementalAudioCache = new IncrementalAudioMixCache({
+      decodeNonWavToStereo48k: (sourcePath, opts, signal) =>
+        this.decodeAudioClipToStereo48k(sourcePath, opts, signal),
+    });
+  }
+
+  private async decodeAudioClipToStereo48k(
+    sourcePath: string,
+    opts: { readonly playbackRate: number; readonly preservePitch: boolean },
+    signal?: AbortSignal,
+  ): Promise<{ readonly sampleRate: 48_000; readonly frameCount: number; readonly stereo: Float32Array } | null> {
+    if (this.customRunner) return null;
+    const rate = opts.playbackRate;
+    if (!Number.isFinite(rate) || rate <= 0) return null;
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-adec-'));
+    const outFile = path.join(dir, 'clip.f32');
+    try {
+      const filters: string[] = [];
+      if (rate !== 1) {
+        if (opts.preservePitch) {
+          let remaining = rate;
+          while (remaining > 2.0) {
+            filters.push('atempo=2.0');
+            remaining /= 2.0;
+          }
+          while (remaining < 0.5) {
+            filters.push('atempo=0.5');
+            remaining /= 0.5;
+          }
+          if (Math.abs(remaining - 1) > 1e-6) {
+            filters.push(`atempo=${remaining.toFixed(6)}`);
+          }
+        } else {
+          filters.push(`asetrate=${Math.round(48_000 * rate)}`);
+        }
+      }
+      filters.push('aresample=48000');
+      const args = [
+        '-y',
+        '-v', 'error',
+        '-i', sourcePath,
+        '-af', filters.join(','),
+        '-ar', '48000',
+        '-ac', '2',
+        '-c:a', 'pcm_f32le',
+        '-f', 'f32le',
+        outFile,
+      ];
+      const res = await this.runProcess(this.ffmpegPath, args, { signal });
+      signal?.throwIfAborted();
+      if (res.code !== 0) return null;
+      const raw = await readFile(outFile, { signal });
+      if (raw.byteLength < 8 || raw.byteLength % 8 !== 0) return null;
+      const aligned = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+      const stereo = new Float32Array(aligned);
+      return { sampleRate: 48_000, frameCount: stereo.length / 2, stereo };
+    } catch {
+      if (signal?.aborted) throw signal.reason;
+      return null;
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   setAacEncoder(
@@ -1038,14 +1119,25 @@ export class FFmpegAdapter {
       // the mono channel layout and gain of an all-mono dialogue mix.
       const canMixWav = !videoPath && outputExt === '.wav' &&
         (exactStereo || audioInputs.some(input => input.channels !== 1));
-      const canMixAac = Boolean(this.aacEncoder) && audioInputs.length > 0 &&
+      const canMixAac = audioInputs.length > 0 &&
         (outputExt === '.m4a' || (outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4'))));
       if (canMixWav || canMixAac) {
         const plan = {
           ...request.audioMixPlan,
           preserveSilentTail: request.audioMixPlan.preserveSilentTail === true || exactStereo,
         };
-        const mixed = await mixWavAudioPlanToStereoFloat32(plan, signal).catch(() => null);
+        const contentKeys = new Map<string, string>();
+        await Promise.all(
+          [...new Set(plan.clips.map((c) => c.sourcePath))].map(async (srcPath) => {
+            const info = await stat(srcPath).catch(() => null);
+            if (info) {
+              contentKeys.set(srcPath, `${srcPath}:${info.size}:${info.mtimeMs}`);
+            }
+          }),
+        );
+        const mixed = await this.incrementalAudioCache
+          .mixPlan(plan, { contentKeys, signal })
+          .catch(() => null);
         signal?.throwIfAborted();
         if (mixed) {
           const tempPath = createTemporaryOutputPath(outputPath);
@@ -1065,6 +1157,31 @@ export class FFmpegAdapter {
                   await muxMp4VideoAndAudioTrack({ videoPath, audio: encoded, outputPath: tempPath, overwrite: true }, signal);
                 }
                 handled = true;
+              }
+            } else if (canMixAac && outputExt === '.m4a') {
+              // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
+              // (bypasses opening N source files and constructing a multi-input filter_complex graph).
+              const pcmTemp = `${tempPath}.f32`;
+              try {
+                await writeFile(
+                  pcmTemp,
+                  new Uint8Array(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength),
+                  { flag: 'wx', signal },
+                );
+                const encRes = await this.runProcess(
+                  this.ffmpegPath,
+                  [
+                    '-y', '-v', 'error',
+                    '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', pcmTemp,
+                    '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+                    tempPath,
+                  ],
+                  { signal },
+                );
+                signal?.throwIfAborted();
+                if (encRes.code === 0) handled = true;
+              } finally {
+                await rm(pcmTemp, { force: true }).catch(() => undefined);
               }
             }
             if (handled) {
@@ -1123,9 +1240,10 @@ export class FFmpegAdapter {
         args.splice(filterIndex, 2, '-filter_complex_script', filterScript);
       }
       let segmented: Uint8Array | undefined;
-      const channels = audioInputs[0]?.channels;
+      const channels = exactStereo ? 2 : audioInputs[0]?.channels;
       if (timing?.parallel && signal && !this.customRunner && outputExt === '.m4a' && !videoPath &&
-          request.audioMixPlan.preserveSilentTail && channels && audioInputs.every(input => input.channels === channels)) {
+          request.audioMixPlan.preserveSilentTail && channels &&
+          (exactStereo || audioInputs.every(input => input.channels === channels))) {
         const pcmArgs = [...args];
         pcmArgs[pcmArgs.indexOf('-loglevel') + 1] = 'error';
         segmented = await trySegmentedSoundtrack(pcmArgs, request.audioMixPlan.durationMs, channels, signal,
@@ -1549,22 +1667,39 @@ export class FFmpegAdapter {
         const to = starts[i + 1] ?? frames;
         return rows.slice(from, to).some((row, j) => row !== previous.rows[from + j]) ? [{ from, count: to - from }] : [];
       });
+      const ranges = coalesceChangedSegmentRanges(changed);
       // For broad edits a single sequential pass is cheaper than many seeks.
-      if (changed.length > 8 || changed.reduce((sum, edit) => sum + edit.count, 0) * 2 >= frames) {
+      if (ranges.length > 16 || changed.reduce((sum, edit) => sum + edit.count, 0) * 2 >= frames) {
         return { decoded: false, candidate };
       }
-      for (const { from, count } of changed) {
-        signal.throwIfAborted();
-        const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
-          '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
-          '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
-          'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal });
-        signal.throwIfAborted();
-        if (result.code !== 0 || result.stderr.trim()) return { decoded: false };
-        const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
-        if (decoded?.length !== count || decoded[0]?.key_frame !== 1 ||
-            decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) return { decoded: false };
-      }
+      const rangeConcurrency = Math.min(4, Math.max(1, ranges.length));
+      let rangeCursor = 0;
+      let rangeValid = true;
+      await Promise.all(
+        Array.from({ length: rangeConcurrency }, async () => {
+          while (rangeCursor < ranges.length && rangeValid) {
+            const idx = rangeCursor++;
+            const { from, count } = ranges[idx]!;
+            signal.throwIfAborted();
+            const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+              '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
+              '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
+              'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal });
+            signal.throwIfAborted();
+            if (result.code !== 0 || result.stderr.trim()) {
+              rangeValid = false;
+              return;
+            }
+            const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
+            if (decoded?.length !== count || decoded[0]?.key_frame !== 1 ||
+                decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) {
+              rangeValid = false;
+              return;
+            }
+          }
+        }),
+      );
+      if (!rangeValid) return { decoded: false, candidate };
       return { decoded: true, candidate };
     } catch {
       signal.throwIfAborted();
