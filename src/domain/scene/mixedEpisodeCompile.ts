@@ -78,7 +78,7 @@ function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
   plan: ReturnType<typeof planGenesisScriptUpdate> | undefined) {
   if (!plan || !sheet.update || sheet.update.scope || sheet.update.sourceRevision) return undefined;
   const removals = sheet.update.removals ?? [];
-  if (new Set(removals).size !== removals.length || removals.some(id =>
+  if (removals.some(id =>
     !plan.rows.some(row => row.kind === 'shot' && row.key === 'remove:' + id && row.shotId === id))) return undefined;
   const removedShotIds = plan.rows.flatMap(row => row.kind === 'shot' && row.status === 'remove' && row.shotId ? [row.shotId] : []);
   const createdShots = sheet.shots.flatMap((row, index) => {
@@ -159,6 +159,13 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     const targets = sheet.shots.flatMap(row => row.targetShotId ? [row.targetShotId] : []);
     if (new Set(targets).size !== targets.length)
       problems.push({ message: '同一镜头只能指定一个更新行；重复剪辑位置使用独立 occurrence 引用。' });
+    const removals = new Set(update?.removals);
+    if (removals.size !== (update?.removals?.length ?? 0))
+      problems.push({ message: '同一对象不能重复申请删除。' });
+    // An identity conflict can leave an explicit target unclaimed by the
+    // native source planner. It is still an edit target, never an omission.
+    for (const row of sheet.shots) if (row.targetShotId && removals.has(row.targetShotId))
+      problems.push({ shotKey: row.key, message: '同一镜头不能同时更新和撤掉。' });
     if (update?.blocks)
       problems.push({ message: '镜头映射须通过制作单逐镜 targetShotId，不可重复传入 blocks。' });
   }

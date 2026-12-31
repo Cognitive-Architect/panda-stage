@@ -493,6 +493,21 @@ it('requires new identities for the dialogue created within an added shot', () =
   expect(saved.project.genesisScriptSources![0]!.shots[1]!.dialogues[0]!.dialogueId).toBe(added.dialogues[0]!.id);
 });
 
+it('never removes a shot claimed by a conflicting remap of the accepted version', () => {
+  const { keep, run, request } = structuralUpdate();
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  const accepted = store.getSnapshot()!;
+  const claimed = accepted.project.shots[1]!.id;
+  const conflict = { ...request, productionMode: 'draft',
+    expectedSourceOperationId: accepted.project.genesisScriptSources![0]!.lastOperationId,
+    shots: [{ ...request.shots[0], targetShotId: claimed }, { ...request.shots[1], targetShotId: keep.id }],
+    update: { ...request.update, removals: [claimed] } };
+  expect(run(conflict)).toMatchObject({ ok: true, data: { executionSupported: false, complete: false,
+    problems: [expect.objectContaining({ shotKey: 'keep' })] } });
+  expect(run(conflict, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(accepted);
+});
+
 it('protects hand-edited shots and rejects deletions outside the exact source or also targeted for editing', () => {
   const { current, keep, drop, before, run, request } = structuralUpdate(true);
   const rename = { ...request, shots: [{ ...request.shots[0], script: '镜头：改甲\n时长：2000ms' }] };
