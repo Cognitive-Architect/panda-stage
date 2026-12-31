@@ -104,6 +104,13 @@ it('uses exact local speech requests once and maps their native recordings to ea
     expect((await render('第一次', 'A')).requestCount).toBe(0);
     expect((await render('改读', 'A')).requestCount).toBe(1);
     expect((await render('改读', 'B')).requestCount).toBe(2);
+    const partial = await mkdtemp(path.join(directory, 'partial-'));
+    await expect(IncrementalTtsService.renderWindowsBatch(sheet, partial, new ProductionCacheManager(cacheOptions), 'C',
+      () => {}, async () => {
+        await writeFile(path.join(partial, '0.wav'), wave(0));
+        throw Error('interrupted');
+      })).rejects.toThrow('interrupted');
+    expect((await render('改读', 'C')).requestCount).toBe(1);
     connection = await start();
     const operationId = randomUUID();
     const submit = () => connection!.run('episode.produce', { operationId, sessionId: connection!.sessionId,

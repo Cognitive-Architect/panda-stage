@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { probeWavBytes } from './audio-inprocess-mixer';
 import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -129,6 +130,13 @@ interface PendingUnknownTask {
   readonly createdAtMs: number;
 }
 
+class InvalidVoiceAudio extends Error {}
+
+function completeWave(bytes: Buffer) {
+  try { return bytes.readUInt32LE(4) + 8 === bytes.length && probeWavBytes(bytes).frameCount > 0; }
+  catch { return false; }
+}
+
 type KeyExecutionOutcome =
   | { readonly kind: 'ok'; readonly origin: 'reused' | 'synthesized' | 'reconciled'; readonly entry: CachedVoiceEntry }
   | { readonly kind: 'unknown'; readonly taskId: string; readonly message: string }
@@ -184,7 +192,7 @@ export class IncrementalTtsService {
   /** Keep the batch-only local adapter in a single process; cache only its scoped WAV results. */
   static async renderWindowsBatch(sheet: EpisodeSheet, directory: string, cache: ProductionCacheManager | undefined,
     scope: string, assertAccess: () => void,
-    render: (lines: Array<{ text: string; rate: number; pitch: number }>) => Promise<void>) {
+    render: (lines: Array<{ text: string; rate: number; pitch: number }>) => Promise<void>, owner = sheet.name) {
     const version = 'sapi-zh-v1-' + release();
     const ordinals = new Map<string, number>();
     const lines: Array<{ text: string; rate: number; pitch: number }> = [];
@@ -205,11 +213,11 @@ export class IncrementalTtsService {
     const missing: number[] = [];
     const descriptor = (key: string) => ({ key: 'sapi:' + key, category: 'tts-audio' as const,
       dependencyHash: key, authorizationScope: scope, pipelineVersion: version, deliverySpecHash: 'zh-CN/wav',
-      projectId: sheet.name, extension: 'wav' });
+      projectId: owner, extension: 'wav' });
     for (const [key, index] of ordinals) {
       assertAccess();
       const cached = await cache?.get(descriptor(key)).catch(() => undefined);
-      if (cached?.hit && cached.bytes.toString('ascii', 0, 4) === 'RIFF') {
+      if (cached?.hit && completeWave(cached.bytes)) {
         assertAccess();
         files[index] = path.join(directory, 'reused-' + index + '.wav');
         await writeFile(files[index]!, cached.bytes, { flag: 'wx' });
@@ -219,20 +227,27 @@ export class IncrementalTtsService {
       }
     }
     assertAccess();
-    if (missing.length) await render(missing.map(i => lines[i]!));
+    // The adapter publishes a .wav only after it closed the complete recording.
+    // Keep those successes even if a later line in the same process failed.
+    let failed: { error: unknown } | undefined;
+    if (missing.length) {
+      try { await render(missing.map(i => lines[i]!)); }
+      catch (error) { failed = { error }; }
+    }
     if (cache) {
       for (const [key, index] of ordinals) {
         if (!missing.includes(index)) continue;
         assertAccess();
         const file = files[index]!;
-        const info = await lstat(file);
-        if (!info.isFile() || info.size > 32 * 1024 * 1024) continue;
-        const audio = await readFile(file);
-        if (audio.toString('ascii', 0, 4) === 'RIFF' && audio.toString('ascii', 8, 12) === 'WAVE') {
+        const info = await lstat(file).catch(() => undefined);
+        if (!info?.isFile() || info.size > 32 * 1024 * 1024) continue;
+        const audio = await readFile(file).catch(() => undefined);
+        if (audio && completeWave(audio)) {
           await cache.put(descriptor(key), audio).catch(() => undefined);
         }
       }
     }
+    if (failed) throw failed.error;
     return { requestOrdinals, requestCount: missing.length, recordings: requestOrdinals.map(i => files[i]!) };
   }
 
@@ -335,7 +350,7 @@ export class IncrementalTtsService {
     result: TtsProviderResult,
   ): Promise<CachedVoiceEntry> {
     if (!result.audioBytes || result.audioBytes.byteLength === 0) {
-      throw new Error('Synthesized audio payload is empty.');
+      throw new InvalidVoiceAudio('Synthesized audio payload is empty.');
     }
     const format = (result.format || request.format || 'mp3').trim().toLowerCase();
     let durationMs = result.durationMs;
@@ -348,11 +363,12 @@ export class IncrementalTtsService {
       channels = probed.channels ?? channels;
     } catch (error) {
       if (!isPositiveFinite(durationMs)) {
-        throw error;
+        if ((error as Error)?.name === 'AbortError') throw error;
+        throw new InvalidVoiceAudio('Synthesized audio could not be decoded.', { cause: error });
       }
     }
     if (!isPositiveFinite(durationMs)) {
-      throw new Error('Synthesized audio lacks a valid playable duration.');
+      throw new InvalidVoiceAudio('Synthesized audio lacks a valid playable duration.');
     }
 
     const { audioPath, metaPath } = this.entryPaths(cacheKey, format);
@@ -707,7 +723,7 @@ export class IncrementalTtsService {
             if (options.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
             return {
               kind: 'failed',
-              code: message.includes('playable audio duration') ? 'INVALID_AUDIO' : 'SYNTHESIS_FAILED',
+              code: error instanceof InvalidVoiceAudio ? 'INVALID_AUDIO' : 'SYNTHESIS_FAILED',
               message,
             };
           }

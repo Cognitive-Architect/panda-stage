@@ -19,6 +19,18 @@ import {
 
 const tempDirs: string[] = [];
 
+it('classifies empty audio identically for a shared synthesis and its waiter', async () => {
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'panda-invalid-voice-'));
+  tempDirs.push(cacheDir);
+  const tts = new IncrementalTtsService({ cacheDir, providers: [{
+    providerId: 'sample', version: '1', isAvailable: () => true,
+    async synthesize() { return { audioBytes: new Uint8Array(), format: 'wav' }; },
+  }] });
+  const req = { roleKey: 'hero', spokenText: '你好', voiceId: 'test', provider: 'sample', authorizationScope: 'local' };
+  const { results } = await tts.synthesizeBatch(['1', '2'].map(lineId => ({ ...req, lineId })), { authorizedProviders: ['sample'] });
+  for (const result of results) expect(result).toMatchObject({ status: 'failed', code: 'INVALID_AUDIO' });
+});
+
 it('retains unknown tasks across restart and never re-submits a line without a lookup capability', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-unknown-'));
   tempDirs.push(dir);
