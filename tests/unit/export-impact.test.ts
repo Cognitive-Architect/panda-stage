@@ -102,10 +102,15 @@ it('reuses only unchanged bitmap drawing keys and keeps the cold plan after a ca
   expect(reads.mock.results.filter(r => r.value)).toHaveLength(before.length);
   reads.mockClear();
   project.shots[0]!.dialogues[0]!.text = '换一句';
+  const caption = await direct(previous);
+  expect(caption).toEqual(await direct());
+  expect(caption[0]).not.toBe(before[0]);
+  expect(reads.mock.results.filter(r => r.value)).toHaveLength(before.length / 2);
+  reads.mockClear();
   project.shots[0]!.camera!.keys[0]!.centerX += 30;
-  const after = await direct(previous);
-  expect(after).toEqual(await direct());
-  expect(after[0]).not.toBe(before[0]);
+  const moved = await direct(previous);
+  expect(moved).toEqual(await direct());
+  expect(moved[0]).not.toBe(caption[0]);
   expect(reads.mock.results.filter(r => r.value)).toHaveLength(before.length / 2);
   expect(await direct(previous, 'new')).toEqual(await direct(undefined, 'new'));
 });
