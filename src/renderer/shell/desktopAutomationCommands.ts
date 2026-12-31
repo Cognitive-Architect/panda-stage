@@ -257,6 +257,32 @@ type ShotEdit = Extract<DesktopAutomationRendererRequest['command'], { name: 'sh
 type PureEdit = ProductionEdit | DesktopAutomationEdit | Omit<Extract<ShotEdit, {name: 'shot.create'}>, 'session' | 'expectedRevision'>
   | Omit<Extract<ShotEdit, {name: 'shot.rename'}>, 'session' | 'expectedRevision'>;
 
+type BatchStep = Extract<DesktopAutomationRendererRequest['command'], { name: 'batch' }>['operations'][number];
+
+function resolveBatchKeyframe(edit: Extract<BatchStep, { name: 'layer.keyframe' }>['edit'],
+  layer: (key: string | { ref: string }) => string): Extract<ProductionEdit, { name: 'layer.keyframe' }>['edit'] {
+  switch (edit.kind) {
+    case 'place-points': return { ...edit, anchorLayerId: layer(edit.anchorLayerId) };
+    case 'compose-position': return { ...edit, firstLayerId: layer(edit.firstLayerId), secondLayerId: layer(edit.secondLayerId) };
+    case 'easing': return { ...edit, trackTarget: edit.trackTarget && { ...edit.trackTarget, layerId: layer(edit.trackTarget.layerId) } };
+    case 'retime-position-group': {
+      const { soundGroup, nativeGroup } = edit;
+      // Preserve existing receipts, authorized layer lists and exact expected keys.
+      return { ...edit,
+        entries: edit.entries.map(entry => ({ ...entry, layerId: layer(entry.layerId) })),
+        soundGroup: soundGroup && { ...soundGroup, anchor: { ...soundGroup.anchor, layerId: layer(soundGroup.anchor.layerId) } },
+        nativeGroup: nativeGroup && { ...nativeGroup,
+          anchor: nativeGroup.anchor && { ...nativeGroup.anchor, layerId: layer(nativeGroup.anchor.layerId) },
+          members: nativeGroup.members.map(member => member.kind !== 'new-gaze' ? member : { ...member,
+            gaze: { ...member.gaze, layerId: layer(member.gaze.layerId), targetLayerId: layer(member.gaze.targetLayerId) },
+          }),
+        },
+      };
+    }
+    default: return edit;
+  }
+}
+
 const SHARED_AUTHORING_EDIT_NAMES = [
   'asset.edit', 'layer.keyframe', 'character.create', 'character.composite.create',
   'character.parts.create', 'character.definition.edit', 'character.part.instance.edit',
@@ -2263,19 +2289,12 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
                 change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot'),
                   layerId: resolve(operation.layerId, 'Layer') }, request.faceImageBounds);
                 break;
-              case 'layer.keyframe': {
-                const edit = operation.edit;
+              case 'layer.keyframe':
                 change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot'),
                   layerId: resolve(operation.layerId, 'Layer'),
-                  edit: edit.kind === 'place-points' ? { ...edit, anchorLayerId: resolve(edit.anchorLayerId, 'Layer') }
-                    : edit.kind === 'compose-position' ? { ...edit, firstLayerId: resolve(edit.firstLayerId, 'Layer'),
-                      secondLayerId: resolve(edit.secondLayerId, 'Layer') }
-                    : edit.kind === 'easing' ? { ...edit, trackTarget: edit.trackTarget
-                      ? { ...edit.trackTarget, layerId: resolve(edit.trackTarget.layerId, 'Layer') } : undefined }
-                    : edit,
+                  edit: resolveBatchKeyframe(operation.edit, key => resolve(key, 'Layer')),
                 }, request.faceImageBounds);
                 break;
-              }
               case 'layer.place':
                 change = formal(applyDesktopStagingEdit(next, { ...scope, ...operation,
                   source: operation.source.kind === 'character'

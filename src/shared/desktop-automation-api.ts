@@ -134,7 +134,7 @@ import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema, TargetLocalPivotSchema } from '../domain/models/animationCore';
 import { NativeCharacterAmplitudeSchema, PrivateCharacterSourceAmplitudeSchema } from '../domain/models/characterAmplitude';
-import { OrdinaryLayerPopShakeSchema, ordinaryPositionCompositionFor, OrdinaryPositionRangeRetimeSchema, OrdinaryPositionGroupRetimeSchema, OrdinaryTransformAmplitudeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
+import { OrdinaryLayerPopShakeSchema, ordinaryPositionCompositionFor, OrdinaryPositionRangeRetimeSchema, ordinaryPositionGroupRetimeFor, OrdinaryTransformAmplitudeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
@@ -710,7 +710,7 @@ const layerKeyframeStepFor = <T extends z.ZodType>(targetId: T) => z.strictObjec
     NativeCharacterAmplitudeSchema.safeExtend({ kind: z.literal('refine-character-amplitude'), preview: z.boolean().optional(),
       followKey: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
     OrdinaryTransformAmplitudeSchema.safeExtend({ kind: z.literal('refine-amplitude'), preview: z.boolean().optional() }),
-    OrdinaryPositionGroupRetimeSchema.safeExtend({ kind: z.literal('retime-position-group'), preview: z.boolean().optional() }),
+    ordinaryPositionGroupRetimeFor(targetId).safeExtend({ kind: z.literal('retime-position-group'), preview: z.boolean().optional() }),
     ordinaryPositionCompositionFor(targetId).safeExtend({ kind: z.literal('compose-position'), preview: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('revise-second-shake'), receipt: SecondShakeReceiptSchema,
       amplitude: z.number().finite().positive(), preview: z.boolean().optional() }),
