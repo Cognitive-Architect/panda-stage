@@ -761,8 +761,10 @@ export function rehearseSequenceStart<T extends z.ZodType>(operation: T) {
   }, 'Each dependency must name a unique preceding step.');
 }
 
+export const MAX_REHEARSAL_VARIANT_OPERATIONS = 48;
+
 export function makeDesktopRehearsalSchema<T extends z.ZodType>(operation: T) {
-  const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(48) });
+  const variant = z.strictObject({ label: z.string().trim().min(1).max(120), operations: z.array(operation).min(1).max(MAX_REHEARSAL_VARIANT_OPERATIONS) });
   const direction = z.string().trim().min(1).max(60);
   return z.strictObject({ name: z.literal('rehearsal'), ...scope, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('asset-replacement-plan'), expectedRevision: TimeMsSchema, ...AssetReplacementInputFields }),

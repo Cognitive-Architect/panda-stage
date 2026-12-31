@@ -1199,3 +1199,52 @@ it('tries three automatic dialogue arrangements and adopts only the selected lin
   const locked = new LayerService().setLocked(base.project, IDS.shot, IDS.layerChar, true);
   expect(() => service.setSpeechArrangement(locked, IDS.shot, String(dialogueId), 'classic')).toThrow('未锁定');
 });
+
+it.each(['lock', 'explicit', 'disabled', 'rebind', 'ambiguous', 'unrelated'] as const)(
+  'rechecks every scoped automatic arrangement when a director makes a %s change before adoption',
+  (change) => {
+    const service = new DialogueService(), layers = new LayerService();
+    const project = service.createManyTimed(fixture(), { shotId: IDS.shot, lines: [
+      { characterId: IDS.character, speakerLayerId: IDS.layerChar, text: '第一句', startMs: 0, endMs: 500 },
+      { characterId: IDS.character, text: '第二句', startMs: 500, endMs: 1000 },
+    ] }).project;
+    const shot = project.shots[0]!;
+    const second = shot.dialogues[1]!;
+    open(project, shot.id);
+    const base = editorProjectStore.getSnapshot()!;
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const rehearse = (action: Record<string, unknown>) => run({ name: 'rehearsal', session: state.data.session, action });
+    const trial = rehearse({ kind: 'start', goal: '本镜演法', expectedRevision: base.revision, shotIds: [shot.id], variants: [{
+      label: '经典沙雕', operations: shot.dialogues.map(line => ({ name: 'dialogue.edit', shotId: shot.id, dialogueId: line.id,
+        edit: { kind: 'speech.arrangement', arrangement: 'classic' } })),
+    }] });
+    if (!trial.ok) throw Error(trial.message);
+    const candidate = (trial.data.candidates as Array<{ id: string; changed: number }>).find(row => row.changed > 0)!;
+    expect(candidate).toBeDefined();
+    expect(editorProjectStore.getSnapshot()).toBe(base);
+    editorProjectStore.editProject(current => {
+      if (change === 'lock') return layers.setLocked(current, shot.id, IDS.layerChar, true);
+      if (change === 'explicit') return service.update(current, { shotId: shot.id, dialogueId: second.id, speechPerformance: 'angry' });
+      if (change === 'disabled') return service.update(current, { shotId: shot.id, dialogueId: second.id, autoSpeechDisabled: true });
+      if (change === 'unrelated') return service.update(current, { shotId: shot.id, dialogueId: second.id, text: '新手改台词' });
+      const added = layers.duplicateLayer(current, shot.id, IDS.layerChar);
+      return change === 'rebind'
+        ? service.update(added.project, { shotId: shot.id, dialogueId: second.id, speakerLayerId: added.layer.id })
+        : added.project;
+    });
+    const afterManualEdit = editorProjectStore.getSnapshot()!;
+    const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+    const result = rehearse({ kind: 'confirm', setId: trial.data.setId, candidateId: candidate.id,
+      expectedRevision: afterManualEdit.revision });
+    if (change === 'unrelated') {
+      expect(result).toMatchObject({ ok: true, data: { changed: true } });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual(
+        afterManualEdit.project.shots[0]!.dialogues.map(line => ({ ...line, speechArrangement: 'classic' })));
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount + 1);
+    } else {
+      expect(result).toMatchObject({ ok: true, data: { status: 'conflict' } });
+      expect(editorProjectStore.getSnapshot()).toBe(afterManualEdit);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+    }
+  });
