@@ -5,6 +5,17 @@ import { EpisodeCompileMixedSheetSchema } from '../../src/shared/episode-compile
 import { EpisodeCompileCreateCommand } from '../../src/shared/episode-production';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { buildProject, IDS } from './domain/testProject';
+import { readEditBase, validateProjectEdit, withValidatedProjectBatch } from '../../src/domain/editor-project-edit';
+
+it('drops trust for derived snapshots when a batch exits exceptionally', () => {
+  let snapshot = buildProject();
+  expect(() => withValidatedProjectBatch(snapshot, root => {
+    snapshot = validateProjectEdit(root, { ...root, name: '临时制作单' });
+    expect(readEditBase(snapshot)).toBe(snapshot);
+    throw new Error('cancel');
+  })).toThrow('cancel');
+  expect(readEditBase(snapshot)).not.toBe(snapshot);
+});
 
 describe('#2707 unified episode sheet O(N) assembly, catalogSummary, and lifted limits', () => {
   it('compiles a 50-shot episode with <= 4 full ProjectSchema.parse calls and under 1.5s assembly core', () => {
