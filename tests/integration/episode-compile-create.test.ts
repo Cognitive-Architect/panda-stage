@@ -879,7 +879,17 @@ it('reports the missing owned assets directory and affected original lines witho
     expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
       gaps: { assetsDirectoryMissing: true, shotKeys: ['first'], missingRecordings: [1],
         recordingIssues: [{ ordinal: 1, shotId: shot.id, dialogueId: line.id, reason: 'missing' }] } });
+    const background = saved.assets.find(asset => asset.kind === 'image')!;
+    const movedBackground = path.join(root, 'offline.png');
+    await rename(path.join(offline, path.basename(background.relativePath)), movedBackground);
     await rename(offline, assets);
+    const partial = await status(id);
+    expect(partial).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { shotKeys: ['first'], missingRecordings: [], failedMedia: [
+        { key: 'bg', sourceName: '背景.png', code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' },
+      ] } });
+    expect(partial.gaps).not.toHaveProperty('assetsDirectoryMissing');
+    await rename(movedBackground, path.join(delivery.projectRoot, background.relativePath));
     expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
     expect(await readFile(path.join(delivery.projectRoot, 'project.json'))).toEqual(projectBytes);
     await shelf.setAgentAccess(assets, { level: 3 });

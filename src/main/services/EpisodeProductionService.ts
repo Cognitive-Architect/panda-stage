@@ -54,7 +54,7 @@ const compileReceiptSchema = z.object({ version: z.literal(2), hash: z.string().
   dialogues: z.array(z.object({ ordinal: z.int().positive(), shotId: z.uuid().nullish(), dialogueId: z.uuid().nullish(),
     audioClipId: z.uuid().nullish(), audioAssetId: z.uuid().nullish() })),
   media: z.array(z.union([
-    z.object({ assetId: z.uuid(), sha256: z.string().regex(/^[0-9a-f]{64}$/u) }),
+    z.object({ assetId: z.uuid(), sha256: z.string().regex(/^[0-9a-f]{64}$/u), key: z.string().optional(), sourceName: z.string().optional() }),
     failedMediaSchema.extend({ importStatus: z.literal('rejected') }),
   ])),
   gaps: compileGapsSchema.optional(),
@@ -153,7 +153,7 @@ function assertReadDestination(access: Access, destination: string, projectId?: 
       !access.canOperateLexical(destination, 4, projectId, true)) throw new EpisodeAccessDenied(4);
 }
 
-/** Recovery reads only the allowed target and its own exact recording bytes.
+/** Recovery checks the allowed target, its referenced images and its recording bytes.
  * An offline source or loss of write permission cannot require rebuilding it. */
 async function recoverCompile(destination: string, hash: string, operationId: string, access: Access, expectedProjectId?: string): Promise<{ progress: Progress; assertCurrent: () => void }> {
   assertReadDestination(access, destination, expectedProjectId);
@@ -239,19 +239,47 @@ async function recoverCompile(destination: string, hash: string, operationId: st
     receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget(); assertAssets();
   };
   assertCurrent();
-  const missingOriginalAssetIds = new Set(prior.media.flatMap(row => 'assetId' in row ? [row.assetId] : []));
-  const missingAssetShots = assetsDirectoryMissing ? new Set(saved.project.shots.filter(shot =>
+  // A restored directory can still lack individual backgrounds. Only inspect
+  // original images still used by the saved shots, never offline import sources.
+  const referenced = new Set(saved.project.shots.flatMap(shot =>
+    shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : [])));
+  const missingOriginalAssetIds = new Set<string>();
+  const missingImages: z.infer<typeof failedMediaSchema>[] = [];
+  for (const row of prior.media) {
+    if (!('assetId' in row)) continue;
+    if (assetsDirectoryMissing) { missingOriginalAssetIds.add(row.assetId); continue; }
+    if (!referenced.has(row.assetId)) continue;
+    const asset = saved.project.assets.find(item => item.id === row.assetId);
+    if (asset?.kind !== 'image') continue;
+    const file = path.resolve(destination, asset.relativePath);
+    if (!isInsideDirectory(assetsRoot, file)) throw new EpisodeCompileRejected('原图片路径超出工程素材目录。');
+    assertSource(file, true);
+    let code: string;
+    try {
+      const info = lstatSync(file);
+      if (info.isFile() && !info.isSymbolicLink() && info.size > 0) continue;
+      code = 'ASSET_CANVAS_IMAGE_READ_FAILED';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      code = 'ASSET_CANVAS_IMAGE_SOURCE_MISSING';
+    }
+    missingOriginalAssetIds.add(asset.id);
+    missingImages.push({ key: row.key ?? asset.id, sourceName: path.basename(row.sourceName ?? asset.relativePath), code });
+  }
+  const missingAssetShots = missingOriginalAssetIds.size ? new Set(saved.project.shots.filter(shot =>
     shot.layers.some(layer => layer.source.kind === 'asset' && missingOriginalAssetIds.has(layer.source.assetId)) ||
     shot.audioClips.some(clip => missingOriginalAssetIds.has(clip.assetId))).map(shot => shot.id)) : undefined;
-  const gaps = recordingIssues.length || assetsDirectoryMissing ? {
+  const hasNewGaps = recordingIssues.length > 0 || assetsDirectoryMissing || missingImages.length > 0;
+  const gaps = hasNewGaps ? {
     ...prior.gaps, missingRecordings: [...new Set([...(prior.gaps?.missingRecordings ?? []), ...recordingIssues.map(row => row.ordinal)])].sort((a, b) => a - b),
     shotKeys: [...new Set([...(prior.gaps?.shotKeys ?? []), ...prior.shots.filter(row =>
       recordingIssues.some(issue => row.shotId === issue.shotId) || (row.shotId && missingAssetShots?.has(row.shotId))).map(row => row.key)])],
+    ...(missingImages.length && { failedMedia: [...(prior.gaps?.failedMedia ?? []), ...missingImages] }),
     ...(recordingIssues.length && { recordingIssues }), ...(assetsDirectoryMissing && { assetsDirectoryMissing: true as const }),
   } : prior.gaps;
   return { assertCurrent, progress: { status: 'completed', phase: '复用', operationId, projectId: saved.project.id, projectRoot: destination,
     receiptPath, shotCount: saved.project.shots.length, saveStatus: 'saved',
-    delivery: recordingIssues.length || assetsDirectoryMissing ? 'editable-project-with-gaps' : prior.delivery, next: 'open-editor', ...(gaps && { gaps }) } };
+    delivery: hasNewGaps ? 'editable-project-with-gaps' : prior.delivery, next: 'open-editor', ...(gaps && { gaps }) } };
 }
 
 
