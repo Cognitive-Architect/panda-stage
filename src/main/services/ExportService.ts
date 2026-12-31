@@ -2651,9 +2651,10 @@ export class ExportService {
         });
       let firstSegment: IdleRenderResult['firstSegment'];
       if (mayUseDirectBatch && !restoredVideo && !videoSupply && !h264Encoder && this.renderer.encodeDirectVideoBatch) {
+        const plannedPath = this.renderer.visualCacheIdentity;
         const directRoute = JSON.stringify([
           this.visualIntermediate?.rendererIdentity ?? 'direct-batch',
-          this.renderer.visualCacheIdentity,
+          plannedPath,
         ]);
         const planStarted = performance.now();
         const directPlan = await planDirectBatchSegments(
@@ -2668,9 +2669,8 @@ export class ExportService {
           this.directDrawingKeys,
         );
         intervals.directPlanMs = Math.round(performance.now() - planStarted);
-        if (directPlan) {
+        if (directPlan && plannedPath === this.renderer.visualCacheIdentity) {
           const batchStartedAt = performance.now();
-          const plannedPath = this.renderer.visualCacheIdentity;
           const memStart = process.memoryUsage();
           const order = segmentSchedule(directPlan, frameSchedule, idle, active.idleHints, active.idlePredictionLimit);
           const sealedIdleSegments: RetainedIdleSegment[] = [];
