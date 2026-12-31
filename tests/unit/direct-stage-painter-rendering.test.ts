@@ -52,6 +52,9 @@ it('keeps rotations, incomplete layers and overlays on the full canvas', () => {
   matrix.b = 0.001;
   expect(draw()).toBe(false);
   matrix.b = 0;
+  frame.layers.push({ ...layer, render: { ...render, isBackground: false, opacity: 0.8 } });
+  expect(draw()).toBe(false);
+  frame.layers.pop();
   render.opacity = 0.9;
   expect(draw()).toBe(false);
   render.opacity = 1;

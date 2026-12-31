@@ -3,7 +3,8 @@ import binary from './motion-raster.wasm?url&inline';
 interface RasterExports {
   memory: WebAssembly.Memory;
   __heap_base: WebAssembly.Global;
-  draw: (...args: number[]) => void;
+  draw(source: number, sourceWidth: number, sourceHeight: number, destination: number, stride: number,
+    width: number, height: number, x: number, y: number, dx: number, dy: number, background: number): void;
 }
 
 export const MOTION_RASTER_BYTES = 20 * 1024 * 1024;

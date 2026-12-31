@@ -476,11 +476,14 @@ export class DirectStagePainter {
         Math.abs(view.scale * model.width - view.width) > 1e-6 ||
         Math.abs(view.scale * model.height - view.height) > 1e-6) return false;
 
-    let first = true;
+    // A rotated or layered foreground needs the full canvas. Resolve the
+    // whole stack before spending any time rasterizing its background.
+    const images: Parameters<typeof target.draw>[] = [];
     for (const layer of model.layers) {
       const { render, parts, visual } = layer;
       if (!render.visible || render.opacity <= 0) continue;
       const part = parts[0];
+      const first = images.length === 0;
       if (render.opacity !== 1 || render.isBackground !== first || visual?.kind !== 'ordinary-image' ||
           layer.coverageMask || layer.visualEffects || visual.compositionCrop || visual.headGroup ||
           !part || parts.length !== 1 || !part.render.visible || part.render.opacity !== 1 ||
@@ -494,10 +497,11 @@ export class DirectStagePainter {
       if (!first) applyKonvaTransform(ctx, part.render);
       const { a, b, c, d, e, f } = ctx.getTransform();
       const bounds = first ? render : part.render;
-      if (b || c || !target.draw(image, e, f, a * bounds.width, d * bounds.height, first)) return false;
-      first = false;
+      if (b || c || a <= 0 || d <= 0) return false;
+      images.push([image, e, f, a * bounds.width, d * bounds.height, first]);
     }
-    if (first) return false;
+    if (!images.length) return false;
+    for (const image of images) if (!target.draw(...image)) return false;
     const subtitle = options.captions?.length && this.subtitles.overlay(
       model.width, model.height, options.captions, options.captionArea, options.defaultAnchorY, view.scale);
     return !subtitle || target.draw(subtitle.canvas, subtitle.offsetX * view.scale, subtitle.offsetY * view.scale,
