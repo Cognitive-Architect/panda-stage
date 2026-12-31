@@ -6,7 +6,7 @@ import type { CharacterPartVisualSource } from '../../domain';
 import { lastValidFrameTime, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
 import { CharacterPartAttachmentEventService } from '../../domain/services/CharacterPartAttachmentEventService';
 import { CharacterPartInstanceService } from '../../domain/services/CharacterPartInstanceService';
-import { characterPartPlacementForReplacement, characterPartSourceBounds, characterPartTransformFromStaticAdjustment, removeAdaptivePartFromDefinition } from '../../domain';
+import { characterPartPlacementForReplacement, characterPartSourceBounds, characterPartTransformFromStaticAdjustment, removeAdaptivePartFromDefinition, replaceCharacterPartImage } from '../../domain';
 import { CharacterVectorSkinService } from '../../domain/services/CharacterVectorSkinService';
 import { SubtitleStyleService } from '../../domain/services/SubtitleStyleService';
 import { resolveCharacterFaceSource } from '../../domain/selectors/characterFaceSource';
@@ -201,30 +201,27 @@ function editDefinition(
       const definition = characters.getAdaptivePartsDefinition(project, characterId);
       const part = definition.parts.find(item => item.partId === edit.partId);
       if (!part) throw new Error('Part not found.');
-      const oldBounds = characterPartSourceBounds(part, project.animations, project.assets);
-      const updated = { ...part };
+      let updated;
       const source = edit.source;
       if (source.kind === 'image') {
         assertAssetAvailable(source.assetId);
         const asset = project.assets.find(item => item.id === source.assetId);
         if (asset?.kind !== 'image') throw new Error('Expected an image asset.');
-        const { width, height } = asset;
-        updated.assetId = asset.id;
-        updated.imageMapping = { sourceWidth: width, sourceHeight: height, crop: { x: 0, y: 0, width, height }, exportScale: 1 };
-        delete updated.visualSource;
+        updated = replaceCharacterPartImage(project, part, definition.sourceRootTransform, asset);
+        if (!updated) throw new Error('Part bounds unavailable.');
       } else {
         guardFace({ ...source, firstFrame: 0 });
-        updated.visualSource = source;
+        const oldBounds = characterPartSourceBounds(part, project.animations, project.assets);
+        const newBounds = characterPartSourceBounds({ partId: part.partId, visualSource: source }, project.animations, project.assets);
+        if (!oldBounds || !newBounds) throw new Error('Part bounds unavailable.');
+        updated = { ...part, visualSource: source, ...characterPartPlacementForReplacement({
+          sourceRootTransform: definition.sourceRootTransform, oldRestTransform: part.restTransform, oldBounds, newBounds,
+        }) };
         delete updated.assetId;
         delete updated.imageMapping;
       }
-      const newBounds = characterPartSourceBounds(updated, project.animations, project.assets);
-      if (!oldBounds || !newBounds) throw new Error('Part bounds unavailable.');
-      const placement = characterPartPlacementForReplacement({
-        sourceRootTransform: definition.sourceRootTransform, oldRestTransform: part.restTransform, oldBounds, newBounds,
-      });
       next = characters.applyAdaptivePartsDefinition(project, characterId, { ...definition,
-        parts: definition.parts.map(item => item === part ? { ...updated, ...placement } : item) });
+        parts: definition.parts.map(item => item === part ? updated : item) });
       break;
     }
     case 'part.remove': {

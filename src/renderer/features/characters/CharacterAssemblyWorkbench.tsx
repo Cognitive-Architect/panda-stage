@@ -29,6 +29,7 @@ import {
   hasRenderableFlaGraphicSubtree,
   isFlaGraphicDefinition,
   removeAdaptivePartFromDefinition,
+  replaceCharacterPartImage,
   resolveCharacterPartVisualSource,
   resolveFlaGraphicSavedLayoutPlacements,
   resolveTalkingHeadMotionTransform,
@@ -1628,41 +1629,9 @@ function AdaptivePartsAssemblyWorkbench({
     const current = activeHandle()?.getSnapshot()?.draft;
     const existingPart = current?.parts.find((candidate) => candidate.partId === partId);
     if (!current || !existingPart) return;
-    const oldBounds = characterPartSourceBounds(existingPart, project.animations, project.assets);
-    if (!oldBounds) return;
-    const replacementPlacement = characterPartPlacementForReplacement({
-      sourceRootTransform: current.sourceRootTransform,
-      oldRestTransform: existingPart.restTransform,
-      oldBounds,
-      newBounds: {
-        x: 0,
-        y: 0,
-        width: asset.width,
-        height: asset.height,
-      },
-    });
-    const result = updatePart(partId, (candidate) => {
-      const nextPart: typeof candidate = {
-        ...candidate,
-        assetId: asset.id,
-        imageMapping: {
-          sourceWidth: asset.width,
-          sourceHeight: asset.height,
-          crop: {
-            x: 0,
-            y: 0,
-            width: asset.width,
-            height: asset.height,
-          },
-          exportScale: 1,
-        },
-        sourceRestTransform: replacementPlacement.sourceRestTransform,
-        restTransform: replacementPlacement.restTransform,
-        staticAdjustment: replacementPlacement.staticAdjustment,
-      };
-      delete nextPart.visualSource;
-      return nextPart;
-    });
+    const replacement = replaceCharacterPartImage(project, existingPart, current.sourceRootTransform, asset);
+    if (!replacement) return;
+    const result = updatePart(partId, () => replacement);
     if (result.ok) {
       setNumericDrafts((drafts) => {
         if (!(partId in drafts)) return drafts;

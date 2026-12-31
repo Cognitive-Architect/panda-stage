@@ -260,6 +260,59 @@ it('creates a composite with actual face and voice resources and blocks pending 
   expect(editorProjectStore.getSnapshot()?.project).toEqual(before.project);
 });
 
+it.each(['character.definition.edit', 'asset.replacement.apply'])(
+  '%s keeps the exact registration of same-size mouth artwork for library updates', (name) => {
+    const { project, characterId } = buildBoneFixture(1);
+    const part = adaptiveCharacterOf(project, characterId).parts[0]!;
+    for (const asset of project.assets) {
+      if (asset.id === IDS.assetChar || asset.id === IDS.assetChar2) Object.assign(asset, { width: 144, height: 76 });
+    }
+    part.imageMapping = { sourceWidth: 144, sourceHeight: 76, crop: { x: 0, y: 0, width: 144, height: 76 }, exportScale: 1 };
+    part.restTransform = part.sourceRestTransform = { a: 0.395, b: 0, c: 0, d: 0.395, tx: 247.09, ty: 348.8 };
+    const session = open(project);
+    const before = editorProjectStore.getSnapshot()!;
+    const command = name === 'character.definition.edit'
+      ? { characterId, edit: { kind: 'part.source', partId: part.partId, source: { kind: 'image', assetId: IDS.assetChar2 } } }
+      : { sourceAssetId: IDS.assetChar, replacementAssetId: IDS.assetChar2,
+        scope: { kind: 'selected', targets: [{ kind: 'character-part', characterId, partId: part.partId }] } };
+    expect(run({ name, session, expectedRevision: before.revision, ...command })).toMatchObject({ ok: true, data: { changed: true } });
+    const actor = adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId);
+    expect(actor.parts[0]).toEqual({ ...part, assetId: IDS.assetChar2 });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
+  },
+);
+
+it('keeps a cropped part and its manual controls when replacing artwork on the same pixel grid', () => {
+  const { project, characterId } = buildBoneFixture(1);
+  const part = adaptiveCharacterOf(project, characterId).parts[0]!;
+  const imageMapping = { sourceWidth: 800, sourceHeight: 800, crop: { x: 15, y: 25, width: 640, height: 640 }, exportScale: 1 };
+  part.visualSource = { kind: 'image', assetId: IDS.assetChar, imageMapping };
+  delete part.assetId;
+  delete part.imageMapping;
+  const session = open(project);
+  const edit = (value: unknown) => run({ name: 'character.definition.edit', session, characterId,
+    expectedRevision: editorProjectStore.getSnapshot()!.revision, edit: value });
+  const adjustment = { offsetX: 3, offsetY: -7, scale: 1.2, rotationDeg: 15 };
+  expect(edit({ kind: 'part.adjust', partId: part.partId, adjustment })).toMatchObject({ ok: true });
+  const adjusted = adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId).parts[0]!;
+  expect(edit({ kind: 'part.source', partId: part.partId, source: { kind: 'image', assetId: IDS.assetChar2 } }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  expect(adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId).parts[0])
+    .toEqual({ ...adjusted, staticAdjustment: adjustment, visualSource: { kind: 'image', assetId: IDS.assetChar2, imageMapping } });
+});
+
+it('still fits a different-size image to the original part width and center', () => {
+  const { project, characterId, partIds } = buildBoneFixture(1);
+  const session = open(project);
+  expect(run({ name: 'character.definition.edit', characterId, session, expectedRevision: 0,
+    edit: { kind: 'part.source', partId: partIds[0], source: { kind: 'image', assetId: IDS.assetBg } } }))
+    .toMatchObject({ ok: true, data: { changed: true } });
+  const part = adaptiveCharacterOf(editorProjectStore.getSnapshot()!.project, characterId).parts[0]!;
+  expect(part.imageMapping?.crop).toEqual({ x: 0, y: 0, width: 1920, height: 1080 });
+  expect(part.restTransform).toEqual({ a: 1 / 3, b: 0, c: 0, d: 1 / 3, tx: 0, ty: 140 });
+});
+
 it('measures original face pixels for single, sequence and newly created batch references without stale commits', async () => {
   const fixture = buildBoneFixture();
   const { characterId } = fixture;

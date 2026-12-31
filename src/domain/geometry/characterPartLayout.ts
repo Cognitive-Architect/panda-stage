@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ImageAsset } from '../models/asset';
 import type { Project } from '../models/project';
 import {
   DEFAULT_CHARACTER_PART_STATIC_ADJUSTMENT,
@@ -397,6 +398,31 @@ export function characterPartRegionAnchorBounds(
     width: regionBounds.width,
     height: regionBounds.height,
   };
+}
+
+/** Swapping artwork on the same pixel grid must not re-fit or round the authored Part pose. */
+export function replaceCharacterPartImage(
+  project: Pick<Project, 'assets' | 'animations'>,
+  part: CharacterPart,
+  sourceRootTransform: CharacterPartTransform,
+  image: ImageAsset,
+): CharacterPart | null {
+  const source = resolveCharacterPartVisualSource(part);
+  const { id: assetId, width, height } = image;
+  if (source.kind === 'image') {
+    const previous = project.assets.find(asset => asset.id === source.assetId);
+    if (previous?.kind === 'image' && previous.width === width && previous.height === height) {
+      return { ...part, ...(part.assetId && { assetId }),
+        ...(part.visualSource && { visualSource: { ...source, assetId } }) };
+    }
+  }
+  const oldBounds = characterPartSourceBounds(part, project.animations, project.assets);
+  if (!oldBounds) return null;
+  const crop = { x: 0, y: 0, width, height };
+  const updated = { ...part, assetId, imageMapping: { sourceWidth: width, sourceHeight: height, crop, exportScale: 1 },
+    ...characterPartPlacementForReplacement({ sourceRootTransform, oldRestTransform: part.restTransform, oldBounds, newBounds: crop }) };
+  delete updated.visualSource;
+  return updated;
 }
 
 /**
