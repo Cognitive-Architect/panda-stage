@@ -26,7 +26,7 @@ import { lstat, mkdir, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { rendererDir } from './runtime-paths';
 import { pathToFileURL } from 'node:url';
-import { installAssetDisplay, type AssetDisplayProtocol } from './services/AssetDisplayProtocol';
+import { installAssetDisplay, type AssetDisplayProtocol, type BindAssetDisplay } from './services/AssetDisplayProtocol';
 import { registerIpcHandlers } from './ipc/register-ipc-handlers';
 import type { ExportStartFormalRequest, ExportStartResponse } from '../shared/export-types';
 import { createDesktopFrameObservationJobs } from './ipc/desktop-automation-frame-observation';
@@ -277,9 +277,11 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
 }
 
 let startingEditor: StartingEditor | undefined;
+let bindStartingDisplay: BindAssetDisplay | null | undefined;
 let episodeWorker = app.commandLine.hasSwitch('episode-worker');
-export function useStartingEditor(start: StartingEditor): void {
+export function useStartingEditor(start: StartingEditor, bindDisplay: BindAssetDisplay | null): void {
   startingEditor = start;
+  bindStartingDisplay = bindDisplay;
 }
 
 async function createApplicationWindows(): Promise<void> {
@@ -1160,7 +1162,7 @@ async function initialize(): Promise<void> {
     borrow: root => autosaveService?.borrowProjectForCanvas(root)
       ? autosaveService.borrowValidatedSnapshot(root) : null,
     thumbnail: assetThumbnailService, canvas: assetCanvasImageService,
-  });
+  }, bindStartingDisplay);
   removeAssetLibraryIpcHandlers = registerAssetLibraryIpcHandlers({
     readCandidateImage: request => genesisVisual.readCandidateImage(request) ?? genesisScript.readCandidateImage(request),
     getMainWindow: () => mainWindow,

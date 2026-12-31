@@ -1,5 +1,6 @@
-import { app, ipcMain, Menu, protocol, type BrowserWindow, type IpcMainEvent } from 'electron';
+import { app, ipcMain, Menu, protocol, session, type BrowserWindow, type IpcMainEvent } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { registerAssetDisplay, type BindAssetDisplay } from '../services/AssetDisplayProtocol';
 import { createMainWindow } from './main-window';
 
 export function registerAssetScheme(): void {
@@ -60,7 +61,7 @@ export function prepareEditor(modulesLoaded: () => void): StartingEditor {
   };
 }
 
-type StartMain = () => { useStartingEditor: (start: StartingEditor) => void };
+type StartMain = () => { useStartingEditor: (start: StartingEditor, bindDisplay: BindAssetDisplay | null) => void };
 
 export function launchEditor(readBundle: () => StartMain): void {
   registerAssetScheme();
@@ -72,11 +73,12 @@ export function launchEditor(readBundle: () => StartMain): void {
     }
     // Parse the bundle while Chromium starts. Running the services now would
     // block Chromium's remaining page requests against the same ASAR.
+    const bindDisplay = registerAssetDisplay(session.defaultSession);
     let start!: StartingEditor;
     const modulesReady = new Promise<void>(resolve => { start = prepareEditor(resolve); });
     const startMain = readBundle();
     await modulesReady;
-    startMain().useStartingEditor(start);
+    startMain().useStartingEditor(start, bindDisplay);
   }).catch(error => {
     console.error('Panda Stage failed to start.', error);
     app.exit(1);

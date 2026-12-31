@@ -4,6 +4,10 @@ import { launchEditor, prepareEditor } from '../../src/main/windows/start-editor
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
 const order = vi.hoisted(() => [] as string[]);
+type RegisterProtocol = (scheme: string, handler: (request: Request) => Promise<Response> | Response) => void;
+const handle = vi.hoisted(() => vi.fn<RegisterProtocol>(() => {
+  order.push('protocol');
+}));
 const hasSwitch = vi.hoisted(() => vi.fn(() => false));
 const events = vi.hoisted(() => new Map<string, () => void>());
 const handshake = vi.hoisted(() => ({ on: vi.fn(), removeListener: vi.fn() }));
@@ -13,6 +17,7 @@ vi.mock('electron', () => ({
   app: { whenReady: async () => {}, exit: vi.fn(), commandLine: { hasSwitch } },
   Menu: { setApplicationMenu: vi.fn() },
   protocol: { registerSchemesAsPrivileged: vi.fn() },
+  session: { defaultSession: { protocol: { handle } } },
   ipcMain: handshake,
   screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1200, height: 760 } }) },
   BrowserWindow: class {
@@ -72,6 +77,25 @@ it('only accepts the module notification once from the new main frame without ar
   expect(handshake.removeListener).toHaveBeenCalledWith(channel, call);
   await start(vi.fn());
   expect(received).toHaveBeenCalledOnce();
+});
+
+it('registers image requests before the installed editor navigates and denies them until services bind', async () => {
+  order.length = 0;
+  handle.mockClear();
+  const adopt = vi.fn();
+  launchEditor(() => () => ({ useStartingEditor: adopt }));
+  await Promise.resolve();
+  expect(order).toContain('protocol');
+  expect(order.indexOf('protocol')).toBeLessThan(order.indexOf('navigate'));
+  const [scheme, respond] = handle.mock.calls[0]!;
+  expect(scheme).toBe('panda-asset');
+  const request = new Request('panda-asset://display/asset');
+  expect((await respond(request)).status).toBe(403);
+  await vi.waitFor(() => expect(adopt).toHaveBeenCalledOnce());
+  const bind = adopt.mock.calls[0]![1];
+  const image = new Response('ready');
+  bind({ respond: async () => image });
+  expect(await respond(request)).toBe(image);
 });
 
 it('starts episode production without creating an editor window', async () => {
