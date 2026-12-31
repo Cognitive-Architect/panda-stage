@@ -42,6 +42,7 @@ import {
   isExactExportFrameDrawn,
   exportFrameRenderToken,
   isExactExportFrameReady,
+  isOutgoingExportFrameReady,
   readExportStageReadiness,
 } from './export-frame-readiness';
 import { captureExportStageCanvas, composeCapturedExportOutput, ExportOutputSurfaces } from './stage-capture';
@@ -728,9 +729,8 @@ export function ExportRendererApp(): React.JSX.Element {
       exportStageDrawMode !== 'explicit-sync' ||
       (isExactExportFrameDrawn(readiness, activeFrame) &&
         Number(stage.dataset.stageDrawnLayerCount) === layerCount);
-    const outgoingReady = !transition || !!outgoingStage.current && !!outgoingElement &&
-      isExactExportFrameReady(readExportStageReadiness(outgoingElement), activeFrame) &&
-      (exportStageDrawMode !== 'explicit-sync' || isExactExportFrameDrawn(readExportStageReadiness(outgoingElement), activeFrame));
+    const outgoingReady = !transition || !!outgoing && !!outgoingStage.current && !!outgoingElement &&
+      isOutgoingExportFrameReady(readExportStageReadiness(outgoingElement), activeFrame, outgoing.evaluatedShot, exportStageDrawMode);
     if (!exactFrameReady || !exactFrameDrawn || !outgoingReady) {
       captureInFlightRef.current = false;
       return;
@@ -926,7 +926,7 @@ export function ExportRendererApp(): React.JSX.Element {
       .catch((error: unknown) => {
         if (activeFrameRef.current === activeFrame) failFrame(activeFrame, error);
       });
-  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, evaluationToken, failFrame, formalRequest, frameRequest, project.height, project.width, transition]);
+  }, [acknowledgeFormalLoad, acknowledgeLoad, directOutput, evaluateMs, evaluationToken, failFrame, formalRequest, frameRequest, outgoing, project.height, project.width, transition]);
 
   return (
     <main className="hidden-stage-shell">
