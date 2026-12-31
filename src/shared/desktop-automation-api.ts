@@ -134,7 +134,7 @@ import { ExportPreparationCameraModeSchema } from './export-preparation-types';
 import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema, TransformAnimationPropertySchema } from '../domain/models/animationKeys';
 import { AnimationTargetRefSchema, TargetLocalPivotSchema } from '../domain/models/animationCore';
 import { NativeCharacterAmplitudeSchema, PrivateCharacterSourceAmplitudeSchema } from '../domain/models/characterAmplitude';
-import { OrdinaryLayerPopShakeSchema, OrdinaryPositionCompositionSchema, OrdinaryPositionRangeRetimeSchema, OrdinaryPositionGroupRetimeSchema, OrdinaryTransformAmplitudeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
+import { OrdinaryLayerPopShakeSchema, ordinaryPositionCompositionFor, OrdinaryPositionRangeRetimeSchema, OrdinaryPositionGroupRetimeSchema, OrdinaryTransformAmplitudeSchema, SecondShakeReceiptSchema } from '../domain/models/ordinaryLayerPerformance';
 import { ExportPreferencesSchema } from '../domain/models/exportPreferences';
 import { AnimationPlaybackSchema, CharacterEndEffectorLockSchema, LayerDepthSchema, CharacterPartInstanceAdjustmentSchema, LayerAttachmentTargetSchema, LayerParentKeyDepthModeSchema } from '../domain/models/layer';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH, FlaStructureMatrixV1Schema } from '../domain/models/flaGraphicStructure';
@@ -690,9 +690,12 @@ const StagePickTokenSchema = z.strictObject({
   takeId: z.uuid().optional(),
   throughCamera: z.boolean(),
 }) satisfies z.ZodType<StagePickToken>;
-const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
+// Batch targets may refer to earlier creations. Pick tokens, receipts and source IDs stay concrete.
+const [layerTrack, partTrack, boneTrack, nodeTrack] = AnimationTargetRefSchema.options;
+const layerKeyframeStepFor = <T extends z.ZodType>(targetId: T) => z.strictObject({
+  name: z.literal('layer.keyframe'), shotId: targetId, layerId: targetId, edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('upsert'), timeMs: TimeMsSchema, values: transformKeyframeValues }),
-    z.strictObject({ kind: z.literal('place-points'), anchorLayerId: z.uuid(), isolateFrame: z.boolean().optional(),
+    z.strictObject({ kind: z.literal('place-points'), anchorLayerId: targetId, isolateFrame: z.boolean().optional(),
       stagePointSpace: z.enum(['world', 'stage']).optional(),
       throughCamera: z.boolean().optional(),
       sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
@@ -708,7 +711,7 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
       followKey: z.string().regex(/^[0-9a-f]{64}$/u).optional() }),
     OrdinaryTransformAmplitudeSchema.safeExtend({ kind: z.literal('refine-amplitude'), preview: z.boolean().optional() }),
     OrdinaryPositionGroupRetimeSchema.safeExtend({ kind: z.literal('retime-position-group'), preview: z.boolean().optional() }),
-    OrdinaryPositionCompositionSchema.safeExtend({ kind: z.literal('compose-position'), preview: z.boolean().optional() }),
+    ordinaryPositionCompositionFor(targetId).safeExtend({ kind: z.literal('compose-position'), preview: z.boolean().optional() }),
     z.strictObject({ kind: z.literal('revise-second-shake'), receipt: SecondShakeReceiptSchema,
       amplitude: z.number().finite().positive(), preview: z.boolean().optional() }),
     transformKeyframeSeries,
@@ -725,12 +728,16 @@ const layerKeyframeStep = z.strictObject({ name: z.literal('layer.keyframe'), sh
     z.strictObject({ kind: z.literal('copy'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('delete'), timeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('easing'), timeMs: TimeMsSchema, property: AnimationPropertySchema,
-      trackTarget: AnimationTargetRefSchema.optional(),
+      trackTarget: z.discriminatedUnion('kind', [
+        layerTrack.extend({ layerId: targetId }), partTrack.extend({ layerId: targetId }),
+        boneTrack.extend({ layerId: targetId }), nodeTrack.extend({ layerId: targetId }),
+      ]).optional(),
       curve: z.discriminatedUnion('kind', [
         z.strictObject({ kind: z.literal('preset'), easing: AnimationInterpolationSchema }),
         z.strictObject({ kind: z.literal('bezier'), bezier: AnimationBezierSchema }),
       ]) }),
   ]) });
+const layerKeyframeStep = layerKeyframeStepFor(z.uuid());
 const characterCreateStep = z.strictObject({ name: z.literal('character.create'),
     title: NameSchema, assetId: z.uuid(), expressionName: NameSchema.optional() });
 const characterCompositeCreateStep = z.strictObject({ name: z.literal('character.composite.create'),
@@ -859,7 +866,8 @@ const audioEditStep = z.strictObject({ name: z.literal('audio.edit'), shotId: z.
     z.strictObject({ kind: z.literal('split'), atMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('remove') }),
   ]) });
-const cameraEditStep = z.strictObject({ name: z.literal('camera.edit'), shotId: z.uuid(), edit: z.discriminatedUnion('kind', [
+const cameraEditStepFor = <T extends z.ZodType>(targetId: T) => z.strictObject({
+  name: z.literal('camera.edit'), shotId: targetId, edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('mode'), mode: ShotCameraModeSchema }),
     z.strictObject({ kind: z.literal('auto-framing'), framing: ShotCameraAutoFramingSchema.nullable() }),
     z.strictObject({ kind: z.literal('key.set'), timeMs: TimeMsSchema, changes: ShotCameraKeySchema
@@ -868,8 +876,11 @@ const cameraEditStep = z.strictObject({ name: z.literal('camera.edit'), shotId: 
     z.strictObject({ kind: z.literal('key.remove'), timeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('coverage.inspect'), legacyMode: z.enum(['static', 'speaker-focus']).optional() }),
     z.strictObject({ kind: z.literal('preset.plan'), motion: CameraMotionPresetSchema }),
-    z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema, overwriteExisting: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema.extend({
+      startTargetLayerId: targetId.optional(), targetLayerId: targetId.optional(),
+    }), overwriteExisting: z.boolean().optional() }),
   ]) });
+const cameraEditStep = cameraEditStepFor(z.uuid());
 const rehearsalControllerStep = z.strictObject({ name: z.literal('layer.controller.create-and-bind'), shotId: z.uuid(),
   pivot: ArrayPoint.optional(), reuseExisting: z.boolean().optional(),
   controllerLayerId: z.uuid(), timeMs: TimeMsSchema, actors: z.array(z.strictObject({
@@ -879,17 +890,20 @@ const rehearsalControllerStep = z.strictObject({ name: z.literal('layer.controll
 const LayerCameraSpaceEditSchema = z.strictObject({
   kind: z.literal('camera-space'), scope: z.literal('base'), space: z.enum(['world', 'screen']),
 });
-const layerEditStep = z.strictObject({ name: z.literal('layer.edit'), shotId: z.uuid(), layerId: z.uuid(), edit: z.discriminatedUnion('kind', [
+const validAttachment = (edit: { parentLayerId?: unknown; target?: unknown }) =>
+  edit.parentLayerId !== null || edit.target === undefined;
+const layerEditStepFor = <T extends z.ZodType>(targetId: T) => z.strictObject({
+  name: z.literal('layer.edit'), shotId: targetId, layerId: targetId, edit: z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('rename'), title: ShotTitleSchema }),
   z.strictObject({ kind: z.literal('lock'), locked: z.boolean() }),
   z.strictObject({ kind: z.literal('visibility'), scope: z.literal('base'), visible: z.boolean() }),
   LayerCameraSpaceEditSchema,
-  z.strictObject({ kind: z.literal('parent'), scope: z.literal('base'), parentLayerId: z.uuid().nullable(),
+  z.strictObject({ kind: z.literal('parent'), scope: z.literal('base'), parentLayerId: targetId.nullable(),
     timeMs: TimeMsSchema, target: LayerAttachmentTargetSchema.optional() })
-    .refine(edit => edit.parentLayerId !== null || edit.target === undefined, 'A detached Layer cannot specify an attachment target.'),
-  z.strictObject({ kind: z.literal('parent-key.set'), parentLayerId: z.uuid().nullable(), timeMs: TimeMsSchema,
+    .refine(validAttachment, 'A detached Layer cannot specify an attachment target.'),
+  z.strictObject({ kind: z.literal('parent-key.set'), parentLayerId: targetId.nullable(), timeMs: TimeMsSchema,
     target: LayerAttachmentTargetSchema.optional(), depthMode: LayerParentKeyDepthModeSchema.optional() })
-    .refine(edit => edit.parentLayerId !== null || edit.target === undefined, 'A detached key cannot specify an attachment target.'),
+    .refine(validAttachment, 'A detached key cannot specify an attachment target.'),
   z.strictObject({ kind: z.literal('parent-key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('parent-key.remove'), timeMs: TimeMsSchema }),
   z.strictObject({ kind: z.literal('reorder'), order: z.enum(['forward', 'backward', 'front', 'back']) }),
@@ -902,7 +916,9 @@ const layerEditStep = z.strictObject({ name: z.literal('layer.edit'), shotId: z.
     }).refine(patch => Object.values(patch).some(value => value !== undefined), 'Provide an authored transform field.'),
   }),
 ]) });
-const layerTemporalEditStep = z.strictObject({ name: z.literal('layer.temporal.edit'), shotId: z.uuid(), layerId: z.uuid(),
+const layerEditStep = layerEditStepFor(z.uuid());
+const layerTemporalEditStepFor = <T extends z.ZodType>(targetId: T) => z.strictObject({
+  name: z.literal('layer.temporal.edit'), shotId: targetId, layerId: targetId,
   edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('expression.set'), timeMs: TimeMsSchema, expressionId: z.uuid() }),
     z.strictObject({ kind: z.literal('expression.remove'), eventId: z.uuid() }),
@@ -918,8 +934,9 @@ const layerTemporalEditStep = z.strictObject({ name: z.literal('layer.temporal.e
       .refine(edit => edit.startTimeMs !== undefined || edit.mode !== undefined || edit.endBehavior !== undefined,
         'Provide an animation playback setting.'),
     z.strictObject({ kind: z.literal('animation.source-loop'), firstFrame: TimeMsSchema, lastFrame: TimeMsSchema,
-      throughLayerId: z.uuid().optional(), closingReference: z.boolean().optional() }),
+      throughLayerId: targetId.optional(), closingReference: z.boolean().optional() }),
   ]) });
+const layerTemporalEditStep = layerTemporalEditStepFor(z.uuid());
 // Both editing and native rehearsal use the same pin identity/topology contract.
 const warpControlEdits = [
   z.strictObject({ kind: z.literal('warp.pin'), timeMs: TimeMsSchema, pinIndex: TimeMsSchema.max(PIN_WARP_MAX_PINS - 1).optional(),
@@ -1017,9 +1034,11 @@ const BatchEditSchema = z.discriminatedUnion('name', [
   DialogueEditSchema.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId }),
   DialogueAnchorEditSchema.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId }),
   DialogueTimingEditSchema.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId }),
-  PresetEditSchema, RecipeEditSchema,
-  assetEditStep, layerKeyframeStep.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
-  characterPartInstanceEditStep, characterBoneEditStep,
+  PresetEditSchema.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
+  RecipeEditSchema.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
+  assetEditStep, layerKeyframeStepFor(BatchTargetId),
+  characterPartInstanceEditStep.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
+  characterBoneEditStep.extend({ characterId: BatchTargetId }),
   characterCreateStep.extend({ as: LocalNameSchema.optional() }),
   characterCompositeCreateStep.extend({ as: LocalNameSchema.optional() }),
   characterPartsCreateStep.extend({ as: LocalNameSchema.optional() }),
@@ -1032,13 +1051,13 @@ const BatchEditSchema = z.discriminatedUnion('name', [
     position: z.strictObject({ x: z.number().finite(), y: z.number().finite() }).optional(),
     initialScale: z.number().finite().optional(), cameraSpace: z.enum(['world', 'screen']).optional(),
     depth: z.strictObject({ side: z.enum(['behind', 'in-front-of']), layerId: BatchTargetId }).optional() }),
-  layerEditStep.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
-  layerTemporalEditStep.extend({ shotId: BatchTargetId, layerId: BatchTargetId }),
+  layerEditStepFor(BatchTargetId),
+  layerTemporalEditStepFor(BatchTargetId),
   dialogueCreateStep.extend({ shotId: BatchTargetId, speaker: BatchDialogueSpeaker, as: LocalNameSchema.optional() }),
   dialogueEditStep.extend({ shotId: BatchTargetId, dialogueId: BatchTargetId, edit: BatchDialogueEdit }),
   audioPlaceStep.extend({ shotId: BatchTargetId, as: LocalNameSchema.optional() }),
   audioEditStep.extend({ shotId: BatchTargetId, clipId: BatchTargetId }),
-  cameraEditStep.extend({ shotId: BatchTargetId }),
+  cameraEditStepFor(BatchTargetId),
   z.strictObject({ name: z.literal('shot.edit'), shotId: BatchTargetId, edit: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('duration'), durationMs: TimeMsSchema.min(SHOT_MIN_DURATION_MS) }),
     z.strictObject({ kind: z.literal('move'), index: TimeMsSchema }),

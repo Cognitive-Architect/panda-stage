@@ -2248,6 +2248,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
                 break;
               case 'character.definition.edit':
               case 'character.bone.create':
+              case 'character.bone.edit':
                 change = editProject(next, { ...operation, characterId: resolve(operation.characterId, 'Character') }, request.faceImageBounds);
                 break;
               case 'dialogue.update':
@@ -2256,10 +2257,25 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
                 change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot'),
                   dialogueId: resolve(operation.dialogueId, 'Dialogue') }, request.faceImageBounds);
                 break;
-              case 'layer.keyframe':
+              case 'preset.apply':
+              case 'recipe.apply':
+              case 'character.part.instance.edit':
                 change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot'),
                   layerId: resolve(operation.layerId, 'Layer') }, request.faceImageBounds);
                 break;
+              case 'layer.keyframe': {
+                const edit = operation.edit;
+                change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  layerId: resolve(operation.layerId, 'Layer'),
+                  edit: edit.kind === 'place-points' ? { ...edit, anchorLayerId: resolve(edit.anchorLayerId, 'Layer') }
+                    : edit.kind === 'compose-position' ? { ...edit, firstLayerId: resolve(edit.firstLayerId, 'Layer'),
+                      secondLayerId: resolve(edit.secondLayerId, 'Layer') }
+                    : edit.kind === 'easing' ? { ...edit, trackTarget: edit.trackTarget
+                      ? { ...edit.trackTarget, layerId: resolve(edit.trackTarget.layerId, 'Layer') } : undefined }
+                    : edit,
+                }, request.faceImageBounds);
+                break;
+              }
               case 'layer.place':
                 change = formal(applyDesktopStagingEdit(next, { ...scope, ...operation,
                   source: operation.source.kind === 'character'
@@ -2269,17 +2285,28 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
                   depth: operation.depth ? { ...operation.depth, layerId: resolve(operation.depth.layerId, 'Layer') } : undefined,
                 }, checkAsset));
                 break;
-              case 'layer.edit':
+              case 'layer.edit': {
+                const edit = operation.edit;
                 change = formal(applyDesktopStagingEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
-                  layerId: resolve(operation.layerId, 'Layer') }, checkAsset));
+                  layerId: resolve(operation.layerId, 'Layer'),
+                  edit: edit.kind === 'parent' || edit.kind === 'parent-key.set'
+                    ? { ...edit, parentLayerId: edit.parentLayerId === null ? null : resolve(edit.parentLayerId, 'Layer') }
+                    : edit,
+                }, checkAsset));
                 break;
+              }
               case 'shot.edit':
                 change = formal(applyDesktopStagingEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot') }, checkAsset));
                 break;
-              case 'layer.temporal.edit':
+              case 'layer.temporal.edit': {
+                const edit = operation.edit;
                 change = formal(applyDesktopLayerTemporal(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
-                  layerId: resolve(operation.layerId, 'Layer') }));
+                  layerId: resolve(operation.layerId, 'Layer'),
+                  edit: edit.kind === 'animation.source-loop'
+                    ? { ...edit, throughLayerId: edit.throughLayerId && resolve(edit.throughLayerId, 'Layer') } : edit,
+                }));
                 break;
+              }
               case 'dialogue.create':
                 change = formal(applyDesktopSoundEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
                   speaker: operation.speaker.kind === 'character'
@@ -2306,10 +2333,17 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
                 change = formal(applyDesktopSoundEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
                   clipId: resolve(operation.clipId, 'Audio clip') }, checkAsset));
                 break;
-              case 'camera.edit':
-                if (operation.edit.kind === 'preset.plan') throw new Error('Use the standalone camera preset plan before editing.');
-                change = formal(applyDesktopCameraEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot') }));
+              case 'camera.edit': {
+                const edit = operation.edit;
+                if (edit.kind === 'preset.plan') throw new Error('Use the standalone camera preset plan before editing.');
+                change = formal(applyDesktopCameraEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  edit: edit.kind === 'preset.apply' ? { ...edit, motion: { ...edit.motion,
+                    startTargetLayerId: edit.motion.startTargetLayerId && resolve(edit.motion.startTargetLayerId, 'Layer'),
+                    targetLayerId: edit.motion.targetLayerId && resolve(edit.motion.targetLayerId, 'Layer'),
+                  } } : edit,
+                }));
                 break;
+              }
               default:
                 change = editProject(next, operation, request.faceImageBounds);
             }
