@@ -5,6 +5,7 @@ import { stableReceiptJson } from './stable-receipt-json';
 import type { EpisodeCompileMixedSheet } from '../../shared/episode-compile-sheet';
 import type { Asset } from '../models/asset';
 import type { Project } from '../models/project';
+import { collectExportPreparationMedia } from '../export-preparation';
 import { recordingPermission } from '../models/eventSound';
 import { readImageSourceEvidence } from '../services/PartSourceEvidenceService';
 import { isNarratorDialogue } from '../models/dialogue';
@@ -24,6 +25,26 @@ function projectUsePermission(project: Project, asset: Asset) {
 function explicitImagePermission(project: Project, assetId: string) {
   const asset = project.assets.find(item => item.kind === 'image' && item.id === assetId);
   return asset ? projectUsePermission(project, asset) : 'unknown';
+}
+function nestedImagePermissions(project: Project, shot: Project['shots'][number]) {
+  if (!shot.layers.some(layer => layer.source.kind === 'character' || layer.source.kind === 'animation' ||
+      layer.source.kind === 'composition')) return [];
+  const direct = new Set(shot.layers.flatMap(layer => layer.source.kind === 'asset' ? [layer.source.assetId] : []));
+  // Use the exporter's per-shot visual dependencies, including fallbacks, not
+  // the actor's entire wardrobe. Dependencies do not prove pixel visibility.
+  const media = collectExportPreparationMedia({ ...project, shots: [shot] }, undefined, undefined, []);
+  const examples = new Map<string, { role: 'nested-image'; assetId: string; version: string | null;
+    authorization: ReturnType<typeof projectUsePermission>; omittedCount: number }>();
+  for (const { asset } of media) {
+    if (asset.kind !== 'image' || direct.has(asset.id)) continue;
+    const authorization = projectUsePermission(project, asset);
+    // Check every image but keep just one versioned example per decision.
+    const prior = examples.get(authorization);
+    if (prior) prior.omittedCount++;
+    else examples.set(authorization, { role: 'nested-image', assetId: asset.id, version: asset.sha256 ?? null,
+      authorization, omittedCount: 0 });
+  }
+  return [...examples.values()];
 }
 function referenceStatus(project: Project, ref: NonNullable<SheetRow['references']>[number]) {
   switch (ref.kind) {
@@ -189,10 +210,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     // Shot. On update, only the source planner's final candidate is evidence.
     const finalShot = finalProject?.shots.find(shot => shot.id === (update ? nativeRow?.shotId : block?.scene.createdShotId));
     const originalShot = project.shots.find(shot => shot.id === finalShot?.id);
-    // Verify direct material in the actual final native candidate, including
-    // name-inferred placements and retained layers/recordings after an update.
-    // These are authored references, not claims of pixel visibility or rights
-    // for nested Graphic/Character dependencies.
+    // Use the final candidate, including inferred placements and retained layers.
     const materialAuthorization = finalProject && finalShot ? [
       ...finalShot.layers.flatMap(layer => {
         const source = layer.source;
@@ -206,6 +224,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
         return asset ? [{ role: 'audio', assetId: asset.id, version: asset.sha256 ?? null,
           authorization: projectUsePermission(finalProject, asset) }] : [];
       }),
+      ...nestedImagePermissions(finalProject, finalShot),
     ] : [];
     const finalLayer = (id: string | null) => finalShot?.layers.find(layer => layer.id === id);
     const nativeConfirmed = !update || nativeRow?.status === 'add' || nativeRow?.status === 'update' || nativeRow?.status === 'noop';
