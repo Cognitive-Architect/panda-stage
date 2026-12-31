@@ -15,6 +15,7 @@ import {
   planAutoScenes,
   planStandingPlacement,
   ProjectSchema,
+  ShotService,
   type AdaptivePartsCharacter,
   type FlaGraphicDefinition,
   type Project,
@@ -316,6 +317,19 @@ function makeRichProject(options?: {
 }
 
 describe('WF-03 Auto Scene parser, resolver, and shared planner', () => {
+  it('isolates an invalid injected shot result before adding layers and still plans the next shot', () => {
+    const project = buildProject();
+    const native = new ShotService();
+    const { plan } = parseAndPlanAutoScenes(project, '镜头：一\n背景：背景\n---\n镜头：二\n背景：背景', {}, {
+      shotService: { create(base, input) {
+        const created = native.create(base, input);
+        return input.name === '一' ? { ...created, name: '' } : created;
+      } },
+    });
+    expect(plan).toMatchObject({ blockedCount: 1, applicableCount: 1 });
+    expect(plan?.candidateProject?.shots.map(shot => shot.name)).toEqual([...project.shots.map(shot => shot.name), '二']);
+  });
+
   it('U1 preserves picks for unchanged scenes and invalidates moved item ordinals in edited scenes', async () => {
     const project = makeRichProject({ duplicateNames: true });
     editorProjectStore.open('D:/wf03-u1.pandastage', project);

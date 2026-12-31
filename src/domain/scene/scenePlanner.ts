@@ -405,7 +405,7 @@ export function isAutoScenePlanStale(
   return { stale: false };
 }
 
-function createServices(options: PlanAutoScenesOptions): {
+function createServices(options: PlanAutoScenesOptions, ownsValidatedSnapshot: (project: Project) => boolean): {
   shotService: Pick<ShotService, 'create'>;
   layerService: Pick<
     LayerService,
@@ -422,6 +422,7 @@ function createServices(options: PlanAutoScenesOptions): {
     layerService:
       options.layerService ??
       new LayerService({
+        ownsValidatedSnapshot,
         ...(options.createId ? { createId: options.createId } : {}),
         ...(options.now ? { now: options.now } : {}),
       }),
@@ -441,13 +442,17 @@ export function planAutoScenes(
   overrides: ScenePlanOverrides = {},
   options: PlanAutoScenesOptions = {},
 ): AutoScenePlan {
-  const { shotService, layerService } = createServices(options);
+  let candidate = project;
+  // The native ShotService validates each append before the private layer edits.
+  // Never extend this trust to the input or to results from injected services.
+  const nativeServices = !options.shotService && !options.layerService;
+  const { shotService, layerService } = createServices(options, snapshot =>
+    nativeServices && snapshot !== project && snapshot === candidate);
   const existingShotNames = new Set(
     project.shots.map((shot) => normalizeSceneResourceName(shot.name)),
   );
   const batchShotNames = new Set<string>();
 
-  let candidate: Project = project;
   const plannedBlocks: PlannedSceneBlock[] = [];
   const createdShotIds: string[] = [];
   let applicableCount = 0;
@@ -633,7 +638,8 @@ export function planAutoScenes(
           assetId: background.selectedRef.assetId,
           position: { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 },
         });
-        candidate = layerService.setBackground(created.project, shotId, created.layer.id);
+        candidate = created.project;
+        candidate = layerService.setBackground(candidate, shotId, created.layer.id);
         backgroundLayerId = created.layer.id;
       } else if (background.selectedRef.kind === 'graphic') {
         const created = layerService.createFromAsset(candidate, shotId, {
@@ -643,7 +649,8 @@ export function planAutoScenes(
           position: { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 },
           startTimeMs: 0,
         });
-        candidate = layerService.setBackground(created.project, shotId, created.layer.id);
+        candidate = created.project;
+        candidate = layerService.setBackground(candidate, shotId, created.layer.id);
         backgroundLayerId = created.layer.id;
       }
 

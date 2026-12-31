@@ -755,8 +755,12 @@ function planScriptPerformanceStyle(
     createId,
     ...(options.now ? { now: options.now } : {}),
   });
+  // Staging returned a fully parsed private candidate. Reuse only that exact
+  // snapshot for the next dialogue edit; extended shots still take the full path.
+  let candidate: Project | null = scenePlan.candidateProject;
   const dialogueService = new DialogueService({
     createId,
+    ownsValidatedSnapshot: snapshot => snapshot === candidate,
     ...(options.now ? { now: options.now } : {}),
   });
   const autoSubtitleAudio = new AutoSubtitleAudioService(
@@ -764,7 +768,6 @@ function planScriptPerformanceStyle(
     shotService,
   );
 
-  let candidate: Project | null = scenePlan.candidateProject;
   const sceneBlockByIndex = new Map<number, PlannedSceneBlock>(
     scenePlan.blocks.map((block) => [block.blockIndex, block]),
   );

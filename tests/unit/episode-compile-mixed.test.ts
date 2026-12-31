@@ -24,7 +24,7 @@ function setup(project = buildProject()) {
       { key: 'closeup', fidelity: 'director', script: { version: 1, shots: [{ name: '近景', durationMs: 1500 }] },
         requirements: [{ key: 'subtitle', kind: 'subtitle', detail: '保留手调字幕', required: true }],
         references: [{ key: 'cast', kind: 'character', id: IDS.character }] }] };
-  const preview = vi.fn(() => true);
+  const preview = vi.fn<(project: typeof before.project) => boolean>(() => true);
   const run = (input: unknown = sheet, mode = 'plan') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
     requestId: crypto.randomUUID(), sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
     command: DesktopAutomationSocketCommandSchema.parse({ name: 'episode.compile', mode, session: state.data.session,
@@ -33,6 +33,34 @@ function setup(project = buildProject()) {
   return { before, sheet, run, preview };
 }
 afterEach(() => store.clear());
+
+it('plans fifty staged shots with dialogue without rechecking the whole catalog for each layer', () => {
+  const { before, run, sheet, preview } = setup();
+  const shots = Array.from({ length: 50 }, (_, index) => ({
+    key: 'row' + index, fidelity: 'storyboard-dialogue',
+    script: `镜头：场景${index}\n时长：3000ms\n背景：背景\n出场：熊猫\n对白：\n旁白：出发。`,
+    scene: { background: { kind: 'image', assetId: IDS.assetBg },
+      cast: { 0: { characterId: IDS.character } }, castPositions: { 0: { x: 400, y: 500 } } },
+  }));
+  // Count full parses rather than depending on the speed of the test machine.
+  const parse = vi.spyOn(ProjectSchema, 'parse');
+  try {
+    const result = run({ ...sheet, shots, deliveryChecks: [], previewShotKey: 'row49' });
+    expect(result).toMatchObject({ ok: true, data: { status: 'planned', changed: false, previewed: true,
+      strictReady: true, impact: { candidateNewShots: 50, writtenShots: 0, externalOrders: 0 } } });
+    expect(store.getSnapshot()).toBe(before);
+    const candidate = preview.mock.calls[0]![0];
+    const added = candidate.shots.slice(before.project.shots.length);
+    expect(added).toHaveLength(50);
+    for (const shot of added) {
+      expect(shot.layers.find(layer => layer.id === shot.backgroundLayerId)?.source).toMatchObject({ assetId: IDS.assetBg });
+      expect(shot.layers.find(layer => layer.x === 400)?.source).toMatchObject({ characterId: IDS.character });
+      expect(shot.dialogues).toMatchObject([{ text: '出发。' }]);
+    }
+    // At most one full check per Shot creation and dialogue batch, plus the two final candidates.
+    expect(parse.mock.calls.length).toBeLessThanOrEqual(2 * shots.length + 2);
+  } finally { parse.mockRestore(); }
+});
 
 it('plans a mixed sheet through native scene planning with stable source keys and explicit unsupported strict requirements', () => {
   const { before, run } = setup();
