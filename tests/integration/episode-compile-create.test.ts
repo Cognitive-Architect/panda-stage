@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
+import { Socket } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { realpathSync, rmSync, symlinkSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -497,6 +500,36 @@ async function withCompileRecoveryFixture(check: (fixture: {
     await check({ root, output, source, wave, action, submit, status, settle, restart, call, shelf });
   } finally { await stop?.(); shelf.close(); await rm(root, { recursive: true, force: true }); }
 }
+
+it('keeps both ends open for full delivery verification and restores the stream idle timeout', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, submit, settle }) => {
+    const operationId = randomUUID();
+    await submit(operationId, action);
+    expect(await settle(operationId)).toMatchObject({ status: 'completed' });
+    const file = path.join(root, (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!);
+    const { data: { sessionId } } = await (await desktopAutomationSocket(file))('session.info');
+    const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs');
+    const command = { name: 'episode.compile', mode: 'create', operationId, sessionId, action: { kind: 'status' } };
+    const input = new PassThrough(), output = new PassThrough();
+    let replies = '';
+    output.on('data', chunk => { replies += chunk.toString(); });
+    const socket = vi.spyOn(Socket.prototype, 'setTimeout');
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      input.end([command, { name: 'session.info' }].map((cmd, i) =>
+        JSON.stringify({ id: String(i), command: cmd }) + '\n').join(''));
+      await runDesktopAutomationCli(['--session-file', file, 'stream'], output, input);
+      expect(replies.trim().split('\n').map(line => JSON.parse(line).result)).toMatchObject([
+        { ok: true, data: { status: 'completed', projectRoot: expect.any(String) } }, { ok: true, data: { sessionId } },
+      ]);
+      const long = socket.mock.calls.findIndex(([ms]) => ms === 121_000);
+      expect(long).toBeGreaterThanOrEqual(0);
+      expect(socket.mock.calls.some(([ms], i) =>
+        i > long && ms === 21_000 && socket.mock.contexts[i] === socket.mock.contexts[long])).toBe(true);
+      expect(timers.mock.calls.some(([, ms]) => ms === 123_000)).toBe(true);
+    } finally { socket.mockRestore(); timers.mockRestore(); }
+  });
+});
 
 it('binds explicit media keys and versions to real new IDs without granting rights or guessing by name', async () => {
   await withCompileRecoveryFixture(async ({ action, submit, settle }) => {

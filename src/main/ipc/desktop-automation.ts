@@ -2218,7 +2218,8 @@ export async function startDesktopAutomation(options: {
           socket.end(`${JSON.stringify(result)}\n`);
           return;
         }
-        if (isProjectIO(command.name) || command.name === 'fla.graphic.import' || command.name === 'fla.sequence.import') {
+        if (isProjectIO(command.name) || command.name === 'fla.graphic.import' || command.name === 'fla.sequence.import' ||
+            command.name === 'episode.compile' && command.mode === 'create') {
           socket.setTimeout(DESKTOP_AUTOMATION_TIMEOUT_MS + 1_000);
         }
         const now = performance.now();
@@ -2599,7 +2600,12 @@ export async function startDesktopAutomation(options: {
         else {
           const decoded = readEpisodeCompileInput(command);
           if (!decoded.ok) reply(decoded);
-          else reply({ ok: true, data: await options.episodeProduction.runCompile(decoded.input, libraryShelf, recoveryStore.episodeCompile) });
+          else {
+            // A completed receipt rechecks the delivered media, including
+            // nested actor parts, even on a read-only status request.
+            socket.setTimeout(PRODUCTION_SCRIPT_TIMEOUT_MS + 1_000);
+            reply({ ok: true, data: await options.episodeProduction.runCompile(decoded.input, libraryShelf, recoveryStore.episodeCompile) });
+          }
         }
         return;
       }
