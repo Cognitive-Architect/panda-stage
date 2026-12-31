@@ -14,6 +14,7 @@ import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { EpisodeCompileCreateCommand } from '../../src/shared/episode-production';
 import { OwnedTreeLedger } from '../../src/main/services/owned-directory';
@@ -601,6 +602,57 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
       gaps: { shotKeys: ['first'], failedMedia: [expect.objectContaining({ code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' })] } });
   });
 }, 15000);
+
+it('rechecks the selected actor subfolder after reading through an authorized directory alias', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, submit, settle, output, shelf }) => {
+    const root = path.join(source, '角色.pandastage');
+    const { project } = await new ProjectService().create(root, { name: '角色' });
+    const shared = path.join(root, 'assets', 'shared'), group = path.join(root, 'assets', 'team');
+    await mkdir(shared); await mkdir(group); await symlink(shared, path.join(group, 'alias'), 'junction');
+    const png = await readFile(action.media.bg!), assetId = randomUUID();
+    await writeFile(path.join(shared, 'actor.png'), png);
+    const actorProject = new CharacterService().create({ ...project, assets: [{ id: assetId, name: '原画',
+      relativePath: 'assets/team/alias/actor.png', kind: 'image', mimeType: 'image/png',
+      width: png.readUInt32BE(16), height: png.readUInt32BE(20), usage: 'character', keywords: [],
+      sha256: createHash('sha256').update(png).digest('hex') }] },
+    { name: '甲', expressions: [{ name: '默认', assetId }] });
+    const data = JSON.stringify(actorProject), characterId = actorProject.characters[0]!.id;
+    await writeFile(path.join(root, 'project.json'), data);
+    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n出场：甲', scene: { cast: { '0': { characterId } } } };
+    const actual = { ...action, media: {}, recordings: {}, sheet: { ...action.sheet, shots: [shot] },
+      castSource: { projectRoot: root, projectId: project.id, sha256: createHash('sha256').update(data).digest('hex') } };
+    const inspect = MediaInspectionService.prototype.inspect;
+    let revoked = false;
+    const probe = vi.spyOn(MediaInspectionService.prototype, 'inspect').mockImplementationOnce(async function (
+      this: MediaInspectionService, ...args) {
+      const result = await inspect.apply(this, args);
+      const outside = path.join(path.dirname(source), 'outside');
+      await mkdir(outside);
+      await shelf.setAgentAccess(outside, { level: 3 });
+      await rename(path.join(group, 'alias'), path.join(group, 'old'));
+      await symlink(outside, path.join(group, 'alias'), 'junction');
+      revoked = true;
+      return result;
+    });
+    try {
+      const id = randomUUID();
+      await submit(id, actual);
+      const delivered = await settle(id);
+      expect(revoked, JSON.stringify(delivered)).toBe(true);
+      expect(delivered).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+      expect(await readdir(output)).toHaveLength(0);
+    } finally { probe.mockRestore(); }
+    await rename(path.join(root, 'assets'), path.join(root, 'assets.offline'));
+    const draft = randomUUID();
+    await submit(draft, { ...actual, name: '缺图演员', media: { voice: action.media.voice! }, recordings: action.recordings,
+      sheet: { ...actual.sheet, productionMode: 'draft', shots: [{ ...shot, script: shot.script + '\n对白：\n旁白：继续。' }] } });
+    const result = await settle(draft);
+    expect(result).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps: { shotKeys: ['first'] } });
+    const saved = (await new ProjectService().openReadOnly(result.projectRoot)).project;
+    expect(saved.characters).toHaveLength(0);
+    expect(saved.shots[0]!.dialogues[0]).toMatchObject({ text: '继续。', audioClipId: saved.shots[0]!.audioClips[0]!.id });
+  });
+});
 
 it('keeps a compile operation bound to its original delivery after a service restart', async () => {
   await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {

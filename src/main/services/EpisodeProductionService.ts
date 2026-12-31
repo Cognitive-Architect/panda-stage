@@ -721,7 +721,10 @@ export class EpisodeProductionService {
       const prepared = await importMedia(staging, { name, media }, [], this.services.audioProbe, assertAccess, assertSource, assertOwned, stageLedger, true);
       assertAccess();
       const cast = action.castSource && await prepareEpisodeCast(action.castSource, sheet, prepared, stageLedger,
-        assertAccess, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
+        file => {
+          assertAccess();
+          if (file && !access.canOperateLexical(file, 4)) throw new EpisodeAccessDenied(4);
+        }, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
       if (cast) prepared.project = cast.project;
       const script = sheet.shots.map(row => row.script).join('\n---\n');
       const parsed = parseScriptPerformanceInput(script, prepared.project.characters);

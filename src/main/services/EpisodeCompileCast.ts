@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { buildImportedProjectCandidate, collectProjectResourceClosure, type PlannedAssetTransfer } from '../../domain/services/ProjectResourceImportPlanner';
 import { readImageSourceEvidence, recordPartSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
@@ -8,6 +9,7 @@ import { MediaInspectionService } from './MediaInspectionService';
 import type { OwnedTreeLedger } from './owned-directory';
 import { isInsideDirectory, resolveProjectAssetPath } from './project-asset-path';
 import { ProjectService } from './ProjectService';
+import { queryWindowsFileAvailability } from './windows-volume';
 import { copyScopedSelectedSource, readScopedSelectedSourceBytes, SelectedSourceChangedError } from './selected-source-version';
 
 type Submission = Extract<EpisodeCompileCreateRequest['action'], { kind: 'submit' }>;
@@ -16,7 +18,7 @@ type Submission = Extract<EpisodeCompileCreateRequest['action'], { kind: 'submit
  * cross-project imports remaps private actor assets, poses, actions and voices. */
 export async function prepareEpisodeCast(source: NonNullable<Submission['castSource']>, sheet: Submission['sheet'],
   target: { project: Project; projectRoot: string; assertImportedRoot: () => void }, ledger: OwnedTreeLedger,
-  check: () => void, authorize: (file: string, lexicalOnly: boolean) => void, maxDocumentSize: number) {
+  check: (file?: string) => void, authorize: (file: string, lexicalOnly: boolean) => void, maxDocumentSize: number) {
   const requested = new Set(sheet.shots.flatMap(row => Object.values(row.scene?.cast ?? {})
     .flatMap(slot => slot === 'skip' ? [] : [slot.characterId])));
   if (!requested.size) return;
@@ -38,13 +40,22 @@ export async function prepareEpisodeCast(source: NonNullable<Submission['castSou
       if (transferred.has(asset.id)) continue;
       const original = path.resolve(source.projectRoot, asset.relativePath);
       if (asset.kind !== 'image' || !asset.sha256 || !isInsideDirectory(path.join(source.projectRoot, 'assets'), original)) break;
+      check(original);
+      if (!lstatSync(path.dirname(original), { throwIfNoEntry: false })) break;
+      authorize(original, true);
+      if (await queryWindowsFileAvailability(original) !== 'local') break;
       authorize(original, true);
       const selected = await resolveProjectAssetPath(source.projectRoot, asset.relativePath);
       if (!selected) break;
       const targetId = randomUUID();
       const targetRelativePath = 'assets/' + targetId + path.extname(asset.relativePath);
       const destination = path.join(target.projectRoot, targetRelativePath);
-      await copyScopedSelectedSource(selected, destination, authorize, assertDestination, {
+      // Keep the selected path and the verified physical path in scope through
+      // publication. A junction must not discard its own access restrictions.
+      await copyScopedSelectedSource(original, destination, (file, lexicalOnly) => {
+        authorize(file, lexicalOnly);
+        if (!lexicalOnly && file === original && realpathSync.native(file) !== selected) throw new SelectedSourceChangedError();
+      }, assertDestination, {
         expectedSha256: asset.sha256, onOwnedFile: (file, identity) => ledger.trackFile(file, identity),
         onUnverifiedFile: file => ledger.forgetFile(file),
       });
