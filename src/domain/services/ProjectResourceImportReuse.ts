@@ -6,6 +6,7 @@ import {
   type CharacterBodyPose,
   type CharacterExpression,
   type CharacterMotionMapping,
+  type CharacterSkin,
   type FlaGraphicStructure,
   type FlaGraphicStructureNode,
   type MouthPoseSet,
@@ -608,42 +609,81 @@ function compareMouthPoseSet(
   checkAsset: (srcId: string, tgtId: string) => boolean,
   checkAnim: (srcId: string, tgtId: string) => boolean,
   partIdMap: ReadonlyMap<string, string>,
-): boolean {
-  if (!src && !tgt) return true;
-  if (!src || !tgt) return false;
-  if (src.driveMode !== tgt.driveMode) return false;
-  if (src.poses.length !== tgt.poses.length) return false;
+): Map<string, string> | null {
+  if (!src && !tgt) return new Map();
+  if (!src || !tgt) return null;
+  if (src.driveMode !== tgt.driveMode) return null;
+  if (src.poses.length !== tgt.poses.length) return null;
   const poseIdMap = new Map<string, string>();
   for (let i = 0; i < src.poses.length; i += 1) {
     const sp = src.poses[i]!;
     const tp = tgt.poses[i]!;
-    if (sp.name !== tp.name) return false;
-    if (sp.source.kind !== tp.source.kind) return false;
+    if (sp.name !== tp.name) return null;
+    if (sp.source.kind !== tp.source.kind) return null;
     if (sp.source.kind === 'image' && tp.source.kind === 'image') {
       const { assetId: sa, ...sRest } = sp.source;
       const { assetId: ta, ...tRest } = tp.source;
-      if (!stableJsonEqual(sRest, tRest) || !checkAsset(sa, ta)) return false;
+      if (!stableJsonEqual(sRest, tRest) || !checkAsset(sa, ta)) return null;
     } else if (
       sp.source.kind !== 'image' &&
       tp.source.kind !== 'image'
     ) {
       const { animationId: sa, ...sRest } = sp.source;
       const { animationId: ta, ...tRest } = tp.source;
-      if (!stableJsonEqual(sRest, tRest) || !checkAnim(sa, ta)) return false;
+      if (!stableJsonEqual(sRest, tRest) || !checkAnim(sa, ta)) return null;
     }
-    if (sp.target.kind !== tp.target.kind) return false;
+    if (sp.target.kind !== tp.target.kind) return null;
     if (sp.target.kind === 'mouth' && tp.target.kind === 'mouth') {
-      if (partIdMap.get(sp.target.partId) !== tp.target.partId) return false;
+      if (partIdMap.get(sp.target.partId) !== tp.target.partId) return null;
     }
     poseIdMap.set(sp.id, tp.id);
   }
-  if (poseIdMap.get(src.restPoseId) !== tgt.restPoseId) return false;
+  if (poseIdMap.get(src.restPoseId) !== tgt.restPoseId) return null;
   for (const key of ['rest', 'open', 'wide', 'round', 'closed'] as const) {
     if (poseIdMap.get(src.analyzerMapping[key]) !== tgt.analyzerMapping[key]) {
-      return false;
+      return null;
     }
   }
-  return true;
+  return poseIdMap;
+}
+
+function compareNamedSkins(
+  source: readonly CharacterSkin[],
+  target: readonly CharacterSkin[],
+  partIds: ReadonlyMap<string, string>,
+  expressionIds: ReadonlyMap<string, string>,
+  poseIds: ReadonlyMap<string, string>,
+  checkAsset: (sourceId: string, targetId: string) => boolean,
+): boolean {
+  // Skin identities survive import, but their slots and images are project-local.
+  function slotsMatch<T>(
+    left: Record<string, T> = {},
+    right: Record<string, T> = {},
+    ids: ReadonlyMap<string, string>,
+    matches: (a: T, b: T) => boolean,
+  ): boolean {
+    return Object.keys(left).length === Object.keys(right).length &&
+      Object.entries(left).every(([key, value]) => {
+        const mapped = ids.get(key);
+        return mapped !== undefined && Object.hasOwn(right, mapped) && matches(value, right[mapped]!);
+      });
+  }
+  return source.length === target.length && source.every((skin, i) => {
+    const other = target[i]!;
+    if (skin.id !== other.id || skin.name !== other.name) return false;
+    if (skin.whole || other.whole) {
+      if (!skin.whole || !other.whole || !stableJsonEqual(skin.whole.framing, other.whole.framing) ||
+          !checkAsset(skin.whole.assetId, other.whole.assetId)) return false;
+    }
+    if (skin.mouthOpenAssetId || other.mouthOpenAssetId) {
+      if (!skin.mouthOpenAssetId || !other.mouthOpenAssetId ||
+          !checkAsset(skin.mouthOpenAssetId, other.mouthOpenAssetId)) return false;
+    }
+    return slotsMatch(skin.partImages, other.partImages, partIds, (a, b) =>
+      stableJsonEqual(a.imageMapping, b.imageMapping) && checkAsset(a.assetId, b.assetId)) &&
+      slotsMatch(skin.expressionImages, other.expressionImages, expressionIds, checkAsset) &&
+      slotsMatch(skin.poseImages, other.poseImages, poseIds, checkAsset);
+  });
 }
 
 /**
@@ -941,12 +981,6 @@ function evaluateCharacterCompatibility(options: {
       code: 'SOURCE_OR_DEPENDENCY_CHANGED',
       reason: '角色结构模式已变化，将复制为独立定义。',
     };
-  }
-  // Existing definition reuse proves only the default visual; never discard
-  // named wardrobe variants on the assumption that those assets also match.
-  if (sourceChar.mode !== 'composite' && targetChar.mode !== 'composite' &&
-      (sourceChar.skins?.length || targetChar.skins?.length)) {
-    return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED', reason: '请复制完整的具名皮肤，避免覆盖目标角色的本地外观。' };
   }
   if (
     targetChar.importProvenance?.importedName !== undefined &&
@@ -1541,22 +1575,26 @@ function evaluateCharacterCompatibility(options: {
     }
   }
 
-  // mouthPoseSet
-  if (
-    !compareMouthPoseSet(
-      sourceChar.mouthPoseSet,
-      targetChar.mouthPoseSet,
-      checkAsset,
-      checkAnim,
-      partIdMap,
-    )
-  ) {
+  const poseIdMap = compareMouthPoseSet(
+    sourceChar.mouthPoseSet, targetChar.mouthPoseSet, checkAsset, checkAnim, partIdMap,
+  );
+  if (!poseIdMap) {
     return {
       ok: false,
       code:
         firstAssetFailureCode ??
         (animDependencyFailed ? 'SOURCE_OR_DEPENDENCY_CHANGED' : 'TARGET_MODIFIED'),
       reason: '角色口型集合或依赖素材已变化，将复制为独立定义。',
+    };
+  }
+
+  if (sourceChar.mode !== 'composite' && targetChar.mode !== 'composite' &&
+      (sourceChar.defaultSkinId !== targetChar.defaultSkinId ||
+       !compareNamedSkins(sourceChar.skins ?? [], targetChar.skins ?? [], partIdMap, expressionIdMap, poseIdMap, checkAsset))) {
+    return {
+      ok: false,
+      code: firstAssetFailureCode ?? 'TARGET_MODIFIED',
+      reason: '角色具名皮肤或依赖素材已变化，将复制为独立定义。',
     };
   }
 

@@ -205,8 +205,15 @@ describe('P2-01: mouth pose driveMode compatibility', () => {
     expect(analysis2.reusableCharacterBySourceId.size).toBe(0);
   });
 
-  it('still allows explicit reuse when driveMode is identical', () => {
+  it.each([false, true])('allows explicit reuse with matching mouth poses (named skin: %s)', (namedSkin) => {
     const src = buildCharacterWithMouthPose('mouth-poses');
+    const actor = src.project.characters[0]!;
+    if (actor.mode !== 'single-image') throw new Error('Expected a single image');
+    const pose = actor.mouthPoseSet!.restPoseId;
+    if (namedSkin) actor.skins = [{
+      id: randomUUID(), name: '正面', poseImages: { [pose]: src.assetId }, mouthOpenAssetId: src.assetId,
+      whole: { assetId: src.assetId, framing: { width: 128, height: 128, scale: 1, offsetX: 0, offsetY: 0 } },
+    }];
     const selections = [{ kind: 'character' as const, id: src.charId }];
     const closure = collectProjectResourceClosure(src.project, selections);
     const built = buildImportedProjectCandidate({
@@ -232,6 +239,18 @@ describe('P2-01: mouth pose driveMode compatibility', () => {
       },
     ]);
     expect(plan.reusedCharacters.size).toBe(1);
+    if (!namedSkin) return;
+    const imported = built.project.characters[0]!;
+    if (imported.mode !== 'single-image') throw new Error('Expected a single image');
+    const skin = imported.skins![0]!;
+    expect(imported.mouthPoseSet!.restPoseId).not.toBe(pose);
+    const canReuse = () => analyzeProjectResourceReuse({ sourceProject: src.project, targetProject: built.project, closure })
+      .reusableCharacterBySourceId.has(src.charId);
+    skin.whole!.framing.offsetX = 3;
+    expect(canReuse()).toBe(false);
+    skin.whole!.framing.offsetX = 0;
+    delete skin.mouthOpenAssetId;
+    expect(canReuse()).toBe(false);
   });
 
   it('rejects reuse when talkingAnimationPlayback differs (mode change)', () => {
