@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -263,6 +263,7 @@ describe('#2711 local QA preflight, delta 6-frame inspection, creative exception
     expect(run1.repeatFetchCount).toBe(0);
     expect(run1.aiObservationCount).toBe(6);
     expect(run1.fullReviewMs).toBeGreaterThanOrEqual(run1.overviewReadyMs);
+    expect(JSON.parse(await readFile(run1.manifestPath, 'utf8')).fullReviewMs).toBe(run1.fullReviewMs);
     expect(run1.fullReviewMs).toBeLessThan(2000);
     expect((await stat(run1.contactSheetHtmlPath)).isFile()).toBe(true);
 

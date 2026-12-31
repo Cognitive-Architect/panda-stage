@@ -1028,11 +1028,12 @@ async function runStoryboard(descriptor, input, folder) {
           continue;
         }
       }
+      const requested = frameIndexes?.filter(index => !record.qa?.reusedFrameIndexes?.includes(index));
       if (data.status !== 'completed' || data.jobId !== jobId || data.shotId !== shotId ||
           data.projectId !== session.projectId || data.instanceId !== session.instanceId || data.revision !== expectedRevision ||
           typeof data.outputPath !== 'string' || !Array.isArray(data.frames) || !data.frames.length ||
-          (frameIndexes
-            ? data.frames.length !== frameIndexes.length || !frameIndexes.every(index => data.frames.some(frame => frame.frameIndex === index))
+          (requested
+            ? data.frames.length !== requested.length || !requested.every(index => data.frames.some(frame => frame.frameIndex === index))
             : data.frames.length > sampleLimit)) {
         throw new Error(data.error || 'No completed formal frame receipt for this exact Project, revision and Shot.');
       }
@@ -1075,7 +1076,8 @@ async function runStoryboard(descriptor, input, folder) {
         : { status: 'missing', reason: shot.message || shot.status }) };
   }) : undefined;
   const missing = shots.flatMap(shot => shot.status !== 'review-reuse' && shot.samples.kind === 'frames'
-    ? shot.samples.frameIndexes.filter(index => !shot.frames.some(frame => frame.frameIndex === index))
+    ? shot.samples.frameIndexes.filter(index => !shot.qa?.reusedFrameIndexes?.includes(index) &&
+        !shot.frames.some(frame => frame.frameIndex === index))
       .map(frameIndex => ({ shotId: shot.shotId, frameIndex })) : []);
   const retry = missing.length ? { session, expectedRevision, shotIds: [...new Set(missing.map(item => item.shotId))],
     frameIndexesByShot: Object.fromEntries([...new Set(missing.map(item => item.shotId))].map(shotId =>

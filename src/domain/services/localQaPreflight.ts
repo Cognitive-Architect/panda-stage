@@ -7,6 +7,7 @@ import { evaluatePreparedShotAtTime, type EvaluatedShot } from '../evaluate-shot
 import { prepareShot, type PreparedShot } from '../prepared-shot';
 import { detectFrameObservationAnomalies, type ObservationAnomaly } from './observationAnomalies';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
+import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 
 export type LocalQaIssueCode =
   | ObservationAnomaly['code']
@@ -59,10 +60,11 @@ function computeEvaluatedVisualFingerprint(
   evaluated: EvaluatedShot,
   assetHashById: ReadonlyMap<string, string>,
   parts: ReadonlyMap<string, readonly LayerVisualPart[]>,
+  graphics: ReadonlyMap<string, ReturnType<typeof resolveLayerVisualParts>['flaGraphic']>,
 ): string {
-  const activeDialogues = shot.dialogues
-    .filter((d) => !d.subtitleHidden && d.startMs <= timeMs && timeMs < d.endMs)
-    .map(d => ({ ...d, style: project.subtitleStyles.find(style => style.id === d.subtitleStyleId) }));
+  const activeDialogues = resolveActiveSubtitleCaptions(
+    project.subtitleStyles, buildDialogueSubtitleCues(shot.dialogues), timeMs, shot, project.characters,
+  );
 
   return stableHash({
     v: 2,
@@ -75,8 +77,11 @@ function computeEvaluatedVisualFingerprint(
     layers: evaluated.layers.map(layer => ({
       state: layer,
       asset: assetHashById.get(layer.assetId),
+      graphic: graphics.get(layer.id),
+      resources: graphics.get(layer.id)?.resourceAssetIds.map(id => assetHashById.get(id)),
       parts: parts.get(layer.id)?.map(part => ({
         ...part, content: part.assetId && assetHashById.get(part.assetId),
+        resources: part.flaGraphic?.resourceAssetIds.map(id => assetHashById.get(id)),
       })),
     })),
   });
@@ -165,8 +170,12 @@ function evaluateShotQaSamples(
   return ranked.map(([timeMs, reasonSet]) => {
     const evaluated = projectShotDialogueVisual(project, shot, evaluatePreparedShotAtTime(prepared, timeMs));
     const parts = new Map<string, readonly LayerVisualPart[]>();
+    const graphics = new Map<string, ReturnType<typeof resolveLayerVisualParts>['flaGraphic']>();
     for (const layer of evaluated.layers) {
-      if (layer.visible) parts.set(layer.id, resolveLayerVisualParts(project, shot, layer, timeMs).parts);
+      if (!layer.visible) continue;
+      const resolved = resolveLayerVisualParts(project, shot, layer, timeMs);
+      parts.set(layer.id, resolved.parts);
+      if (resolved.flaGraphic) graphics.set(layer.id, resolved.flaGraphic);
     }
     const visualFingerprint = computeEvaluatedVisualFingerprint(
       project,
@@ -175,6 +184,7 @@ function evaluateShotQaSamples(
       evaluated,
       assetHashById,
       parts,
+      graphics,
     );
     return {
       sample: {

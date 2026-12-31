@@ -2575,8 +2575,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (cmd.qa) {
       try { job.qa = planStoryboardQa(snapshot.project, cmd, times, comparisonKey); }
       catch { return fail('COMMAND_FAILED', 'Storyboard preflight failed. Retry the requested frames without qa.'); }
+      if (job.qa.pendingCount > 0 && job.qa.pendingCount < times.length) {
+        times = times.filter(time => job.qa!.pendingTimesMs.includes(time));
+        job.count = times.length;
+        // A partial request cannot be compared with a prior full-frame capture.
+        job.comparisonKey = JSON.stringify([comparisonKey, times]);
+      }
     }
-    if (!saved && !geometryOnly && !cmd.silhouetteProbe && !prior && !milestones && times.length === 1 &&
+    if (job.qa?.pendingCount !== 0 && !saved && !geometryOnly && !cmd.silhouetteProbe && !prior && !milestones && times.length === 1 &&
         observationShotProof(snapshot.project, shot)) {
       const epoch = readVisualEpoch?.();
       if (epoch) {

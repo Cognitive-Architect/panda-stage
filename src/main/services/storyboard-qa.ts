@@ -33,5 +33,7 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
     audioFingerprint, exceptionFingerprint,
   })), (_, key) => reviewed.has(key));
   return { inputFingerprint, issues, preflightMs: report.elapsedMs, keys: [...keyBySlot.values()],
-    pendingCount: changedSlots.size, pendingTimesMs: [...changedSlots].map(Number) };
+    pendingCount: changedSlots.size, pendingTimesMs: [...changedSlots].map(Number),
+    reusedFrameIndexes: cmd.samples.kind === 'frames'
+      ? cmd.samples.frameIndexes.filter((_, i) => !changedSlots.has(String(times[i]))) : [] };
 }

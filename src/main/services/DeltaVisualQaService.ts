@@ -346,10 +346,12 @@ export class DeltaVisualQaService {
       overviewReadyMs,
       Math.round((performance.now() - startMs) * 100) / 100,
     );
-    return {
-      ...provisionalReport,
-      fullReviewMs: finalFullReviewMs,
-    };
+    const report = { ...provisionalReport, fullReviewMs: finalFullReviewMs };
+    // Publish the measured cost of the completed payload, excluding only this timing correction.
+    if (finalFullReviewMs !== provisionalReport.fullReviewMs) {
+      await writeFile(manifestPath, JSON.stringify(report, null, 2), 'utf8');
+    }
+    return report;
   }
 
   clear(): void {

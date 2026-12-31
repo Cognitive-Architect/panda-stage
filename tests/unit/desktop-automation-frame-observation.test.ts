@@ -276,6 +276,10 @@ describe('formal desktop frame observation', () => {
         status: 'completed', delivery: 'review-reuse', qa: { pendingCount: 0 },
       });
       expect(renders).toHaveLength(count);
+      const partial = { ...request, jobId: randomUUID(), qa: { reviewedKeys: reviewedKeys.slice(0, 1) } };
+      expect(observation.request(partial, root).ok).toBe(true);
+      expect(await result(partial.jobId)).toMatchObject({ status: 'completed', totalFrames: 1,
+        frames: [{ shotTimeMs: 1251 }], qa: { pendingCount: 1 } });
       moveControl(205);
       expect(data(observation.request({ ...retry, jobId: randomUUID(), expectedRevision: request.expectedRevision + 1 }, root)))
         .toMatchObject({ status: 'running' });
