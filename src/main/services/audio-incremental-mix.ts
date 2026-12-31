@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import type { ExportAudioMixPlan } from '../../shared/audio-mix-types';
 import {
   decodeWavToStereoFloat32,
@@ -132,7 +132,7 @@ function buildWindowHash(
   windowStartMs: number,
   windowEndMs: number,
   contentKeys?: ReadonlyMap<string, string>,
-  preservePitchDefault = true,
+  preservePitchDefault = false,
 ): string {
   const overlapping = plan.clips
     .filter((c) => c.endMs > windowStartMs && c.startMs < windowEndMs)
@@ -308,6 +308,8 @@ export class IncrementalAudioMixCache {
     signal?.throwIfAborted();
     if (playbackRate === 1) {
       try {
+        const input = await lstat(sourcePath);
+        if (!input.isFile() || input.size > DEFAULT_MAX_CLIP_CACHE_BYTES) return null;
         const raw = await readFile(sourcePath, { signal });
         const info = probeWavBytes(raw);
         if (info.channels <= 2 && info.sampleRate === TARGET_SAMPLE_RATE) {
@@ -424,7 +426,7 @@ export class IncrementalAudioMixCache {
       const decodedByKey = new Map<string, DecodedStereoClip>();
       // Decode needed clips with bounded parallelism (up to 4) and linked sibling abort.
       const entries = [...neededClips.entries()];
-      const concurrency = Math.min(4, Math.max(1, entries.length));
+      const concurrency = Math.min(2, Math.max(1, entries.length));
       const localAbort = new AbortController();
       const onParentAbort = () => localAbort.abort(signal?.reason);
       signal?.addEventListener('abort', onParentAbort, { once: true });

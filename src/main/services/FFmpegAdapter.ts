@@ -31,6 +31,7 @@ import {
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
 import { IncrementalAudioMixCache } from './audio-incremental-mix';
+import { HashService } from './HashService';
 import { probeMp3Bytes } from './mp3-header';
 import {
   decodeWavMouthPosePcm,
@@ -81,6 +82,8 @@ interface SegmentJoin {
 export interface PreparedMixProbe {
   stamp: string;
   probe: AudioProbeResult;
+  /** Verified by the frozen input reader and pinned to this private file stamp. */
+  sha256?: string;
 }
 export async function frozenMixFileStamp(file: string): Promise<string | undefined> {
   const info = await lstat(file, { bigint: true }).catch(() => undefined);
@@ -494,6 +497,8 @@ export class FFmpegAdapter {
       const res = await this.runProcess(this.ffmpegPath, args, { signal });
       signal?.throwIfAborted();
       if (res.code !== 0) return null;
+      const decoded = await lstat(outFile);
+      if (!decoded.isFile() || decoded.size > 128 * 1024 ** 2) return null;
       const raw = await readFile(outFile, { signal });
       if (raw.byteLength < 8 || raw.byteLength % 8 !== 0) return null;
       const aligned = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
@@ -1134,7 +1139,9 @@ export class FFmpegAdapter {
       const hasRateShift = request.audioMixPlan.clips.some(clip => (clip.playbackRate ?? 1) !== 1);
       const segmentedRequested = timing?.parallel && outputExt === '.m4a' && !videoPath &&
         request.audioMixPlan.preserveSilentTail && request.audioMixPlan.durationMs >= 60_000;
-      if ((canMixWav || canMixAac) && !hasRateShift && !segmentedRequested) {
+      // For oversized inputs use FFmpeg's streaming graph before allocating decoded PCM.
+      const decodedBytes = [...audioProbes.values()].reduce((sum, probe) => sum + Math.ceil(probe.durationSeconds * 48_000) * 8, 0);
+      if ((canMixWav || canMixAac) && !hasRateShift && decodedBytes <= 256 * 1024 ** 2) {
         const plan = {
           ...request.audioMixPlan,
           preserveSilentTail: request.audioMixPlan.preserveSilentTail === true || exactStereo,
@@ -1143,12 +1150,12 @@ export class FFmpegAdapter {
         const uniquePaths = [...new Set(plan.clips.map((c) => c.sourcePath))];
         let hashComplete = true;
         try {
-          await Promise.all(
-            uniquePaths.map(async (srcPath) => {
-              const bytes = await readFile(srcPath, { signal });
-              contentKeys.set(srcPath, createHash('sha256').update(bytes).digest('hex'));
-            }),
-          );
+          const hasher = new HashService();
+          for (const srcPath of uniquePaths) {
+            const prepared = preparedProbes?.get(path.resolve(srcPath));
+            const key = prepared?.sha256 ?? (await hasher.hashFile(srcPath, signal)).hex;
+            contentKeys.set(srcPath, key);
+          }
         } catch {
           if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
           hashComplete = false;
@@ -1167,7 +1174,21 @@ export class FFmpegAdapter {
             if (canMixWav) {
               await writeFile(tempPath, encodeStereoPcm16Wav(mixed.interleaved, mixed.sampleRate));
               handled = true;
-            } else if (canMixAac && this.aacEncoder) {
+            } else if (segmentedRequested && signal && timing) {
+              const pcm = Buffer.from(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength);
+              timing.intervals.incrementalMixMs = Math.round(performance.now() - startedInProcess);
+              const segments = await trySegmentedSoundtrack(
+                ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempPath],
+                plan.durationMs, 2, signal, timing.intervals, async args => {
+                  const result = await this.runProcess(this.ffmpegPath, args, { signal });
+                  return result.code === 0 && !result.stderr.trim();
+                }, timing.canStartEncoders, undefined, pcm);
+              if (segments) {
+                await writeFile(tempPath, segments, { flag: 'wx', signal });
+                handled = true;
+              }
+            }
+            if (!handled && canMixAac && this.aacEncoder) {
               const encoded = await this.aacEncoder(mixed, 192_000, signal);
               if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
               if (encoded) {
@@ -1178,7 +1199,8 @@ export class FFmpegAdapter {
                 }
                 handled = true;
               }
-            } else if (canMixAac && outputExt === '.m4a' && mixed.interleaved.byteLength <= 256 * 1024 * 1024) {
+            }
+            if (!handled && canMixAac && outputExt === '.m4a' && mixed.interleaved.byteLength <= 256 * 1024 * 1024) {
               // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
               // (bypasses opening N source files and constructing a multi-input filter_complex graph).
               const pcmTemp = `${tempPath}.f32`;

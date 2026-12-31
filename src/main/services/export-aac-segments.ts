@@ -93,7 +93,7 @@ export interface SoundtrackTiming {
  * is private to this invocation. No seam or sample clock is guessed. */
 export async function trySegmentedSoundtrack(args: readonly string[], durationMs: number, channels: number,
   signal: AbortSignal, intervals: Record<string, number>, run: (args: string[]) => Promise<boolean>,
-  canStartEncoders?: () => boolean, windows?: () => PcmWindow[] | undefined) {
+  canStartEncoders?: () => boolean, windows?: () => PcmWindow[] | undefined, preparedPcm?: Buffer) {
   const frames = durationMs * 48;
   const expectedBytes = frames * channels * 4;
   const codec = args.indexOf('-c:a');
@@ -106,7 +106,11 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     const started = performance.now();
     const parts = windows?.();
     let buffer: Buffer;
-    if (parts) {
+    if (preparedPcm) {
+      if (preparedPcm.length !== expectedBytes) return;
+      buffer = preparedPcm;
+      await writeFile(pcm, buffer, { flag: 'wx', signal });
+    } else if (parts) {
       const combined = await mixSeparateWindows(parts, root, expectedBytes, channels, signal, run);
       if (!combined) return;
       buffer = combined;

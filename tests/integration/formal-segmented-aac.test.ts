@@ -79,6 +79,7 @@ it.each([1, 2])('keeps one AAC delay, digital silence and sample clock with %s c
       canStartEncoders: () => { grants++; return intervals.audioPcmMixMs !== undefined; },
     });
     expect(grants).toBe(1);
+    if (channels === 2) expect(intervals.incrementalMixMs).toBeDefined();
     await adapter.renderFormalMp4Soundtrack(plan, original, signal);
     expect(intervals.aacSegmentEncodeMs).toBeGreaterThan(0);
     expect(intervals.aacSegmentJoinMs).toBeGreaterThanOrEqual(0);
