@@ -327,6 +327,33 @@ async function speak(sheet: EpisodeSheet, directory: string) {
     recordings: requestOrdinals.map(ordinal => path.join(directory, ordinal + '.wav')) };
 }
 
+/** Only a submitted key and the exact imported version can transfer a source
+ * identity to this new project. Conflicting declarations have no safe default.
+ * Keep permission checks in the native planner, including for mapped assets. */
+function bindPreparedMedia(sheet: CompileSubmission['sheet'], prepared: Awaited<ReturnType<typeof importMedia>>) {
+  const bindings = new Map<string, string | undefined>();
+  const assets = new Map(prepared.project.assets.map(asset => [asset.id, asset]));
+  for (const row of sheet.shots) {
+    for (const ref of row.references ?? []) {
+      if (ref.kind !== 'asset') continue;
+      const id = prepared.media.get(ref.key);
+      const match = id && assets.get(id)?.sha256 === ref.sha256 ? id : undefined;
+      bindings.set(ref.id, bindings.has(ref.id) && bindings.get(ref.id) !== match ? undefined : match);
+    }
+  }
+  if (!bindings.size) return sheet;
+  const mapped = structuredClone(sheet);
+  for (const row of mapped.shots) {
+    for (const ref of row.references ?? []) {
+      if (ref.kind === 'asset') ref.id = bindings.get(ref.id) ?? ref.id;
+    }
+    for (const slot of [row.scene?.background, ...Object.values(row.scene?.props ?? {})]) {
+      if (slot && slot !== 'skip' && slot.kind === 'image') slot.assetId = bindings.get(slot.assetId) ?? slot.assetId;
+    }
+  }
+  return mapped;
+}
+
 async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'media'>, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void, assertOwned?: () => void, ledger?: OwnedTreeLedger, allowInvalidMedia = false) {
   assertAccess();
   const inputGuards: (() => void)[] = [];
@@ -707,7 +734,7 @@ export class EpisodeProductionService {
         audio[Number(ordinal)] = asset.id;
       }
       progress.phase = '排镜';
-      const plan = planMixedEpisodeSheet(prepared.project, sheet, audio);
+      const plan = planMixedEpisodeSheet(prepared.project, bindPreparedMedia(sheet, prepared), audio);
       const creation = plan.creation;
       if (!creation?.project || !creation.project.shots.length) throw new EpisodeCompileRejected('制作单无法生成合法镜头。');
       if (plan.receipt.shots.some(row => row.materialAuthorization.some(item => item.authorization === 'restricted'))) throw new EpisodeCompileRejected('制作单包含受限素材。');
@@ -736,9 +763,14 @@ export class EpisodeProductionService {
             sourceName: result.sourceName, importStatus: result.status };
         }),
         shots: creation.shots, dialogues: creation.dialogues,
-        issues: plan.receipt.shots.map(row => ({ key: row.key, proposed: row.proposed,
+        issues: plan.receipt.shots.map((row, index) => ({ key: row.key, proposed: row.proposed,
           materialAuthorization: row.materialAuthorization, sceneIssues: row.missingOrConflicts,
-          references: row.references.map(item => ({ key: item.key, status: item.status, binding: item.binding })),
+          references: row.references.map(item => {
+            const original = sheet.shots[index]!.references?.find(ref => ref.key === item.key);
+            return { key: item.key, status: item.status, binding: item.binding,
+              ...(original?.kind === 'asset' && item.kind === 'asset' && original.id !== item.id &&
+                { sourceId: original.id, assetId: item.id }) };
+          }),
           requirements: row.requirements.map(item => ({ key: item.key, status: item.status })),
           dialogues: row.dialogues?.map(item => ({ ordinal: item.ordinal, status: item.status })) })),
         gaps: progress.gaps, authorization: plan.receipt.authorization, deliveryChecks: plan.receipt.deliveryChecks,

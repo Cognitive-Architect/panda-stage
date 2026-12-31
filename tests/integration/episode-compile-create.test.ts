@@ -495,6 +495,47 @@ async function withCompileRecoveryFixture(check: (fixture: {
   } finally { await stop?.(); shelf.close(); await rm(root, { recursive: true, force: true }); }
 }
 
+it('binds explicit media keys and versions to real new IDs without granting rights or guessing by name', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle }) => {
+    const id = randomUUID(), voiceId = randomUUID();
+    const digest = async (key: string) => createHash('sha256').update(await readFile(action.media[key]!)).digest('hex');
+    const image = { kind: 'image' as const, assetId: id };
+    const references = [{ key: 'bg', kind: 'asset' as const, id, sha256: await digest('bg') },
+      { key: 'voice', kind: 'asset' as const, id: voiceId, sha256: await digest('voice') }];
+    const first = { ...action.sheet.shots[0]!, references, scene: { background: image } };
+    const next = { key: 'next', fidelity: first.fidelity, script: '镜头：后景\n道具：背景', scene: { props: { '0': image } } };
+    const sheet = { ...action.sheet, productionMode: 'draft' as const, shots: [first, next] };
+    const op = randomUUID();
+    await submit(op, { ...action, sheet });
+    const delivered = await settle(op);
+    expect(delivered).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps' });
+    const { project } = await new ProjectService().openReadOnly(delivered.projectRoot);
+    const mapped = project.assets.find(asset => asset.kind === 'image')!.id;
+    const audio = project.assets.find(asset => asset.kind === 'audio')!.id;
+    expect(mapped).not.toBe(id);
+    expect(project.shots.map(shot => shot.layers.map(layer => layer.source))).toEqual([
+      [expect.objectContaining({ assetId: mapped })], [expect.objectContaining({ assetId: mapped })],
+    ]);
+    expect(project.shots[0]!.audioClips[0]?.assetId).toBe(audio);
+    const receipt = JSON.parse(await readFile(delivered.receiptPath, 'utf8'));
+    expect(receipt.issues[0].references).toMatchObject([
+      { key: 'bg', sourceId: id, assetId: mapped, status: 'authorization-required' },
+      { key: 'voice', sourceId: voiceId, assetId: audio, status: 'authorization-required' },
+    ]);
+    const wrong = randomUUID();
+    await submit(wrong, { ...action, name: '版本不符', sheet: { ...sheet, shots: [
+      { ...first, references: [{ ...references[0]!, sha256: '0'.repeat(64) }] },
+      { ...next, references: [{ ...references[0]!, key: 'absent' }] },
+    ] } });
+    const partial = await settle(wrong);
+    expect(partial).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps' });
+    expect((await new ProjectService().openReadOnly(partial.projectRoot)).project.shots.map(shot => shot.layers)).toEqual([[], []]);
+    const strict = randomUUID();
+    await submit(strict, { ...action, name: '授权未知', sheet: { ...sheet, productionMode: 'strict' } });
+    expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: { shotKeys: ['first'] } });
+  });
+});
+
 it('keeps a compile operation bound to its original delivery after a service restart', async () => {
   await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {
     const id = randomUUID();
