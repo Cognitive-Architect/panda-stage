@@ -6,6 +6,7 @@ import * as compiler from '../../src/domain/scene/mixedEpisodeCompile';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { ShotService } from '../../src/domain/services/ShotService';
+import { ProjectSchema } from '../../src/domain/models/project';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
@@ -168,6 +169,38 @@ it('surfaces the blocked preview without exposing asset paths or internal IDs', 
     expect(panel()!.textContent).toContain('使用受限');
     expect(panel()!.textContent).not.toContain(image.id);
     expect(panel()!.textContent).not.toContain(image.relativePath);
+    expect(editor.getSnapshot()).toBe(before);
+  } finally { await dispose(); }
+});
+
+it('counts the nested image example and omitted images separately for each permission decision', async () => {
+  const base = buildProjectWithAnimation(), animation = base.animations[0]!;
+  const frame = animation.frames[0]!, image = base.assets.find(asset => asset.id === frame.assetId)!;
+  const images = Array.from({ length: 131 }, (_, index) => ({
+    ...image, id: crypto.randomUUID(), name: '画面' + index, relativePath: 'frame-' + index + '.png',
+  }));
+  const frames = images.map((item, ordinal) => ({
+    ...frame, ordinal, sourceFrameIndex: ordinal, assetId: item.id, startMs: ordinal * frame.durationMs,
+  }));
+  let project = ProjectSchema.parse({ ...base, assets: [...base.assets, ...images], animations: [{
+    ...animation, frames, durationMs: frames.length * frame.durationMs,
+    source: { ...animation.source, endFrameIndex: frames.length - 1 },
+  }] });
+  for (const item of images.slice(-2)) project = recordPartSourceEvidence(project, item.id, image.sha256!,
+    { use: 'project-use', decision: 'restricted', basis: '未获准' });
+  editor.open(location, project);
+  const before = editor.getSnapshot();
+  expect(plan({ ...sheet, shots: [{ key: 'a', fidelity: 'script-cast', script: '镜头：画面\n时长：6000ms\n道具：动画',
+    scene: { props: { 0: { kind: 'animation', animationId: animation.id } } } }] }))
+    .toMatchObject({ ok: true, data: { shots: [{ materialAuthorization: expect.arrayContaining([
+      expect.objectContaining({ role: 'nested-image', authorization: 'unknown', omittedCount: 128 }),
+      expect.objectContaining({ role: 'nested-image', authorization: 'restricted', omittedCount: 1 }),
+    ]) }] } });
+  const { panel, dispose } = await dock();
+  try {
+    await act(async () => panel()!.querySelector('summary')!.click());
+    expect(panel()!.textContent).toContain('间接用图 129 张 · 授权未核实');
+    expect(panel()!.textContent).toContain('间接用图 2 张 · 使用受限');
     expect(editor.getSnapshot()).toBe(before);
   } finally { await dispose(); }
 });

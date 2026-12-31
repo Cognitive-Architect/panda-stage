@@ -66,8 +66,13 @@ function ShotPlan({ row, project, showKey, changes }: { row: Shot; project: Proj
       `${roles[item.kind] ?? '布景'}未确认采用`),
     ...row.sceneBindings.filter(item => 'authorization' in item && item.authorization === 'restricted' &&
       item.binding !== 'candidate-bound').map(item => `${roles[item.kind]}使用受限`),
-    ...row.materialAuthorization.filter(item => item.authorization !== 'allowed').map(item =>
-      `${project.assets.find(asset => asset.id === item.assetId)?.name ?? '素材'} · ${item.authorization === 'restricted' ? '使用受限' : '授权未核实'}`),
+    ...row.materialAuthorization.filter(item => item.authorization !== 'allowed').map(item => {
+      const omitted = 'omittedCount' in item && typeof item.omittedCount === 'number' ? item.omittedCount : 0;
+      const label = item.role === 'nested-image' && omitted > 0
+        ? `间接用图 ${1 + omitted} 张`
+        : project.assets.find(asset => asset.id === item.assetId)?.name ?? '素材';
+      return `${label} · ${item.authorization === 'restricted' ? '使用受限' : '授权未核实'}`;
+    }),
   ]);
   return <li>
     <strong>{row.title || row.key}{showKey && row.title && `（${row.key}）`} · {proposals[row.proposed]}</strong>
