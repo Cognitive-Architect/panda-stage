@@ -147,6 +147,7 @@ let mainWindow: BrowserWindow | null = null;
 let quitting = false;
 const hiddenWindowManager = new HiddenWindowManager({
   formalReuseIdleMs: 10 * 60_000,
+  canKeepRetake: () => freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
 });
 const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.

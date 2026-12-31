@@ -55,6 +55,8 @@ const READY_TIMEOUT_MS = 10_000;
 const LOAD_TIMEOUT_MS = 10_000;
 const FRAME_TIMEOUT_MS = 15_000;
 const FORMAL_REUSE_IDLE_MS = 2_000;
+// A quick retake includes the prior file's verification and publication.
+const DIRECT_RETAKE_IDLE_MS = 15_000;
 
 interface PendingRequest<TRequest, TResponse> {
   request: TRequest;
@@ -111,6 +113,8 @@ export class HiddenWindowManager {
   private formalReuseScopes = 0;
   private readonly formalReuseIdleMs: number;
   private formalReuseIdle: NodeJS.Timeout | null = null;
+  private readonly canKeepRetake?: () => boolean;
+  private retakePressure?: NodeJS.Timeout;
   private canRetainLoadedWindow = false;
   private canRetainDirectBatchWindow = false;
   private formalLoadVisualGeneration = '0';
@@ -149,8 +153,10 @@ export class HiddenWindowManager {
       formalPngMode?: ExportPngMode;
       frameTiming?: boolean;
       formalReuseIdleMs?: number;
+      canKeepRetake?: () => boolean;
     } = {},
   ) {
+    this.canKeepRetake = options.canKeepRetake;
     this.frameTiming = options.frameTiming ?? (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1');
     this.formalReuseIdleMs = Math.max(0, Math.floor(options.formalReuseIdleMs ?? FORMAL_REUSE_IDLE_MS));
     this.nextFormalDrawMode =
@@ -209,21 +215,27 @@ export class HiddenWindowManager {
   beginBoundedFormalReuse(): (() => void) & { touch(): void } {
     // A fully borrowed comparison loads no new job, but is still review
     // activity. Refresh only an already retired window, never its frame lease.
-    this.formalReuseIdle?.refresh();
     this.formalReuseScopes++;
     let released = false;
     const touch = () => {
-      if (!released) this.formalReuseIdle?.refresh();
+      if (!released && !this.retakePressure) this.formalReuseIdle?.refresh();
     };
+    touch();
     return Object.assign(() => {
       if (released) return;
+      touch();
       released = true;
       this.formalReuseScopes--;
-      this.formalReuseIdle?.refresh();
     }, { touch });
   }
 
+  private retakeFits(): boolean {
+    try { return this.canKeepRetake?.() === true; } catch { return false; }
+  }
+
   private clearFormalReuseIdle(): void {
+    if (this.retakePressure) clearInterval(this.retakePressure);
+    this.retakePressure = undefined;
     if (this.formalReuseIdle) clearTimeout(this.formalReuseIdle);
     this.formalReuseIdle = null;
   }
@@ -249,14 +261,16 @@ export class HiddenWindowManager {
     }
   }
 
-  releaseJob(jobId?: string): void {
+  releaseJob(jobId?: string, allowRetake = false): void {
     const ownedJobId = this.loadedJobId ?? this.pendingFormalLoad?.request.jobId ?? this.pendingLoad?.request.jobId;
     if (jobId && ownedJobId && jobId !== ownedJobId) return;
     this.rawFrameBase = undefined;
     const lock = this.jobModeLock;
     this.jobModeLock = null;
     const window = this.getWindow();
-    const retain = this.formalReuseScopes > 0 && lock?.kind === 'formal' && window &&
+    const retake = allowRetake && !!jobId && this.canRetainDirectBatchWindow &&
+      this.lastVideoBatchLineage?.jobId === jobId && this.retakeFits();
+    const retain = (retake || this.formalReuseScopes > 0) && lock?.kind === 'formal' && window &&
       !window.webContents.isCrashed?.() &&
       ((this.canRetainLoadedWindow && Boolean(this.loadedJobId)) || this.canRetainDirectBatchWindow) &&
       !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame && !this.hasPendingAsyncWork();
@@ -274,9 +288,20 @@ export class HiddenWindowManager {
     this.canRetainLoadedWindow = false; // a fresh formal load must acknowledge
     this.cancelledJobIds.clear();
     this.clearFormalReuseIdle();
-    this.formalReuseIdle = setTimeout(() => {
+    const expire = () => {
       if (!this.jobModeLock && this.getWindow() === window) this.close();
-    }, this.formalReuseIdleMs);
+    };
+    if (retake) {
+      // Keep the window and workers only. A different export must provide
+      // its own frozen inputs, even if the same job id is submitted again.
+      this.lastVideoBatchLineage = undefined;
+      this.previousFormalMedia = undefined;
+      this.retakePressure = setInterval(() => {
+        if (!this.retakeFits()) expire();
+      }, 1_000).unref();
+    }
+    const delay = retake ? Math.min(this.formalReuseIdleMs, DIRECT_RETAKE_IDLE_MS) : this.formalReuseIdleMs;
+    this.formalReuseIdle = setTimeout(expire, delay);
     this.formalReuseIdle.unref();
   }
 

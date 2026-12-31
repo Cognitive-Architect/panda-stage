@@ -121,7 +121,7 @@ export interface FrameRenderer {
   renderFrame(request: ExportRenderFrameRequest): Promise<ExportFrameReady>;
   cancelJob(jobId: string): boolean;
   prepareJob?(kind?: 'probe' | 'formal'): Promise<void>;
-  releaseJob?(jobId: string): void;
+  releaseJob?(jobId: string, allowRetake?: boolean): void;
   beginBoundedFormalReuse?(): () => void;
   encodeAacAudio?(
     pcmBytes: Uint8Array,
@@ -3191,7 +3191,7 @@ export class ExportService {
       // No remaining branch can restart capture. A short observation can
       // now lease the same renderer while the independent media work settles.
       const encodedToRetain = segmented && !shotPayload && !usedDirectBatch ? undefined : getEncodedCheckpoint();
-      if (rendererPrepared) this.renderer.releaseJob?.(active.jobId);
+      if (rendererPrepared) this.renderer.releaseJob?.(active.jobId, usedDirectBatch && !idle);
       rendererPrepared = false;
       active.frameRendererReleased = true;
       this.notifyRendererAvailable();
