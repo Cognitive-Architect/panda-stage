@@ -3,6 +3,7 @@ import binary from './motion-raster.wasm?url&inline';
 interface RasterExports {
   memory: WebAssembly.Memory;
   __heap_base: WebAssembly.Global;
+  prepare(offset: number, size: number): number;
   draw(source: number, sourceWidth: number, sourceHeight: number, destination: number, stride: number,
     width: number, height: number, x: number, y: number, dx: number, dy: number, background: number): void;
 }
@@ -62,15 +63,8 @@ class MotionRaster {
     if (canvas !== image) ctx.drawImage(image, 0, 0);
     const { data } = ctx.getImageData(0, 0, width, height);
     if (canvas !== image) canvas.width = canvas.height = 1;
-    let opaque = true;
-    for (let i = 3; i < data.length; i += 4) {
-      const alpha = data[i]!;
-      if (alpha === 255) continue;
-      opaque = false;
-      for (let c = i - 3; c < i; c++) data[c] = data[c]! * alpha / 255;
-    }
-    const info = { offset: this.next, opaque };
     this.memory.set(data, this.next);
+    const info = { offset: this.next, opaque: Boolean(this.kernel.prepare(this.next, size)) };
     this.sources.set(image, info);
     this.next += size;
     return info;

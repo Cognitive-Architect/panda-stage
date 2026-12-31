@@ -29,3 +29,29 @@ it('preserves sub-pixel camera motion, premultiplied edges and the final partial
   expect(frame.draw(bg, 0.5, 0, 6, 2, true)).toBe(false);
   expect(frame.draw(front, 1, 0, -3, 2, false)).toBe(false);
 });
+
+it('composites a shared straight-alpha tile over two backgrounds without darkening it twice', () => {
+  vi.stubGlobal('OffscreenCanvas', Tile);
+  const row = [255, 255, 255, 0, 240, 160, 40, 128, 0, 0, 0, 255, 0, 0, 0, 0, 120, 80, 40, 64];
+  const data = new Uint8ClampedArray([...row, ...row]);
+  const shared = new Tile(5, 2, data);
+  shared.getContext = () => ({ getImageData: () => ({ data }) });
+  for (const level of [0, 255]) {
+    const frame = createMotionRaster(5, 2)!;
+    const bg = sprite(2, ...Array(2).fill([level, level, level, 255]).flat());
+    expect(frame.draw(bg, 0, 0, 5, 2, true)).toBe(true);
+    expect(frame.draw(shared as unknown as OffscreenCanvas, 0, 0, 5, 2, false)).toBe(true);
+    expect([...frame.pixels.slice(4, 8)]).toEqual(level ? [247, 207, 147, 255] : [120, 80, 20, 255]);
+    expect([...frame.pixels.slice(-4)]).toEqual(level ? [221, 211, 201, 255] : [30, 20, 10, 255]);
+  }
+});
+
+it('samples both ends when enlarging a clipped background or skipping several source pixels', () => {
+  vi.stubGlobal('OffscreenCanvas', Tile);
+  const frame = createMotionRaster(3, 2)!;
+  const strip = sprite(9, ...Array.from({ length: 9 }, (_, i) => [i * 30, 255, 0, 255]).flat());
+  expect(frame.draw(strip, 0, 0, 3, 2, true)).toBe(true);
+  expect([...frame.pixels.slice(-12)]).toEqual([30, 255, 0, 255, 120, 255, 0, 255, 210, 255, 0, 255]);
+  expect(frame.draw(strip, -15, 0, 18, 2, true)).toBe(true);
+  expect([...frame.pixels.slice(-12)]).toEqual([217, 255, 0, 255, 232, 255, 0, 255, 240, 255, 0, 255]);
+});
