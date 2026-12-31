@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { AudioClip } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
+  AudioSourceCapacityError,
   isAudioWorkingSetCapacityError,
   ProductPreviewAudioTransport,
   type EditorAudioClipSamples,
@@ -15,6 +16,7 @@ const MAX_FAILED_WAVEFORM_KEYS = 32;
 export type TimelineWaveformRead =
   | { status: 'ready'; samples: EditorAudioClipSamples }
   | { status: 'capacity'; samples: null }
+  | { status: 'source-capacity'; samples: null }
   | { status: 'unavailable'; samples: null };
 
 type WaveformLease = { controller: AbortController; read?: TimelineWaveformRead };
@@ -78,6 +80,7 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
       // or selection change) may have freed working-set room, so allow one bounded
       // re-read here. The settle -> admit() re-plan below keeps the same keys and
       // must NOT restart it, otherwise a permanently over-budget clip would spin.
+      // A native single-file limit does not benefit from memory being freed.
       for (const [key, lease] of leases.current) {
         if (lease.read?.status === 'capacity') leases.current.delete(key);
       }
@@ -123,9 +126,11 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
         // Aborted reads are filtered by settle(); a resolved null here means the
         // clip has no resolvable source, so it is a real unavailable state.
         : { status: 'unavailable', samples: null });
-      const reject = (error: unknown) => settle(isAudioWorkingSetCapacityError(error)
-        ? { status: 'capacity', samples: null }
-        : { status: 'unavailable', samples: null });
+      const reject = (error: unknown) => settle(error instanceof AudioSourceCapacityError
+        ? { status: 'source-capacity', samples: null }
+        : isAudioWorkingSetCapacityError(error)
+          ? { status: 'capacity', samples: null }
+          : { status: 'unavailable', samples: null });
       void owner.readEditorClip(snapshot, entry, controller.signal, entry.id === clip?.id ? 'selected' : 'waveform')
         .then(accept, reject);
     }

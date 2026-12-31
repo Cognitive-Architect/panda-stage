@@ -3,15 +3,16 @@ import type { AudioClip } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
-import { isAudioWorkingSetCapacityError, ProductPreviewAudioTransport } from '../../shell/productPreviewAudio';
+import { AudioSourceCapacityError, isAudioWorkingSetCapacityError, ProductPreviewAudioTransport } from '../../shell/productPreviewAudio';
 import { useExportForegroundPlayback } from '../../shell/exportForegroundPlayback';
 
 type Audition = { controller: AbortController; transport: ProductPreviewAudioTransport; timer?: ReturnType<typeof setTimeout>; unsubscribe?: () => void };
 
 /** One real candidate pass through the existing editor playback transport. */
-export function DialogueRecordingMixControl({ snapshot, clip, isCurrent, apply }: {
+export function DialogueRecordingMixControl({ snapshot, clip, suspended, isCurrent, apply }: {
   snapshot: EditorProjectSnapshot;
   clip: AudioClip;
+  suspended: boolean;
   isCurrent: () => boolean;
   apply: (mix: { volume: number; muted: boolean }) => void;
 }) {
@@ -25,7 +26,7 @@ export function DialogueRecordingMixControl({ snapshot, clip, isCurrent, apply }
   const volume = value.trim() ? Number(value) / 100 : NaN;
   const valid = Number.isFinite(volume) && volume >= 0 && volume <= 2;
   const changed = valid && (volume !== clip.volume || muted !== (clip.muted ?? false));
-  const current = () => Boolean(root.current?.isConnected && !root.current.closest('[inert], [hidden], details:not([open])') && isCurrent());
+  const current = () => Boolean(!suspended && root.current?.isConnected && !root.current.closest('[inert], [hidden], details:not([open])') && isCurrent());
 
   const release = useCallback(() => {
     const previous = audition.current;
@@ -37,11 +38,28 @@ export function DialogueRecordingMixControl({ snapshot, clip, isCurrent, apply }
   }, []);
   const stop = useCallback(() => { release(); setActive(false); }, [release]);
   useLayoutEffect(() => {
-    const details = root.current?.closest('details');
-    const toggle = () => { if (!details?.open) stop(); };
-    details?.addEventListener('toggle', toggle);
-    return () => { details?.removeEventListener('toggle', toggle); release(); };
-  }, [release, stop]);
+    if (suspended) { stop(); return; }
+    // Native toggle does not bubble. Observe every containing fold, including
+    // the docked inspector's outer voice section.
+    const folds: HTMLDetailsElement[] = [];
+    for (let fold = root.current?.closest<HTMLDetailsElement>('details'); fold;
+      fold = fold.parentElement?.closest<HTMLDetailsElement>('details') ?? null) {
+      folds.push(fold);
+    }
+    const toggle = () => { if (folds.some(fold => !fold.open)) stop(); };
+    for (const fold of folds) fold.addEventListener('toggle', toggle);
+    // Native toggle can be coalesced if a fold closes and reopens in one turn.
+    // Keep this cancellation local to the gesture rather than resume old audio.
+    const changes = new MutationObserver(records => {
+      if (records.some(record => record.oldValue !== null)) stop();
+    });
+    for (const fold of folds) changes.observe(fold, { attributes: true, attributeFilter: ['open'], attributeOldValue: true });
+    return () => {
+      for (const fold of folds) fold.removeEventListener('toggle', toggle);
+      changes.disconnect();
+      release();
+    };
+  }, [release, stop, suspended]);
 
   const listen = async (original: boolean) => {
     if (!current() || (!original && !valid)) return;
@@ -71,10 +89,14 @@ export function DialogueRecordingMixControl({ snapshot, clip, isCurrent, apply }
     } catch (error) {
       if (!stillCurrent()) { if (audition.current === next) stop(); return; }
       stop();
-      setMessage(isAudioWorkingSetCapacityError(error) ? '试听空间不足，请关闭其他试听后重试。' : '无法试听当前录音，请核对音源与设备。');
+      setMessage(error instanceof AudioSourceCapacityError
+        ? '音频超过 64 MiB，无法试听；未核对完整录音。'
+        : isAudioWorkingSetCapacityError(error) ? '试听空间不足，请关闭其他试听后重试。' : '无法试听当前录音，请核对音源与设备。');
     }
   };
   const change = (action: () => void) => { stop(); setMessage(''); action(); };
+  // Suspension hides the controls, not the identity-bound draft state.
+  if (suspended) return null;
   return <div ref={root} className="dialogue-voice-duration-tools">
     <label className="dialogue-field">后期音量（%）
       <input aria-label="对白后期音量" type="number" min="0" max="200" step="any" value={value}

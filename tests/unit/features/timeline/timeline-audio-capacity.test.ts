@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, type AudioClip, type Project } from '../../../../src/domain';
 import { useTimelineAudio } from '../../../../src/renderer/features/timeline/useTimelineAudio';
 import {
+  AudioSourceCapacityError,
   AudioWorkingSetCapacityError,
   ProductPreviewAudioTransport,
   type EditorAudioClipSamples,
@@ -157,6 +158,26 @@ describe('useTimelineAudio capacity degradation (P3-01)', () => {
     await renderTimeline({ shotId: IDS.shot, clip: clips[0], visible: [clips[0]!] });
     expect(readEditorClip).toHaveBeenCalledTimes(3);
     expect(audio().status).toBe('capacity');
+  });
+
+  it('keeps native source-size capacity separate from decode failure and transient working-set retries', async () => {
+    const read = vi.spyOn(ProductPreviewAudioTransport.prototype, 'readEditorClip');
+    read.mockImplementation(async (_input, entry) => {
+      if (entry.id === clips[0]!.id) throw new AudioSourceCapacityError();
+      return readySamples();
+    });
+    await renderTimeline({ shotId: IDS.shot, clip: clips[0] });
+    expect(audio().status).toBe('source-capacity');
+    expect(audio().waveform(clips[0]!)).toEqual({ status: 'source-capacity', samples: null });
+    expect(read).toHaveBeenCalledTimes(1);
+    await renderTimeline({ shotId: IDS.shot, clip: clips[0], visible: [clips[1]!] });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(audio().status).toBe('source-capacity');
+    expect(audio().waveform(clips[1]!)).toMatchObject({ status: 'ready' });
+    await renderTimeline({ shotId: IDS.shot, visible: [] });
+    await renderTimeline({ shotId: IDS.shot, clip: clips[0] });
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(audio().status).toBe('source-capacity');
   });
 
   it('keeps a real read rejection in the bounded failure cache across viewport re-entry', async () => {

@@ -706,9 +706,9 @@ export function DialogueInspector({
         apply={crop => {
           if (!report('audio', () => dialogueStore.trimBoundAudioEdges({ dialogueId: dialogue.id, ...crop }), '无法应用首尾裁切。')) throw Error('无法应用首尾裁切。');
         }} />}
-      {!readOnly && snapshot && audioAsset?.sha256 && canMixIndependentRecording(shot, dialogue) && <DialogueRecordingMixControl
+      {snapshot && audioAsset?.sha256 && canMixIndependentRecording(shot, dialogue) && <DialogueRecordingMixControl
         key={JSON.stringify([instance, snapshot.revision, shot.id, dialogue.id, audioClip.id])}
-        snapshot={snapshot} clip={audioClip}
+        snapshot={snapshot} clip={audioClip} suspended={readOnly}
         isCurrent={() => editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance &&
           shotStore.getCurrentShotId() === shot.id && isCurrentDockedTarget() &&
           (!timelinePresentation || dialogueSelectionStore.getSelectedDialogueId() === dialogue.id)}

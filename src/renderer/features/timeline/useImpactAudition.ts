@@ -28,7 +28,8 @@ export function useImpactAudition(shotId: string, clip: AudioClip, enabled: bool
     return () => { active = false; samples.stop(); };
   }, [enabled, samples, playing, canPlay, point, end, clip.offsetMs, clip.startMs]);
 
-  const message = status === 'capacity' ? '试听空间不足，请关闭其他试听后重试。'
+  const message = status === 'source-capacity' ? '音频超过 64 MiB，无法试听。'
+    : status === 'capacity' ? '试听空间不足，请关闭其他试听后重试。'
     : status === 'unavailable' ? '无法读取声音，请检查音源后重试。'
     : failed ? '播放失败，请检查音频设备后重试。' : null;
   const toggle = () => { setFailed(false); setPlaying(!playing); };

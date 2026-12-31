@@ -325,6 +325,20 @@ export class AudioWorkingSetCapacityError extends Error {
   }
 }
 
+/** Native source-size refusal is distinct from transient decode memory pressure. */
+export class AudioSourceCapacityError extends Error {
+  constructor() {
+    super('Audio source exceeds the bounded audition size.');
+    this.name = 'AudioSourceCapacityError';
+  }
+}
+
+function checkSourceCapacity(response: AssetPreviewAudioInfoResponse | AssetPreviewAudioReadResponse | null): void {
+  if (response && !response.ok && response.error.code === 'ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED') {
+    throw new AudioSourceCapacityError();
+  }
+}
+
 /**
  * The bounded working set is full: this is a local, recoverable degradation,
  * not a missing or corrupt source. Callers must not cache it as a permanent
@@ -457,7 +471,17 @@ export class ProductPreviewAudioTransport {
     } catch (error) {
       signal.removeEventListener('abort', release);
       release();
-      if (signal.aborted) return null;
+      if (signal.aborted || this.disposed) return null;
+      // An explicit long-clip audition can fail its estimated PCM reservation
+      // before reading metadata. Consult the same bounded source-info owner
+      // so a native file-size refusal isn't misreported as transient memory.
+      if (purpose === 'selected' && error instanceof AudioWorkingSetCapacityError) {
+        const info = await this.getAudioInfoCached({
+          projectRoot: input.projectRoot, assetId: selection.asset.id, sha256: selection.asset.sha256!,
+        });
+        if (signal.aborted || this.disposed) return null;
+        checkSourceCapacity(info);
+      }
       throw error;
     }
     if (signal.aborted || this.disposed) return null;
@@ -1155,6 +1179,7 @@ export class ProductPreviewAudioTransport {
       if (expectedByteLength !== null) this.reserveReadBytes(task, expectedByteLength);
       const response = await this.readAudio(task.request);
       if (this.disposed || task.epoch !== this.cacheEpoch) throw new Error('Obsolete audio read.');
+      checkSourceCapacity(response);
       if (!response.ok || response.status !== 'ready') throw new Error('Audio read failed.');
       if (response.assetId !== task.request.assetId || response.mimeType !== task.selection.asset.mimeType) {
         throw new Error('Audio source metadata changed while reading.');
@@ -1287,6 +1312,7 @@ export class ProductPreviewAudioTransport {
   private async readAudioInfoByteLength(task: AudioReadTask): Promise<number | null> {
     const info = await this.getAudioInfoCached(task.request);
     if (!info) return null;
+    checkSourceCapacity(info);
     if (!info.ok || info.assetId !== task.request.assetId || info.mimeType !== task.selection.asset.mimeType) {
       throw new Error('Audio source information is unavailable.');
     }
@@ -1349,6 +1375,7 @@ export class ProductPreviewAudioTransport {
   private async loadWaveSource(state: WaveSourceReadState): Promise<void> {
     try {
       const info = await this.getAudioInfoCached(state.request);
+      checkSourceCapacity(info);
       if (info && (!info.ok || info.assetId !== state.request.assetId || info.mimeType !== state.selection.asset.mimeType)) {
         throw new Error('Audio source information is unavailable.');
       }
@@ -1372,6 +1399,7 @@ export class ProductPreviewAudioTransport {
         readResult = Promise.reject(error);
       }
       const response = await readResult;
+      checkSourceCapacity(response);
       if (!response.ok || response.status !== 'ready' || response.assetId !== state.request.assetId ||
           response.mimeType !== state.selection.asset.mimeType) {
         throw new Error('Audio read failed.');

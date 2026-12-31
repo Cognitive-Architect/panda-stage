@@ -11,6 +11,7 @@ import { DialogueService, ProjectSchema } from '../../src/domain';
 import { AssetPreviewAudioService } from '../../src/main/services/AssetPreviewAudioService';
 import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { ASSET_PREVIEW_AUDIO_MAX_BYTES, AssetPreviewAudioInfoResponseSchema } from '../../src/shared/asset-preview-audio-api';
+import { useTimelineAudio } from '../../src/renderer/features/timeline/useTimelineAudio';
 import { DialogueInspector } from '../../src/renderer/features/dialogue/DialogueInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { dialogueSelectionStore } from '../../src/renderer/stores/dialogueSelectionStore';
@@ -39,6 +40,13 @@ async function makeWav(file: string, dataBytes: number) {
 it('leaves real oversized valid recordings bindable when audition is capped, while failed sources remain distinct', async () => {
   const projectRoot = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'panda-large-audition-'));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  // The actual native size refusal must arrive before any device decode.
+  const decodeAudioData = vi.fn(() => Promise.reject(new Error('Unexpected decode of oversized source')));
+  vi.stubGlobal('AudioContext', class {
+    currentTime = 0; state = 'running'; sampleRate = 48_000; destination = {};
+    decodeAudioData = decodeAudioData;
+    async close() { this.state = 'closed'; }
+  });
   const host = document.createElement('div'); document.body.append(host);
   const root = createRoot(host);
   try {
@@ -98,6 +106,42 @@ it('leaves real oversized valid recordings bindable when audition is capped, whi
     const adopted = editorProjectStore.getSnapshot()!.project.shots[0]!;
     expect(adopted.audioClips.find(clip => clip.id === adopted.dialogues[0]!.audioClipId)?.assetId).toBe(LARGE);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const bound = editorProjectStore.getSnapshot();
+    const volume = host.querySelector<HTMLInputElement>('input[aria-label="对白后期音量"]')!;
+    expect(volume).not.toBeNull();
+    await act(async () => { volume.closest('details')!.open = true;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(volume, '50');
+      volume.dispatchEvent(new Event('input', { bubbles: true })); });
+    const readCount = readAudio.mock.calls.length;
+    for (const label of ['试听原音', '试听处理后']) {
+      const count = getAudioInfo.mock.calls.length;
+      const button = [...host.querySelectorAll('button')].find(node => node.textContent === label)!;
+      await act(async () => { button.click();
+        await vi.waitFor(() => expect(getAudioInfo.mock.settledResults[count]?.type).toBe('fulfilled')); });
+      expect(host.textContent).toContain('超过 64 MiB');
+      expect(host.textContent).toContain('未核对完整录音');
+    }
+    expect(readAudio.mock.calls.length).toBe(readCount);
+    expect(decodeAudioData).not.toHaveBeenCalled();
+    expect(editorProjectStore.getSnapshot()).toBe(bound);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    await click('[data-testid="dialogue-inspector-audio"]');
+    expect(option(NORMAL).disabled).toBe(false);
+
+    // The formal selected timeline lease must distinguish the same source cap
+    // from a real decode error, without spinning on unavailable waveforms.
+    const selected = adopted.audioClips.find(clip => clip.assetId === LARGE)!;
+    function TimelineCapacity() {
+      const result = useTimelineAudio(IDS.shot, selected, true);
+      return createElement('output', null, result.status);
+    }
+    const count = getAudioInfo.mock.calls.length;
+    await act(async () => root.render(createElement(TimelineCapacity)));
+    await act(async () => { await vi.waitFor(() => expect(getAudioInfo.mock.settledResults[count]?.type).toBe('fulfilled')); });
+    expect(host.textContent).toBe('source-capacity');
+    expect(getAudioInfo.mock.calls.length).toBe(count + 1);
+    expect(readAudio.mock.calls.length).toBe(readCount);
+
     await act(async () => { editorProjectStore.undo(); });
     expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(project.shots[0]);
   } finally {

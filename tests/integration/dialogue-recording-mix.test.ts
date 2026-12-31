@@ -56,10 +56,7 @@ async function fixture() {
   } catch (error) { await rm(parent, { recursive: true, force: true }); throw error; }
 }
 
-it('compares original and processed dialogue gain through the existing audio transport, then commits one reversible mix edit', async () => {
-  const { parent, projects, projectRoot, sourcePath, bytes, project } = await fixture();
-  const [line, other] = project.shots[0]!.dialogues;
-  const [clip, neighbor] = project.shots[0]!.audioClips;
+function mockAudioDevice(bytes: Buffer) {
   const contexts: TestContext[] = [];
   class TestContext {
     currentTime = 4; state = 'running'; sampleRate = 22050; destination = {};
@@ -79,8 +76,16 @@ it('compares original and processed dialogue gain through the existing audio tra
     async resume() { this.state = 'running'; }
     async close() { this.state = 'closed'; }
   }
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('AudioContext', TestContext);
+  return contexts;
+}
+
+it('compares original and processed dialogue gain through the existing audio transport, then commits one reversible mix edit', async () => {
+  const { parent, projects, projectRoot, sourcePath, bytes, project } = await fixture();
+  const [line, other] = project.shots[0]!.dialogues;
+  const [clip, neighbor] = project.shots[0]!.audioClips;
+  const contexts = mockAudioDevice(bytes);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
   try {
     editorProjectStore.open(projectRoot, project); shotStore.select(IDS.shot); dialogueSelectionStore.select(line!.id);
@@ -137,6 +142,156 @@ it('compares original and processed dialogue gain through the existing audio tra
     await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); dialogueSelectionStore.clear(); vi.unstubAllGlobals();
     await rm(parent, { recursive: true, force: true });
   }
+});
+
+/** Mount the same docked landscape inspector used by RightInspector during suspension. */
+async function dockedMixInspector() {
+  const { parent, projectRoot, bytes, project } = await fixture();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const contexts = mockAudioDevice(bytes);
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  const [line, neighbor] = project.shots[0]!.dialogues;
+  editorProjectStore.open(projectRoot, project); shotStore.select(IDS.shot); dialogueSelectionStore.select(line!.id);
+  const native = new AssetPreviewAudioService({ getCurrentProjectSnapshot: root => root === projectRoot ? editorProjectStore.getSnapshot() : null });
+  const readAudio = vi.fn((request: unknown) => native.read(request));
+  const getAudioInfo = vi.fn((request: unknown) => native.getInfo(request));
+  vi.stubGlobal('pandaStage', { assets: { getAudioInfo, readAudio,
+    readThumbnail: vi.fn().mockResolvedValue({ ok: false, error: { code: 'ASSET_THUMBNAIL_SOURCE_MISSING' } }) } });
+  const render = (readOnly = false, dialogueId = line!.id) => act(async () => {
+    dialogueSelectionStore.select(dialogueId);
+    root.render(createElement(DialogueInspector, { dialogueId, readOnly, docked: true, presentation: 'landscape' }));
+  });
+  const volume = () => host.querySelector<HTMLInputElement>('input[aria-label="对白后期音量"]')!;
+  const mute = () => [...host.querySelectorAll('label')].find(node => node.textContent?.includes('本句静音'))!.querySelector('input')!;
+  const outer = () => host.querySelector<HTMLDetailsElement>('[data-testid="dialogue-inspector-audio-section"]')!;
+  const click = (label: string) => act(async () => {
+    const button = [...host.querySelectorAll('button')].find(node => node.textContent === label);
+    expect(button, label).toBeDefined();
+    button!.click();
+  });
+  const setVolume = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(volume(), value);
+    volume().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const cleanup = async () => {
+    await act(async () => root.unmount()); host.remove(); editorProjectStore.clear(); dialogueSelectionStore.clear(); vi.unstubAllGlobals();
+    await rm(parent, { recursive: true, force: true });
+  };
+  await render();
+  await act(async () => { outer().open = true; volume().closest('details')!.open = true; });
+  return { host, contexts, render, volume, mute, outer, click, setVolume, getAudioInfo, readAudio, cleanup, neighbor: neighbor!.id };
+}
+
+it('retains the same recording mix draft across docked suspension without writing or resuming audio, and does not copy it to another dialogue', async () => {
+  const ui = await dockedMixInspector();
+  try {
+    const before = editorProjectStore.getSnapshot();
+    await ui.setVolume('50');
+    await ui.click('试听处理后');
+    await act(async () => { await vi.waitFor(() => expect(ui.contexts.at(-1)?.sources[0]?.start).toHaveBeenCalled()); });
+    const source = ui.contexts.at(-1)!.sources[0]!;
+    await ui.render(true);
+    expect(source.stop).toHaveBeenCalled();
+    await ui.render(false);
+    expect(ui.volume().value).toBe('50');
+    expect(ui.contexts).toHaveLength(1);
+    await act(async () => ui.mute().click());
+    await ui.render(true);
+    await ui.render(false);
+    expect(ui.volume().value).toBe('50');
+    expect(ui.mute().checked).toBe(true);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await ui.render(false, ui.neighbor);
+    expect(ui.volume().value).toBe('100');
+    expect(ui.mute().checked).toBe(false);
+  } finally { await ui.cleanup(); }
+});
+
+it('stops a live mix audition on either fold and cancels a pending read without losing the draft', async () => {
+  const ui = await dockedMixInspector();
+  try {
+    const before = editorProjectStore.getSnapshot();
+    await ui.setVolume('65');
+    const setOpen = (details: HTMLDetailsElement, open: boolean) => act(async () => {
+      details.open = open;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    const play = async () => {
+      await ui.click('试听处理后');
+      await act(async () => { await vi.waitFor(() => expect(ui.contexts.at(-1)?.sources[0]?.start).toHaveBeenCalled()); });
+      return ui.contexts.at(-1)!.sources[0]!;
+    };
+    const first = await play();
+    await setOpen(ui.outer(), false);
+    expect(first.stop).toHaveBeenCalled();
+    await setOpen(ui.outer(), true);
+    expect(ui.volume().value).toBe('65');
+    const next = await play();
+    const inner = ui.volume().closest('details')!;
+    await setOpen(inner, false);
+    expect(next.stop).toHaveBeenCalled();
+    await setOpen(inner, true);
+
+    const pending = ui.readAudio.getMockImplementation()!;
+    let finish!: () => void;
+    const barrier = new Promise<void>(resolve => { finish = resolve; });
+    const delayed = ui.readAudio.mockImplementationOnce(async request => {
+      const response = await pending(request);
+      await barrier;
+      return response;
+    });
+    const calls = delayed.mock.calls.length;
+    await ui.click('试听处理后');
+    await act(async () => { await vi.waitFor(() => expect(delayed.mock.calls.length).toBe(calls + 1)); });
+    const loading = ui.contexts.at(-1)!;
+    await setOpen(ui.outer(), false);
+    expect(loading.state).toBe('closed');
+    finish();
+    await act(async () => { await delayed.mock.results.at(-1)?.value; });
+    expect(loading.sources).toHaveLength(0);
+    expect(ui.host.textContent).not.toContain('停止混音试听');
+    await setOpen(ui.outer(), true);
+    expect(ui.volume().value).toBe('65');
+    await play();
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { await ui.cleanup(); }
+});
+
+it('reports an exact source capacity response separately from unavailable recording data in both mix auditions', async () => {
+  const ui = await dockedMixInspector();
+  try {
+    const before = editorProjectStore.getSnapshot();
+    const capacity = { ok: false as const, error: { code: 'ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED' as const,
+      assetId: AUDIO, message: 'The audio source exceeds the 64 MiB audition capacity; the complete source has not been verified.' } };
+    ui.getAudioInfo.mockResolvedValueOnce(capacity);
+    await ui.click('试听原音');
+    await act(async () => { await vi.waitFor(() => expect(ui.host.textContent).toContain('超过 64 MiB')); });
+    expect(ui.readAudio).not.toHaveBeenCalled();
+
+    // The formal read seam may also yield a capacity response; don't erase it
+    // just because source metadata was available.
+    ui.readAudio.mockResolvedValueOnce(capacity);
+    await ui.setVolume('50');
+    await ui.click('试听处理后');
+    await act(async () => { await vi.waitFor(() => expect(ui.readAudio.mock.settledResults[0]?.type).toBe('fulfilled')); });
+    expect(ui.host.textContent).toContain('超过 64 MiB');
+    expect(ui.contexts.every(context => context.sources.length === 0)).toBe(true);
+
+    ui.readAudio.mockResolvedValueOnce({ ok: false, error: { code: 'ASSET_PREVIEW_AUDIO_READ_FAILED',
+      assetId: AUDIO, message: 'The audio source is unavailable.' } });
+    await ui.click('试听处理后');
+    await act(async () => { await vi.waitFor(() => expect(ui.readAudio.mock.settledResults[1]?.type).toBe('fulfilled')); });
+    expect(ui.host.textContent).toContain('核对音源与设备');
+    expect(ui.host.textContent).not.toContain('超过 64 MiB');
+    await ui.click('试听处理后');
+    await act(async () => { await vi.waitFor(() => expect(ui.contexts.at(-1)?.sources[0]?.start).toHaveBeenCalled()); });
+    expect(ui.contexts.at(-1)?.gains[0]?.gain.value).toBe(0.5);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally { await ui.cleanup(); }
 });
 
 it.skipIf(process.env.PANDA_STAGE_REAL_MIX !== '1')('uses the same gain and mute in actual formal encoded output, keeping source timing and unaffected dialogue', async () => {
