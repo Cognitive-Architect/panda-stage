@@ -26,6 +26,7 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
   authorizationRefs: z.array(note).max(128),
   deliveryChecks: z.array(note).max(32),
   update: GenesisAdaptationUpdateRequestSchema.optional(),
+  shotOrder: z.array(key).min(2).max(64).optional(),
   expectedSourceOperationId: z.uuid().nullable().optional(),
   shots: z.array(z.strictObject({
     key, fidelity: z.enum(['script-cast', 'storyboard-dialogue', 'director', 'structured']),
@@ -47,6 +48,12 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     if (row.targetShotId === undefined)
       ctx.addIssue({ code: 'custom', path: ['shots', index, 'targetShotId'], message: 'Choose exact saved Shot ID or null for new.' });
   });
+  if (sheet.shotOrder) {
+    const keys = new Set(sheet.shots.map(row => row.key));
+    if (sheet.operation !== 'update' || new Set(sheet.shotOrder).size !== sheet.shotOrder.length ||
+        sheet.shotOrder.some(key => !keys.has(key)))
+      ctx.addIssue({ code: 'custom', path: ['shotOrder'], message: 'Order uses distinct keys from this update.' });
+  }
   if (sheet.shots.reduce((length, row) => length + row.script.length + 5, 0) > 32_000)
     ctx.addIssue({ code: 'custom', path: ['shots'], message: 'Combined script exceeds existing 32,000-character limit.' });
   if (sheet.previewShotKey && !sheet.shots.some(row => row.key === sheet.previewShotKey))

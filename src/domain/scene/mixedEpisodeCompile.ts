@@ -5,6 +5,7 @@ import { stableReceiptJson } from './stable-receipt-json';
 import type { EpisodeCompileMixedSheet } from '../../shared/episode-compile-sheet';
 import type { Asset } from '../models/asset';
 import type { Project } from '../models/project';
+import { validateProjectEdit } from '../editor-project-edit';
 import { collectExportPreparationMedia } from '../export-preparation';
 import { recordingPermission } from '../models/eventSound';
 import { readImageSourceEvidence } from '../services/PartSourceEvidenceService';
@@ -116,7 +117,42 @@ function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
     if (!areJsonValuesEqual({ ...shot, name: next.name, dialogues: expectedDialogues }, next)) return undefined;
     changedShotIds.push(shot.id);
   }
-  return { project: changedShotIds.length ? candidate : project, changedShotIds, createdShots, removedShotIds };
+  const local = { project: changedShotIds.length ? candidate : project, changedShotIds,
+    contentChangedShotIds: changedShotIds, createdShots, removedShotIds };
+  if (!sheet.shotOrder) return { ...local, order: undefined };
+
+  // Resolve explicit keys before moving only their occupied slots.
+  // The ordering of submitted edits alone never reorders existing shots.
+  const keys = sheet.shotOrder;
+  const conflict = (message: string) => ({ ...local, order: { keys, status: 'conflict' as const, message } });
+  const ids: string[] = [];
+  for (const key of keys) {
+    const index = sheet.shots.findIndex(row => row.key === key);
+    const row = plan.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+    if (!row?.shotId || row.status === 'conflict' || row.status === 'ambiguous' ||
+        sheet.update.selected && !sheet.update.selected.includes(row.key))
+      return conflict('调序需要已确认并选中的对应镜头：' + key);
+    ids.push(row.shotId);
+  }
+  const selected = new Set(ids);
+  const live = after.filter(shot => selected.has(shot.id));
+  const source = nextSources?.find(item => item.id === plan.sourceId);
+  const baseline = source?.shots.filter(row => selected.has(row.shotId));
+  if (selected.size !== keys.length || live.length !== ids.length || !source || baseline?.length !== ids.length)
+    return conflict('调序的原镜或生成记录不完整。');
+  const order = live.map(shot => shot.id);
+  if (areJsonValuesEqual(order, ids)) return { ...local, order: { keys, status: 'unchanged' as const } };
+  if (!areJsonValuesEqual(order, baseline.map(row => row.shotId))) return conflict('镜头顺序已手动调整，保留当前顺序。');
+  const byId = new Map(live.map(shot => [shot.id, shot]));
+  const bySource = new Map(baseline.map(row => [row.shotId, row]));
+  let slot = 0, origin = 0;
+  const ordered = validateProjectEdit(candidate, { ...candidate, updatedAt: new Date().toISOString(),
+    shots: after.map(shot => selected.has(shot.id) ? byId.get(ids[slot++]!)! : shot),
+    genesisScriptSources: nextSources?.map(item => item === source ? { ...item,
+      shots: source.shots.map(row => selected.has(row.shotId) ? bySource.get(ids[origin++]!)! : row) } : item),
+  });
+  return { ...local, project: ordered, order: { keys, status: 'move' as const },
+    changedShotIds: [...new Set([...changedShotIds, ...ids.filter((id, index) => id !== order[index])])] };
 }
 
 export function mixedEpisodeUpdateOperationId(project: Project, sheet: EpisodeCompileMixedSheet): string {
@@ -372,12 +408,14 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
     row.requirements.some(requirement => requirement.required)) ||
     !!updatePlan?.rows.some(row => row.status === 'retained' || row.status === 'remove-candidate');
-  const complete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
+  const contentComplete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
     (!update || !!updatePlan && !updatePlan.hasIssues) && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
   const localUpdate = !problems.length && !addsToExistingShot && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
     !shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
       row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
       row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
+  const order = localUpdate?.order ?? (sheet.shotOrder && { keys: sheet.shotOrder, status: 'unavailable' as const });
+  const complete = contentComplete && order?.status !== 'conflict' && order?.status !== 'unavailable';
   const previewIndex = sheet.shots.findIndex(row => row.key === sheet.previewShotKey);
   const previewBlocked = previewIndex >= 0 && !!shots[previewIndex] && hasRestriction(shots[previewIndex]!);
   const previewProject = finalProject;
@@ -385,7 +423,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   return {
     receipt: { status: 'planned', version: 2, source: sheet.source, operation: sheet.operation,
       productionMode: sheet.productionMode, executionSupported: !!localUpdate, complete, strictReady: sheet.productionMode === 'strict' && complete,
-      shots, problems, ...(updateRows ? { updateRows } : {}),
+      shots, problems, ...(updateRows ? { updateRows } : {}), ...(order && { order }),
       ...(previewBlocked ? { previewBlockedReason: 'restricted-material' } : {}),
       authorization: sheet.authorizationRefs.map(reference => ({ reference, status: 'unverified' })),
       deliveryChecks: sheet.deliveryChecks.map(check => ({ check, status: 'not-run' })),

@@ -659,7 +659,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         }
         if (!plan.localUpdate || sheet.productionMode === 'strict' && !plan.receipt.complete)
           return fail('INVALID_REQUEST', '本次更新含尚未支持的素材、录音、时序或未解决要求，请先核对计划。');
-        const { project, changedShotIds, createdShots, removedShotIds } = plan.localUpdate;
+        const { project, changedShotIds, contentChangedShotIds, createdShots, removedShotIds } = plan.localUpdate;
         if (!changedShotIds.length) return outcome(current.revision, { ...plan.receipt,
           status: plan.receipt.complete ? 'reused' : 'retained', sourceId: source!.id,
           sourceOperationId: source!.lastOperationId ?? null });
@@ -672,7 +672,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
           ...(createdShots.length && { createdShots }), ...(removedShotIds.length && { removedShotIds }),
           impact: { ...plan.receipt.impact, writtenShots: changedShotIds.length,
             affectedOccurrences: (current.project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
-              .filter(occurrence => changedShotIds.includes(occurrence.shotId))
+              .filter(occurrence => contentChangedShotIds.includes(occurrence.shotId))
               .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId }))) }, changedShotIds });
       }
       if (!command.shotId) return fail('INVALID_REQUEST', '旧制作单要求镜头编号。');
