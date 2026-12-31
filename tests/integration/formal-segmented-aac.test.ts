@@ -212,6 +212,15 @@ it('retains quiet continuous stereo across edits, including the overlap and fina
     // A change outside the core but inside the encoder history must rebuild both neighbours.
     pcm[2 * (Math.round(frames / 4096) * 1024 - 5 * 1024)] = 0;
     await encode(true, 2);
+    // Changing just one silent join to a quiet bed cannot evict distant sections.
+    for (const quarter of [1, 2, 3]) {
+      const cut = Math.round(frames * quarter / 4096) * 1024;
+      pcm.fill(0, (cut - 3072) * 2, (cut + 3072) * 2);
+    }
+    segments.clear();
+    await encode(false, 4);
+    pcm[2 * Math.round(frames / 4096) * 1024] = 0.01;
+    await encode(true, 2);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 30_000);
 

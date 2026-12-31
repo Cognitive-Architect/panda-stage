@@ -343,7 +343,16 @@ async function runVideoEncoderPass(
   }
   const retained = new Map<string, VideoFrame>();
   const slots = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
-  const cacheBackground = slots >= 4;
+  // Never evict a reusable complete frame to hold only its background.
+  // Skip moving-camera segments before consulting any canvas transforms.
+  const first = runs[0]!;
+  const camera = first.camera;
+  const cacheBackground = slots >= 4 && runs.length > 2 &&
+    first.model.layers.some(layer => layer.render.isBackground && layer.render.opacity === 1) &&
+    runs.every(run => run.camera?.centerX === camera?.centerX && run.camera?.centerY === camera?.centerY &&
+      run.camera?.zoom === camera?.zoom && run.camera?.rotationDeg === camera?.rotationDeg) &&
+    [...remainingRuns.values()].filter(count => count > 1).length < slots;
+  if (!cacheBackground) painter.clearBackground();
   const maxRetained = slots - (cacheBackground ? 1 : 0);
   try {
     for (let i = 0; i < runs.length; i++) {

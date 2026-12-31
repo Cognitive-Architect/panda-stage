@@ -145,15 +145,16 @@ it.each([[640, 640, 641], [640, 641, 640], [640, 640.0004, 641]])(
     const project = buildProject(), jobId = crypto.randomUUID(), shot = project.shots[0]!;
     shot.layers = shot.layers.filter(layer => layer.id === IDS.layerAsset);
     shot.backgroundLayerId = null;
-    shot.camera = { mode: 'manual', keys: [first, second, third].map((centerX, index) => ({
+    const poses = [first, second, third, 650, first, second, third, 650];
+    shot.camera = { mode: 'manual', keys: poses.map((centerX, index) => ({
       timeMs: Math.round(index * 1000 / 24), centerX, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'step',
     })) };
     expect(await send({ type: 'init', jobId, project, cameraMode: 'static',
       media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes: new Uint8Array([1]) },
         { assetId: IDS.assetChar, mimeType: 'image/png', bytes: new Uint8Array([1]) }],
-      encoderConfig: { codec: 'avc1.42001f', width: 128, height: 128, fps: 24, bitrateKbps: 100,
+      encoderConfig: { codec: 'avc1.42001f', width: 1920, height: 1080, fps: 24, bitrateKbps: 100,
         hardwareAcceleration: 'prefer-software', hardwareAccelerated: false },
-      renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 128, height: 128 } })).toMatchObject({ type: 'ready' });
+      renderSettings: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 1920, height: 1080 } })).toMatchObject({ type: 'ready' });
     const frames = [0, 41, 83].map((timeMs, frameIndex) => ({ frameIndex, timeMs, shotId: shot.id, shotLocalTimeMs: timeMs }));
     const result = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 0, frames } })
       .finally(() => clock.mockRestore());
@@ -174,6 +175,13 @@ it.each([[640, 640, 641], [640, 641, 640], [640, 640.0004, 641]])(
     expect(final[0]!.mark === final[1]!.mark).toBe(first === second);
     expect(final[0]!.mark === final[2]!.mark).toBe(first === third);
     expect(final[1]!.mark === final[2]!.mark).toBe(second === third);
+    if (distinct === 3) {
+      // No background: all four 1080p snapshots fit the existing byte budget.
+      const cycle = shot.camera.keys.map(({ timeMs }, frameIndex) =>
+        ({ frameIndex, timeMs, shotId: shot.id, shotLocalTimeMs: timeMs }));
+      expect(await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 1, frames: cycle } }))
+        .toMatchObject({ type: 'segment-done', totalFrames: 8, paintedFrames: 4 });
+    }
   });
 
 it('continues a frozen delivery only on the workers that acknowledged its preceding batch', async () => {

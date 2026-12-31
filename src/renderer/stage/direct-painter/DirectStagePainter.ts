@@ -975,8 +975,12 @@ export class DirectStagePainter {
     ctx.restore();
   }
 
-  clearCaches(retainEffects = false): void {
+  clearBackground(): void {
     this.background = undefined;
+  }
+
+  clearCaches(retainEffects = false): void {
+    this.clearBackground();
     if (!retainEffects) {
       this.effectsPool.clear();
       this.prevPartKeysByLayerId.clear();

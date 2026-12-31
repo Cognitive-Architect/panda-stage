@@ -26,12 +26,17 @@ function planCuts(pcm: Float32Array, channels: number, count: number, peak: numb
   for (let i = 1; i < count; i++) {
     const center = Math.round(i * span / packet) * packet;
     let cut: number | undefined;
-    for (let offset = 0; cut === undefined && offset < span / 4; offset += packet) {
-      for (const at of [center - offset, center + offset]) {
-        if (at < 3 * packet || at + 3 * packet > frames) continue;
-        const around = pcm.subarray((at - 3 * packet) * channels, (at + 3 * packet) * channels);
-        if (around.every(value => Math.abs(value) <= peak)) { cut = at; break; }
+    // Prefer silence independently at each seam so a new sound near one
+    // boundary cannot change the encoder input at the other boundaries.
+    for (const limit of peak ? [0, peak] : [0]) {
+      for (let offset = 0; cut === undefined && offset < span / 4; offset += packet) {
+        for (const at of [center - offset, center + offset]) {
+          if (at < 3 * packet || at + 3 * packet > frames) continue;
+          const around = pcm.subarray((at - 3 * packet) * channels, (at + 3 * packet) * channels);
+          if (around.every(value => Math.abs(value) <= limit)) { cut = at; break; }
+        }
       }
+      if (cut !== undefined) break;
     }
     if (cut === undefined) return;
     cuts.push(cut);
@@ -136,20 +141,21 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     }
     if (buffer.length !== expectedBytes) return;
     const samplesIn = new Float32Array(buffer.buffer, buffer.byteOffset, frames * channels);
-    const silent = planSilentAacCuts(samplesIn, channels);
-    const cuts = silent ?? (reuse && preparedPcm ? planQuietAacCuts(samplesIn, channels) : undefined);
+    const cuts = reuse && preparedPcm ? planQuietAacCuts(samplesIn, channels) : planSilentAacCuts(samplesIn, channels);
     const ready = performance.now();
     intervals.audioPcmMixMs = Math.round(ready - started);
     if (!cuts || canStartEncoders?.() === false) return;
 
     // Feed the same surround to both encoders. Priming and context are
     // discarded as whole AUs, never cross-faded or encoded a second time.
-    const overlap = silent ? 0 : 12 * packet;
+    const overlap = (at: number) => at === 0 || at === frames ||
+      samplesIn.subarray((at - 3 * packet) * channels, (at + 3 * packet) * channels).every(v => v === 0)
+      ? 0 : 12 * packet;
     const encode = async (end: number, index: number) => {
       signal.throwIfAborted();
       const start = cuts[index]!;
-      const from = Math.max(0, start - overlap);
-      const to = Math.min(frames, end + overlap);
+      const from = start - overlap(start);
+      const to = end + overlap(end);
       const length = to - from;
       const input = buffer.subarray(from * channels * 4, to * channels * 4);
       const key = reuse && createHash('sha256')
