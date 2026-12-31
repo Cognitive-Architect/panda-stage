@@ -1,3 +1,4 @@
+import { validateProjectEdit, withValidatedProjectBatch } from '../editor-project-edit';
 import { shotTakeOverrides } from '../services/RehearsalChanges';
 import type { ScriptDirection } from '../models/directorStyle';
 import { hasActiveDirectorPreferences, resolveScopedDirectorPreferences } from './director-preferences';
@@ -560,10 +561,12 @@ export function planScriptPerformance(
   rawInput: string,
   options: PlanScriptPerformanceOptions = {},
 ): ScriptPerformancePlan {
-  const slot = project.seriesTemplate?.spec.slots.find(row => row.kind === 'director');
-  const inheritedDirection: ScriptDirection | undefined = options.inheritDirectorPreferences !== false && hasActiveDirectorPreferences(project) ?
-    { styleId: (slot && project.seriesTemplate?.resolved?.[slot.id]) ?? slot?.defaultId ?? 'restrained', preferences: { baseStyle: 'inherit' } } : undefined;
-  return planScriptPerformanceStyle(project, rawInput, { ...options, direction: options.direction ?? inheritedDirection });
+  return withValidatedProjectBatch(project, (validatedBase) => {
+    const slot = validatedBase.seriesTemplate?.spec.slots.find(row => row.kind === 'director');
+    const inheritedDirection: ScriptDirection | undefined = options.inheritDirectorPreferences !== false && hasActiveDirectorPreferences(validatedBase) ?
+      { styleId: (slot && validatedBase.seriesTemplate?.resolved?.[slot.id]) ?? slot?.defaultId ?? 'restrained', preferences: { baseStyle: 'inherit' } } : undefined;
+    return planScriptPerformanceStyle(validatedBase, rawInput, { ...options, direction: options.direction ?? inheritedDirection });
+  });
 }
 
 function planScriptPerformanceStyle(
@@ -1157,7 +1160,7 @@ function planScriptPerformanceStyle(
         cameraShot.camera?.mode === 'manual' ||
         cameraShot.camera?.mode === 'hybrid'
           ? candidate
-          : ProjectSchema.parse({
+          : validateProjectEdit(candidate, {
               ...candidate,
               shots: candidate.shots.map((entry) =>
                 entry.id === cameraShot.id
@@ -1976,7 +1979,7 @@ function planScriptPerformanceStyle(
   }
   let finalCandidate =
     candidate && scenePlan.applicableCount > 0
-      ? ProjectSchema.parse(captureScriptDialogueAnchors(candidate, plannedPerformances.map(row => ({
+      ? validateProjectEdit(candidate, captureScriptDialogueAnchors(candidate, plannedPerformances.map(row => ({
         ...row, anchor: anchors.get(row.directiveId) ?? 'start',
       })), createId, (row, coverage) => anchorCoverage.set(row.directiveId, coverage)))
       : null;
