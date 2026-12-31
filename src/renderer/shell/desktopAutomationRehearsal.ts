@@ -4582,7 +4582,9 @@ export function executeDesktopRehearsal({ session, action }: Command, editor: Ed
         // A historical candidate with mismatched media continues to use its
         // frozen image/audio; normal confirm will reject that mismatch.
         const live = editor.current.project;
-        if (!set.retainedOrigin && live !== set.base) {
+        // A resumed draft keeps its historical view by default. An explicit
+        // partial merge must also skip conflicts with current unsaved edits.
+        if (live !== set.base && (!set.retainedOrigin || policy === 'skip-conflicts')) {
           const onLive = () => applyRehearsalChanges(live, resolvedChanges, set.scopeOptions);
           let planned = onLive();
           if (policy === 'skip-conflicts') {
