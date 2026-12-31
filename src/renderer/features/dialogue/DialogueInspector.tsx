@@ -4,7 +4,8 @@ import { DialogueVoiceSpliceControls } from './DialogueVoiceSpliceControls';
 import { DialogueAnchors } from './DialogueAnchors';
 import { readClipOnset } from './clipOnset';
 import { DialogueEdgeTrimControl } from './DialogueEdgeTrimControl';
-import { canTrimBoundAudioEdges } from '../../../domain/services/DialogueService';
+import { canMixIndependentRecording, canTrimBoundAudioEdges } from '../../../domain/services/DialogueService';
+import { DialogueRecordingMixControl } from './DialogueRecordingMixControl';
 import { MouthPoseDraftControl } from './MouthPoseDraftControl';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock3, MessageSquareText, Play, Trash2, UserRound, Volume2 } from 'lucide-react';
@@ -705,6 +706,13 @@ export function DialogueInspector({
         apply={crop => {
           if (!report('audio', () => dialogueStore.trimBoundAudioEdges({ dialogueId: dialogue.id, ...crop }), '无法应用首尾裁切。')) throw Error('无法应用首尾裁切。');
         }} />}
+      {!readOnly && snapshot && audioAsset?.sha256 && canMixIndependentRecording(shot, dialogue) && <DialogueRecordingMixControl
+        key={JSON.stringify([instance, snapshot.revision, shot.id, dialogue.id, audioClip.id])}
+        snapshot={snapshot} clip={audioClip}
+        isCurrent={() => editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance &&
+          shotStore.getCurrentShotId() === shot.id && isCurrentDockedTarget() &&
+          (!timelinePresentation || dialogueSelectionStore.getSelectedDialogueId() === dialogue.id)}
+        apply={mix => { report('audio', () => dialogueStore.mixBoundRecording(dialogue.id, mix), '无法调整对白混音。'); }} />}
     </details>
   ) : null;
   // Audition uses the existing bounded project-source reader/player. It never

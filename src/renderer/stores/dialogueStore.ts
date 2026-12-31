@@ -280,6 +280,10 @@ export class DialogueStore {
     this.editShot((project, shotId) => this.service.trimBoundAudioEdges(project, { ...input, shotId }), '裁切对白首尾静音');
   }
 
+  mixBoundRecording(dialogueId: string, mix: { volume: number; muted: boolean }): void {
+    this.editShot((project, shotId) => this.service.setIndependentRecordingMix(project, shotId, dialogueId, mix), '调整对白混音');
+  }
+
   unbindAudio(dialogueId: string): void {
     this.editShot(
       (project, shotId) => this.service.unbindAudio(project, shotId, dialogueId),

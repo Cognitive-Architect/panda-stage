@@ -24,6 +24,7 @@ import {
   type Shot,
 } from '../models';
 import { integerFrameSpanMs } from '../timeline/frame-grid';
+import { audioClipGain } from '../audio-contract';
 
 const MIN_TIMED_DIALOGUE_DURATION_MS = 1;
 
@@ -328,6 +329,17 @@ export function canTrimBoundAudioEdges(shot: Shot, dialogueId: string): boolean 
     (cue.driver.kind === 'audio' && cue.driver.id === clip.id) ||
     (cue.driver.kind === 'dialogue' && cue.driver.id === dialogueId) ||
     (cue.driver.kind === 'event' && linkedEvents.has(cue.driver.id)));
+}
+
+/** A single original recording, not a shared bound clip or one part of a splice. */
+function independentRecordingClip(shot: Shot, dialogue: Dialogue): AudioClip | undefined {
+  const clip = shot.audioClips.find(row => row.id === dialogue.audioClipId && row.role === 'dialogue');
+  return !clip || dialogue.voiceSplice || shot.dialogues.some(row => row.id !== dialogue.id &&
+    (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id))) ? undefined : clip;
+}
+
+export function canMixIndependentRecording(shot: Shot, dialogue: Dialogue): boolean {
+  return !shot.sharedSceneLink && !!independentRecordingClip(shot, dialogue);
 }
 
 export interface ResizeBoundAudioEndInput {
@@ -828,14 +840,29 @@ export class DialogueService {
   setIndependentRecordingMuted(project: Project, shotId: string, dialogueId: string, muted: boolean): Project {
     const shot = this.shot(project, shotId);
     const line = this.dialogue(shot, dialogueId);
-    const clip = shot.audioClips.find(row => row.id === line.audioClipId && row.role === 'dialogue');
-    if (!clip || line.voiceSplice || shot.dialogues.some(row => row.id !== line.id &&
-      (row.audioClipId === clip.id || row.voiceSplice?.clips.some(part => part.id === clip.id)))) {
+    const clip = independentRecordingClip(shot, line);
+    if (!clip) {
       throw new Error('请选择独立的原对白录音。');
     }
     if ((clip.muted ?? false) === muted) return project;
     return this.replaceShot(project, shot.id, { ...shot, audioClips: shot.audioClips.map(row =>
       row.id === clip.id ? { ...row, muted: muted ? true : undefined } : row) });
+  }
+
+  /** Post-recording mix is a shot-local clip edit, never a synthesis setting. */
+  setIndependentRecordingMix(project: Project, shotId: string, dialogueId: string, mix: { volume: number; muted: boolean }): Project {
+    assertShotEditable(project, shotId);
+    const shot = this.shot(project, shotId);
+    const line = this.dialogue(shot, dialogueId);
+    const clip = independentRecordingClip(shot, line);
+    if (!clip || shot.sharedSceneLink) throw new Error('请选择独立的原镜头对白录音。');
+    const volume = audioClipGain(mix.volume);
+    if (volume === clip.volume && mix.muted === (clip.muted ?? false)) return project;
+    const updated = { ...clip, volume };
+    if (mix.muted) updated.muted = true; else delete updated.muted;
+    // Do not reconcile timing, mouth events or anchors when only gain changes.
+    return this.finish(project, { ...project, shots: project.shots.map(row => row.id === shotId
+      ? { ...row, audioClips: row.audioClips.map(old => old.id === clip.id ? updated : old) } : row) });
   }
 
   replaceText(project: Project, search: DialogueTextSearch, replacement: string, match?: DialogueTextMatch): Project {
