@@ -192,6 +192,21 @@ it('explicitly keeps a native Project draft across a server restart without expo
       action: { kind: 'preview', setId: historical.setId, candidateId: historical.candidate.id, shotId },
     })).toMatchObject({ ok: true, data: { status: 'previewed' } });
     expect(preview?.shots[0]?.name).toBe('候选镜头');
+    // A retained take can still contribute its camera after the director edits the title.
+    const handEdit = editorProjectStore.getSnapshot()!;
+    const pickBoth = { kind: 'combine', setId: historical.setId, label: '镜名和运镜',
+      picks: [{ candidateId: historical.candidate.id, paths: historical.candidate.paths }] };
+    expect(await byWorkbench(pickBoth)).toMatchObject({ ok: true, data: { historicalOnly: true, appliedCount: 2 } });
+    const cameraOnly = await byWorkbench({ ...pickBoth, conflictPolicy: 'skip-conflicts' });
+    expect(cameraOnly).toMatchObject({ ok: true, data: { appliedCount: 1, historicalOnly: false,
+      skippedConflicts: [[{ field: 'shots' }, { id: shotId }, { field: 'name' }]], candidate: { changed: 1 } } });
+    expect(editorProjectStore.getSnapshot()).toBe(handEdit);
+    expect(await byWorkbench({ kind: 'confirm', setId: historical.setId, candidateId: cameraOnly.data.candidate.id }))
+      .toMatchObject({ ok: true, data: { status: 'confirmed', changed: true } });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]).toMatchObject({ name: '不同的人工精修', camera: { mode: 'manual' } });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(handEdit.project);
+    expect(editorProjectStore.getSnapshot()!.dirty).toBe(true);
     const different = await submit({ kind: 'derive', setId: historical.setId, candidateId: historical.candidate.id,
       variant: { label: '从旧版继续', operations: [{ name: 'shot.rename', shotId, title: '旧版的派生候选' }] } });
     expect(await submit({ kind: 'confirm', setId: different.setId, candidateId: different.candidate.id }))
@@ -449,6 +464,9 @@ it('explicitly keeps a native Project draft across a server restart without expo
     });
     expect(pickedOldTitle).toMatchObject({ appliedCount: 2, historicalOnly: true, mediaChangedIds: [assetId],
       candidate: { changed: 2, historicalOnly: true } });
+    expect(await byWorkbench({ kind: 'combine', setId: fromDelta.setId, label: '旧素材只合无冲突项',
+      conflictPolicy: 'skip-conflicts', picks: [{ candidateId: fromDelta.candidate.id, paths: fromDelta.candidate.paths }] }))
+      .toMatchObject({ ok: true, data: { historicalOnly: true, mediaChangedIds: [assetId] } });
     expect(await byWorkbench({ kind: 'preview', setId: fromDelta.setId, candidateId: pickedOldTitle.candidate.id, shotId }))
       .toMatchObject({ ok: true, data: { status: 'previewed' } });
     expect(preview?.shots[0]?.layers[0]?.source).toEqual({ kind: 'asset', assetId });
@@ -597,6 +615,9 @@ it('explicitly keeps a native Project draft across a server restart without expo
     expect(await byWorkbench({ kind: 'preview', ...resumedConflict, shotId })).toMatchObject({ ok: true, data: { status: 'previewed' } });
     expect(preview?.shots.find(shot => shot.id === shotId)).toEqual({ ...oldShot, name: '冲突前原候选' });
     await expect(submit({ kind: 'confirm', ...resumedConflict })).rejects.toMatchObject({ stdout: expect.stringContaining('只用于比较') });
+    expect(await byWorkbench({ kind: 'combine', setId: conflict.setId, label: '冲突留存不可重组',
+      conflictPolicy: 'skip-conflicts', picks: [{ candidateId: conflict.candidate.id, paths: conflict.candidate.paths }] }))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST', message: expect.stringContaining('只用于比较') });
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.name).toBe('后来手修');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(await readFile(documentFile)).toEqual(protectedBytes);
