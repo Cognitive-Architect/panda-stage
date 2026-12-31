@@ -779,11 +779,21 @@ it('does not allow a legacy submit to claim a previously admitted compile identi
     const original = await settle(id);
     expect(original).toMatchObject({ status: 'completed' });
     await restart();
-    const competing = await call('episode.produce', { operationId: id, action: unavailableLegacySubmission(source, legacyOutput) });
+    const compete = () => call('episode.produce', { operationId: id, action: unavailableLegacySubmission(source, legacyOutput) });
+    const { open } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let duringRead: CompileFixtureResult | undefined;
+    const probe = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === original.receiptPath && args[1] === 'r') duringRead = await compete();
+      return open(...args);
+    });
+    try {
+      expect(await submit(id, action)).toMatchObject({ status: 'completed', projectId: original.projectId });
+      expect(duringRead).toMatchObject({ status: 'conflict' });
+    } finally { probe.mockRestore(); }
+    const competing = await compete();
     expect(competing).toMatchObject({ status: 'conflict' });
     expect(JSON.stringify(competing)).not.toContain(original.projectRoot);
     expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId, projectRoot: original.projectRoot });
-    expect(await submit(id, action)).toMatchObject({ status: 'completed', projectId: original.projectId });
     expect(await readdir(legacyOutput)).toEqual([]);
     expect(await readdir(output)).toEqual(['第一次.pandastage']);
   });

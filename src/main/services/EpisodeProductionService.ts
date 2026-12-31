@@ -434,12 +434,12 @@ export class EpisodeProductionService {
   constructor(private readonly services: Services) {}
 
   private compileAdmission = new ProjectOperationCoordinator();
-  private pendingCompileId?: string;
+  private pendingCompile?: { operationId: string; confirmed: boolean };
 
   run(request: EpisodeProductionRequest, access: Access) {
     // One native production owner: a legacy submit must not start while a
     // compile request is acquiring its durable operation identity.
-    if (request.action.kind === 'submit' && this.pendingCompileId) return { status: 'busy' };
+    if (request.action.kind === 'submit' && this.pendingCompile) return { status: 'busy' };
     return this.runJob(request, access);
   }
 
@@ -448,12 +448,14 @@ export class EpisodeProductionService {
     const { action, operationId } = request;
     const hash = createHash('sha256').update(JSON.stringify(action)).digest('hex');
     const conflict = { status: 'conflict', message: '此编号已用于另一份制作单。' };
-    if (this.pendingCompileId) {
+    if (this.pendingCompile) {
       // Do not queue behind the active reservation or try to read its locked key.
       // Other durable IDs can still prove a conflict without admitting a new job.
       const live = this.jobs.get(operationId);
       if (live && (live.compile || live.hash !== hash)) return conflict;
-      if (operationId !== this.pendingCompileId) {
+      if (operationId === this.pendingCompile.operationId) {
+        if (this.pendingCompile.confirmed) return conflict;
+      } else {
         const prior = await recovery.read(operationId).catch(() => null);
         if (prior && (prior.kind !== 'legacy' || prior.hash !== hash)) return conflict;
       }
@@ -525,12 +527,13 @@ export class EpisodeProductionService {
       // Hold before the awaited lookup, not merely before publication. A
       // same-ID legacy job could enter and even settle behind a stale capture.
       const exclusiveAdmission = action.kind === 'submit';
-      if (exclusiveAdmission) this.pendingCompileId = operationId;
+      if (exclusiveAdmission) this.pendingCompile = { operationId, confirmed: false };
       let undispatched: Progress | undefined;
       try {
         const checkpoint = await recovery.read(operationId);
         if (checkpoint) {
           if (checkpoint.kind === 'legacy') return { status: 'conflict', message: '此编号已用于另一份制作单。' };
+          if (this.pendingCompile) this.pendingCompile.confirmed = true;
           assertReadDestination(access, checkpoint.destination, checkpoint.projectId);
           if (hash && checkpoint.hash !== hash) return { status: 'conflict', message: '此编号已用于另一份制作单。' };
           if (action.kind === 'cancel' && !access.canOperateLexical(checkpoint.destination, 5, undefined, true)) throw new EpisodeAccessDenied(5);
@@ -580,7 +583,7 @@ export class EpisodeProductionService {
         if (undispatched) Object.assign(undispatched, { phase: cause instanceof EpisodeAccessDenied ? '权限暂停' : '准备', message });
         return undispatched ? { ...undispatched } : { status: 'failed', operationId, message };
       } finally {
-        if (exclusiveAdmission) this.pendingCompileId = undefined;
+        if (exclusiveAdmission) this.pendingCompile = undefined;
       }
     });
   }
@@ -902,11 +905,15 @@ export class EpisodeProductionService {
       const document = JSON.stringify(receipt, null, 2);
       assertAccess();
       progress.phase = '交付';
-      const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, document, assertAccess);
+      let assertPublished: (() => void) | undefined;
+      const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, document, assertAccess,
+        check => { assertPublished = check; });
       // The receipt carries the operation ID across a lost acknowledgement.
       // Bind only published projects, so a pre-publication failure can retry.
       await legacy?.bindProject(project.id);
       assertOutput(parentDirectory); assertOutput(parent);
+      if (!assertPublished) throw new OwnedDirectoryChangedError();
+      assertPublished();
       Object.assign(progress, { status: 'completed', phase: '完工', projectRoot: saved.projectRoot,
         projectId: project.id, receiptPath, shotCount: shots.length });
     } finally {

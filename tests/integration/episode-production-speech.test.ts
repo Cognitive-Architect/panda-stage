@@ -189,6 +189,24 @@ it('uses exact local speech requests once and maps their native recordings to ea
     expect(payloads).toHaveLength(3);
     expect((await new ProjectService().openReadOnly(moved)).project.id).toBe(project.id);
     expect((await new ProjectService().openReadOnly(root)).project.id).toBe(replacementProject.id);
+
+    const movedId = randomUUID();
+    const lateMove = vi.spyOn(ProjectService.prototype, 'publishEpisode').mockImplementationOnce(async function (this: ProjectService, ...args) {
+      const saved = await realPublish.apply(this, args);
+      await rename(saved.projectRoot, path.join(output, '外部移走.pandastage'));
+      return saved;
+    });
+    try {
+      const order = (action: object) => connection!.run('episode.produce', {
+        operationId: movedId, sessionId: connection!.sessionId, action,
+      });
+      const request = { ...uncertainAction, sheet: { ...uncertainAction.sheet, name: '交付时移走' } };
+      await order(request);
+      await vi.waitFor(async () => expect((await order({ kind: 'status' })).data.status).not.toBe('running'), { timeout: 6000 });
+      expect(await order({ kind: 'status' })).toMatchObject({ data: { status: 'failed' } });
+      expect(await order(request)).toMatchObject({ data: { status: 'unknown' } });
+      expect(payloads).toHaveLength(4);
+    } finally { lateMove.mockRestore(); }
   } finally {
     await connection?.stop(); shelf.close(); cast.mockRestore(); locality.mockRestore(); speech.spawn.mockReset();
     await rm(directory, { recursive: true, force: true });
