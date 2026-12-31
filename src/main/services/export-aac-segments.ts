@@ -15,14 +15,18 @@ export function planSilentAacCuts(pcm: Float32Array, channels: number, count = g
 // For an already mixed continuous bed, use only low-level sections on
 // *both* channels. The encoder also receives real samples beyond each cut.
 export function planQuietAacCuts(pcm: Float32Array, channels: number) {
-  return planCuts(pcm, channels, groups, 0.04);
+  // 24 seconds is exactly 1,125 AAC packets. Anchor long mixes to the
+  // start so extending the tail doesn't move unrelated voice boundaries.
+  const span = 1125 * packet;
+  const count = Math.round(pcm.length / channels / span);
+  const fine = count > groups ? planCuts(pcm, channels, count, 0.04, span) : undefined;
+  return fine ?? planCuts(pcm, channels, groups, 0.04);
 }
 
-function planCuts(pcm: Float32Array, channels: number, count: number, peak: number) {
+function planCuts(pcm: Float32Array, channels: number, count: number, peak: number, span = pcm.length / channels / count) {
   const frames = pcm.length / channels;
-  if (![1, 2].includes(channels) || !Number.isSafeInteger(frames) || count < 2 || count > groups) return;
+  if (![1, 2].includes(channels) || !Number.isSafeInteger(frames) || count < 2 || (!peak && count > groups)) return;
   const cuts = [0];
-  const span = frames / count;
   for (let i = 1; i < count; i++) {
     const center = Math.round(i * span / packet) * packet;
     let cut: number | undefined;
@@ -190,22 +194,30 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
             ? length % packet || packet : packet))) return;
       return { bytes, track, key, skip: index ? 1 + (start - from) / packet : 0, tail: (to - end) / packet };
     };
-    const tracks = [];
-    if (reuse && !reuse.parallel) {
-      for (const [index, end] of cuts.slice(1).entries()) {
-        if (index && canStartEncoders?.() === false) return;
-        const part = await encode(end, index);
-        if (!part) return;
-        tracks.push(part);
+    // Cache hits should not make two misses on opposite sides of a
+    // group boundary wait for each other. Keep the same process limit.
+    const tracks: NonNullable<Awaited<ReturnType<typeof encode>>>[] = [];
+    const lanes = reuse && !reuse.parallel ? 1 : groups;
+    let next = 0;
+    const runLane = async () => {
+      while (next < cuts.length - 1) {
+        const i = next++;
+        signal.throwIfAborted();
+        if (i >= lanes && canStartEncoders?.() === false) {
+          next = cuts.length;
+          return false;
+        }
+        const track = await encode(cuts[i + 1]!, i);
+        if (!track) return false;
+        tracks[i] = track;
       }
-    } else {
-      const results = await Promise.allSettled(cuts.slice(1).map(encode));
-      for (const result of results) if (result.status === 'fulfilled' && result.value) tracks.push(result.value);
-    }
+      return true;
+    };
+    const jobs = await Promise.allSettled(Array.from({ length: lanes }, runLane));
     signal.throwIfAborted();
+    if (jobs.some(job => job.status !== 'fulfilled' || !job.value)) return;
     const encoded = performance.now();
     intervals.aacSegmentEncodeMs = Math.round(encoded - ready);
-    if (tracks.length !== groups) return;
     const first = tracks[0]!.track;
     if (tracks.some(({ track }) => track.channels !== first.channels ||
         !Buffer.from(first.audioSpecificConfig).equals(track.audioSpecificConfig))) return;

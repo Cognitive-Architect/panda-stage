@@ -59,6 +59,10 @@ export interface IncrementalAudioMixCacheOptions {
 export interface MixPlanIncrementallyOptions {
   /** Optional content-hash map keyed by `clip.sourcePath` (e.g., frozen SHA-256). */
   readonly contentKeys?: ReadonlyMap<string, string>;
+  readonly batch?: {
+    accepts(sourcePath: string): boolean;
+    decode(sourcePaths: string[], signal: AbortSignal): Promise<DecodedStereoClip[] | null>;
+  };
   readonly preservePitchDefault?: boolean;
   readonly signal?: AbortSignal;
 }
@@ -297,14 +301,10 @@ export class IncrementalAudioMixCache {
 
   private async decodeClip(
     sourcePath: string,
-    cacheKey: string,
     playbackRate: number,
     preservePitch: boolean,
     signal?: AbortSignal,
-  ): Promise<{ clip: DecodedStereoClip; hit: boolean } | null> {
-    const existing = this.clipCache.get(cacheKey);
-    if (existing) return { clip: existing, hit: true };
-
+  ): Promise<DecodedStereoClip | null> {
     signal?.throwIfAborted();
     if (playbackRate === 1) {
       try {
@@ -314,13 +314,7 @@ export class IncrementalAudioMixCache {
         const info = probeWavBytes(raw);
         if (info.channels <= 2 && info.sampleRate === TARGET_SAMPLE_RATE) {
           const stereo = decodeWavToStereoFloat32(raw, info);
-          const decoded: DecodedStereoClip = {
-            sampleRate: TARGET_SAMPLE_RATE,
-            frameCount: info.frameCount,
-            stereo,
-          };
-          this.clipCache.set(cacheKey, decoded, stereo.byteLength);
-          return { clip: decoded, hit: false };
+          return { sampleRate: TARGET_SAMPLE_RATE, frameCount: info.frameCount, stereo };
         }
       } catch (error) {
         if (signal?.aborted) throw error;
@@ -329,10 +323,7 @@ export class IncrementalAudioMixCache {
     }
 
     if (!this.decodeNonWav) return null;
-    const decoded = await this.decodeNonWav(sourcePath, { playbackRate, preservePitch }, signal);
-    if (!decoded) return null;
-    this.clipCache.set(cacheKey, decoded, decoded.stereo.byteLength);
-    return { clip: decoded, hit: false };
+    return this.decodeNonWav(sourcePath, { playbackRate, preservePitch }, signal);
   }
 
   async mixPlan(
@@ -399,6 +390,7 @@ export class IncrementalAudioMixCache {
         sourcePath: string;
         playbackRate: number;
         preservePitch: boolean;
+        uses: number;
       }>();
       const clipCacheKeyFor = (clip: ExportAudioMixPlanClip): string => {
         const base = contentKeys?.get(clip.sourcePath) ?? clip.sourcePath;
@@ -413,9 +405,11 @@ export class IncrementalAudioMixCache {
         for (const clip of plan.clips) {
           if (clip.endMs <= startMs || clip.startMs >= endMs) continue;
           const key = clipCacheKeyFor(clip);
-          if (!neededClips.has(key)) {
+          const known = neededClips.get(key);
+          if (known) known.uses++;
+          else {
             neededClips.set(key, {
-              sourcePath: clip.sourcePath,
+              uses: 1, sourcePath: clip.sourcePath,
               playbackRate: clip.playbackRate ?? 1,
               preservePitch: clip.preservePitch ?? preservePitchDefault,
             });
@@ -424,9 +418,30 @@ export class IncrementalAudioMixCache {
       }
 
       const decodedByKey = new Map<string, DecodedStereoClip>();
-      // Decode needed clips with bounded parallelism (up to 4) and linked sibling abort.
-      const entries = [...neededClips.entries()];
-      const concurrency = Math.min(2, Math.max(1, entries.length));
+      // Look up all hits before admitting any misses. Keep two decoder lanes,
+      // grouping only verified, normal-speed inputs with independent outputs.
+      const missing = [...neededClips].filter(([key]) => {
+        const hit = this.clipCache.get(key);
+        if (hit) decodedByKey.set(key, hit);
+        return !hit;
+      });
+      decodedCacheHits = decodedByKey.size;
+      decodedCacheMisses = missing.length;
+      const entries: (typeof missing)[] = [];
+      let batch: typeof missing = [];
+      for (const entry of missing) {
+        const spec = entry[1];
+        if (spec.playbackRate === 1 && options.batch?.accepts(spec.sourcePath)) {
+          if (!batch.length || batch.length === 6) {
+            batch = [];
+            entries.push(batch);
+          }
+          batch.push(entry);
+        } else {
+          entries.push([entry]);
+        }
+      }
+      const concurrency = Math.min(2, entries.length);
       const localAbort = new AbortController();
       const onParentAbort = () => localAbort.abort(signal?.reason);
       signal?.addEventListener('abort', onParentAbort, { once: true });
@@ -436,23 +451,21 @@ export class IncrementalAudioMixCache {
         await Promise.all(
           Array.from({ length: concurrency }, async () => {
             while (cursor < entries.length && !decodeFailed && !localAbort.signal.aborted) {
-              const idx = cursor++;
-              const [key, spec] = entries[idx]!;
-              const res = await this.decodeClip(
-                spec.sourcePath,
-                key,
-                spec.playbackRate,
-                spec.preservePitch,
-                localAbort.signal,
-              );
-              if (!res) {
-                decodeFailed = true;
-                localAbort.abort();
-                return;
+              const group = entries[cursor++]!;
+              const clips = group.length > 1 && options.batch
+                ? await options.batch.decode(group.map(([, spec]) => spec.sourcePath), localAbort.signal).catch(() => null)
+                : null;
+              for (const [i, [key, spec]] of group.entries()) {
+                if (localAbort.signal.aborted) return;
+                const clip = clips?.length === group.length ? clips[i] :
+                  await this.decodeClip(spec.sourcePath, spec.playbackRate, spec.preservePitch, localAbort.signal);
+                if (!clip) {
+                  decodeFailed = true;
+                  localAbort.abort();
+                  return;
+                }
+                decodedByKey.set(key, clip);
               }
-              if (res.hit) decodedCacheHits++;
-              else decodedCacheMisses++;
-              decodedByKey.set(key, res.clip);
             }
           }),
         );
@@ -461,6 +474,12 @@ export class IncrementalAudioMixCache {
       }
       signal?.throwIfAborted();
       if (decodeFailed) return null;
+
+      // Admit recurring beds and effects last so short one-off recordings
+      // cannot evict them just because their decoder finished later.
+      for (const [key, clip] of [...decodedByKey].sort(([a], [b]) => neededClips.get(a)!.uses - neededClips.get(b)!.uses)) {
+        this.clipCache.set(key, clip, clip.stereo.byteLength);
+      }
 
       for (const w of missedWindows) {
         signal?.throwIfAborted();

@@ -30,7 +30,7 @@ import {
   encodeStereoPcm16Wav,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
-import { ByteBoundedLru, IncrementalAudioMixCache } from './audio-incremental-mix';
+import { ByteBoundedLru, IncrementalAudioMixCache, type DecodedStereoClip } from './audio-incremental-mix';
 import { HashService } from './HashService';
 import { probeMp3Bytes } from './mp3-header';
 import {
@@ -442,8 +442,8 @@ export class FFmpegAdapter {
     this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? new NodeProcessRunner();
     this.incrementalAudioCache = new IncrementalAudioMixCache({
-      decodeNonWavToStereo48k: (sourcePath, opts, signal) =>
-        this.decodeAudioClipToStereo48k(sourcePath, opts, signal),
+      decodeNonWavToStereo48k: async (sourcePath, opts, signal) =>
+        (await this.decodeAudioClipsToStereo48k([sourcePath], opts, signal))?.[0] ?? null,
     });
   }
 
@@ -452,16 +452,16 @@ export class FFmpegAdapter {
     this.encodedAudio.clear();
   }
 
-  private async decodeAudioClipToStereo48k(
-    sourcePath: string,
+  private async decodeAudioClipsToStereo48k(
+    sourcePaths: string[],
     opts: { readonly playbackRate: number; readonly preservePitch: boolean },
     signal?: AbortSignal,
-  ): Promise<{ readonly sampleRate: 48_000; readonly frameCount: number; readonly stereo: Float32Array } | null> {
+  ): Promise<DecodedStereoClip[] | null> {
     if (this.customRunner) return null;
     const rate = opts.playbackRate;
     if (!Number.isFinite(rate) || rate <= 0) return null;
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-adec-'));
-    const outFile = path.join(dir, 'clip.f32');
+    const files = sourcePaths.map((_, i) => path.join(dir, i + '.f32'));
     try {
       const filters: string[] = [];
       if (rate !== 1) {
@@ -486,26 +486,28 @@ export class FFmpegAdapter {
       }
       filters.push('aresample=48000');
       const args = [
-        '-y',
-        '-v', 'error',
-        '-i', sourcePath,
-        '-af', filters.join(','),
-        '-ar', '48000',
-        '-ac', '2',
-        '-c:a', 'pcm_f32le',
-        '-f', 'f32le',
-        outFile,
+        '-y', '-v', 'error',
+        ...sourcePaths.flatMap(file => ['-i', file]),
+        ...files.flatMap((outFile, i) => [
+          ...(files.length > 1 ? ['-map', i + ':a:0'] : []),
+          '-af', filters.join(','), '-ar', '48000', '-ac', '2', '-c:a', 'pcm_f32le', '-f', 'f32le', outFile,
+        ]),
       ];
       const res = await this.runProcess(this.ffmpegPath, args, { signal });
       signal?.throwIfAborted();
       if (res.code !== 0) return null;
-      const decoded = await lstat(outFile);
-      if (!decoded.isFile() || decoded.size > 128 * 1024 ** 2) return null;
-      const raw = await readFile(outFile, { signal });
-      if (raw.byteLength < 8 || raw.byteLength % 8 !== 0) return null;
-      const aligned = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-      const stereo = new Float32Array(aligned);
-      return { sampleRate: 48_000, frameCount: stereo.length / 2, stereo };
+      const decoded: DecodedStereoClip[] = [];
+      for (const file of files) {
+        const info = await lstat(file);
+        if (!info.isFile() || info.size > 128 * 1024 ** 2) return null;
+        const raw = await readFile(file, { signal });
+        if (raw.byteLength < 8 || raw.byteLength % 8 !== 0) return null;
+        const stereo = raw.byteOffset % 4 === 0
+          ? new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4)
+          : new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+        decoded.push({ sampleRate: 48_000, frameCount: stereo.length / 2, stereo });
+      }
+      return decoded;
     } catch {
       if (signal?.aborted) throw signal.reason;
       return null;
@@ -1164,7 +1166,24 @@ export class FFmpegAdapter {
         }
         const mixed = hashComplete
           ? await this.incrementalAudioCache
-              .mixPlan(plan, { contentKeys, preservePitchDefault: false, signal })
+              .mixPlan(plan, {
+                contentKeys, preservePitchDefault: false, signal,
+                batch: {
+                  accepts: file => {
+                    const probe = audioProbes.get(path.resolve(file));
+                    // Six 48-second stereo float outputs fit below the existing
+                    // 128 MiB single-decode limit. Keep long beds independent.
+                    if (!probe || !(probe.durationSeconds > 0 && probe.durationSeconds <= 48)) return false;
+                    const raw = probe.raw;
+                    if (!raw || typeof raw !== 'object') return false;
+                    return ('inProcessMp3' in raw && raw.inProcessMp3 === true) ||
+                      (probe.codecName === 'pcm_s16le' && probe.sampleRate !== 48000 &&
+                        'inProcessWavHeader' in raw && raw.inProcessWavHeader === true);
+                  },
+                  decode: (files, childSignal) => this.decodeAudioClipsToStereo48k(
+                    files, { playbackRate: 1, preservePitch: false }, childSignal),
+                },
+              })
               .catch(() => null)
           : null;
         if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');

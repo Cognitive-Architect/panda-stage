@@ -14,6 +14,33 @@ const binary = (name: string) => process.platform === 'win32'
   ? path.resolve('node_modules/@' + name + '-installer/win32-x64/' + name + '.exe') : name;
 const ffmpegPath = binary('ffmpeg'), ffprobePath = binary('ffprobe');
 
+it('decodes independent MP3 voices together without exchanging their samples or clocks', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-mp3-voices-'));
+  try {
+    const lines = [path.join(root, '低.mp3'), path.join(root, '高.mp3')];
+    await run(ffmpegPath, ['-v', 'error', '-f', 'lavfi', '-i', 'sine=f=320:r=24000:d=0.6',
+      '-f', 'lavfi', '-i', 'sine=f=810:r=44100:d=0.6', '-map', '0:a', lines[0]!, '-map', '1:a', lines[1]!]);
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const clips = lines.map((sourcePath, i) => ({
+      clipId: randomUUID(), assetId: randomUUID(), sourcePath, volume: 1, role: 'dialogue' as const,
+      sourceOffsetMs: 0, startMs: i * 500, endMs: (i + 1) * 500,
+    }));
+    const output = path.join(root, 'voices.wav');
+    await adapter.renderAlignedSoundtrack({ durationMs: 1000, clips }, output, new AbortController().signal);
+    const wave = await readFile(output);
+    // Count rising edges in the middle 300 ms of each PCM16 stereo voice.
+    for (const [i, frequency] of [320, 810].entries()) {
+      const start = 44 + (i * 500 + 100) * 48 * 4;
+      let edges = 0;
+      for (let at = start; at < start + 300 * 48 * 4; at += 4) {
+        if (wave.readInt16LE(at - 4) < 0 && wave.readInt16LE(at) >= 0) edges++;
+      }
+      expect(Math.abs(edges - frequency * 0.3)).toBeLessThanOrEqual(1);
+    }
+    expect(adapter.getProcessDiagnostics().totalStarted).toBe(1);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
 it('keeps a one-sided stereo effect separate when a mono voice is the first input', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-mixed-channels-'));
   try {

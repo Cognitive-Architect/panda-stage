@@ -127,6 +127,32 @@ describe('#2705 incremental audio mix, revision range coalescing, and skin-aware
     }
   });
 
+  it('retains a recurring music bed across a retake when the cache fits only two sources', async () => {
+    const pcm = sineStereo(1, 140);
+    const decode = vi.fn(async () => ({ sampleRate: 48_000 as const, frameCount: 48_000, stereo: pcm }));
+    const cache = new IncrementalAudioMixCache({
+      maxClipCacheBytes: pcm.byteLength * 2, windowMs: 1000, decodeNonWavToStereo48k: decode,
+    });
+    const plan: ExportAudioMixPlan = {
+      durationMs: 2000, preserveSilentTail: true,
+      clips: [
+        { clipId: CLIP_ID_1, assetId: ASSET_A1, sourcePath: 'bed.mp3', role: 'bgm', startMs: 0, endMs: 1000, sourceOffsetMs: 0, volume: 0.1 },
+        { clipId: CLIP_ID_2, assetId: ASSET_A2, sourcePath: 'a.mp3', role: 'dialogue', startMs: 0, endMs: 1000, sourceOffsetMs: 0, volume: 1 },
+        { clipId: CLIP_ID_3, assetId: ASSET_A1, sourcePath: 'bed.mp3', role: 'bgm', startMs: 1000, endMs: 2000, sourceOffsetMs: 0, volume: 0.1 },
+        { clipId: CLIP_ID_4, assetId: ASSET_A3, sourcePath: 'b.mp3', role: 'dialogue', startMs: 1000, endMs: 2000, sourceOffsetMs: 0, volume: 1 },
+      ],
+    };
+    // An incomplete batch must fall back to individual reads for the whole group.
+    const batch = { accepts: () => true, decode: vi.fn(async () => []) };
+    const first = await cache.mixPlan(plan, { batch });
+    expect(batch.decode).toHaveBeenCalledOnce();
+    expect(first?.stats.decodedCacheMisses).toBe(3);
+    expect(decode).toHaveBeenCalledTimes(3);
+    const retake = await cache.mixPlan(plan, { contentKeys: new Map([['a.mp3', 'new-take']]) });
+    expect(retake?.stats).toMatchObject({ decodedCacheMisses: 1, decodedCacheHits: 1, reusedWindows: 1 });
+    expect(decode).toHaveBeenCalledTimes(4);
+  });
+
   it('decodes non-WAV/MP3 clips once via injected decoder and reuses decoded PCM across mixes', async () => {
     const decodeCalls = vi.fn(async () => ({
       sampleRate: 48_000 as const,
