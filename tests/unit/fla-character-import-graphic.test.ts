@@ -618,6 +618,17 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       return resolveLayerVisualParts(project, current,
         projectShotDialogueVisual(project, current, evaluateShotAtTime(current, 250, project)).layers.at(-1)!, 250);
     };
+    // A saved profile must select the active action, not the first override.
+    const calibratedActor = { ...hero, faceCalibration: { version: 1, poseOverrides: {
+      [secondAction.name]: { offsetX: -6, offsetY: 0, scaleMultiplier: 1 },
+      [firstAction.name]: { offsetX: 4, offsetY: 0, scaleMultiplier: 1 },
+    } } };
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify({ ...staged,
+      characters: staged.characters.map(c => c.id === hero.id ? calibratedActor : c) })));
+    const calibratedPose = atNext(reopened);
+    for (const i of [1, 2]) {
+      expect(calibratedPose.parts[i]!.imageTransform!.tx - next.parts[i]!.imageTransform!.tx).toBeCloseTo(4);
+    }
     // A correction is tied to the chosen native exposure, not the shared face.
     const calibration = next.nativeFaceCalibrationTarget;
     expect(calibration).toMatchObject({ frameOrdinal: 1, targetPartId: faceId });

@@ -145,6 +145,9 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     poses[action.name] = { actionId: action.id, animationId: definition.id, width, height, bounds, placement: action.placement };
   }
   const actionIds = Object.fromEntries(Object.entries(poses).map(([name, pose]) => [name, pose.actionId]));
+  if (input.calibrationProfile?.sourceFingerprint && input.calibrationProfile.sourceFingerprint !== sourceSha256) {
+    throw Error('校准对应的演员原件已改变，请重新确认：' + input.name);
+  }
   const { mouthPartId, expressionIds } = await installFace(input, project, actor);
   const saved = await service.save(input.projectRoot, ProjectSchema.parse(project), revision + 1);
   const { assets, animations, characters, voiceProfiles } = saved.project;
@@ -246,6 +249,10 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   const anchorRect = { x: x0 - 5 * scale, y: y0 - 5 * scale, width: 132 * scale, height: 82 * scale };
   actor.faceBinding = { targetPartId: face.partId, replacePartIds: [], keepBase: true, anchorRect,
     placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false } };
+  if (input.calibrationProfile) {
+    actor.faceCalibration = { ...input.calibrationProfile,
+      ...(calibrated && { installedPose: firstPoseKey }) };
+  }
   const rest = randomUUID(), open = randomUUID(), target = { kind: 'mouth' as const, partId: mouthPartId };
   actor.mouthPoseSet = {
     poses: [

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ActorFaceCalibrationProfileSchema } from '../domain/models/face-calibration';
 import { EpisodeCompileMixedSheetSchema } from './episode-compile-sheet';
 import { ProjectNameSchema } from './project-api';
 import { DesktopLocalProjectPathSchema as file } from './structured-script-input';
@@ -20,6 +21,7 @@ const shot = z.strictObject({
 export const EpisodeSheetSchema = z.strictObject({
   version: z.literal(1), name: ProjectNameSchema, voice: key, faceLibraryPath: file,
   cast: z.array(z.strictObject({ role: key, name: key, sourcePath: file,
+    calibrationProfile: ActorFaceCalibrationProfileSchema.optional(),
     extraFaceLibraryPath: file.optional(), poses: z.record(key, key) })).min(1),
   media: z.record(key, file), music: key.optional(), shots: z.array(shot).min(1),
 });

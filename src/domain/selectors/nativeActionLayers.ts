@@ -148,7 +148,23 @@ export function projectNativeActionFace(
     if (!inverse) return;
     const origin = translation(-graphic.canvas.width / 2, -graphic.canvas.height / 2);
     const to = multiply(origin, multiply(translation(-graphic.anchor.x, -graphic.anchor.y), currentMatrix));
-    const delta = multiply(to, inverse);
+    let delta = multiply(to, inverse);
+    // The stored assembly already includes its initial correction. Apply only
+    // the difference at the selected action, keeping eyes and mouth together.
+    const profile = character.faceCalibration;
+    if (profile && bakedAction && binding) {
+      const correction = (name: string) => Object.hasOwn(profile.poseOverrides ?? {}, name)
+        ? profile.poseOverrides?.[name] : profile.base;
+      const initial = profile.installedPose ? correction(profile.installedPose) : undefined;
+      const pose = correction(bakedAction.name);
+      const ratio = (pose?.scaleMultiplier ?? 1) / (initial?.scaleMultiplier ?? 1);
+      const rect = binding.anchorRect;
+      const cx = rect.x + rect.width / 2;
+      const cy = rect.y + rect.width * 54 / 132;
+      const tx = (pose?.offsetX ?? 0) - (initial?.offsetX ?? 0) + (1 - ratio) * cx;
+      const ty = (pose?.offsetY ?? 0) - (initial?.offsetY ?? 0) + (1 - ratio) * cy;
+      delta = multiply(delta, { a: ratio, b: 0, c: 0, d: ratio, tx, ty });
+    }
     const controls = new Set<string>();
     if (binding) controls.add(binding.targetPartId);
     for (const { target } of character.mouthPoseSet?.poses ?? []) {

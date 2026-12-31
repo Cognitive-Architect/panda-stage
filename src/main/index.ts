@@ -1244,15 +1244,16 @@ async function initialize(): Promise<void> {
       };
     },
   };
+  const flaRasterizer = createResvgFlaRasterizer({ fallback: flaSnapshotWindowManager });
   const flaSnapshotSession = new FlaStaticSnapshotRenderSession({
-    rasterizer: createResvgFlaRasterizer({ fallback: flaSnapshotWindowManager }),
+    rasterizer: flaRasterizer,
     sourceLookup: flaSessionSourceLookup,
   });
   flaSnapshotRenderSession = flaSnapshotSession;
   flaPartPreviewService = new FlaPartPreviewService({
     flaImportService,
     renderSession: flaSnapshotSession,
-    rasterizer: flaSnapshotWindowManager,
+    rasterizer: flaRasterizer,
   });
   removeFlaPartPreviewIpcHandlers = registerFlaPartPreviewIpcHandlers({
     getMainWindow: () => mainWindow,
@@ -1303,7 +1304,7 @@ async function initialize(): Promise<void> {
   // rasterizer for every per-frame raster and the R1 source bytes
   // already retained by FlaImportService for the inspection session.
   flaFrameSequenceService = new FlaFrameSequenceService({
-    rasterizer: flaSnapshotWindowManager,
+    rasterizer: flaRasterizer,
   });
   // R2-B (Corrective B): forward typed per-frame progress to the
   // renderer over the dedicated narrow channel. Progress can never

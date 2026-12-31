@@ -3,23 +3,8 @@ import type { EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
 import type { Project } from '../models/project';
 import { nativeActionFaceFromVisual, type LocatedFace } from '../selectors/nativeActionFace';
 
-export interface FaceCalibrationDelta {
-  readonly offsetX: number;
-  readonly offsetY: number;
-  readonly scaleMultiplier: number;
-}
-
-/**
- * Reusable persisted calibration profile for an actor across poses and save/reopen cycles.
- * Manual director adjustments are stored as relative deltas over geometry-derived auto-fit
- * so they survive re-exports and generalize across compatible poses.
- */
-export interface ActorFaceCalibrationProfile {
-  readonly version: 1;
-  readonly sourceFingerprint?: string;
-  readonly base?: FaceCalibrationDelta;
-  readonly poseOverrides?: Readonly<Record<string, FaceCalibrationDelta>>;
-}
+import type { ActorFaceCalibrationProfile } from '../models/face-calibration';
+export type { ActorFaceCalibrationProfile, FaceCalibrationDelta } from '../models/face-calibration';
 
 export interface FittedActorFaceCalibration {
   readonly locatedFace: LocatedFace;
