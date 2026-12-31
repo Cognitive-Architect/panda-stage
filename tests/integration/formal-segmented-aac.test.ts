@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { parseMp4AudioFile } from '../../src/main/services/mp4-muxer';
+import { trySegmentedSoundtrack } from '../../src/main/services/export-aac-segments';
 
 const run = promisify(execFile);
 const binary = (name: string) => process.platform === 'win32'
@@ -140,6 +141,77 @@ it('preserves the exact mix with overlaps, fades, clear gaps and silent lanes ac
       return readFile(file);
     };
     expect((await render('windows', true)).equals(await render('serial', false))).toBe(true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
+it('keeps integer packet durations past the 3,003rd boundary on a long soundtrack', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-aac-clock-'));
+  try {
+    // A sparse mono silence fixture reaches the rounding boundary without decoding a movie.
+    const duration = 260_000;
+    const result = await trySegmentedSoundtrack(['-c:a', 'aac', '-b:a', '192k', path.join(root, 'long.m4a')],
+      duration, 1, new AbortController().signal, {}, async cmd => {
+        if (cmd.at(-1)!.endsWith('.f32')) {
+          await writeFile(cmd.at(-1)!, '');
+          await truncate(cmd.at(-1)!, duration * 48 * 4);
+        } else await run(ffmpegPath, cmd);
+        return true;
+      });
+    expect(result).toBeDefined();
+    const track = parseMp4AudioFile(result!);
+    expect(track.durationTs).toBe(duration * 48 + 1024);
+    expect(track.samples.slice(0, -1).every(sample => sample.duration === 1024)).toBe(true);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
+it('retains quiet continuous stereo across edits, including the overlap and final partial packet', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-continuous-'));
+  try {
+    const duration = 60_017, frames = duration * 48;
+    const pcm = new Float32Array(frames * 2);
+    for (let i = 0; i < frames; i++) {
+      pcm[2 * i] = 0.03 * Math.sin(i * 0.055);
+      pcm[2 * i + 1] = 0.02 * Math.cos(i * 0.071);
+    }
+    const file = path.join(root, 'joined.m4a');
+    const args = ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', file];
+    const segments = new Map<string, Buffer>();
+    const encode = async (parallel: boolean, expected: number) => {
+      let starts = 0, active = 0, peak = 0;
+      const result = await trySegmentedSoundtrack(args, duration, 2, new AbortController().signal, {}, async cmd => {
+        starts++;
+        peak = Math.max(peak, ++active);
+        try { await run(ffmpegPath, cmd); return true; } finally { active--; }
+      }, undefined, undefined, Buffer.from(pcm.buffer), { encoder: ffmpegPath, segments, parallel });
+      expect(starts).toBe(expected);
+      if (!parallel) expect(peak).toBe(1);
+      expect(result).toBeDefined();
+      return result!;
+    };
+    await encode(false, 4);
+    pcm.fill(0, 48_000 * 40, 48_000 * 42);
+    const joined = await encode(true, 1);
+    const track = parseMp4AudioFile(joined);
+    expect(track.editMediaTime).toBe(1024);
+    expect(track.durationTs).toBe(frames + 1024);
+    await writeFile(file, joined);
+    const { stdout } = await run(ffmpegPath, ['-v', 'error', '-i', file, '-f', 'f32le', '-'],
+      { encoding: 'buffer', maxBuffer: pcm.byteLength + 16384 });
+    for (const quarter of [1, 2, 3]) {
+      const cut = Math.round(frames * quarter / 4096) * 1024;
+      for (const ch of [0, 1]) {
+        let err = 0, signal = 0;
+        for (let i = cut - 1024; i < cut + 1024; i++) {
+          const sample = 2 * i + ch;
+          err += (stdout.readFloatLE(sample * 4) - pcm[sample]!) ** 2;
+          signal += pcm[sample]! ** 2;
+        }
+        expect(err / signal).toBeLessThan(0.01);
+      }
+    }
+    // A change outside the core but inside the encoder history must rebuild both neighbours.
+    pcm[2 * (Math.round(frames / 4096) * 1024 - 5 * 1024)] = 0;
+    await encode(true, 2);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 30_000);
 

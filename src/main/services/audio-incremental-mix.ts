@@ -223,7 +223,7 @@ export function analyzeAudioMixImpact(
   };
 }
 
-class ByteBoundedLru<V> {
+export class ByteBoundedLru<V> {
   private readonly map = new Map<string, { value: V; bytes: number }>();
   private totalBytes = 0;
 

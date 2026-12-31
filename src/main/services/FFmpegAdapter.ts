@@ -30,7 +30,7 @@ import {
   encodeStereoPcm16Wav,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
-import { IncrementalAudioMixCache } from './audio-incremental-mix';
+import { ByteBoundedLru, IncrementalAudioMixCache } from './audio-incremental-mix';
 import { HashService } from './HashService';
 import { probeMp3Bytes } from './mp3-header';
 import {
@@ -415,6 +415,7 @@ export class FFmpegAdapter {
   private readonly runner: ProcessRunner;
   private readonly customRunner: boolean;
   private readonly incrementalAudioCache: IncrementalAudioMixCache;
+  private readonly encodedAudio = new ByteBoundedLru<Buffer>(16 * 1024 * 1024);
   private aacEncoder?: (
     pcm: MixedStereoPcm,
     bitrateBps: number,
@@ -448,6 +449,7 @@ export class FFmpegAdapter {
 
   clearAudioMixCache(): void {
     this.incrementalAudioCache.clear();
+    this.encodedAudio.clear();
   }
 
   private async decodeAudioClipToStereo48k(
@@ -1137,7 +1139,7 @@ export class FFmpegAdapter {
       );
       // Rate-shifted editorial clips fall back to canonical FFmpeg graph unless pitch preservation is opted in.
       const hasRateShift = request.audioMixPlan.clips.some(clip => (clip.playbackRate ?? 1) !== 1);
-      const segmentedRequested = timing?.parallel && outputExt === '.m4a' && !videoPath &&
+      const segmentedRequested = timing && outputExt === '.m4a' && !videoPath &&
         request.audioMixPlan.preserveSilentTail && request.audioMixPlan.durationMs >= 60_000;
       // For oversized inputs use FFmpeg's streaming graph before allocating decoded PCM.
       const decodedBytes = [...audioProbes.values()].reduce((sum, probe) => sum + Math.ceil(probe.durationSeconds * 48_000) * 8, 0);
@@ -1177,12 +1179,16 @@ export class FFmpegAdapter {
             } else if (segmentedRequested && signal && timing) {
               const pcm = Buffer.from(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength);
               timing.intervals.incrementalMixMs = Math.round(performance.now() - startedInProcess);
-              const segments = await trySegmentedSoundtrack(
+              const encoder = await this.getResumeEncoderIdentity();
+              // The cold pass has video workers running. Seed the same cache with
+              // one encoder at a time and honour foreground demand between parts.
+              const segments = (encoder || timing.parallel) && await trySegmentedSoundtrack(
                 ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempPath],
                 plan.durationMs, 2, signal, timing.intervals, async args => {
                   const result = await this.runProcess(this.ffmpegPath, args, { signal });
                   return result.code === 0 && !result.stderr.trim();
-                }, timing.canStartEncoders, undefined, pcm);
+                }, timing.canStartEncoders, undefined, pcm,
+                encoder ? { encoder, segments: this.encodedAudio, parallel: timing.parallel } : undefined);
               if (segments) {
                 await writeFile(tempPath, segments, { flag: 'wx', signal });
                 handled = true;
