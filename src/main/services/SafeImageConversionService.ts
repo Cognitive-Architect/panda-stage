@@ -11,6 +11,7 @@ import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
 import { SPRITE_SHEET_MAX_PIXELS } from '../../shared/export-types';
 
 const execFileAsync = promisify(execFile);
+const incompletePng = /\[png [^\]]+\]\s*\d+ bytes left/iu;
 
 export const MAX_SAFE_CONVERTED_IMAGE_DIM = 4096 as const;
 const MAX_SVG_BYTES = 10 * 1024 * 1024;
@@ -213,11 +214,12 @@ export async function verifyStillRasterImage(sourcePath: string, width: number, 
     // probe of the file header or an empty output is not evidence of a frame.
     const { stderr } = await execFileAsync(ffmpegPath, ['-v', 'error', '-xerror', '-nostdin', '-f', 'image2', '-pattern_type', 'none',
       '-i', sourcePath, '-frames:v', '1', '-abort_on', 'empty_output', '-f', 'null', '-'], { timeout: 15_000, windowsHide: true });
-    if (png && /\[png [^\]]+\]\s*\d+ bytes left/iu.test(stderr)) throw new UnsafeImageConversionError('Incomplete PNG stream.');
+    if (png && incompletePng.test(stderr)) throw new UnsafeImageConversionError('Incomplete PNG stream.');
   } catch (error) {
     const failure = error as { code?: unknown; killed?: boolean; signal?: string; stderr?: string };
     if (typeof failure.code === 'number' && !failure.killed && !failure.signal &&
-        /invalid data|error while decoding|decoding error|chunk too big|\[png [^\]]+\]\s*\d+ bytes left|(?:missing|invalid) .*?(?:jpeg|png)|(?:output file is empty)|no packets|could not find codec parameters/iu.test(failure.stderr ?? '') &&
+        (incompletePng.test(failure.stderr ?? '') ||
+          /invalid data|error while decoding|decoding error|chunk too big|(?:missing|invalid) .*?(?:jpeg|png)|(?:output file is empty)|no packets|could not find codec parameters/iu.test(failure.stderr ?? '')) &&
         !/permission denied|access is denied|no such file|i\/o error|cannot allocate memory/iu.test(failure.stderr ?? '')) {
       throw new UnsafeImageConversionError('The inspected raster does not contain a decodable image.', { cause: error });
     }

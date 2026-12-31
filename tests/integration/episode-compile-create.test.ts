@@ -729,9 +729,13 @@ function unavailableLegacySubmission(source: string, output: string) {
 }
 
 it('holds the common production admission before the durable compile identity lookup', async () => {
-  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, call }) => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, call, restart }) => {
     const legacyOutput = path.join(root, 'legacy-output');
     await mkdir(legacyOutput);
+    const prior = randomUUID();
+    await submit(prior, { ...action, name: '已交付', parentDirectory: legacyOutput });
+    expect(await settle(prior)).toMatchObject({ status: 'completed' });
+    await restart();
     const id = randomUUID();
     const { stat: actualStat } = await vi.importActual<typeof fsPromises>('node:fs/promises');
     let entered = false, release!: () => void;
@@ -746,6 +750,7 @@ it('holds the common production admission before the durable compile identity lo
     const pending = submit(id, action);
     try {
       await vi.waitFor(() => expect(entered).toBe(true));
+      const conflict = await call('episode.produce', { operationId: prior, action: unavailableLegacySubmission(source, legacyOutput) });
       const competing = await call('episode.produce', { operationId: id, action: unavailableLegacySubmission(source, legacyOutput) });
       if (competing.status === 'running') {
         // RED: the stale compile capture can miss an already-settled legacy
@@ -759,7 +764,8 @@ it('holds the common production admission before the durable compile identity lo
       expect(admitted).toMatchObject({ status: 'running' });
       expect(await settle(id)).toMatchObject({ status: 'completed' });
       expect(await readdir(output)).toEqual(['第一次.pandastage']);
-      expect(await readdir(legacyOutput)).toEqual([]);
+      expect(await readdir(legacyOutput)).toEqual(['已交付.pandastage']);
+      expect(conflict).toMatchObject({ status: 'conflict' });
     } finally { release(); await pending.catch(() => undefined); probe.mockRestore(); }
   });
 });
@@ -889,7 +895,11 @@ it('reports the missing owned assets directory and affected original lines witho
         { key: 'bg', sourceName: '背景.png', code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' },
       ] } });
     expect(partial.gaps).not.toHaveProperty('assetsDirectoryMissing');
-    await rename(movedBackground, path.join(delivery.projectRoot, background.relativePath));
+    const restoredFile = path.join(delivery.projectRoot, background.relativePath);
+    await writeFile(restoredFile, (await readFile(movedBackground)).subarray(0, 33));
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: { shotKeys: ['first'] } });
+    await rm(restoredFile);
+    await rename(movedBackground, restoredFile);
     expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
     expect(await readFile(path.join(delivery.projectRoot, 'project.json'))).toEqual(projectBytes);
     await shelf.setAgentAccess(assets, { level: 3 });
