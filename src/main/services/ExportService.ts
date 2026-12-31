@@ -164,6 +164,7 @@ export interface FullProbeMediaAdapter {
     signal?: AbortSignal,
   ): Promise<unknown>;
   renderObservationSoundtrack?: FFmpegAdapter['renderObservationSoundtrack'];
+  clearAudioMixCache?: FFmpegAdapter['clearAudioMixCache'];
   renderAlignedSoundtrack?: FFmpegAdapter['renderAlignedSoundtrack'];
   encodePngStream?(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; videoBitrateKbps?: number; threads?: number;
@@ -424,7 +425,7 @@ export class ExportService {
     private readonly pictureProtection?: PictureProtection,
     private readonly productionCache?: import('./ProductionCacheManager').ProductionCacheManager,
   ) {
-    if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
+    if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory), productionCache);
     if (renderer.encodeAacAudio && mediaAdapter?.setAacEncoder) {
       const encodeAac = renderer.encodeAacAudio.bind(renderer);
       mediaAdapter.setAacEncoder(async (mixed, bitrateBps, signal) => {
@@ -469,15 +470,8 @@ export class ExportService {
     if (action.kind === 'clear') this.onCacheClear?.(root, projectId, clear);
     const run = async () => {
       const result = await budget.manage(action, cacheOwner(root, projectId));
-      if (action.kind === 'configure' && action.policy.profile !== 'custom') {
-        await this.productionCache?.setPolicy(action.policy).catch(() => { result.failed++; });
-      }
-      if (action.kind === 'clear') {
-        const removed = await this.productionCache?.clear(clear ? undefined : cacheOwner(root, projectId))
-          .catch(() => { result.failed++; return 0; });
-        result.removedBytes += removed ?? 0;
-      }
       if (clear) this.publishedVisuals.clear();
+      if (action.kind === 'clear') this.mediaAdapter?.clearAudioMixCache?.();
       if (action.kind !== 'inspect') {
         this.rememberRange();
         this.previousMp4 = undefined;
@@ -2387,7 +2381,13 @@ export class ExportService {
           this.throwIfCancelled(active);
           const bytes = await readFrozenMediaBytes(media);
           this.throwIfCancelled(active);
-          await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
+          const file = await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
+          const pcm = readCanonicalPcm16(bytes, bytes.byteLength);
+          const stamp = pcm && await frozenMixFileStamp(file);
+          const sha256 = input.candidate.mediaManifest.find(entry => entry.assetId === media.assetId)?.sha256;
+          if (pcm && stamp) preparedProbes.set(path.resolve(file), { stamp, sha256, probe: {
+            codecName: 'pcm_s16le', channels: pcm.channels, sampleRate: pcm.sampleRate, durationSeconds: pcm.durationSeconds, raw: pcm,
+          } });
         }
         intervals.stageFrozenAudioMs = Math.round(performance.now() - started);
       };
@@ -2458,11 +2458,14 @@ export class ExportService {
       // speed remains selectable and explicit worker settings take priority.
       const startBalanced = (!shortDelivery || exportScope?.kind === 'range') && availableParallelism() <= 8 &&
         !(Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS) >= 3);
-      const loadDrawing = (renderer = this.renderer) =>
+      // Fallback batches retain their frames together. Use PNG for large segments
+      // so ordinary 1080p shots do not exceed the raw transport budget.
+      let fallbackTransport: 'rgba' | 'png' | undefined;
+      const loadDrawing = (renderer = this.renderer, useRaw = Boolean(rgbaAttemptId)) =>
         renderer.loadFormal!({
           jobId: active.jobId, project,
           ...(range ? { initialSourceTimeMs: range.startMs } : {}),
-          ...(rgbaAttemptId ? { rgbaAttemptId } : {}),
+          ...(useRaw && rgbaAttemptId ? { rgbaAttemptId } : {}),
           ...(preserveAuthorRaster && { preserveAuthorRaster: true as const }),
           cameraMode: input.candidate.cameraMode,
           renderSettings: input.candidate.renderSettings,
@@ -2518,6 +2521,7 @@ export class ExportService {
           try {
             active.foregroundHandoff = true;
             this.renderer.releaseJob?.(active.jobId);
+          fallbackTransport = undefined;
             rendererPrepared = false;
             active.frameRendererReleased = true;
             const request = this.foregroundRequest;
@@ -2675,7 +2679,7 @@ export class ExportService {
             this.emit(record);
           }
           if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
-          let formalFallbackLoaded = false;
+
           try {
             const directResult = await runDirectWebCodecsBatch({
               jobId: active.jobId,
@@ -2725,9 +2729,10 @@ export class ExportService {
                   try {
                     segSignal?.throwIfAborted();
                     if (spec.frames.length > 300) return null;
-                    if (!formalFallbackLoaded) {
-                      await loadDrawing();
-                      formalFallbackLoaded = true;
+                    const transport = rgbaAttemptId && rgbaFrameBytes * spec.frames.length <= 256 * 1024 ** 2 ? 'rgba' : 'png';
+                    if (fallbackTransport !== transport) {
+                      await loadDrawing(this.renderer, transport === 'rgba');
+                      fallbackTransport = transport;
                     }
                     const capturedFrames: Uint8Array<ArrayBuffer>[] = [];
                     let encoding: 'rgba' | 'png' | undefined;
@@ -2736,6 +2741,7 @@ export class ExportService {
                       segSignal?.throwIfAborted();
                       const rendered = await this.renderer.renderFrame({
                         jobId: active.jobId,
+                        ...(transport === 'rgba' && rgbaAttemptId ? { rgbaAttemptId } : {}),
                         frameIndex: frame.frameIndex,
                         timeMs: frame.timeMs,
                         shotId: frame.shotId,
@@ -2842,10 +2848,7 @@ export class ExportService {
                   fallbacks.push(`direct-batch-segment:${fb.shotId}#${fb.segmentIndex}[${fb.fromFrame}-${fb.endFrameExclusive}]:${fb.reason}`);
                 }
               }
-              record.diagnostics = [
-                ...(record.diagnostics ?? []),
-                `已启用零拷贝多 Worker 直绘编码（${directResult.codec}，${directResult.hardwareAccelerated ? '硬件优先' : `${directResult.workerCount} Worker`}，P-Skip 折叠 ${directResult.pskipFrames} 帧${directResult.fallbackSegments?.length ? `，局部回退 ${directResult.fallbackSegments.length} 段：${directResult.fallbackSegments.map((s) => `${s.shotId}#${s.segmentIndex}[${s.fromFrame}-${s.endFrameExclusive}:${s.reason}]`).join(', ')}` : ''}）。`,
-              ];
+
               mark('independentSegmentsMs');
             } else {
               record.completedFrames = 0;
@@ -3661,7 +3664,8 @@ export class ExportService {
             if (await frozenMixFileStamp(sourcePath) !== stamp) {
               throw new Error('Frozen audio staging changed during preflight.');
             }
-            preparedProbes.set(path.resolve(sourcePath), { stamp, probe: fileProbe });
+            const sha256 = input.candidate.mediaManifest.find(entry => entry.assetId === media.assetId)?.sha256;
+            preparedProbes.set(path.resolve(sourcePath), { stamp, probe: fileProbe, sha256 });
           }
           signal.throwIfAborted();
           if (

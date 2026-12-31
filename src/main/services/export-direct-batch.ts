@@ -577,6 +577,7 @@ export async function runDirectWebCodecsBatch(options: {
   let codec = 'avc1';
   let paintMs = 0;
   let encodeMs = 0;
+  let fallbackMs = 0;
   const fallbackSegments: Array<{
     readonly segmentIndex: number;
     readonly shotId: string;
@@ -659,12 +660,14 @@ export async function runDirectWebCodecsBatch(options: {
             await cleanupWrittenSegments();
             return { status: 'fallback', reason: unsupportedReason };
           }
+          const fallbackStarted = performance.now();
           const fallbackSeg = await options.renderFallbackSegment(
             spec,
             unsupportedReason,
             { codec: batchResult.codec, hardwareAccelerated: batchResult.hardwareAccelerated },
             signal,
           );
+          fallbackMs += performance.now() - fallbackStarted;
           if (!fallbackSeg) {
             await cleanupWrittenSegments();
             return { status: 'fallback', reason: unsupportedReason };
@@ -844,6 +847,7 @@ export async function runDirectWebCodecsBatch(options: {
       directCheckMs: Math.round(performance.now() - joinedAt),
       // These sums measure parallel worker work, not additive wall-clock phases.
       // Discarded-pass time is already included in the total worker figures.
+      ...(fallbackSegments.length && { directFallbackMs: Math.round(fallbackMs) }),
       directWorkerPaintSumMs: Math.round(paintMs),
       directWorkerEncodeSumMs: Math.round(encodeMs),
       directDiscardedPaintSumMs: Math.round(discardedPaintMs),
