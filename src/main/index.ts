@@ -1,3 +1,4 @@
+import { EpisodeProductionService } from './services/EpisodeProductionService';
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem, tmpdir } from 'node:os';
@@ -127,7 +128,7 @@ import { registerAutoRigIpcHandlers } from './ipc/register-autorig-ipc-handlers'
 import { AutoRigJobService } from './services/autorig/AutoRigJobService';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './services/ExportPreparationService';
 import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
-import { claimQueueProfile, ExportQueue } from './services/ExportQueue';
+import { claimQueueProfile, ExportQueue, exportQueueForegroundBlocked } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
 import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
 import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from './services/ArsenalForegroundActivity';
@@ -276,6 +277,7 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
 }
 
 let startingEditor: StartingEditor | undefined;
+let episodeWorker = app.commandLine.hasSwitch('episode-worker');
 export function useStartingEditor(start: StartingEditor): void {
   startingEditor = start;
 }
@@ -765,7 +767,8 @@ async function initialize(): Promise<void> {
       if (quitting) return;
       const store = new ExportQueueStore(path.join(profile, 'production-queue'), safeStorage, preparationOptions, createRehearsalDraftStore(profile));
       const queue = new ExportQueue(store, exporter,
-        () => !mainWindow || mainWindow.isDestroyed() || Boolean(frameObservationJobs?.hasActiveCapture()),
+        () => exportQueueForegroundBlocked({ editorAvailable: Boolean(mainWindow && !mainWindow.isDestroyed()),
+          episodeWorker, captureActive: Boolean(frameObservationJobs?.hasActiveCapture()), quitting }),
         output => formalOutputNameSeries.recordCompletedOutput(output), recordForegroundInteraction,
         deliveryProcessor(files, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter),
         active => arsenalForeground.setDeliveryQueueActive(active));
@@ -1223,6 +1226,7 @@ async function initialize(): Promise<void> {
         archiveEntries: session.archiveEntries,
         media: session.ir.media,
         loadMedia: session.loadMedia,
+        hydrateMedia: session.hydrateMedia,
       };
     },
   };
@@ -1518,11 +1522,27 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       libraryVideo: libraryMedia,
       localDialogueRecognition,
+      openEpisodeEditor: async () => {
+        if (!episodeWorker || mainWindow) return;
+        episodeWorker = false;
+        try {
+          await createApplicationWindows();
+          void visualReuse.retryAfterWindowLoad();
+        } catch (error) {
+          episodeWorker = true;
+          throw error;
+        }
+      },
+      episodeProduction: new EpisodeProductionService({ flaImportService,
+        partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
+          rasterizer: flaSnapshotWindowManager, wallTimeMs: 110000 }),
+        rasterizer: flaSnapshotWindowManager, audioProbe: ffmpegAdapter }),
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
       queueReady,
       get seriesDelivery() { return seriesDelivery; },
+      allowWindowlessSeriesDelivery: () => episodeWorker && !quitting,
       readLiveProjectSnapshot: projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
       projectChangeEvents: true,
       readStill: (project, request) => assetCanvasImageService?.readFromValidatedProject(project, request)
@@ -1560,11 +1580,13 @@ async function initialize(): Promise<void> {
     if (quitting) stop();
     else stopDesktopAutomation = stop;
   });
-  await createApplicationWindows();
-  if (quitting) return;
-  void visualReuse.retryAfterWindowLoad();
+  if (!episodeWorker) {
+    await createApplicationWindows();
+    if (quitting) return;
+    void visualReuse.retryAfterWindowLoad();
+  }
   app.on('activate', () => {
-    if (!mainWindow && !quitting) {
+    if (!episodeWorker && !mainWindow && !quitting) {
       void createApplicationWindows().catch((error: unknown) => {
         console.error('Panda Stage failed to recreate its windows.', error);
       });
@@ -1690,6 +1712,7 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
+  if (episodeWorker) return;
   if (process.env.PANDA_STAGE_GATE_A === '1') return;
   if (process.platform !== 'darwin') {
     app.quit();

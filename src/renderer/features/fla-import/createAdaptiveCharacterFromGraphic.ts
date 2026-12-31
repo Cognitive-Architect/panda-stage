@@ -26,7 +26,15 @@ import {
   type EditableFlaGraphicInstancePreview,
 } from './fla-graphic-instance-import';
 
+interface GraphicActionUnit {
+  readonly unitId: string;
+  readonly name: string;
+  readonly reusedAnimationId?: string;
+}
+
 export interface CreateAdaptiveCharacterFromGraphicInput {
+  readonly actionUnits?: readonly GraphicActionUnit[];
+  readonly onActionCommitted?: (unitId: string, animationId: string) => void;
   readonly preview: EditableFlaGraphicInstancePreview;
   readonly unitId: string;
   readonly characterName?: string;
@@ -201,9 +209,12 @@ export function formatFlaGraphicSkippedSummary(
   return `角色已创建（${partCount} 个可编辑零件），已跳过 ${skipped.length} 个不支持独立提取的节点${suffix}`;
 }
 
-export async function createAdaptiveCharacterFromFlaGraphic(
+async function prepareGraphicDefinition(
   options: CreateAdaptiveCharacterFromGraphicDependencies,
-): Promise<CreateAdaptiveCharacterFromGraphicResult> {
+): Promise<
+  | { ok: true; definition: FlaGraphicDefinition; authorPoseReferences?: readonly FlaGraphicAuthorPoseReference[] }
+  | Extract<CreateAdaptiveCharacterFromGraphicResult, { ok: false }>
+> {
   const store = options.store ?? editorProjectStore;
   const snapshot = store.getSnapshot();
   const openInstanceId = store.getProjectInstanceId();
@@ -227,9 +238,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
   const reusedDefinition = options.reusedAnimationId
     ? snapshot.project.animations.find(
         (candidate): candidate is FlaGraphicDefinition =>
-          candidate.id === options.reusedAnimationId &&
-          isFlaGraphicDefinition(candidate) &&
-          Boolean(candidate.structure),
+          candidate.id === options.reusedAnimationId && isFlaGraphicDefinition(candidate),
       )
     : undefined;
 
@@ -330,27 +339,88 @@ export async function createAdaptiveCharacterFromFlaGraphic(
     (candidate): candidate is FlaGraphicDefinition =>
       candidate.id === animationId && isFlaGraphicDefinition(candidate),
   );
-  if (!definition || !definition.structure) {
+  if (!definition) {
     return {
       ok: false,
-      kind: 'no-multipart-candidates',
+      kind: 'definition-commit-failed',
       animationId,
-      definitionName: definition?.name,
-      message: '已保存原元件，但该元件缺少可用于自动拆件的结构信息，可在结构树中继续查看。',
+      message: '找不到已保存的原元件，请重试。',
     };
   }
 
-  const frameOrdinal =
-    options.poseFrameOrdinal ?? definition.structure.frames[0]?.ordinal ?? 0;
-  const collection = collectFlaGraphicSubtreeSelections({
-    definition,
-    frameOrdinal,
-    assets: liveSnapshot.project.assets,
-  });
+  return { ok: true, definition, authorPoseReferences };
+}
+
+export async function createAdaptiveCharacterFromFlaGraphic(
+  options: CreateAdaptiveCharacterFromGraphicDependencies,
+): Promise<CreateAdaptiveCharacterFromGraphicResult> {
+  const store = options.store ?? editorProjectStore;
+  const openInstanceId = store.getProjectInstanceId();
+  const units = options.actionUnits?.length ? options.actionUnits : [{
+    unitId: options.unitId, name: '', reusedAnimationId: options.reusedAnimationId,
+  }];
+  if (units.length > 64) {
+    return { ok: false, kind: 'character-create-failed', message: '一个角色最多可以保存 64 个动作。' };
+  }
+  const graphicActions: { animationId: string; name: string }[] = [];
+  const actionWarnings: string[] = [];
+  const names = new Set<string>();
+  let base: {
+    definition: FlaGraphicDefinition;
+    authorPoseReferences?: readonly FlaGraphicAuthorPoseReference[];
+    frameOrdinal: number;
+    collection: FlaGraphicSubtreeCollectionResult;
+  } | undefined;
+  for (const unit of units) {
+    // Each definition advances the project revision. Take a fresh lease for the
+    // next occurrence, but never carry a batch across project reopens.
+    const prepared = await prepareGraphicDefinition({
+      ...options, unitId: unit.unitId, reusedAnimationId: unit.reusedAnimationId,
+    });
+    if (!prepared.ok) return prepared;
+    const current = store.getSnapshot();
+    if (!current || store.getProjectInstanceId() !== openInstanceId) {
+      return { ok: false, kind: 'character-create-failed', code: 'PROJECT_NOT_TRACKED', message: '目标工程已变化。' };
+    }
+    const { definition } = prepared;
+    if (options.actionUnits?.length) {
+      options.onActionCommitted?.(unit.unitId, definition.id);
+      const stem = (unit.name.trim() || definition.name).slice(0, 200);
+      let name = stem;
+      for (let n = 2; names.has(name.toLocaleLowerCase()); n++) {
+        name = `${stem.slice(0, 190)} (${n})`;
+      }
+      names.add(name.toLocaleLowerCase());
+      graphicActions.push({ animationId: definition.id, name });
+      if (!definition.structure) actionWarnings.push(`「${name}」可播放，不能拆件编辑`);
+    }
+    // A single-piece pose can still play as an action. Use the first pose with
+    // editable siblings for the assembly without flattening any of the actions.
+    if (!base || base.collection.selections.length < 2) {
+      const frameOrdinal = options.poseFrameOrdinal ?? definition.structure?.frames[0]?.ordinal ?? 0;
+      base = {
+        definition, frameOrdinal, authorPoseReferences: prepared.authorPoseReferences,
+        collection: collectFlaGraphicSubtreeSelections({ definition, frameOrdinal, assets: current.project.assets }),
+      };
+    }
+  }
+  const liveSnapshot = store.getSnapshot();
+  if (!base || !liveSnapshot) {
+    return { ok: false, kind: 'character-create-failed', code: 'PROJECT_NOT_TRACKED', message: '请先打开项目。' };
+  }
+  const { definition, frameOrdinal, collection, authorPoseReferences } = base;
+  if (!definition.structure) {
+    return {
+      ok: false,
+      kind: 'no-multipart-candidates',
+      animationId: definition.id,
+      definitionName: definition.name,
+      message: '已保存原元件，但该元件缺少可用于自动拆件的结构信息，可在结构树中继续查看。',
+    };
+  }
   if (collection.selections.length < 2) {
-    const detail = collection.skipped[0]?.reason
-      ? `（${collection.skipped[0].reason}）`
-      : '';
+    const reason = collection.skipped[0]?.reason ?? collection.warnings[0];
+    const detail = reason ? `（${reason}）` : '';
     return {
       ok: false,
       kind: 'no-multipart-candidates',
@@ -401,7 +471,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
           ? (savedLayoutRef.current?.selectedTemplate?.templateCharacterName ?? null)
           : null;
     const updatedProject = options.characters.createAdaptiveParts(
-      createInput,
+      graphicActions.length ? { ...createInput, graphicActions } : createInput,
       liveSnapshot,
     );
     const createdPartId = createInput.parts[0]?.partId;
@@ -425,7 +495,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
     }
     const postCreateOpenInstanceId = store.getProjectInstanceId();
     if (postCreateOpenInstanceId !== null) {
-      storeAuthorPoseCache.delete(
+      getStoreAuthorPoseCache(store).delete(
         makeAuthorPoseCacheKey(
           liveSnapshot.projectRoot,
           liveSnapshot.project.id,
@@ -447,7 +517,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
       autoPlacedOrigin,
       autoPlacedReferenceLabel,
       skipped: collection.skipped,
-      warnings: collection.warnings,
+      warnings: [...collection.warnings, ...actionWarnings],
     };
   } catch (error) {
     return {

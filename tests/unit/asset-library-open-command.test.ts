@@ -135,6 +135,27 @@ async function openDetailsFromCard(card: HTMLElement): Promise<void> {
 }
 
 describe('openAssetLibrary command from asset and animation definition details (R016)', () => {
+  it('offers explicit ordinary-image placement without changing a character expression card', async () => {
+    const project = createProjectWithAnimation();
+    const actor = project.characters.find(character => character.mode === 'single-image')!;
+    if (actor.mode !== 'single-image') throw Error('Expected an expression actor');
+    const assetId = actor.expressions[0]!.assetId!;
+    await mountDock(project);
+    const card = container!.querySelector<HTMLElement>(`[data-asset-id="${assetId}"]`)!;
+    const host = card.closest<HTMLElement>('[data-asset-browser-item-id]') ?? card;
+    await act(async () => host.querySelector<HTMLButtonElement>('button.asset-browser-more')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    const action = document.querySelector<HTMLElement>('[data-asset-command="place-image"]');
+    expect(action?.textContent).toBe('作为普通图片放入镜头');
+    await act(async () => action!.click());
+    const after = editorProjectStore.getSnapshot()!.project;
+    expect(after.characters).toEqual(project.characters);
+    expect(after.assets).toEqual(project.assets);
+    expect(after.shots[0]!.layers.at(-1)?.source).toEqual({ kind: 'asset', assetId });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers).toEqual(project.shots[0]!.layers);
+  });
+
   it('returns to browser from ordinary asset details and guards dirty metadata drafts', async () => {
     const project = createProjectWithAnimation();
     const imageAsset = project.assets.find((asset) => asset.kind === 'image')!;

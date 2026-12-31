@@ -13,7 +13,7 @@ type Props = {
 };
 type Trial = Extract<GenesisVisualPlanResponse, { ok: true }>;
 
-const originLabel = { manual: '手绘', 'local-model': '本地模型', simulation: '模拟', images: '真实外制' };
+const originLabel = { manual: '手绘', 'local-model': '本地模型', simulation: '模拟', images: '真实外制', stock:'工程库存' };
 const description = (item: SupplementCandidate) => [originLabel[item.origin], supplementPurpose[item.brief.purpose],
   'F' + item.brief.first + '–' + item.brief.last, new Date(item.createdAt).toLocaleTimeString()].join(' · ');
 
@@ -73,6 +73,7 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
   const [pose, setPose] = useState<SupplementPropPose>({ x:scope.project.width/2, y:scope.project.height*2/3,
     width:160, anchor:'bottom' });
   const [png, setPng] = useState('');
+  const [stock, setStock] = useState<NonNullable<SupplementReview['stock']>[number]>();
   const [origin, setOrigin] = useState<'manual'|'local-model'>('manual');
   const [layout, setLayout] = useState<SupplementCandidate['layout']>('native');
   const [use, setUse] = useState(false);
@@ -118,7 +119,7 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
           setTrial(undefined); setPng(''); setSelected(undefined);
         }
       } else if (response.png) {
-        setTrial(undefined); setSelected(item); setAdapt(false);
+        setTrial(undefined); setSelected(item); setStock(undefined); setAdapt(false);
         setPng(response.png); setUse(false); setClean(false);
       }
     } catch (error) { if (live()) setMessage(error instanceof Error ? error.message : '临时稿不可用。'); }
@@ -134,7 +135,7 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
     finally { setBusy(false); }
   };
   const load = (file?: File) => {
-    reset(); setSelected(undefined); setPng(''); setClean(false); setUse(false);
+    reset(); setSelected(undefined); setStock(undefined); setPng(''); setClean(false); setUse(false);
     if (!file) return;
     if (file.size > 64 * 1024 * 1024) { setMessage('请选择 64 MB 以内的 PNG。'); return; }
     const reader = new FileReader(), n = serial.current;
@@ -143,11 +144,12 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
     reader.readAsDataURL(file);
   };
   const prepare = async () => {
-    if (busy || !active() || !png || !actions.planVisual) return;
+    if (busy || !active() || (!png && !stock) || !actions.planVisual) return;
     const n = ++serial.current, navigation = shotStore.getNavigationGeneration();
     const piece: SupplementPiece = { brief, reviewId: review.reviewId, useConfirmed: use, includesProp: hand && !clean,
       pose: prop ? pose : undefined,
-      feather, dx: 0, dy: 0, input: selected ? { kind: 'candidate', id: selected.id, adapt } : { kind: 'import', layout, origin, png } };
+      feather, dx: 0, dy: 0, input: selected ? { kind: 'candidate', id: selected.id, adapt } : stock
+        ? {kind:'stock',assetId:stock.assetId,sha256:stock.sha256} : { kind: 'import', layout, origin, png } };
     setBusy(true); setMessage('');
     try {
       const reply = await actions.planVisual({ ...scope, edit: { kind: 'supplement-try', shotId: brief.shotId, pieces: [piece] } });
@@ -186,10 +188,21 @@ export function SupplementTrialControls({ scope, active, disabled, brief, review
     </details>
     {confirmDialog}
     <fieldset disabled={busy || disabled}>
+      {hand && Boolean(review.stock?.length) && <label>先查工程库存（同尺寸，需试装）
+        <select aria-label="工程库存补件" value={stock?.assetId ?? ''} onChange={event=>{
+          const next=review.stock?.find(row=>row.assetId===event.target.value);
+          reset(); setSelected(undefined); setPng(''); setUse(false); setClean(false); setStock(next);
+        }}>
+          <option value="">选择已有图</option>
+          {review.stock?.map(row=><option key={row.assetId} value={row.assetId}
+            disabled={row.use!=='allowed'||row.adaptation!=='allowed'}>{row.name}{row.use==='allowed'&&row.adaptation==='allowed'
+              ? ' · 可试装' : ' · 许可待核或受限'}</option>)}
+        </select>
+      </label>}
       <label>导入补件 PNG<input type="file" accept="image/png" onChange={event => load(event.target.files?.[0])}/></label>
-      {png && <>
-        <div className="supplement-images"><img alt={hand?'待试装手稿':prop?'待试摆道具':'待试补片'} src={'data:image/png;base64,' + png}/></div>
-        {selected ? <p>{description(selected)}</p> : <div className="supplement-row">
+      {(png || stock) && <>
+        {png && <div className="supplement-images"><img alt={hand?'待试装手稿':prop?'待试摆道具':'待试补片'} src={'data:image/png;base64,' + png}/></div>}
+        {selected ? <p>{description(selected)}</p> : stock ? <p>{stock.name} · 同尺寸像素试装，原槽与动作不变</p> : <div className="supplement-row">
           <select aria-label="补件来源" value={origin} onChange={event => { reset(); setOrigin(event.target.value as typeof origin); }}>
             <option value="manual">手绘或绘图软件</option><option value="local-model">本地模型</option>
           </select>

@@ -41,7 +41,7 @@ export function decodeSupplement(bytes: Buffer, dimensions: { width: number; hei
   return image;
 }
 
-export async function stageSupplement(directory: string, source: Pick<SupplementCandidate, 'brief'|'reviewId'|'layout'|'origin'|'operationId'>,
+export async function stageSupplement(directory: string, source: Pick<SupplementCandidate, 'brief'|'reviewId'|'layout'|'origin'|'operationId'|'stockSource'>,
   bytes: Buffer, beforePublish?: () => void) {
   const candidate = SupplementCandidateSchema.parse({ ...source, id: randomUUID(), createdAt: new Date().toISOString(),
     sha256: createHash('sha256').update(bytes).digest('hex') });

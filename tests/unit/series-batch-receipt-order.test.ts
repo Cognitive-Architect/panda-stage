@@ -3,9 +3,10 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import type { SeriesBatchAction, SeriesBatchReceipt } from '../../src/shared/series-production-api';
+import type { ProjectTemplateSummary } from '../../src/shared/project-api';
 import { SeriesBatchPanel } from '../../src/renderer/shell/SeriesBatchPanel';
 
-async function openPanel(call: (action: SeriesBatchAction) => Promise<unknown>) {
+async function openPanel(call: (action: SeriesBatchAction) => Promise<unknown>, series?: ProjectTemplateSummary['series']) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.useFakeTimers();
   vi.stubGlobal('pandaStage', { project: { seriesProduction: call } });
@@ -26,7 +27,7 @@ async function openPanel(call: (action: SeriesBatchAction) => Promise<unknown>) 
     host.remove(); vi.useRealTimers(); vi.unstubAllGlobals();
   });
   await act(async () => root.render(createElement(SeriesBatchPanel, {
-    directory: 'D:/episodes', template: { templateRoot: 'template.pandastage', name: '模板', shotCount: 1, assetCount: 0, characterCount: 0 },
+    directory: 'D:/episodes', template: { templateRoot: 'template.pandastage', name: '模板', shotCount: 1, assetCount: 0, characterCount: 0, series },
     defaults: { resourceMode: 'independent', bindings: {}, storyNote: undefined }, onOpen: vi.fn(),
   })));
   await act(async () => {
@@ -36,6 +37,48 @@ async function openPanel(call: (action: SeriesBatchAction) => Promise<unknown>) 
   });
   return { host, click, enter };
 }
+
+it('selects the shared planning-only mode and never submits an assisted production', async () => {
+  const spec = { seriesId: crypto.randomUUID(), templateId: crypto.randomUUID(), versionId: crypto.randomUUID(), version: 1,
+    retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [] };
+  const calls: SeriesBatchAction[] = [];
+  const { host, click } = await openPanel(async action => {
+    calls.push(action);
+    if (action.kind !== 'plan' && action.kind !== 'submit') throw Error('Unexpected production action');
+    const brief = action.value.brief!;
+    return { ok: true, value: { batchId: action.value.batchId, templateVersionId: spec.versionId, episodes: [], planning: {
+      brief, budgetStatus: 'unknown', refine: 'defer', candidateLimit: 1, external: 'paused', commonSlots: [], episodes: [],
+    } } };
+  }, { kind: 'template', spec, source: { projectId: crypto.randomUUID(), projectName: '模板来源', updatedAt: 'saved' } });
+  const field = <T extends HTMLElement>(label: string, selector: string) =>
+    [...host.querySelectorAll('label')].find(item => item.firstChild?.textContent === label)!.querySelector<T>(selector)!;
+  const setValue = (node: HTMLSelectElement | HTMLInputElement | HTMLTextAreaElement, value: string) =>
+    act(async () => {
+      if (node instanceof HTMLSelectElement) { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); }
+      else {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+        node.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    });
+  await setValue(field<HTMLSelectElement>('分集数', 'select'), '1');
+  await setValue(field<HTMLTextAreaElement>('剧本', 'textarea'), '镜头：到家\n时长：3s');
+  const mode = field<HTMLSelectElement>('助手制作模式', 'select');
+  await setValue(mode, 'assist');
+  const submit = () => [...host.querySelectorAll('button')].find(button => button.textContent === '提交 1 集本地制作')!;
+  expect(submit().disabled).toBe(true);
+  await setValue(field<HTMLInputElement>('制作目标', 'input'), '先核对分镜');
+  const authorization = [...host.querySelectorAll('label')].find(item => item.textContent?.includes('所填文本已授权在本机制作，不外发'))!.querySelector('input')!;
+  await act(async () => authorization.click());
+  expect(submit().disabled).toBe(true);
+  await click('核对计划');
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ kind: 'plan', value: { brief: { assistantMode: 'assist' } } });
+  expect(host.querySelector('[aria-label="制作计划"]')?.textContent).toContain('辅助（只拟计划）');
+  await setValue(mode, 'collaborate');
+  expect(submit().disabled).toBe(false);
+  await click('提交 1 集本地制作');
+  expect(calls[1]).toMatchObject({ kind: 'submit', value: { brief: { assistantMode: 'collaborate' } } });
+});
 
 it.each([false, true])('keeps a takeover refresh ahead of an older poll and suspends it for the next lookup (failure: %s)', async failed => {
   const episodeId = crypto.randomUUID(), projectId = crypto.randomUUID(), batchId = crypto.randomUUID();
@@ -359,4 +402,39 @@ it('keeps template upgrade on an explicit preview/confirm route and cancel only 
     expectedVersionId: newVersion, scope: { kind: 'all-unstarted' }, token });
   expect(host.textContent).toContain(newVersion);
   expect(host.querySelector('[aria-label="模板升级预览"]')).toBeNull();
+});
+
+it('shows receipt counts, waits for the pause boundary, and explicitly resumes the displayed original batch', async () => {
+  const batchId = crypto.randomUUID();
+  const templateVersionId = crypto.randomUUID();
+  const episodes = (['completed', 'running', 'pending', 'uncertain'] as const).map((state, index) => ({
+    state, episodeId: crypto.randomUUID(), operationId: crypto.randomUUID(), productionOrder: index + 1,
+    storyStart: index, storyEnd: index + 1, name: '第' + index + '集',
+  }));
+  const receipt: SeriesBatchReceipt = { batchId, templateVersionId, episodes };
+  const paused: SeriesBatchReceipt = { ...receipt, paused: true, episodes: episodes.map(row =>
+    row.state === 'running' ? { ...row, state: 'partial' } : row) };
+  let release!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  const call = vi.fn(async (action: SeriesBatchAction) => {
+    if (action.kind === 'pause') {
+      await pause;
+      return { ok: true, value: paused };
+    }
+    return { ok: true, value: receipt };
+  });
+  const { host, click, enter } = await openPanel(call);
+  await enter(batchId);
+  await click('查询批次');
+  expect(host.querySelector('[aria-label="分集制作进度"]')?.textContent).toContain('1 集待核对');
+  await click('当前集结算后暂停');
+  expect(host.textContent).toContain('等待当前分集结算后确认暂停');
+  expect(host.textContent).not.toContain('原批次已暂停');
+  await act(async () => release());
+  expect(host.textContent).toContain('原批次已暂停');
+  expect(host.querySelector('[aria-label="分集制作进度"]')?.textContent).toContain('1 集部分完成');
+  await enter(crypto.randomUUID());
+  await click('继续此批次');
+  expect(call.mock.lastCall?.[0]).toEqual({ kind: 'recover', batchId });
+  expect(host.textContent).not.toContain('原批次已暂停');
 });

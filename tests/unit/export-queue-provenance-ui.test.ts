@@ -23,6 +23,8 @@ it('uses the review playhead to query frozen delivery evidence and opens the spe
     ok: true, data: { offset: 0, total: 1, items: [{
       jobId: ids.jobId, projectId: ids.projectId, projectName: '试片', state: 'completed', canReview: true, revision: 8, capturedAt,
       outputPath: '/render/a.mp4', format: 'mp4', media: { video: 'h264', audio: 'aac', durationMs: 1200, fps: 24, width: 640, height: 360, warnings: [] },
+      stats: { elapsedMs: 100, renderedFrames: 3, encoderInputFrames: 3, encodedReuseFrames: 21, route: 'segments',
+        shotDrawCounts: [{ shotId: ids.shotId, shotName: '冻结片尾', paintedFrames: 3 }, { shotId: outgoingId, shotName: '冻结开场', paintedFrames: 0 }] },
     }] },
   } : {
     ok: true, data: { status: 'frozen', jobId: ids.jobId, sequenceName: '旧剪辑', revision: 8, capturedAt, projectId: ids.projectId, frameIndex: 12, sequenceId, sequenceTimeMs: 4500, outputTimeMs: 500,
@@ -55,6 +57,9 @@ it('uses the review playhead to query frozen delivery evidence and opens the spe
     await act(async () => root.render(createElement(ExportQueueDialog, {
       onClose: () => undefined, currentProjectId: ids.projectId, openDraft, openImpact,
     })));
+    expect(host.textContent).toContain('冻结片尾 · 绘制 3 次');
+    expect(host.textContent).toContain('冻结开场 · 绘制 0 次');
+    expect(host.textContent).toContain('零次绘制不单独证明编码片段复用');
     await click('检查与交付');
     const time = host.querySelector<HTMLInputElement>('[aria-label="画格秒数"]')!;
     await act(async () => {

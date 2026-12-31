@@ -199,7 +199,7 @@ export class DialogueStore {
 
   updatePresentation(
     dialogueIds: readonly string[],
-    changes: Pick<UpdateDialogueInput, 'subtitleHidden' | 'subtitleStyleInherits' | 'subtitleLocalStyle' | 'autoSpeechDisabled'>,
+    changes: Pick<UpdateDialogueInput, 'subtitleHidden' | 'subtitleStyleInherits' | 'subtitleLocalStyle' | 'autoSpeechDisabled' | 'speechPerformance'>,
   ): void {
     if (dialogueIds.length === 0) return;
     this.editShot((project, shotId) => [...new Set(dialogueIds)].reduce((next, dialogueId) =>
@@ -211,6 +211,8 @@ export class DialogueStore {
     input: {
       speakerType?: 'character' | 'narrator';
       characterId?: string;
+      voiceContext?: UpdateDialogueInput['voiceContext'];
+      voiceProfileId?: string | null;
       speakerLayerId?: string;
       useAutomaticSpeaker?: boolean;
       subtitleHidden?: boolean;
@@ -219,6 +221,7 @@ export class DialogueStore {
       subtitleStyleInherits?: boolean;
       subtitleLocalStyle?: import('../../domain/models/subtitle').SubtitleStyleOverride | null;
       autoSpeechDisabled?: boolean;
+      speechPerformance?: UpdateDialogueInput['speechPerformance'];
       audioDurationMode?: 'auto' | 'manual';
       subtitleWindow?: { startMs: number; endMs: number } | null;
       text?: string;
@@ -271,6 +274,14 @@ export class DialogueStore {
 
   editBoundAudio(input: Omit<EditBoundDialogueAudioInput, 'shotId'>): void {
     this.editShot((project, shotId) => this.service.editBoundAudio(project, { ...input, shotId }), '精调对白配音');
+  }
+
+  trimBoundAudioEdges(input: Pick<EditBoundDialogueAudioInput, 'dialogueId' | 'sourceStartMs' | 'sourceEndMs'>): void {
+    this.editShot((project, shotId) => this.service.trimBoundAudioEdges(project, { ...input, shotId }), '裁切对白首尾静音');
+  }
+
+  mixBoundRecording(dialogueId: string, mix: { volume: number; muted: boolean }): void {
+    this.editShot((project, shotId) => this.service.setIndependentRecordingMix(project, shotId, dialogueId, mix), '调整对白混音');
   }
 
   unbindAudio(dialogueId: string): void {

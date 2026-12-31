@@ -66,6 +66,7 @@ export interface DirectBatchRunResult {
   readonly status: 'completed';
   readonly totalFrames: number;
   readonly paintedFrames: number;
+  readonly discardedPaintedFrames: number;
   readonly uniqueFrames: number;
   readonly pskipFrames: number;
   readonly encodedSegmentsReused: number;
@@ -246,7 +247,7 @@ export async function planDirectBatchSegments(
         }
       }
       currentCommon = hash([
-        'direct-webcodecs-common-v1',
+        'direct-webcodecs-common-v2',
         scopedCommon ?? visual.common,
         route,
         encoderIdentity,
@@ -553,6 +554,9 @@ export async function runDirectWebCodecsBatch(options: {
 
   const restoredAt = performance.now();
   let paintedFrames = 0;
+  let discardedPaintedFrames = 0;
+  let discardedPaintMs = 0;
+  let discardedEncodeMs = 0;
   let uniqueFrames = 0;
   let pskipFrames = 0;
   let workerCount = 0;
@@ -659,6 +663,9 @@ export async function runDirectWebCodecsBatch(options: {
         await writeFile(segPath, segMp4);
         writtenSegmentPaths.add(segPath);
         paintedFrames += seg.paintedFrames;
+        discardedPaintedFrames += seg.discardedPass?.paintedFrames ?? 0;
+        discardedPaintMs += seg.discardedPass?.paintMs ?? 0;
+        discardedEncodeMs += seg.discardedPass?.encodeMs ?? 0;
         uniqueFrames += seg.uniqueFrames;
         pskipFrames += seg.totalFrames - seg.chunkSizes.length;
         completedFrames += item.plan.count;
@@ -771,9 +778,16 @@ export async function runDirectWebCodecsBatch(options: {
       directEncodeAndRetainMs: Math.round(encodedAt - restoredAt),
       directJoinMs: Math.round(joinedAt - encodedAt),
       directCheckMs: Math.round(performance.now() - joinedAt),
+      // These sums measure parallel worker work, not additive wall-clock phases.
+      // Discarded-pass time is already included in the total worker figures.
+      directWorkerPaintSumMs: Math.round(paintMs),
+      directWorkerEncodeSumMs: Math.round(encodeMs),
+      directDiscardedPaintSumMs: Math.round(discardedPaintMs),
+      directDiscardedEncodeSumMs: Math.round(discardedEncodeMs),
     },
     totalFrames,
     paintedFrames,
+    discardedPaintedFrames,
     uniqueFrames,
     pskipFrames,
     encodedSegmentsReused,

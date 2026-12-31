@@ -995,8 +995,8 @@ it('reports a missing line in the first frozen take even when the repeated sourc
     const created = await projects.createAt(parent, '两版', { name: '两版' });
     let project = new ShotService().create(created.project, { name: '两次出镜', durationMs: 2000 });
     const shotId = project.shots.at(-1)!.id, assetId = randomUUID();
-    project = ProjectSchema.parse({ ...project, assets: [...project.assets, { id: assetId, kind: 'audio',
-      name: '原录音', durationMs: 1500, relativePath: 'assets/voice.wav', mimeType: 'audio/wav' }] });
+    const actualVoice = await writeSeriesVoice(created.projectRoot, 1500, 0, assetId);
+    project = ProjectSchema.parse({ ...project, assets: [...project.assets, actualVoice] });
     const dialogue = new DialogueService();
     project = dialogue.create(project, { shotId, speakerType: 'narrator', text: '原句', pointTimeMs: 500 });
     const dialogueId = project.shots.find(shot => shot.id === shotId)!.dialogues[0]!.id;
@@ -1027,10 +1027,65 @@ it('reports a missing line in the first frozen take even when the repeated sourc
     } });
     expect(await preview()).toMatchObject({ results: [{ durationMs: 4000, series: { review: {
       status: 'known-gaps', silentDialogues: 1,
+      gaps: [{ kind: 'voice', shotId, dialogueId, shotName: heard.name, label: '原句' }],
     } } }] });
     expect(await preview(true)).toMatchObject({ results: [{ durationMs: 2000, series: { review: {
       status: 'unverified', silentDialogues: 0,
     } } }] });
+    const mutedMix = await projects.save(saved.projectRoot, ProjectSchema.parse({ ...saved.project,
+      editorialSequences: [{ ...sequence, audioMix: { buses: { dialogue: { gain: 1, mute: true } }, clips: [] } }] }));
+    const previewMix = (expectedUpdatedAt: string) =>
+      service.command({ kind: 'preview', batch: { batchId: randomUUID(), directory: parent, pattern: '{episode}-{preset}',
+        sources: [{ ...source, expectedUpdatedAt, selectedRange: true }] } });
+    expect(await previewMix(mutedMix.project.updatedAt)).toMatchObject({ results: [{ durationMs: 2000,
+      series: { review: { status: 'known-gaps', silentDialogues: 1, gaps: [{ dialogueId, shotNumber: 2 }] } } }] });
+    const afterLine = await projects.save(saved.projectRoot, ProjectSchema.parse({ ...mutedMix.project,
+      editorialSequences: [{ ...mutedMix.project.editorialSequences![0]!, range: { startMs: 3500, endMs: 4000 } }] }));
+    expect(await previewMix(afterLine.project.updatedAt)).toMatchObject({ results: [{ durationMs: 500,
+      series: { review: { status: 'unverified', silentDialogues: 0, gaps: [] } } }] });
+    const silentMaster = async (expectedUpdatedAt: string) => service.command({ kind: 'preview', batch: {
+      batchId: randomUUID(), directory: parent, pattern: '{episode}-{preset}', sources: [{ ...source,
+        expectedUpdatedAt, expectedSourceSignature: createHash('sha256').update(await readFile(path.join(saved.projectRoot, 'project.json'))).digest('hex'),
+        selectedRange: false, presets: [{ ...source.presets[0]!, approval: { kind: 'master', approved: true }, label: '无声规格',
+          output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false } }],
+      }],
+    } });
+    const noAudioSequence = { ...sequence, occurrences: [{ ...sequence.occurrences[1]!, takeId: undefined }],
+      range: undefined, audioMix: { buses: { dialogue: { gain: 1, mute: true } }, clips: [] } };
+    const savedSilent = await projects.save(saved.projectRoot, ProjectSchema.parse({ ...saved.project,
+      shots: saved.project.shots.map(item => item.id === shotId ? heard : item), shotTakes: undefined,
+      editorialSequences: [noAudioSequence] }));
+    expect(await silentMaster(savedSilent.project.updatedAt)).toMatchObject({ results: [{ series: {
+      approval: { kind: 'master' }, review: { status: 'unverified', silentDialogues: 0, gaps: [] },
+    } }] });
+    const voiceFile = path.join(saved.projectRoot, actualVoice.relativePath);
+    const originalVoice = await readFile(voiceFile);
+    await rm(voiceFile);
+    expect(await silentMaster(savedSilent.project.updatedAt)).toMatchObject({ results: [{ series: {
+      review: { status: 'known-gaps', silentDialogues: 1, gaps: [{ kind: 'voice', dialogueId }] },
+    } }] });
+    await writeFile(voiceFile, originalVoice);
+    expect(await silentMaster(savedSilent.project.updatedAt)).toMatchObject({ results: [{ series: {
+      review: { status: 'unverified', silentDialogues: 0, gaps: [] },
+    } }] });
+    const unrecorded = { ...heard, audioClips: [], dialogues: heard.dialogues.map(line => ({ ...line, audioClipId: undefined })) };
+    const savedUnrecorded = await projects.save(saved.projectRoot, ProjectSchema.parse({ ...savedSilent.project,
+      shots: savedSilent.project.shots.map(item => item.id === shotId ? unrecorded : item) }));
+    expect(await silentMaster(savedUnrecorded.project.updatedAt)).toMatchObject({ results: [{ series: {
+      review: { status: 'known-gaps', silentDialogues: 1, gaps: [{ kind: 'voice', dialogueId }] },
+    } }] });
+    const line = heard.dialogues[0]!;
+    const savedDeleted = await projects.save(saved.projectRoot, ProjectSchema.parse({ ...savedUnrecorded.project,
+      shots: savedUnrecorded.project.shots.map(item => item.id === shotId ? { ...unrecorded, dialogues: [] } : item),
+      genesisScriptSources: [{ id: randomUUID(), name: '已保存剧本', shots: [{ shotId, scriptName: heard.name, name: heard.name,
+        durationMs: heard.durationMs, stagingIntent: '{}', layerIds: [], performances: [], dialogues: [{
+          dialogueId, text: line.text, startMs: line.startMs, endMs: line.endMs,
+          characterId: null, speakerType: 'narrator', snapshot: '{}',
+        }] }] }],
+    }));
+    expect(await silentMaster(savedDeleted.project.updatedAt)).toMatchObject({ results: [{ series: {
+      review: { status: 'known-gaps', silentDialogues: 1, gaps: [{ kind: 'voice', dialogueId }] },
+    } }] });
   } finally { await rm(parent, { recursive: true, force: true }); }
 });
 

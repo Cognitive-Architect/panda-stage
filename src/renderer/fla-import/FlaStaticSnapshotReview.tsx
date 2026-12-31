@@ -113,7 +113,7 @@ export interface SnapshotImportReceipt {
 
 type FocusedSnapshotPreview =
   | { key: string; status: 'loading' }
-  | { key: string; status: 'ready'; url: string; png: Blob; sha256: string; width: number; height: number; projectionWarning?: string; symbolChoices?: FlaSymbolChoices }
+  | { key: string; status: 'ready'; url: string; png: Blob; sha256: string; width: number; height: number; maskWarning?: string; ikPoseWarning?: string; projectionWarning?: string; symbolChoices?: FlaSymbolChoices }
   | { key: string; status: 'error'; message: string };
 
 function SymbolVisibilitySelect({ choices, visibility, disabled, onChange }: {
@@ -633,6 +633,8 @@ export function FlaStaticSnapshotReview({
                   sha256: outcome.response.sha256,
                   width: outcome.response.width,
                   height: outcome.response.height,
+                  maskWarning: outcome.response.maskWarning,
+                  ikPoseWarning: outcome.response.ikPoseWarning,
                   projectionWarning: outcome.response.projectionWarning,
                 });
               }
@@ -800,6 +802,8 @@ export function FlaStaticSnapshotReview({
         sha256: response.sha256,
         width: response.width,
         height: response.height,
+        maskWarning: response.maskWarning,
+        ikPoseWarning: response.ikPoseWarning,
         projectionWarning: response.projectionWarning,
         symbolChoices: response.symbolChoices,
       });
@@ -1296,8 +1300,12 @@ export function FlaStaticSnapshotReview({
               {!effectiveFocusedCandidateKey ? '无可预览素材' : focusedStatus?.status === 'blank' ? '空白状态' : focusedStatus?.status === 'unsupported' ? '暂不可导入' : focusedPreviewForEntry?.status === 'ready' ? '可导入' : focusedStatus?.status === 'supported' ? '正在加载清晰预览' : phase === 'scanning' ? '正在检查' : '等待检查'}
             </output>
           </header>
-          {focusedPreviewForEntry?.status === 'ready' && focusedPreviewForEntry.projectionWarning ? (
-            <p role="status">跳过了无法投影的图层。{focusedPreviewForEntry.projectionWarning}</p>
+          {focusedPreviewForEntry?.status === 'ready' ? (
+            <>
+              {focusedPreviewForEntry.maskWarning ? <p role="status">部分遮罩内容未显示。{focusedPreviewForEntry.maskWarning}</p> : null}
+              {focusedPreviewForEntry.projectionWarning ? <p role="status">跳过了无法投影的图层。{focusedPreviewForEntry.projectionWarning}</p> : null}
+              {focusedPreviewForEntry.ikPoseWarning ? <p role="status">跳过了无法读取的骨架动作。{focusedPreviewForEntry.ikPoseWarning}</p> : null}
+            </>
           ) : null}
           <div className="fla-snapshot-preview-stage" data-preview-state={previewAreaState} data-testid="fla-snapshot-preview-area">
             {focusedPreviewForEntry?.status !== 'loading' && (focusedPreviewForEntry?.status === 'error' || focusedStatus?.status === 'error') ? (

@@ -53,8 +53,8 @@ function compareRasterProof(previous: RasterProof, next: RasterProof): RasterDec
 
 /** Derived rasters only. The cache never owns source files or output paths. */
 export class ExportVisualCache {
-  // A one-use drawing counts towards eviction but never pins its pixels.
-  private readonly rasters = new Map<string, Uint8Array | { byteLength: number }>();
+  // One-use drawings are passed directly to the writer, not retained.
+  private readonly rasters = new Map<string, Uint8Array>();
   private readonly proofs = new Map<string, RasterProof>();
   private bytes = 0;
   private edition?: Uint8Array;
@@ -101,7 +101,8 @@ export class ExportVisualCache {
   get previousEdition() { return this.edition; }
 
   retain(key: string, bytes: EncoderFrame, proof?: RasterProof): void {
-    if (bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || bytes.byteLength > this.budget) return;
+    if (key.startsWith('local:once:') || !(bytes instanceof Uint8Array) ||
+        bytes.byteLength > MAX_RAW_EXPORT_FRAME_BYTES || bytes.byteLength > this.budget) return;
     const previous = this.rasters.get(key);
     if (previous) this.bytes -= previous.byteLength;
     this.rasters.delete(key);
@@ -114,7 +115,7 @@ export class ExportVisualCache {
       this.rasters.delete(oldest);
       this.proofs.delete(oldest);
     }
-    this.rasters.set(key, key.startsWith('local:once:') ? { byteLength: bytes.byteLength } : bytes);
+    this.rasters.set(key, bytes);
     if (proof) this.proofs.set(key, proof);
     this.bytes += bytes.byteLength;
     if (this.edition && (this.bytes + this.edition.byteLength > this.budget || this.rasters.size >= MAX_ENTRIES)) {

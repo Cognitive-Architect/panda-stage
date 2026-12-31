@@ -1392,6 +1392,11 @@ it('ties actual canvas submissions and native media crossing samples to the same
   try {
     player.loadAllAssignedImages();
     expect(document.getElementById('playback-metrics-body')?.dataset.observationJob).toBe('fixed-observation');
+    const reviewState = () => document.querySelector('#playback-metrics > summary')!.textContent;
+    expect(reviewState()).toContain('目标 F89 待提交');
+    expect(reviewState()).toContain('短窗待核对');
+    expect(reviewState()).toContain('原速播放待证');
+    expect(reviewState()).toContain('未记录导演认可');
     const before = player.readMetricsText();
     expect(before).toContain('目标 PNG 齐 230 ms · 节拍画格齐 500 ms · 节拍同期声准备 700 ms');
     expect(before).toContain('本页目标共同画布 F89 —');
@@ -1402,15 +1407,21 @@ it('ties actual canvas submissions and native media crossing samples to the same
       player.loadAllAssignedImages(); await flushMicrotasks();
     }
     player.audio.resolvePlay(); await flushMicrotasks();
+    expect(reviewState()).toContain('原速播放待证'); // play() acceptance is not a traversal.
     expect(player.readMetricsText()).toContain('响点穿越 —'); // play() acceptance is not a traversal.
     Object.defineProperty(player.audio, 'duration', { value: 0.5 });
     Object.defineProperty(player.audio, 'buffered', { value: { length: 1, start: () => 0, end: () => 0.5 } });
     player.audio._readyState=3;
     player.audio.dispatchEvent(new Event('progress'));
+    expect(reviewState()).toContain('短窗可播');
+    expect(reviewState()).toContain('原速播放待证');
     for(let i=1;i<=9;i++) {
       player.audio._currentTime=i/24;
       player.stepRaf(1000/24+0.001);
     }
+    expect(reviewState()).toContain('目标 F89 已提交画布');
+    expect(reviewState()).toContain('准点 · 原速画声已推进');
+    expect(reviewState()).toContain('未记录导演认可');
     let report=player.readMetricsText();
     expect(report).toMatch(/本页目标共同画布 F89 \d+ ms/);
     expect(report).toMatch(/准点 计划响点 375 ms · 媒体前进 \d+ ms · 响点穿越 \d+ ms（媒体 333–375 ms）/);
@@ -1427,6 +1438,8 @@ it('ties actual canvas submissions and native media crossing samples to the same
     // Jumping the unplayed lane past its anchor must not report a crossing.
     const listen=document.getElementById('listen') as HTMLSelectElement;
     listen.value='1';listen.dispatchEvent(new Event('change'));
+    expect(reviewState()).toContain('提前 · 原速播放待证');
+    expect(reviewState()).not.toContain('准点 · 原速画声已推进');
     player.audio.triggerMetadata();
     await flushMicrotasks();player.audio.resolvePlay();await flushMicrotasks();
     player.audio._currentTime=0.45;
@@ -1461,6 +1474,10 @@ it('ties actual canvas submissions and native media crossing samples to the same
     expect(resumed.currentRun.number).not.toBe(switched.currentRun.number);
     expect(resumed.lanes).toMatchObject([{beatCrossed:null,tailCrossed:null},{beatCrossed:null,tailCrossed:null}]);
     expect(resumed.previousRun.number).toBe(switched.currentRun.number);
+    expect(reviewState()).toContain('原速播放待证');
+    player.deliverTail(null);
+    expect(reviewState()).toContain('观察已失效');
+    expect(reviewState()).not.toContain('原速画声已推进');
   } finally { player.deliverTail(null); player.cleanup(); }
 });
 
@@ -1507,4 +1524,45 @@ it('archives a failed mid-window beat run and does not combine it with an audio 
     expect(retry.lanes[0]).toMatchObject({displayedCount:1,skippedCount:0,beatCrossed:null,tailCrossed:null,playAcknowledgedMs:expect.any(Number)});
     expect(retry.lanes[0].playAcknowledgedMs).toBeGreaterThan(prior.lanes[0].playAcknowledgedMs);
   } finally {player.cleanup();}
+});
+
+it.each(['step','seek-input','seek-change','candidate-roundtrip','rate-roundtrip','direction-roundtrip','resume'] as const)(
+  'keeps immediate paused picture evidence distinct from later %s and retains detailed history', async action => {
+  const frames=Array.from({ length: 4 }, (_, i) => ({frameIndex:20+i,path:'/tmp/out/silent'+i+'.png',region:null}));
+  const diagnostic={jobId:'silent-review',targetFrame:20,main:{},lanes:[{candidateId:'original',sound:'silent' as const}]};
+  const player=mountPlayer(comparisonHtml('/tmp/out',24,[{label:'原版',frames}],undefined,{endFrame:30,targetLocal:true},undefined,diagnostic));
+  try {
+    const review=()=>document.querySelector('#playback-metrics > summary')!.textContent;
+    const play=document.getElementById('play')!;
+    player.loadAllAssignedImages();
+    expect(review()).toContain('目标 F20 已提交画布');
+    play.click();
+    for(let turn=0;turn<10;turn++){player.loadAllAssignedImages();await flushMicrotasks();}
+    expect(player.audio.play).not.toHaveBeenCalled();
+    expect(review()).toContain('短窗仅画面');
+    expect(review()).toContain('原速播放待证');
+    player.stepRaf(1000/24+1);
+    expect(review()).toContain('原速画面已推进（计划静音）');
+    expect(review()).not.toContain('原速画声已推进');
+    play.click();
+    expect(review()).toContain('原速画面已推进（计划静音）（上段）');
+    expect(review()).toContain('未记录导演认可');
+    const read=()=>{player.readMetricsText();return JSON.parse(document.getElementById('playback-metrics-body')!.dataset.observationClientTiming!);};
+    const paused=read();
+    expect(paused.previousRun).toMatchObject({endReason:'pause', allDisplayed:2});
+    const change=(id:string,value:string,event='change')=>{
+      const control=document.getElementById(id) as HTMLInputElement|HTMLSelectElement;
+      control.value=value;control.dispatchEvent(new Event(event));
+    };
+    if(action==='step')document.getElementById('next')!.click();
+    else if(action==='seek-input')change('seek','2','input');
+    else if(action==='seek-change')change('seek','2');
+    else if(action==='candidate-roundtrip'){change('listen','mute');change('listen','0');}
+    else if(action==='rate-roundtrip'){change('speed','.5');change('speed','1');}
+    else if(action==='direction-roundtrip'){change('direction','reverse');change('direction','forward');}
+    else if(action==='resume')play.click();
+    expect(review()).toContain('原速播放待证');
+    expect(review()).not.toContain('（上段）');
+    expect(read().previousRun).toEqual(paused.previousRun);
+  } finally { player.deliverTail(null); player.cleanup(); }
 });

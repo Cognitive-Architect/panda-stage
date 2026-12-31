@@ -13,6 +13,7 @@ export type ProductPreviewAssetLoadStatus =
 export interface ProductPreviewImageFallbackRule {
   sourceAssetId: string;
   fallbackAssetId: string;
+  fallbackAssetIds?: readonly string[];
 }
 
 export interface ProductPreviewImageScope {
@@ -173,7 +174,7 @@ function normalizeScope(
     fallbackRules: [
       ...(structuredScope.mouthFallbacks ?? []).map((rule) => ({
         sourceAssetId: rule.sourceAssetId,
-        fallbackAssetIds: [rule.fallbackAssetId],
+        fallbackAssetIds: rule.fallbackAssetIds ?? [rule.fallbackAssetId],
       })),
       ...(structuredScope.expressionFallbacks ?? []),
     ],

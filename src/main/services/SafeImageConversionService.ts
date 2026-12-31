@@ -1,11 +1,17 @@
 import { execFile } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { initWasm, Resvg } from '@resvg/resvg-wasm';
 import { resolveMediaToolPaths } from './production-resources';
+import { validatePngEncodedImage } from './PngThumbnailValidator';
+import { SelectedSourceChangedError } from './selected-source-version';
+import { CANVAS_IMAGE_MAX_BYTES } from '../../shared/asset-canvas-image-api';
+import { SPRITE_SHEET_MAX_PIXELS } from '../../shared/export-types';
 
 const execFileAsync = promisify(execFile);
+const incompletePng = /\[png [^\]]+\]\s*\d+ bytes left/iu;
 
 export const MAX_SAFE_CONVERTED_IMAGE_DIM = 4096 as const;
 const MAX_SVG_BYTES = 10 * 1024 * 1024;
@@ -55,6 +61,31 @@ export function inspectWebpDimensions(buffer: Buffer): { width: number; height: 
     }
   }
   throw new Error('Unrecognized or truncated WebP bitstream header.');
+}
+
+/** VP8X advertises animation independently of the file extension. */
+export function webpAnimationFlag(buffer: Buffer): boolean {
+  return buffer.length >= 30 && buffer.toString('ascii', 12, 16) === 'VP8X' &&
+    Boolean(buffer[20]! & 2);
+}
+
+// Validate the complete RIFF before sending it to a still-image decoder.
+// A malformed or animated container must never become a single imported frame.
+function assertStaticWebpContainer(bytes: Buffer): void {
+  if (webpAnimationFlag(bytes)) throw new UnsafeImageConversionError('Use the animated-image import path for WebP motion.');
+  if (bytes.readUInt32LE(4) !== bytes.length - 8) throw new UnsafeImageConversionError('Truncated or invalid WebP container.');
+  let imageChunks = 0;
+  for (let offset = 12; offset < bytes.length;) {
+    if (offset + 8 > bytes.length) throw new UnsafeImageConversionError('Truncated WebP chunk.');
+    const kind = bytes.toString('ascii', offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    const end = offset + 8 + size + size % 2;
+    if (end > bytes.length) throw new UnsafeImageConversionError('Truncated WebP chunk.');
+    if (kind === 'ANIM' || kind === 'ANMF') throw new UnsafeImageConversionError('Use the animated-image import path for WebP motion.');
+    if (kind === 'VP8 ' || kind === 'VP8L') imageChunks++;
+    offset = end;
+  }
+  if (imageChunks !== 1) throw new UnsafeImageConversionError('WebP still image must contain exactly one image.');
 }
 
 /**
@@ -158,6 +189,45 @@ export async function renderSvgPng(sourcePath: string, outputPath: string, maxEd
 }
 
 /**
+ * Verify an inspected still raster can produce pixels without changing its bytes.
+ * The caller owns the staging file and validates its version across the decode.
+ */
+export async function verifyStillRasterImage(sourcePath: string, width: number, height: number): Promise<void> {
+  const electron = process.versions.electron ? await import('electron') : undefined;
+  // Avoid a second process on the normal Electron path. Very large images
+  // use the existing independent media process rather than allocating them
+  // synchronously in Main. This is a routing choice, not a format limit.
+  const png = path.extname(sourcePath).toLowerCase() === '.png';
+  if ((electron?.nativeImage || png) && width * height <= SPRITE_SHEET_MAX_PIXELS && (await stat(sourcePath)).size <= CANVAS_IMAGE_MAX_BYTES) {
+    const bytes = await readFile(sourcePath);
+    const image = electron?.nativeImage?.createFromBuffer(bytes);
+    const size = image ? image.getSize() : validatePngEncodedImage(bytes, { maxWidth: width, maxHeight: height });
+    if (!image?.isEmpty() && size?.width === width && size.height === height) return;
+    // FFmpeg can emit pixels for a truncated PNG which the export renderer rejects.
+    if (png) throw new UnsafeImageConversionError('The PNG cannot be decoded for export.');
+  }
+  const { ffmpegPath } = resolveMediaToolPaths({
+    isPackaged: Boolean(electron?.app?.isPackaged), resourcesPath: process.resourcesPath ?? '',
+  });
+  try {
+    // Decode one actual frame, including its compressed pixels. A successful
+    // probe of the file header or an empty output is not evidence of a frame.
+    const { stderr } = await execFileAsync(ffmpegPath, ['-v', 'error', '-xerror', '-nostdin', '-f', 'image2', '-pattern_type', 'none',
+      '-i', sourcePath, '-frames:v', '1', '-abort_on', 'empty_output', '-f', 'null', '-'], { timeout: 15_000, windowsHide: true });
+    if (png && incompletePng.test(stderr)) throw new UnsafeImageConversionError('Incomplete PNG stream.');
+  } catch (error) {
+    const failure = error as { code?: unknown; killed?: boolean; signal?: string; stderr?: string };
+    if (typeof failure.code === 'number' && !failure.killed && !failure.signal &&
+        (incompletePng.test(failure.stderr ?? '') ||
+          /invalid data|error while decoding|decoding error|chunk too big|(?:missing|invalid) .*?(?:jpeg|png)|(?:output file is empty)|no packets|could not find codec parameters/iu.test(failure.stderr ?? '')) &&
+        !/permission denied|access is denied|no such file|i\/o error|cannot allocate memory/iu.test(failure.stderr ?? '')) {
+      throw new UnsafeImageConversionError('The inspected raster does not contain a decodable image.', { cause: error });
+    }
+    throw error;
+  }
+}
+
+/**
  * Converts a validated WebP or safe SVG source file into a trusted derived PNG file.
  * Does not modify the original file.
  */
@@ -165,12 +235,17 @@ export async function convertImageToDerivedPng(
   sourcePath: string,
   format: 'webp' | 'svg',
   outputPath: string,
+  expectedWebpSha256?: string,
 ): Promise<{ width: number; height: number }> {
   if (format === 'svg') return renderSvgPng(sourcePath, outputPath, MAX_SAFE_CONVERTED_IMAGE_DIM);
 
   // WebP -> PNG
   const rawBytes = await readFile(sourcePath);
+  if (expectedWebpSha256 && createHash('sha256').update(rawBytes).digest('hex') !== expectedWebpSha256) {
+    throw new SelectedSourceChangedError();
+  }
   const dims = inspectWebpDimensions(rawBytes);
+  assertStaticWebpContainer(rawBytes);
   if (dims.width > MAX_SAFE_CONVERTED_IMAGE_DIM || dims.height > MAX_SAFE_CONVERTED_IMAGE_DIM) {
     throw new UnsafeImageConversionError(`WebP dimensions exceed ${MAX_SAFE_CONVERTED_IMAGE_DIM}px safety limit.`);
   }
@@ -180,10 +255,10 @@ export async function convertImageToDerivedPng(
       const img = electron.nativeImage.createFromBuffer(rawBytes);
       if (!img.isEmpty()) {
         const pngBuf = img.toPNG();
-        if (pngBuf.length > 24) {
+        const size = img.getSize();
+        if (pngBuf.length > 24 && size.width === dims.width && size.height === dims.height) {
           await writeFile(outputPath, pngBuf);
-          const size = img.getSize();
-          return { width: size.width, height: size.height };
+          return dims;
         }
       }
     }
@@ -201,6 +276,16 @@ export async function convertImageToDerivedPng(
     isPackaged,
     resourcesPath: process.resourcesPath ?? '',
   });
-  await execFileAsync(ffmpegPath, ['-y', '-i', sourcePath, '-frames:v', '1', outputPath], { timeout: 15_000 });
-  return dims;
+  // The independent process must decode the very bytes checked above. Do not
+  // reopen a mutable original (including a mislabeled image) by its path.
+  const scratch = await mkdtemp(path.join(path.dirname(outputPath), '.panda-webp-'));
+  try {
+    const input = path.join(scratch, 'source.webp');
+    await writeFile(input, rawBytes, { flag: 'wx' });
+    await execFileAsync(ffmpegPath, ['-v', 'error', '-xerror', '-nostdin', '-y', '-i', input,
+      '-frames:v', '1', outputPath], { timeout: 15_000 });
+    return dims;
+  } finally {
+    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+  }
 }

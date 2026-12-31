@@ -30,7 +30,7 @@ it('filters filename fallback by both text and relative path before paging', asy
   } finally { await engine.close(); index.close(); await rm(root, { recursive: true, force: true }); }
 });
 
-it('previews and ranks mislabeled WebP covers without promising direct import of the original', async () => {
+it('previews and ranks mislabeled WebP covers with the controlled import route', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-webp-'));
   const index = createDesktopLibraryDirectoryIndex(root);
   const signal = new AbortController().signal;
@@ -50,8 +50,7 @@ it('previews and ranks mislabeled WebP covers without promising direct import of
     const preview = await previewDesktopLibrary({ name: 'library.preview',
       candidates: [candidate, { root, relativePath: 'broken.png' }] }, { generate }, signal);
     expect(preview).toMatchObject({ data: { results: [{ status: 'ready', width: 4, height: 2,
-      capability: { directImport: 'unsupported' } }, { status: 'unavailable' }] } });
-    if (preview.ok) expect(preview.data).not.toHaveProperty('results.0.nextCommand');
+      sourceMimeType: 'image/webp', capability: { directImport: 'supported' }, nextCommand: { name: 'asset.import' } }, { status: 'unavailable' }] } });
     expect(generate).toHaveBeenCalledTimes(1);
     const result = await engine.search({ name: 'library.visual', roots: [root], references: [candidate] }, signal);
     expect(result).toMatchObject({ data: { scan: { filesScanned: 3, unreadable: 1 },

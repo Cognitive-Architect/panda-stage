@@ -952,6 +952,23 @@ describe('Product Preview bounded-original image session — Phase 2 gate C', ()
     session.dispose();
   });
 
+  it('waits for the original FLA mouth resources when it has no standalone image', async () => {
+    const fixture = compositePlan(compositePreviewProject());
+    const session = new ProductPreviewImageSession({
+      readCanvasImage: async ({ assetId }) =>
+        assetId === MOUTH_ID ? failedImage(assetId) : readyImage(assetId),
+      createObjectUrl: () => 'blob:original-mouth',
+    });
+    const fallbackAssetIds = [IDS.assetChar, IDS.assetChar2];
+    const state = await session.load(PROJECT_ROOT, fixture.project, {
+      requiredAssetIds: [MOUTH_ID], fallbackAssetIds,
+      mouthFallbacks: [{ sourceAssetId: MOUTH_ID, fallbackAssetId: '', fallbackAssetIds }],
+    });
+    expect(state).toMatchObject({ status: 'degraded', degradedAssetIds: [MOUTH_ID], fatalAssetIds: [] });
+    for (const id of fallbackAssetIds) expect(state?.urls).toHaveProperty(id);
+    session.dispose();
+  });
+
   it('allows fallback only for the active Mouth Face part and keeps required Face failures fatal', () => {
     const fixture = compositePlan(compositePreviewProject());
     const mouthRule = fixture.plan.mouthFallbacks[0]!;

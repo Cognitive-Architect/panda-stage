@@ -10,6 +10,7 @@ import { ShotService } from '../../src/domain/services/ShotService';
 import { readDeliveryIdentity } from '../../src/main/services/ExportPreparationService';
 import { ExportQueue } from '../../src/main/services/ExportQueue';
 import { ExportQueueStore } from '../../src/main/services/ExportQueueStore';
+import { deliveryMedia } from '../../src/main/services/delivery-media';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
@@ -79,11 +80,15 @@ it('keeps real local film and editable project verification separate for each fr
         jobId: randomUUID(), signature: 'a'.repeat(64), projectId: saved.project.id, projectName: saved.project.name,
         revision: 0, capturedAt: now, dirty: false, outputPath, format: 'mp4', state: 'completed', attempts: 1,
         sourceIdentity: (await readDeliveryIdentity(outputPath))!,
-        media: { width: probe.width, height: probe.height, fps: probe.fps, durationMs: probe.durationSeconds * 1000,
-          video: probe.codecName, audio: probe.audioCodecName, frames: probe.frameCount, warnings: [] },
+        media: deliveryMedia(probe)!,
         series: { batchId, requestFingerprint: 'b'.repeat(64), projectRoot: root, sourceUpdatedAt: saved.project.updatedAt,
           sourceSignature: createHash('sha256').update(await readFile(projectFile)).digest('hex'), sequenceName: '冻结剪法', sequenceId,
-          presetId: randomUUID(), presetName: '横版', output: DEFAULT_EXPORT_OUTPUT_CONFIGURATION, productionOrder: i, priority: i,
+          presetId: randomUUID(), presetName: '横版', output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 64, height: 36 }, productionOrder: i, priority: i,
+          review: i === 1 ? { status: 'unverified', silentDialogues: 0, placeholderActors: 0,
+            gaps: [], omittedGaps: 0, durationMs: 2000, audition: 'unverified' } : i === 0 ? {
+            status: 'known-gaps', silentDialogues: 1, placeholderActors: 0, durationMs: 2000, omittedGaps: 0,
+            gaps: [{ kind: 'voice', shotId: shot.id, shotName: shot.name, shotNumber: 1, label: '关键对白', occurrenceId: first }], audition: 'unverified',
+          } : undefined,
           libraryVersions: [], mediaFingerprint: i === 3 ? 'c'.repeat(64) : sourceMediaFingerprint, approval: kind === 'master' ? { kind, approved: true } : { kind } },
       };
       await store.saveDeliveryProvenance({ version: 1, jobId: row.jobId, projectId: row.projectId, revision: row.revision,
@@ -127,8 +132,27 @@ it('keeps real local film and editable project verification separate for each fr
     expect(await targets()).toBeUndefined();
     liveDirty = false;
     expect(await inspect(master.row)).toMatchObject({ value: { handback: { frozenCoverage: { status: 'frozen', coverage: { rangeTotal: 0 } } } } });
+    await queue.provenance({ kind: 'provenance', jobId: master.row.jobId, timeMs: 0, expectedReviewRangeVersion: 0,
+      reviewRangePatch: { kind: 'append', declarations: [
+        { occurrenceId: master.first, startFrame: 0, endFrame: 12, note: '待确认', disposition: 'unresolved',
+          pictureViewed: true, soundListened: false, subtitlesChecked: false, cutsChecked: false },
+      ] } });
+    const verifyMaster = queue.inspectSeriesArtifact.bind(queue);
+    let masterChecks = 0;
+    const lateDirty = vi.spyOn(queue, 'inspectSeriesArtifact').mockImplementation(async (...args) => {
+      const result = await verifyMaster(...args);
+      if (args[0] === master.row.jobId && ++masterChecks === 3) liveDirty = true;
+      return result;
+    });
+    try {
+      const checked = SeriesArtifactInspectionSchema.parse(await service.command({ kind: 'inspect-artifact', jobId: master.row.jobId }));
+      expect(checked.handback).toMatchObject({ deliveryQualification: 'technical-verified',
+        savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true } });
+      expect(checked.handback?.reviewTargets).toBeUndefined();
+    } finally { lateDirty.mockRestore(); liveDirty = false; }
+
     expect(await inspect(draft.row)).toMatchObject({ ok: true, value: { verification: 'verified', handback: {
-      savedProject: { status: 'frozen-version', editorHasUnsavedChanges: false }, disposition: 'rough-cut',
+      savedProject: { status: 'frozen-version', editorHasUnsavedChanges: false }, disposition: 'rough-cut', deliveryQualification: 'missing-content-sample',
       file: 'original-verified', audioTrack: 'recorded-present', listening: 'unverified', unresolvedAnchors: 'not-certified',
     } } });
     const inspectWindow = async (row: QueueItem, startMs: number, endMs: number) => SeriesDeliveryResponseSchema.parse({ ok: true,
@@ -155,7 +179,7 @@ it('keeps real local film and editable project verification separate for each fr
     expect(await readFile(master.outputPath)).toEqual(masterFilm);
     liveDirty = true;
     expect(await inspect(master.row)).toMatchObject({ value: { verification: 'verified', handback: {
-      savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true }, disposition: 'local-master',
+      savedProject: { status: 'frozen-version', editorHasUnsavedChanges: true }, disposition: 'local-master', deliveryQualification: 'technical-verified',
     } } });
     const beforeFilm = await readFile(draft.outputPath);
     const readArtifact = queue.inspectSeriesArtifact.bind(queue);
@@ -290,7 +314,7 @@ it('keeps real local film and editable project verification separate for each fr
     expect(await readFile(master.projectFile)).toEqual(savedMaster);
     expect(await readFile(master.outputPath + '.retained')).toEqual(masterFilm);
     expect(await inspect(master.row)).toMatchObject({ value: { handback: { file: 'missing',
-      disposition: 'local-master', listening: 'unverified', frozenCoverage: { status: 'unknown' } } } });
+      disposition: 'unspecified', deliveryQualification: 'technical-pending', listening: 'unverified', frozenCoverage: { status: 'unknown' } } } });
     expect(await queue.command({ kind: 'status', jobId: master.row.jobId })).toMatchObject({ state: 'completed', outputPath: master.outputPath });
     expect((await store.load()).items.filter(item => item.series?.redeliveryOf === master.row.jobId)).toHaveLength(1);
     expect(exporter.startFormalExport).not.toHaveBeenCalled();

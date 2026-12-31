@@ -257,6 +257,16 @@ async function* preparationReads<T, R>(entries: readonly T[], parallel: boolean,
 
 class PreparationCancelledError extends Error {}
 
+// Only a result object produced by this exact fresh Main read carries a
+// proof. Injected readers and cached/wrapped reads are still hashed by freeze.
+type MainReadResult = Awaited<ReturnType<ExportPreparationMediaReader['read']>>;
+const freshVerifiedDigests = new WeakMap<MainReadResult, string>();
+function mainReadResult(bytes: Uint8Array, mimeType: string, digest: string | undefined): MainReadResult {
+  const result = { bytes, mimeType };
+  if (digest) freshVerifiedDigests.set(result, digest);
+  return result;
+}
+
 export class MainProjectAssetReader implements ExportPreparationMediaReader {
   // This reader is only called after Main has validated the exact preparation
   // snapshot. Preserve file/metadata/hash checks without re-parsing the entire
@@ -293,7 +303,7 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
         sha256: asset.sha256,
       });
       if (!result.ok) throw new Error(result.error.message);
-      return { bytes: result.bytes, mimeType: result.mimeType };
+      return mainReadResult(result.bytes, result.mimeType, asset.sha256);
     }
 
     if (asset.kind === 'video') {
@@ -308,7 +318,7 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
           throw new Error(`Video asset "${asset.name}" failed SHA-256 integrity verification.`);
         }
       }
-      return { bytes, mimeType: asset.mimeType };
+      return mainReadResult(bytes, asset.mimeType, asset.sha256);
     }
 
     const result = await this.audio.readFromValidatedProject(project, {
@@ -317,7 +327,7 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
       sha256: asset.sha256,
     });
     if (!result.ok) throw new Error(result.error.message);
-    return { bytes: result.bytes, mimeType: result.mimeType };
+    return mainReadResult(result.bytes, result.mimeType, asset.sha256);
   }
 }
 
@@ -880,7 +890,7 @@ export class ExportPreparationService {
           if (entry.optionalExpression) continue;
           issues.push(
             this.mediaUnavailableIssue(
-              entry.usages[0] ?? '工程素材',
+              this.mediaIssueLocation(entry),
               error,
             ),
           );
@@ -939,7 +949,14 @@ export class ExportPreparationService {
         this.throwIfCancelled(active);
         const loaded = await this.mediaReader.read(request.projectRoot, project, entry.asset);
         this.throwIfCancelled(active);
-        const digest = createHash('sha256').update(loaded.bytes).digest('hex');
+        // The Main reader just verified the same returned bytes (audio's
+        // preview hash index is deliberately disabled). Do not repeat that
+        // digest here; injected or wrapping readers receive no such trust.
+        const verified = this.mediaReader instanceof MainProjectAssetReader &&
+          this.mediaReader.read === MainProjectAssetReader.prototype.read
+          ? freshVerifiedDigests.get(loaded) : undefined;
+        freshVerifiedDigests.delete(loaded);
+        const digest = verified ?? createHash('sha256').update(loaded.bytes).digest('hex');
         if (loaded.bytes.byteLength !== mediaSizes.get(entry.asset.id) ||
             digest !== entry.asset.sha256 || loaded.mimeType !== entry.asset.mimeType) {
           throw new Error('Media bytes, MIME type, or content hash changed during preparation.');
@@ -971,7 +988,7 @@ export class ExportPreparationService {
         const location = entry.usages[0] ?? '工程素材';
         if (result.status === 'rejected') {
           diagnosticDetails.push('Content validation for asset ' + entry.asset.id + ': ' + errorMessage(result.reason));
-          if (!entry.optionalExpression) issues.push(this.mediaUnavailableIssue(location, result.reason));
+          if (!entry.optionalExpression) issues.push(this.mediaUnavailableIssue(this.mediaIssueLocation(entry), result.reason));
         } else if (!result.value.copied) {
           diagnosticDetails.push('Temporary copy for asset ' + entry.asset.id + ': ' + errorMessage(result.value.error));
           issues.push(this.preparationFailedIssue(location, result.value.error));
@@ -1555,6 +1572,12 @@ export class ExportPreparationService {
     if (active.controller.signal.aborted) {
       throw new PreparationCancelledError('Preparation was cancelled.');
     }
+  }
+
+  private mediaIssueLocation(entry: { asset: Asset; usages: readonly string[] }): string {
+    // Asset identity and usage are distinct, e.g. a background Layer can
+    // retain an authored title after the material itself is renamed.
+    return (`素材“${entry.asset.name.slice(0, 120)}” · ${entry.usages[0] ?? '工程素材'}`).slice(0, 240);
   }
 
   private mediaUnavailableIssue(

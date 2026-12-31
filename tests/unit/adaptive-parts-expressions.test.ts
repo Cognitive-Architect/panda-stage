@@ -9,6 +9,7 @@ import {
   CharacterService,
   LayerService,
   ProjectSchema,
+  evaluateShotAtTime,
   removeAdaptivePartFromDefinition,
   resolveLayerVisualParts,
   scanAssetReferences,
@@ -395,6 +396,60 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
     }
   });
 
+  it('keeps local nudges on one expression, fits its rotated bounds and honors explicit overflow', () => {
+    const { project: seed, characterId, layerId } = buildAdaptiveExpressionProject();
+    let project = service.setAdaptivePartsFaceBinding(seed, characterId, {
+      targetPartId: PART_FACE, keepBase: true, placement: { scale: 0.5, offsetX: 2 },
+    });
+    project = service.addExpression(project, characterId, { name: '微笑', assetId: SMILE_PNG_ID });
+    project = service.addExpression(project, characterId, { name: '怒', assetId: ANGRY_PNG_ID });
+    const [smile, angry] = (project.characters.at(-1)! as AdaptivePartsCharacter).expressions!;
+    const view = (p: Project, id: string, mouth = false) => {
+      const shot = p.shots[0]!;
+      const frame = evaluateShotAtTime(shot, 0, p).layers.find(l => l.id === layerId)!;
+      return resolveLayerVisualParts(p, shot, {
+        ...frame, currentExpressionId: id,
+        mouthPose: mouth ? {
+          id: IDS.expressionAngry, name: '开', source: { kind: 'image', assetId: ANGRY_PNG_ID },
+          target: { kind: 'mouth', partId: PART_EYE_EXTRA },
+        } : undefined,
+      }).parts;
+    };
+    const adjust = (offsetX: number, offsetY: number, allowOverflow: boolean, rotationDeg = 0) => {
+      const draft = service.getAdaptivePartsDefinition(project, characterId);
+      draft.faceBinding!.placement.rotationDeg = rotationDeg;
+      draft.faceBinding!.expressionPlacements = { [smile!.id]: { offsetX, offsetY, allowOverflow } };
+      return ProjectSchema.parse(service.updateAdaptivePartsDefinition(project, characterId, draft));
+    };
+    const original = view(project, smile!.id);
+    const nudged = adjust(5, -4, false);
+    const shifted = view(nudged, smile!.id);
+    expect(shifted[4]!.imageTransform!.tx - original[4]!.imageTransform!.tx).toBeCloseTo(5);
+    expect(shifted[4]!.imageTransform!.ty - original[4]!.imageTransform!.ty).toBeCloseTo(-4);
+    expect(shifted.filter((_, i) => i !== 4)).toEqual(original.filter((_, i) => i !== 4));
+    expect(view(nudged, angry!.id)).toEqual(view(project, angry!.id));
+    const withMouth = view(nudged, smile!.id, true);
+    expect(withMouth[4]).toEqual(shifted[4]);
+    expect(withMouth[5]!.assetId).toBe(ANGRY_PNG_ID);
+    expect(withMouth[5]).toEqual(view(project, smile!.id, true)[5]);
+    const base = original[3]!.imageTransform!;
+    const fitted = view(adjust(30, 20, false, 45), smile!.id)[4]!.imageTransform!;
+    const free = view(adjust(30, 20, true, 45), smile!.id)[4]!.imageTransform!;
+    const bottom = (t: typeof fitted) => t.ty + 240 * Math.max(0, t.b) + 180 * Math.max(0, t.d);
+    expect(bottom(fitted)).toBeLessThanOrEqual(base.ty + 60 + 1e-6);
+    expect(bottom(free)).toBeGreaterThan(base.ty + 60);
+    expect(free.tx + 120 * free.a + 90 * free.c).toBeCloseTo(base.tx + 45 + 2 + 30);
+    const regrouped = service.setAdaptivePartsFaceBinding(nudged, characterId, {
+      targetPartId: PART_FACE, replacePartIds: [PART_EYE_EXTRA],
+    });
+    expect(service.getAdaptivePartsDefinition(regrouped, characterId).faceBinding?.expressionPlacements)
+      .toEqual({ [smile!.id]: { offsetX: 5, offsetY: -4, allowOverflow: false } });
+    const rebound = service.setAdaptivePartsFaceBinding(regrouped, characterId, { targetPartId: PART_HEAD });
+    expect(service.getAdaptivePartsDefinition(rebound, characterId).faceBinding?.expressionPlacements).toBeUndefined();
+    const removed = service.removeExpression(nudged, characterId, smile!.id);
+    expect((removed.characters.at(-1)! as AdaptivePartsCharacter).faceBinding?.expressionPlacements).toBeUndefined();
+  });
+
   it('rejects expression authoring before faceBinding, switches PNG & Graphic SingleFrame expressions with fixed anchor and preserved drawOrder', () => {
     const { project: seed, characterId, layerId } = buildAdaptiveExpressionProject();
     expect(() =>
@@ -467,6 +522,18 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       zIndex: layer.zIndex,
     });
     const pngVisual = pngFrame(project);
+    const layered = service.setAdaptivePartsFaceBinding(project, characterId, {
+      targetPartId: PART_FACE, replacePartIds: [PART_EYE_EXTRA], keepBase: true,
+    });
+    const layeredFrame = pngFrame(ProjectSchema.parse(layered));
+    expect(layeredFrame.parts.map(part => part.assetId)).toEqual([
+      BACK_HAIR_ASSET_ID, BODY_ASSET_ID, HEAD_ASSET_ID, FACE_PART_ASSET_ID,
+      SMILE_PNG_ID, EYE_EXTRA_ASSET_ID, FRONT_HAIR_ASSET_ID,
+    ]);
+    expect(layeredFrame.parts[5]?.visible).toBe(false);
+    expect(layeredFrame.parts[4]?.imageTransform).toEqual(pngVisual.parts[3]?.imageTransform);
+    expect(new Set(layeredFrame.parts.map(part => part.partId)).size).toBe(7);
+    expect(layeredFrame.parts[3]?.imageTransform).toEqual(baseVisual.parts[3]?.imageTransform);
     const mirrored = pngFrame(service.setExpressionFlipX(project, characterId, smileExpr.id, true));
     const determinant = (visual: typeof pngVisual) => {
       const matrix = visual.parts[3]!.imageTransform!;
@@ -638,6 +705,35 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
     expect(editorProjectStore.getSnapshot()!.project).toEqual(projectAfterExtraRemoved);
   });
 
+  it('paints a layered face twice but exposes one keyboard target and one resize handle', async () => {
+    const { project, characterId } = buildAdaptiveExpressionProject();
+    const bound = service.setAdaptivePartsFaceBinding(project, characterId, { targetPartId: PART_FACE, keepBase: true });
+    const withSmile = service.addExpression(bound, characterId, { name: '微笑', assetId: SMILE_PNG_ID });
+    const actor = withSmile.characters.at(-1)! as AdaptivePartsCharacter;
+    const ready = service.setDefaultExpression(withSmile, characterId, actor.expressions![0]!.id);
+    const alpha = hitTesting.createAdaptivePartAlphaHitMapFromRgba(new Uint8ClampedArray([1, 1, 1, 255]), 1, 1, 1, 1);
+    vi.spyOn(hitTesting, 'getAdaptivePartAlphaHitMap').mockReturnValue(alpha);
+    const image = document.createElement('img');
+    image.src = 'data:image/png;base64,AA==';
+    const images = new Map(ready.assets.map(asset => [asset.id, image] as const));
+    vi.spyOn(CanvasImageResourceSession.prototype, 'reconcile').mockImplementation((_input, listener) =>
+      listener({ ...EMPTY_CANVAS_IMAGE_STATE, images }));
+    try {
+      editorProjectStore.open(PROJECT_ROOT, ready);
+      expect(characterAssemblySessionStore.beginAdaptiveParts(characterId).ok).toBe(true);
+      characterAssemblySessionStore.setAssemblyContinuityOwner(characterId);
+      await act(async () => root.render(createElement(LiveAdaptiveWorkbench)));
+      const face = `[data-part-id="${PART_FACE}"]`;
+      act(() => container.querySelector<HTMLButtonElement>(face + ' [data-testid="adaptive-parts-assembly-row-select"]')!.click());
+      const drawing = face + '[data-testid="adaptive-parts-assembly-canvas-part"]';
+      expect(container.querySelectorAll(drawing + ' img')).toHaveLength(2);
+      expect(container.querySelectorAll(drawing + '[role="button"][tabindex="0"]')).toHaveLength(1);
+      expect(container.querySelectorAll(face + ' .adaptive-parts-assembly-scale-handle')).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('supports UI binding -> expression add/preview/default/placement -> History Undo/Redo inside AdaptivePartsAssemblyWorkbench', async () => {
     const { project, characterId } = buildAdaptiveExpressionProject();
     editorProjectStore.open(PROJECT_ROOT, project);
@@ -729,6 +825,10 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       '[data-testid="adaptive-parts-face-placement-button"]',
     ) as HTMLButtonElement;
     act(() => alignBtn.click());
+    const keepBase = container.querySelector<HTMLInputElement>('[data-testid="adaptive-face-keep-base"]')!;
+    expect(keepBase.checked).toBe(false);
+    act(() => keepBase.click());
+    expect(keepBase.checked).toBe(true);
     const offsetXInput = container.querySelector(
       '[data-testid="adaptive-face-offset-x"]',
     ) as HTMLInputElement;
@@ -741,6 +841,12 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       offsetXInput.dispatchEvent(new Event('input', { bubbles: true }));
       offsetXInput.dispatchEvent(new Event('change', { bubbles: true }));
     });
+    const local = container.querySelector<HTMLInputElement>('[data-testid="adaptive-expression-offset-y"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(local, '4');
+      local.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => container.querySelector<HTMLInputElement>('[data-testid="adaptive-expression-allow-overflow"]')!.click());
     const applyBtn = container.querySelector(
       '[data-testid="adaptive-parts-assembly-apply"]',
     ) as HTMLButtonElement;
@@ -751,6 +857,10 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       .getSnapshot()!
       .project.characters.find((c) => c.id === characterId) as AdaptivePartsCharacter;
     expect(liveChar.faceBinding?.placement.offsetX).toBe(12);
+    expect(liveChar.faceBinding?.keepBase).toBe(true);
+    expect(liveChar.faceBinding?.expressionPlacements?.[addedExprId]).toEqual({
+      offsetX: 0, offsetY: 4, allowOverflow: true,
+    });
 
     // Undo / Redo reverts and restores placement + expression cleanly
     act(() => {
@@ -760,6 +870,8 @@ describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () 
       .getSnapshot()!
       .project.characters.find((c) => c.id === characterId) as AdaptivePartsCharacter;
     expect(liveChar.faceBinding?.placement.offsetX).toBe(0);
+    expect(liveChar.faceBinding?.keepBase).toBeFalsy();
+    expect(liveChar.faceBinding?.expressionPlacements).toBeUndefined();
 
     act(() => {
       editorProjectStore.history.redo();

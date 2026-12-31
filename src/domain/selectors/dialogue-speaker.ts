@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { compareSubtitleCuePriority } from '../../shared/preview/subtitle-engine';
 import type { Dialogue, Project, Shot } from '../models';
 import { resolveDialogueVoice, resolveDialogueVoiceParts } from './dialogue-voice';
@@ -55,7 +56,7 @@ export function selectDialoguePerformanceBySpeakerLayer(
   for (const line of shot.dialogues) {
     // Thought-only lines keep their real voice/caption but cannot mask a
     // different eligible line speaking through the same on-screen instance.
-    if (line.autoSpeechDisabled || (explicitId !== undefined && line.id !== explicitId)) continue;
+    if (isAutomaticSpeechDisabled(line) || (explicitId !== undefined && line.id !== explicitId)) continue;
     const voice = resolveDialogueVoiceParts(shot, line, id => project.assets.find(asset => asset.id === id))
       .find(part => part.startMs <= timeMs && timeMs < part.endMs && (!line.voiceSplice || !part.clip.muted && part.clip.volume > 0));
     if (line.audioClipId && !voice) continue;

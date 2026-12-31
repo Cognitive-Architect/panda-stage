@@ -7,9 +7,12 @@ import { editShotApproval, shotApproval } from '../../domain/services/ShotFinalS
 import { editShotTake, listShotTakes } from '../../domain/services/ShotTakeService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
-const layers = new LayerService();
+import { editorProjectStore } from '../stores/EditorProjectStore';
+
+const { ownsValidatedSnapshot } = editorProjectStore;
+const layers = new LayerService({ ownsValidatedSnapshot });
 const shots = new ShotService();
-const positions = new PositionProjectService();
+const positions = new PositionProjectService({ ownsValidatedSnapshot });
 type StagingCommand = Extract<DesktopAutomationRendererRequest['command'], {
   name: 'layer.place' | 'layer.edit' | 'layer.controller.create-and-bind' | 'shot.edit' | 'shot.from-template';
 }>;
@@ -192,7 +195,7 @@ export function applyDesktopStagingEdit(project: Project, command: StagingComman
     return { project: next, label: '编辑镜头图层', value: { shotId, layerId, action: edit.kind, ...(parentKeys ? { parentKeys } : {}) } };
   }
   const { source, initialScale, depth, cameraSpace, position } = command;
-  const placed = placeLayerWithOptions(project, shotId, source, { position, initialScale, depth, cameraSpace }, assertAssetAvailable, layers, requestedLayerId);
+  const placed = placeLayerWithOptions(project, shotId, source, { position, initialScale, depth, cameraSpace, explicitImage: source.kind === 'image' }, assertAssetAvailable, layers, requestedLayerId);
   const value: Record<string, unknown> = { shotId, layerId: placed.layer.id, ...(cameraSpace !== undefined && { cameraSpace }) };
   if (initialScale !== undefined || depth) Object.assign(value, { transform: authoredTransform(placed.layer), zIndex: placed.layer.zIndex });
 

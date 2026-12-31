@@ -6,6 +6,7 @@ import path from 'node:path';
 import { expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, planScriptPerformance, setManualMouthPose } from '../../src/domain';
 import { buildFormalExportAudioMixPlan } from '../../src/domain/export-audio-mix-plan';
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { planScriptLineVoiceRevision } from '../../src/domain/scene/scriptLineVoiceRevision';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -109,9 +110,9 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
     const args = { session, sourceId: source.id, shotId: shot.id, dialogueId: line!.id,
       text: '新句。', expectedCurrentText: '旧句。', assetId: replacement!.id, mode: 'keep', subtitleOpening: 'onset' };
     let seen: typeof project | undefined;
-    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', auditionKey?: string, subtitleOpening = args.subtitleOpening, requestedSession = sessionId) {
+    async function call(name: 'dialogue.script-line.voice.preview' | 'dialogue.script-line.voice.apply', auditionKey?: string, subtitleOpening = args.subtitleOpening, requestedSession = sessionId, initialRecording?: 'original') {
       const request = DesktopAutomationRendererRequestSchema.parse({ sessionId: requestedSession, requestId: randomUUID(), deadlineMs: Date.now() + 30_000,
-        appVersion: 'test', command: { ...args, session: { ...session, sessionId: requestedSession }, subtitleOpening, expectedRevision: before.revision, name, ...(auditionKey && { auditionKey }) } });
+        appVersion: 'test', command: { ...args, session: { ...session, sessionId: requestedSession }, subtitleOpening, expectedRevision: before.revision, name, ...(auditionKey && { auditionKey }), ...(initialRecording && { initialRecording }) } });
       const command = request.command;
       if (command.name !== 'dialogue.script-line.voice.preview' && command.name !== 'dialogue.script-line.voice.apply') throw Error('Invalid fixture command');
       return executeDesktopScriptLineVoiceRevision(request, command, api, () => true, candidate => { seen = candidate; return true; });
@@ -134,6 +135,27 @@ it.skipIf(!hasFFmpeg).each([false,true])('verifies replacement audio and opening
       before = editor.getSnapshot()!;
       expect(otherTake(before.project)).toEqual(bShot);
     }
+    // The selected, physically present recording is nevertheless unavailable
+    // under its current project-use declaration. Neither native audition nor
+    // adoption may read it, mutate the line or create a history entry.
+    editor.editProject(p => recordPartSourceEvidence(p, replacement!.id, replacement!.sha256,
+      { use: 'project-use', decision: 'restricted', basis: '作者撤回许可' }), '撤回录音工程使用许可');
+    before = editor.getSnapshot()!;
+    const restrictedHistory = editor.history.getSnapshot().undoCount;
+    const read = api.readAudio;
+    const readAssetIds: string[] = [];
+    api.readAudio = async request => { readAssetIds.push((request as { assetId: string }).assetId); return read(request); };
+    expect(await call('dialogue.script-line.voice.preview')).toMatchObject({ ok: false, message: expect.stringContaining('限制工程使用') });
+    expect(await call('dialogue.script-line.voice.apply')).toMatchObject({ ok: false, message: expect.stringContaining('限制工程使用') });
+    expect(readAssetIds).toEqual([]);
+    expect(await call('dialogue.script-line.voice.preview', undefined, args.subtitleOpening, sessionId, 'original')).toMatchObject({ ok: true, data: { audition: { initialId: 'original', variants: [expect.objectContaining({ id: 'original' })] } } });
+    expect(readAssetIds).toContain(oldAsset!.id);
+    expect(readAssetIds).not.toContain(replacement!.id);
+    expect(editor.getSnapshot()).toBe(before);
+    expect(editor.history.getSnapshot().undoCount).toBe(restrictedHistory);
+    api.readAudio = read;
+    expect(editor.undo()).toBe(true);
+    before = editor.getSnapshot()!;
     const baselineHistory = editor.history.getSnapshot().undoCount;
     // A hash mismatch stops even a formally valid preview before any mutation.
     await writeFile(path.join(root, replacement!.relativePath), beforeBytes);

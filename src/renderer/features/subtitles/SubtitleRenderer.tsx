@@ -37,6 +37,10 @@ export function SubtitleRenderer({
   const x = area.x;
   const textWidth = layout.width;
   const backgroundHeight = placement?.height ?? area.height;
+  // Konva omits the last line if its complete line box cannot fit.
+  // Keep the same text center as the direct canvas painter.
+  const lineHeight = 1.25;
+  const textHeight = Math.max(backgroundHeight - area.verticalPadding * 2, layout.lineCount * layout.fontSize * lineHeight);
 
   return (
     <Group
@@ -59,9 +63,9 @@ export function SubtitleRenderer({
         fontFamily={resolvedStyle.fontFamily ?? DEFAULT_SUBTITLE_STYLE.fontFamily}
         fontSize={layout.fontSize}
         fillAfterStrokeEnabled
-        height={backgroundHeight - area.verticalPadding * 2}
+        height={textHeight}
         listening={false}
-        lineHeight={1.25}
+        lineHeight={lineHeight}
         name={layout.truncated ? 'subtitle-text-warning' : 'subtitle-text'}
         padding={0}
         stroke={resolvedStyle.strokeColor ?? DEFAULT_SUBTITLE_STROKE_COLOR}
@@ -70,7 +74,7 @@ export function SubtitleRenderer({
         verticalAlign="middle"
         width={textWidth}
         x={x + (area.width - textWidth) / 2}
-        y={y + area.verticalPadding}
+        y={y + (backgroundHeight - textHeight) / 2}
       />
     </Group>
   );

@@ -30,6 +30,7 @@ import {
 import type { FlaAssetCommitSession } from './FlaAssetCommitService';
 import { isolateLargeFlaLibrary } from './fla-library-only';
 import { readFlaEmbeddedVideo } from './fla-native-video';
+import { SelectedSourceAccessDenied } from './selected-source-version';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import {
   FlaPreflightError,
@@ -62,6 +63,7 @@ type InspectionSession = Extract<FlaInspectionResponse, { ok: true }> & {
   mediaLoad?: Promise<AnimationImportIR['media']>;
   hydratedMedia: Map<string, Promise<FlaBitmapMedia>>;
   hydratedBytes: number;
+  hydratedPixels: number;
   activeOperationId?: string;
 };
 
@@ -133,7 +135,7 @@ export class FlaImportService {
   }
 
   async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
-    scope?: 'library'): Promise<FlaInspectionResponse> {
+    scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
     }
@@ -145,7 +147,7 @@ export class FlaImportService {
     this.active = active;
     try {
       const sourceReadStartedAt = startFlaProfile();
-      const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion);
+      const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion, assertSourceAccess);
       finishFlaProfile('fla.source.file-read', sourceReadStartedAt, {
         requestId,
         byteLength: source.bytes.byteLength,
@@ -310,6 +312,7 @@ export class FlaImportService {
         archiveEntries: preflight.entries,
         hydratedMedia: new Map(),
         hydratedBytes: 0,
+        hydratedPixels: 0,
       });
       while (this.sessions.size > MAX_SESSIONS) {
         const oldest = this.sessions.keys().next().value;
@@ -318,6 +321,7 @@ export class FlaImportService {
       }
       return response;
     } catch (error) {
+      if (error instanceof SelectedSourceAccessDenied) throw error;
       if (abortController.signal.aborted) {
         return errorResponse('USER_CANCELLED', 'FLA inspection was cancelled', { trace });
       }
@@ -502,10 +506,18 @@ export class FlaImportService {
           throw new FlaParserOperationError('PARSER_CRASH', 'FLA parser returned an invalid bitmap result');
         }
         const nextBytes = session.hydratedBytes + media.payload.bytes.byteLength;
-        if (nextBytes > FLA_IMPORT_LIMITS.maxTotalDecodedRgbaBytes) {
+        const nextPixels = session.hydratedPixels + media.width * media.height;
+        // A tiny PNG may expand into a large RGBA surface. Apply the
+        // full-compatibility decoder's cumulative pixel and RGBA bounds to
+        // distinct successfully hydrated IDs. The shared pending promise
+        // above ensures repeated requests never count the same bitmap twice.
+        if (nextBytes > FLA_IMPORT_LIMITS.maxTotalDecodedRgbaBytes ||
+            nextPixels > FLA_IMPORT_LIMITS.maxTotalDecodedPixels ||
+            nextPixels * 4 > FLA_IMPORT_LIMITS.maxTotalDecodedRgbaBytes) {
           throw new FlaParserOperationError('MEDIA_LIMIT_EXCEEDED', 'The FLA session bitmap budget was exceeded');
         }
         session.hydratedBytes = nextBytes;
+        session.hydratedPixels = nextPixels;
         return media;
       });
       session.hydratedMedia.set(mediaId, result);

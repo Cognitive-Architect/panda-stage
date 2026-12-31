@@ -739,10 +739,12 @@ export function TimelineDock({
     const result = timelineAudio.waveform(clip);
     if (result?.status === 'ready') return <TimelineAudioWaveform clip={clip} samples={result.samples} pixelsPerMs={pixelsPerMs}
       scrollPx={ui.scrollPx} viewportWidth={viewportWidth} laneLabelWidth={laneLabelWidth} />;
-    if (result?.status === 'capacity') return <span className="timeline-waveform-capacity" title="音频容量不足，波形暂不可用"
-      aria-label="音频容量不足，波形暂不可用">
-      <CircleDashed size={12} aria-hidden="true" />
-    </span>;
+    if (result?.status === 'capacity' || result?.status === 'source-capacity') {
+      const reason = result.status === 'source-capacity' ? '音频超过 64 MiB，波形不可用' : '音频容量不足，波形暂不可用';
+      return <span className="timeline-waveform-capacity" title={reason} aria-label={reason}>
+        <CircleDashed size={12} aria-hidden="true" />
+      </span>;
+    }
     return result?.status === 'unavailable' ? <span className="timeline-waveform-unavailable" title="波形不可用" aria-label="波形不可用">
       <CircleAlert size={12} aria-hidden="true" />
     </span> : null;
@@ -1406,6 +1408,8 @@ export function TimelineDock({
           <span role="status" className="timeline-audio-notice">这段音频无法解码</span>}
         {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive && timelineAudio.status === 'capacity' &&
           <span role="status" className="timeline-audio-notice">音频容量不足，波形与试听暂不可用</span>}
+        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive && timelineAudio.status === 'source-capacity' &&
+          <span role="status" className="timeline-audio-notice">音频超过 64 MiB，波形与试听不可用</span>}
         {selectedAudioClip && ui.expanded && !productPreviewOpen && !playbackActive ? (
           <StandaloneAudioControls
             key={`${editorProjectStore.getProjectInstanceId()}:${selectedAudioClip.id}`}

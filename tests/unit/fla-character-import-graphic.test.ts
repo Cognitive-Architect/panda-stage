@@ -4,6 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterService,
+  ProjectSchema,
+  LayerService,
+  evaluateShotAtTime,
+  resolveLayerVisualParts,
   FlaGraphicDefinitionSchema,
   buildAdaptivePartsFromFlaGraphicSubtrees,
   collectFlaGraphicSubtreeSelections,
@@ -21,6 +25,8 @@ import {
   FlaCharacterImportFlow,
   type FlaCharacterImportAttempt,
 } from '../../src/renderer/features/fla-import/FlaCharacterImportFlow';
+import { CharacterAssemblyWorkbench } from '../../src/renderer/features/characters/CharacterAssemblyWorkbench';
+import { isAdaptivePartsAssemblySnapshot } from '../../src/renderer/features/characters/characterAssemblyPreview';
 import { CharacterManager } from '../../src/renderer/features/characters/CharacterManager';
 import { FlaGraphicInstanceWorkbench } from '../../src/renderer/fla-import/FlaGraphicInstanceWorkbench';
 import type { FlaRenderTarget } from '../../src/shared/fla-static-snapshot-api';
@@ -39,6 +45,8 @@ import {
 import type { FlaPartPreviewResponse } from '../../src/shared/fla-part-preview-api';
 import type { FlaRenderableTargetCatalogResponse } from '../../src/shared/fla-static-snapshot-api';
 import { buildProject, IDS } from './domain/testProject';
+import { projectShotDialogueVisual } from '../../src/domain/selectors/temporalRender';
+import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
 
 const GRAPHIC_ID = 'c3000000-0000-4000-8000-000000000001';
 const FRAME0_ASSET_ID = 'c5000000-0000-4000-8000-000000000001';
@@ -351,6 +359,60 @@ describe('collectFlaGraphicSubtreeSelections (#1203 V1-A)', () => {
     expect(created.parts).toHaveLength(28);
   });
 
+  it('keeps authored layer names and back-to-front order for anonymous groups, including repeated hair', () => {
+    const { project, definition } = makeRichGraphicProject([]);
+    const layers = ['头发', '下手', '身体', '上手', '脸', '头发', '帽子'].map((name, i) => ({
+      name,
+      nodes: [makeSubtreeGroupNode(`g${i}`, `fla-group-${i}`, 0, 10 * i, 0)],
+    }));
+    const actor = FlaGraphicDefinitionSchema.parse({
+      ...definition, structure: { version: 1, frames: [{ ordinal: 0, layers }] },
+    });
+    const { selections } = collectFlaGraphicSubtreeSelections({ definition: actor, frameOrdinal: 0, assets: project.assets });
+    const { parts } = buildAdaptivePartsFromFlaGraphicSubtrees({ project, definition: actor, frameOrdinal: 0, selections });
+    expect(parts.map(part => part.displayName)).toEqual(['头发', '下手', '身体', '上手', '脸', '头发 (2)', '帽子']);
+    expect(parts.map(part => part.drawOrder)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(selections.map(item => item.nodePath)).toEqual(layers.map(layer => [layer.nodes[0]!.id]));
+  });
+
+  it('unwraps deep neutral wrappers but keeps an overlapping translucent group composited once', () => {
+    const children = [makeSubtreeGroupNode('back', '后发', 0, 0, 0), makeSubtreeGroupNode('front', '前发', 1, 20, 0)];
+    function wrapped(id: string, nodes: FlaGraphicStructureNode[], opacity = 1): FlaGraphicStructureNode {
+      return { id, type: 'group', groupId: id, localTransform: matrix(), drawOrder: 0, children: nodes, opacity };
+    }
+    const { definition } = makeRichGraphicProject([wrapped('outer', [wrapped('hair', children, 0.5)])]);
+    const { selections, warnings } = collectFlaGraphicSubtreeSelections({ definition, frameOrdinal: 0 });
+    expect(selections.map(item => item.nodePath)).toEqual([['outer', 'hair']]);
+    expect(warnings.join('')).toContain('整组');
+
+    const neutral = makeRichGraphicProject([wrapped('a', [wrapped('b', [wrapped('c', children)])])]);
+    const separate = collectFlaGraphicSubtreeSelections({ definition: neutral.definition, frameOrdinal: 0 });
+    expect(separate.selections.map(item => item.label)).toEqual(['后发', '前发']);
+  });
+
+  it('retains the authored backdrop when a sibling blends across an otherwise neutral wrapper', () => {
+    const back = makeSubtreeGroupNode('back', '脸', 0, 0, 0);
+    const tint: FlaGraphicStructureNode = {
+      id: 'tint', type: 'symbol', symbolRef: '阴影', nestedDefinitionId: 'Sym/Head',
+      blendMode: 'multiply', drawOrder: 1, localTransform: matrix(10, 10),
+    };
+    const wrapper: FlaGraphicStructureNode = {
+      id: 'wrapper', type: 'group', groupId: '人物', drawOrder: 0, localTransform: matrix(),
+      children: [back, tint],
+    };
+    const collect = (nodes: FlaGraphicStructureNode[]) => {
+      const { project, definition } = makeRichGraphicProject(nodes);
+      return collectFlaGraphicSubtreeSelections({ definition, frameOrdinal: 0, assets: project.assets });
+    };
+    expect(collect([wrapper]).selections.map(s => s.nodePath)).toEqual([['wrapper']]);
+    expect(collect([wrapper, makeSubtreeGroupNode('hat', '帽子', 1, 0, 0)]).selections.map(s => s.label))
+      .toEqual(['人物', '帽子']);
+    const direct = collect([back, tint]);
+    expect(direct.selections).toHaveLength(0);
+    expect(direct.warnings.join('')).toContain('混合');
+    expect(collect([back, { ...tint, localTransform: matrix(200, 0) }]).selections).toHaveLength(2);
+  });
+
   it('does not auto-split a single Shape into multiple parts', () => {
     const singleShape: FlaGraphicStructureNode = {
       id: 'only-shape',
@@ -465,6 +527,362 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       },
     };
   }
+
+  it('draws and calibrates the chosen native face exposure without moving original foreground or the other pose', async () => {
+    const { project, definition } = makeRichGraphicProject([]);
+    const layers = (x: number) => [
+      { name: '脸', nodes: [makeSubtreeGroupNode('face-' + x, '脸', 0, x, 15)] },
+      { name: '嘴', nodes: [makeSubtreeGroupNode('mouth-' + x, '嘴', 0, x, 45),
+        ...(x === 20 ? [] : [makeSubtreeGroupNode('teeth', '牙', 1, x, 46)])] },
+      { name: '帽檐', nodes: [makeSubtreeGroupNode(x === 20 ? 'cap' : 'original-mouth', '帽檐', 0, x, 10)] },
+      { name: '后头发', nodes: [{
+        type: 'symbol' as const, id: 'eye-' + x, symbolRef: '原始人-侧面眼',
+        drawOrder: 0, localTransform: matrix(x, 28), children: [makeSubtreeGroupNode('lid-' + x, '眼', 0, 0, 0)],
+      }] },
+    ];
+    // A node id is unique within a definition, but reusable in another pose.
+    const restLayers = layers(20);
+    restLayers[1]!.nodes = [makeSubtreeGroupNode('original-mouth', '嘴', 0, 20, 45)];
+    const rest = FlaGraphicDefinitionSchema.parse({ ...definition,
+      structure: { ...definition.structure, frames: [{ ordinal: 0, layers: restLayers }] } });
+    const frame = definition.frames[0]!;
+    const firstId = crypto.randomUUID();
+    const nextId = crypto.randomUUID();
+    const moving = FlaGraphicDefinitionSchema.parse({
+      ...definition, id: crypto.randomUUID(), name: '侧移', source: { ...definition.source, endFrameIndex: 1 },
+      durationMs: frame.durationMs * 2,
+      frames: [{ ...frame, assetId: firstId }, { ...frame, ordinal: 1, startMs: frame.durationMs, sourceFrameIndex: 1, assetId: nextId }],
+      structure: { ...definition.structure, frames: [0, 1].map(ordinal => ({ ordinal, layers: layers(20 + ordinal * 25) })) },
+    });
+    const owner = project.assets.find(a => a.id === FRAME0_ASSET_ID)!;
+    const input = { ...project, animations: [rest, moving], assets: [...project.assets,
+      ...[firstId, nextId].map((id, ordinal) => ({ ...owner, id, relativePath: 'assets/' + id + '.svg',
+        flaGraphicFrame: { definitionId: moving.id, ordinal } }))] };
+    const { selections } = collectFlaGraphicSubtreeSelections({ definition: rest, frameOrdinal: 0, assets: input.assets });
+    const parts = buildAdaptivePartsFromFlaGraphicSubtrees({
+      project: input, definition: rest, frameOrdinal: 0, selections, characterName: '换姿',
+    });
+    const created = new CharacterService().createAdaptiveParts(input, {
+      ...parts, name: '换姿', graphicActions: [{ name: '侧移', animationId: moving.id }],
+    });
+    const hero = created.characters.at(-1)!;
+    if (hero.mode !== 'adaptive-parts') throw Error('Expected an assembled character');
+    const firstAction = hero.actions![0]!;
+    const secondAction = { ...firstAction, id: crypto.randomUUID(), name: '另一装配动作' };
+    hero.actions!.push(secondAction);
+    const faceId = hero.parts[0]!.partId;
+    const mouthId = hero.parts[1]!.partId;
+    const poseId = crypto.randomUUID();
+    const closedId = crypto.randomUUID();
+    hero.mouthPoseSet = {
+      poses: [{ id: closedId, name: '闭', target: { kind: 'mouth', partId: mouthId },
+        source: { kind: 'image', assetId: SHAPE_ASSET_ID } },
+      { id: poseId, name: '开', target: { kind: 'mouth', partId: mouthId },
+        source: { kind: 'image', assetId: BITMAP_ASSET_ID } }],
+      driveMode: 'mouth-poses', restPoseId: closedId,
+      analyzerMapping: { rest: closedId, open: poseId, closed: closedId, wide: poseId, round: poseId },
+    };
+    const expressionId = crypto.randomUUID();
+    hero.expressions = [{ id: expressionId, name: '笑', assetId: IDS.assetChar }];
+    hero.defaultExpressionId = expressionId;
+    hero.faceBinding = { targetPartId: faceId, keepBase: true, replacePartIds: [hero.parts[3]!.partId],
+      anchorRect: { x: 20, y: 15, width: 80, height: 90 },
+      placement: { scale: 0.8, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } };
+    const staged = new LayerService().createFromAdaptiveCharacter(created, IDS.shot, hero.id, { x: 400, y: 200 }).project;
+    const shot = staged.shots[0]!;
+    shot.timelineEvents.push({ id: crypto.randomUUID(), type: 'character-action', layerId: shot.layers.at(-1)!.id,
+      actionId: hero.actions![0]!.id, startMs: 200, endMs: 500 });
+    shot.timelineEvents.push({ id: crypto.randomUUID(), type: 'mouth-cue', state: 'open',
+      layerId: shot.layers.at(-1)!.id, startMs: 200, endMs: 200 });
+    const sample = (t: number) => resolveLayerVisualParts(staged, shot,
+      projectShotDialogueVisual(staged, shot, evaluateShotAtTime(shot, t, staged)).layers.at(-1)!, t);
+    const first = sample(210), next = sample(250);
+    for (const visual of [first, next]) {
+      expect(visual.parts.flatMap(p => p.flaGraphic?.layers?.map(l => l.name) ?? [p.assetId]))
+        .toEqual(['脸', IDS.assetChar, BITMAP_ASSET_ID, '帽檐']);
+      expect(visual.parts[2]!.partId).toBe(shot.layers.at(-1)!.id + ':' + mouthId);
+    }
+    expect(next.parts[2]!.imageTransform!.tx - first.parts[2]!.imageTransform!.tx).toBeCloseTo(25);
+    expect(next.parts[1]!.imageTransform!.tx - first.parts[1]!.imageTransform!.tx).toBeCloseTo(25);
+    expect(first.activeFace?.currentExpressionId).toBe(expressionId);
+    expect(first.parts[0]!.flaGraphic?.frameOrdinal).toBe(0);
+    expect(next.parts[3]!.flaGraphic?.frameOrdinal).toBe(1);
+    expect(first.resources.required.some(ref => ref.assetId === IDS.assetChar)).toBe(true);
+    const service = new CharacterPartInstanceService();
+    const target = { layerId: shot.layers.at(-1)!.id, shotId: shot.id, partId: mouthId };
+    const adjustment = { offsetX: 3, offsetY: 1, rotationDeg: 0, scaleX: 1, scaleY: 1 };
+    expect(() => service.setAdjustment(staged, { ...target, partId: faceId }, adjustment)).toThrow();
+    const moved = service.setAdjustment(staged, target, adjustment);
+    const atNext = (project: Project) => {
+      const current = project.shots[0]!;
+      return resolveLayerVisualParts(project, current,
+        projectShotDialogueVisual(project, current, evaluateShotAtTime(current, 250, project)).layers.at(-1)!, 250);
+    };
+    // A correction is tied to the chosen native exposure, not the shared face.
+    const calibration = next.nativeFaceCalibrationTarget;
+    expect(calibration).toMatchObject({ frameOrdinal: 1, targetPartId: faceId });
+    const corrected = new CharacterService().setNativeFaceFrameOffset(staged, hero.id, hero.actions![0]!.id,
+      { ...calibration!, offsetX: 0.125, offsetY: 0 });
+    expect(corrected.shots).toEqual(staged.shots);
+    expect(() => new CharacterService().setNativeFaceFrameOffset(staged, hero.id, firstAction.id,
+      { ...calibration!, targetPath: ['obsolete'], offsetX: 0.125, offsetY: 0 })).toThrow();
+    expect(new CharacterService().setNativeFaceFrameOffset(corrected, hero.id, firstAction.id,
+      { ...calibration!, offsetX: 0.125, offsetY: 0 })).toBe(corrected);
+    expect((corrected.characters.at(-1) as AdaptivePartsCharacter).faceBinding).toEqual(hero.faceBinding);
+    expect(corrected.characters.at(-1)?.actions?.[1]).toEqual(secondAction);
+    const correctedPose = atNext(corrected);
+    expect(correctedPose.parts[0]).toEqual(next.parts[0]);
+    expect(correctedPose.parts[3]).toEqual(next.parts[3]);
+    expect(atNext(ProjectSchema.parse(JSON.parse(JSON.stringify(corrected)))).parts).toEqual(correctedPose.parts);
+    expect(correctedPose.parts[1]!.imageTransform!.tx - next.parts[1]!.imageTransform!.tx).toBeCloseTo(10);
+    expect(correctedPose.parts[2]!.imageTransform!.tx - next.parts[2]!.imageTransform!.tx).toBeCloseTo(10);
+    const firstAfter = resolveLayerVisualParts(corrected, corrected.shots[0]!,
+      projectShotDialogueVisual(corrected, corrected.shots[0]!, evaluateShotAtTime(corrected.shots[0]!, 210, corrected)).layers.at(-1)!, 210);
+    expect(firstAfter.parts).toEqual(first.parts);
+    const history = new EditorProjectStore();
+    history.open('D:/Temp/Pose', staged);
+    const edits = new CharacterStore(history, new CharacterService());
+    const beforeEdit = history.getSnapshot()!;
+    edits.setNativeFaceFrameOffset(hero.id, hero.actions![0]!.id,
+      { ...calibration!, offsetX: 0.125, offsetY: 0 }, beforeEdit);
+    expect(history.getSnapshot()!.project.characters).toEqual(corrected.characters);
+    history.undo();
+    expect(history.getSnapshot()!.project.characters).toEqual(staged.characters);
+    history.redo();
+    expect(history.getSnapshot()!.project.characters).toEqual(corrected.characters);
+    // Exercise the real workbench with the same native actor, not a scripted side player.
+    Object.defineProperty(window, 'pandaStage', { configurable: true, value: { assets: {
+      readThumbnail: async () => ({ ok: false, error: { code: 'NOT_FOUND', message: 'synthetic test' } }),
+      readAssetUrl: async () => ({ ok: false, error: { code: 'NOT_FOUND', message: 'synthetic test' } }),
+    } } });
+    editorProjectStore.open('D:/Temp/ActionPose', staged);
+    characterAssemblySessionStore.beginAdaptiveParts(hero.id);
+    characterAssemblySessionStore.setAssemblyContinuityOwner(hero.id);
+    function Harness() {
+      const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+      const session = useSyncExternalStore(characterAssemblySessionStore.subscribe, characterAssemblySessionStore.getSnapshot);
+      return snapshot && session && isAdaptivePartsAssemblySnapshot(session)
+        ? createElement(CharacterAssemblyWorkbench, { projectSnapshot: snapshot, session }) : null;
+    }
+    await act(async () => root.render(createElement(Harness)));
+    const baseSnapshot = editorProjectStore.getSnapshot()!;
+    const click = async (label: string, within: ParentNode = container) => {
+      const button = [...within.querySelectorAll('button')].find(item => item.textContent === label || item.getAttribute('aria-label') === label);
+      expect(button, label).toBeDefined();
+      await act(async () => button!.click());
+    };
+    await click('动作');
+    const actionButton = container.querySelector<HTMLButtonElement>('.character-action-item')!;
+    await act(async () => actionButton.click());
+    expect(container.querySelector('[data-testid="native-action-pose-preview"]')).not.toBeNull();
+    await click('更换');
+    expect(container.querySelector('[data-testid="native-action-pose-preview"]')).toBeNull();
+    await click(rest.name, container.querySelector('.character-action-sources')!);
+    await click('使用此动画');
+    expect(container.querySelector('[data-testid="native-action-pose-preview"]')).toBeNull();
+    expect(container.querySelector('[data-testid="animation-preview"]')?.getAttribute('data-animation-id')).toBe(rest.id);
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await click('更换');
+    await click(moving.name, container.querySelector('.character-action-sources')!);
+    await click('使用此动画');
+    const preview = container.querySelector<HTMLElement>('[data-testid="native-action-pose-preview"]')!;
+    expect(preview).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await act(async () => {
+      const selector = preview.querySelector<HTMLSelectElement>('select[aria-label="动作画格"]')!;
+      selector.value = '1';
+      selector.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="adaptive-parts-assembly-canvas"]')?.getAttribute('data-native-action-frame')).toBe('1');
+    await click('向右微调', preview);
+    await click('取消校准', preview);
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await click('向右微调', preview);
+    await click('调整前', preview);
+    expect(editorProjectStore.getSnapshot()).toBe(baseSnapshot);
+    await click('采纳此格', preview);
+    const actual = editorProjectStore.getSnapshot()!;
+    expect(actual.revision).toBe(baseSnapshot.revision + 1);
+    const actualActor = actual.project.characters.at(-1) as AdaptivePartsCharacter;
+    expect(actualActor.actions?.[0]).toMatchObject({ nativeFaceFrameOffsets: [
+      { frameOrdinal: 1, targetPartId: faceId, offsetX: 0.01, offsetY: 0 },
+    ] });
+    expect(actualActor.faceBinding).toEqual(hero.faceBinding);
+    expect(actual.project.shots).toEqual(staged.shots);
+    await act(async () => { editorProjectStore.undo(); });
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(staged.characters);
+    await act(async () => { editorProjectStore.redo(); });
+    expect(editorProjectStore.getSnapshot()!.project.characters).toEqual(actual.project.characters);
+    const adjusted = atNext(moved);
+    expect(adjusted.parts[1]!.imageTransform).toEqual(next.parts[1]!.imageTransform);
+    expect(adjusted.parts[2]!.imageTransform!.tx - next.parts[2]!.imageTransform!.tx).toBeCloseTo(3);
+    expect(adjusted.parts[2]!.imageTransform!.ty - next.parts[2]!.imageTransform!.ty).toBeCloseTo(1);
+    const hidden = atNext(service.setAppearance(moved, target, { visible: false }));
+    expect(hidden.parts.flatMap(part => part.flaGraphic?.layers?.map(l => l.name) ?? [part.assetId]))
+      .toEqual(['脸', IDS.assetChar, '帽檐']);
+
+    // A lower brim leaves only the bottom half of the second face available.
+    // Both controls follow the smaller rectangle, still behind the brim.
+    const lowered = structuredClone(staged);
+    const cover = (group: FlaGraphicStructureNode, contour: string) => {
+      const leaf = group.type === 'group' && group.children[0];
+      if (!leaf || leaf.type !== 'opaque') throw Error('Expected a native fill');
+      leaf.coveragePathData = [contour];
+    };
+    for (const animation of lowered.animations) {
+      if (!('structure' in animation) || !animation.structure) continue;
+      for (const pose of animation.structure.frames) {
+        cover(pose.layers[0]!.nodes[0]!, 'M 0 0 H 80 V 90 H 0 Z');
+        const hat = pose.layers[2]!.nodes[0]!;
+        const brim = hat.type === 'group' && hat.children[0];
+        if (!brim || brim.type !== 'opaque') throw Error('Expected hat');
+        brim.fallbackAssetId = BITMAP_ASSET_ID;
+        if (pose.ordinal === 1) {
+          cover(hat, 'M 0 5 H 80 V 50 H 0 Z');
+          const hair = pose.layers[3]!;
+          hair.nodes = [{ type: 'group', id: 'hair-group', groupId: 'hair', drawOrder: 0,
+            localTransform: matrix(0, 0), children: hair.nodes }];
+        }
+      }
+    }
+    const fitted = atNext(lowered);
+    expect(fitted.parts.flatMap(p => p.flaGraphic?.layers?.map(l => l.name) ?? [p.assetId]))
+      .toEqual(['脸', IDS.assetChar, BITMAP_ASSET_ID, '帽檐']);
+    for (const index of [1, 2]) {
+      const before = next.parts[index]!.imageTransform!;
+      const after = fitted.parts[index]!.imageTransform!;
+      expect(after.a).toBeCloseTo(before.a / 2);
+      expect(after.d).toBeCloseTo(before.d / 2);
+      expect(after.ty).toBeGreaterThan(before.ty);
+    }
+  });
+
+  it.each(['structured', 'playback-only first', 'playback-only last'])(
+    'retains native actions at original frame times with a %s occurrence', async (order) => {
+    const { project, definition } = makeRichGraphicProject([
+      makeSubtreeGroupNode('head', '头', 0, 0, 0),
+      makeSubtreeGroupNode('body', '衣服', 1, 0, 10),
+    ]);
+    const secondId = crypto.randomUUID();
+    const frame = definition.frames[0]!;
+    const second = FlaGraphicDefinitionSchema.parse({
+      ...definition, id: secondId, name: '走路', durationMs: frame.durationMs * 2,
+      source: { ...definition.source, endFrameIndex: 1, sourceLibraryItemName: 'Lib/Walk', canvas: { width: 400, height: 450 } },
+      frames: [0, 1].map(ordinal => ({
+        ...frame, ordinal, sourceFrameIndex: ordinal, startMs: frame.durationMs * ordinal, assetId: crypto.randomUUID(),
+      })),
+      structure: order !== 'structured' ? undefined : { ...definition.structure, frames: [
+        definition.structure!.frames[0],
+        { ordinal: 1, layers: [{ name: 'main', nodes: [makeSubtreeGroupNode('head-1', '头', 0, 35, 0)] }] },
+      ] },
+    });
+    const store = new EditorProjectStore();
+    store.open('D:/Temp/Batch', project);
+    const commitGraphicInstance = vi.fn(async (request: FlaGraphicInstanceCommitRequest): Promise<FlaGraphicInstanceCommitResponse> => {
+      const current = store.getSnapshot()!;
+      const owner = project.assets.find(asset => asset.id === FRAME0_ASSET_ID)!;
+      return {
+        ok: true, status: 'completed', requestId: request.requestId,
+        projectRoot: current.projectRoot, projectId: project.id, openInstanceId: store.getProjectInstanceId()!,
+        baseRevision: current.revision, savedRevision: current.revision + 1, projectChanged: true,
+        project: {
+          ...project, animations: [...project.animations, second],
+          assets: [...project.assets, ...second.frames.map(({ assetId, ordinal }) => ({
+            ...owner, id: assetId!, relativePath: `assets/walk-${ordinal}.svg`,
+            flaGraphicFrame: { definitionId: secondId, ordinal },
+          }))],
+        },
+        animationId: secondId, layerId: null,
+      };
+    });
+    const preview = makeGraphicPreview(crypto.randomUUID());
+    const unitId = preview.partPreviews[0]!.unitId;
+    const actionUnits = [
+      { unitId, name: '动作', reusedAnimationId: GRAPHIC_ID },
+      { unitId: 'part-002-graphic0002', name: '动作' },
+    ];
+    const walkIndex = order === 'playback-only first' ? 0 : 1;
+    if (!walkIndex) actionUnits.reverse();
+    const result = await createAdaptiveCharacterFromFlaGraphic({
+      preview, unitId, reusedAnimationId: GRAPHIC_ID, actionUnits,
+      api: { commitGraphicInstance }, store, characters: new CharacterStore(store, new CharacterService()),
+    });
+    expect(result).toMatchObject({ ok: true, animationId: GRAPHIC_ID, partCount: 2 });
+    if (order !== 'structured' && result.ok) {
+      expect(result.warnings.join('')).toContain(`「${walkIndex ? '动作 (2)' : '动作'}」可播放，不能拆件编辑`);
+    }
+    expect(commitGraphicInstance).toHaveBeenCalledTimes(1);
+    const updated = store.getSnapshot()!.project;
+    const actor = updated.characters.at(-1)!;
+    expect(actor.actions).toMatchObject([
+      { animationId: walkIndex ? GRAPHIC_ID : secondId, name: '动作' },
+      { animationId: walkIndex ? secondId : GRAPHIC_ID, name: '动作 (2)' },
+    ]);
+    const staged = new LayerService().createFromAdaptiveCharacter(updated, IDS.shot, actor.id, { x: 400, y: 200 }).project;
+    const shot = staged.shots[0]!;
+    shot.timelineEvents.push({
+      id: crypto.randomUUID(), type: 'character-action', layerId: shot.layers.at(-1)!.id,
+      actionId: actor.actions![walkIndex]!.id, startMs: 200, endMs: 500,
+    });
+    const sample = (timeMs: number) => resolveLayerVisualParts(
+      staged, shot, evaluateShotAtTime(shot, timeMs, staged).layers.at(-1)!,
+    );
+    const rest = sample(0);
+    expect(rest.parts).toHaveLength(2);
+    const action = sample(240);
+    // The native canvas uses its center, while assembly parts use their top-left.
+    expect(action.ownerTransform.x - second.source.canvas.width / 2)
+      .toBeCloseTo(rest.ownerTransform.x + rest.parts[0]!.imageTransform!.tx);
+    expect(action.ownerTransform.y + second.source.canvas.height / 2)
+      .toBeCloseTo(rest.ownerTransform.y + rest.parts[0]!.imageTransform!.ty + definition.source.canvas.height);
+    expect(sample(240).parts).toHaveLength(1);
+    expect(sample(240).flaGraphic?.frameOrdinal).toBe(0);
+    expect(sample(245).flaGraphic?.frameOrdinal).toBe(1);
+  });
+
+  it.each([false, true])('preserves the no-structure notice when no pose can be assembled (batch=%s)', async batch => {
+    const { project, definition } = makeRichGraphicProject([]);
+    const store = new EditorProjectStore();
+    store.open('D:/Temp/NoStructure', { ...project, animations: [{ ...definition, structure: undefined }] });
+    const preview = makeGraphicPreview(crypto.randomUUID());
+    const unitId = preview.partPreviews[0]!.unitId;
+    const commitGraphicInstance = vi.fn();
+    const result = await createAdaptiveCharacterFromFlaGraphic({
+      preview, unitId, reusedAnimationId: GRAPHIC_ID,
+      actionUnits: batch ? [unitId, 'part-002-graphic0002'].map(id => ({
+        unitId: id, name: id, reusedAnimationId: GRAPHIC_ID,
+      })) : undefined,
+      api: { commitGraphicInstance }, store, characters: new CharacterStore(store, new CharacterService()),
+    });
+    expect(result).toMatchObject({
+      ok: false, kind: 'no-multipart-candidates', message: expect.stringContaining('缺少可用于自动拆件的结构信息'),
+    });
+    expect(commitGraphicInstance).not.toHaveBeenCalled();
+    expect(store.getSnapshot()!.project.characters).toHaveLength(project.characters.length);
+  });
+
+  it('never treats a FULL_FRAME_REQUIRED refusal as a saved playable occurrence', async () => {
+    const { project } = makeRichGraphicProject([
+      makeSubtreeGroupNode('head', '头', 0, 0, 0), makeSubtreeGroupNode('body', '身体', 1, 0, 10),
+    ]);
+    const store = new EditorProjectStore();
+    store.open('D:/Temp/Prompt', project);
+    const preview = makeGraphicPreview(crypto.randomUUID());
+    const unitId = preview.partPreviews[0]!.unitId;
+    const commitGraphicInstance = vi.fn().mockResolvedValue({
+      ok: false, error: { code: 'FULL_FRAME_REQUIRED', message: '需要整帧确认' },
+    });
+    const result = await createAdaptiveCharacterFromFlaGraphic({
+      preview, unitId, actionUnits: [
+        { unitId, name: '站', reusedAnimationId: GRAPHIC_ID }, { unitId: 'part-002-graphic0002', name: '坐' },
+      ],
+      api: { commitGraphicInstance }, store, characters: new CharacterStore(store, new CharacterService()),
+    });
+    expect(result).toMatchObject({ ok: false, code: 'FULL_FRAME_REQUIRED' });
+    expect(commitGraphicInstance).toHaveBeenCalledTimes(1);
+    expect(commitGraphicInstance.mock.calls[0]![0].acceptFullFrame).toBeUndefined();
+    expect(store.getSnapshot()!.project.characters).toHaveLength(project.characters.length);
+  });
 
   it('commits Definition without shotId, survives character creation failure, and reuses Definition on retry', async () => {
     const store = new EditorProjectStore();

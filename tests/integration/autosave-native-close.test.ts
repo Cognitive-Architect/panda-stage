@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
+import { ShotService } from '../../src/domain/services/ShotService';
 import type { AutosaveShotUpdateRequest } from '../../src/shared/recovery-api';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -228,12 +229,20 @@ describe('autosave/native close boundary', () => {
 
     // The production recovery reader in a fresh service needs no IPC state.
     await main.tick(root);
+    store.editProject(before => new ShotService().create(before, { name: 'Unsaved tail', durationMs: 1000 }));
+    await session.syncAutosave(store.getSnapshot());
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(updateShots.mock.calls.at(-1)?.[0].replacements).toEqual([
+      { index: project.shots.length, shot: store.getSnapshot()!.project.shots.at(-1) },
+    ]);
+    await main.tick(root);
     await main.stopAll();
     const fresh = new RecoveryService({ nowMs: recoveryNow });
     const candidate = await fresh.detectLatest(root, project);
     expect(candidate?.project).toEqual(store.getSnapshot()?.project);
     const restored = await fresh.restore(root, candidate!.recoveryFilePath, project.id);
     expect(restored.project.shots[0]?.name).toBe('Recovered even after lost ACK');
+    expect(restored.project.shots.at(-1)?.name).toBe('Unsaved tail');
     expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(formalBefore);
   });
 

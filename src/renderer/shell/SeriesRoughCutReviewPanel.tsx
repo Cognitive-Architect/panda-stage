@@ -107,9 +107,12 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
           'original-verified': '已核对原输出文件及其绑定的当前保存版本' }[row.reason]}
           {row.frames && ` · ${row.frames.completed}/${row.frames.total} 帧`}</p>
       </section>)}
-      {review.restart.map(row => <section key={row.operationId}>
+      {review.restart.map(row => {
+        const cut = review.episodes.find(episode => episode.episodeId === row.episodeId)?.cut;
+        return <section key={row.operationId}>
         <p>Agent 续作：{{ unverified: '来源未核对', unknown: '有不确定结果，不重发', interrupted: '有可安全续作单元',
           completed: '已核对完成', partial: '仅部分核对通过', cancelled: '已取消' }[row.status]}</p>
+        {row.units.length > 0 && <p>已核对 {row.units.filter(unit => unit.state === 'verified').length}/{row.units.length} 项；其余按原任务记录处理。</p>}
         {row.units.length > 0 && <ul>{row.units.map(unit => <li key={unit.id}>{unit.id} · {{
           verified: '已核对', unknown: '待核对，不重发', pending: '未开始', failed: '失败', cancelled: '已取消',
         }[unit.state]}{unit.conflict === 'target-changed' ? ' · 目标已变化，需重新确认' :
@@ -120,8 +123,14 @@ export function SeriesRoughCutReviewPanel({ batchId, episodes, busy, invoke, onO
         }[unit.exportEvidence] : ''}
           {row.status !== 'cancelled' && unit.blockedBy ? ` · ${blockedReason[unit.blockedBy.kind]}（${unit.blockedBy.unitId}）` :
             row.conditional?.includes(unit.id) ? ' · 前置产物到位后可续作' : row.eligible.includes(unit.id) ? ' · 可续作' : ''}
+          {unit.state !== 'verified' && cut && unit.shotIds?.filter((shotId, i, ids) =>
+            ids.indexOf(shotId) === i && cut.shotIds.includes(shotId)).map((shotId, i) =>
+            <button type="button" key={shotId} disabled={busy} onClick={() => onOpen(cut.projectRoot, {
+              projectId: cut.projectId, shotId,
+            })}>查看关联镜头{i + 1}</button>)}
         </li>)}</ul>}
-      </section>)}
+      </section>;
+      })}
     </>}
   </details>;
 }

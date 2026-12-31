@@ -1,5 +1,6 @@
 import { planRehearsalBeatWindow, rehearsalBeatLane, type BeatLane, type BeatWindowPlan } from '../../domain/services/RehearsalBeatObservation';
 import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
+import { liveJobReceipt } from './desktop-automation-jobs';
 import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
 import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkService';
 import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
@@ -16,12 +17,12 @@ import { localFontSession } from '../services/export-visual-inputs';
 import { ExportVisualCache, isFrozenStill, isStillImageBytes } from '../services/export-still-shot';
 import { unchangedOffsetFrames, editorialCaptionReuseKey, editorialShotPoseProof, observationMotionProof, observationShotProof, flatMotionProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
-import { clipObservationPcmPrefix, readWaveMetadata } from '../../shared/wave-audio-metadata';
+import { clipObservationPcmPrefix, measureObservationPcm16, readWaveMetadata } from '../../shared/wave-audio-metadata';
 import { compareFaceRepairFrames } from '../services/FaceRepairMediaProof';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditJointPoints, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
-import { performancePictureFrames, type EditorialReviewClue, type RehearsalObservationAudit, type RehearsalPerformanceReview } from '../../shared/rehearsal-observation-audit';
+import { performancePictureFrames, type EditorialReviewClue, type RehearsalObservationAudit, type RehearsalPerformanceReview, type RehearsalSoundLevelEvidence } from '../../shared/rehearsal-observation-audit';
 import { referenceContactPlayback } from '../../domain/services/ReferenceContactPlayback';
 import type { AssetCanvasImageService } from '../services/AssetCanvasImageService';
 import { alignFootContacts, footContactObservation, hasSharedFollowAnchor, type FootContactObservation } from '../../domain/services/FootContactAlignment';
@@ -70,7 +71,13 @@ const retentionMs = 15 * 60_000;
 const maxReceipts = 12;
 const SAVED_OBSERVATION_READ_BYTES = 1024 * 1024;
 const maxPriorityOvertakes = 3;
-const ok = (data: Record<string, unknown>): DesktopAutomationResult => ({ ok: true, data });
+// Admission, repeated reads and cancellation all describe the same observation.
+// Add job controls only after the caller has projected the authorized view.
+const ok = (data: Record<string, unknown>): DesktopAutomationResult => {
+  const result = { ok: true as const, data };
+  return data.jobId && data.status && typeof data.kind === 'string' && data.kind.endsWith('-observation')
+    ? liveJobReceipt('observation', result) : result;
+};
 const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult => ({ ok: false, code, message });
 
 /** Project the already-authorized ordinary observation receipt. Neither
@@ -443,7 +450,7 @@ type StageFreeze = { candidateId: string; leases: Map<string, StageFreezeLease>;
 type SoundtrackSourcePin = Pick<ExportPreparationMediaManifestEntry, 'assetId' | 'sourceRelativePath' | 'mimeType' | 'sha256' | 'byteLength'> & {
   verifiedFile?: ObservationSourceFile;
 };
-type Soundtrack = { owner: Job; path: string; identity?: string; sources: SoundtrackSourcePin[] };
+type Soundtrack = { owner: Job; path: string; identity?: string; sources: SoundtrackSourcePin[]; soundLevelEvidence?: RehearsalSoundLevelEvidence };
 type PublishedPicture = { owner: Job; path: string; reference?: true };
 type SoundtrackStage = {
   candidateId: string; stage: 'opening' | 'full'; outcome: 'mixed' | 'reused' | 'unavailable';
@@ -1338,7 +1345,14 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const eye = performance?.eye;
     const performanceReview = eye?.contourSamples ? { ...performance, eye: applyConfirmedEyeIntent({ ...eye,
       contourSamples: eye.contourSamples.filter(sample => available.has(sample.frame)) }, new Set(available.keys()), batch.fps!) } : performance;
-    return { ...report, ...(performanceReview && { performanceReview }), authoredNotes: report.authoredNotes.map(note => ({
+    const level = soundtrack && !batch.invalidated && !batch.cancelling && !batch.editorialSequenceId && !batch.projectTimeline &&
+      continuous.soundtrack?.soundLevelEvidence;
+    const firstTime = frameTimeMs(batch.continuousFrames[0]!, batch.fps!);
+    const lastTime = frameTimeMs(batch.continuousFrames.at(-1)!, batch.fps!);
+    const soundLevelEvidence = level && level.startMs === firstTime && level.endMs > lastTime &&
+      level.endMs <= frameTimeMs(batch.continuousFrames.at(-1)! + 1, batch.fps!) &&
+      (!level.firstRail || available.has(level.firstRail.frame)) ? level : undefined;
+    return { ...report, ...(soundLevelEvidence && { soundLevelEvidence }), ...(performanceReview && { performanceReview }), authoredNotes: report.authoredNotes.map(note => ({
       ...note, evidence: {
         candidateVersion: lane.version,
         picture: available.has(note.frame) ? 'retained-not-inspected' as const : 'missing' as const,
@@ -4414,8 +4428,35 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               verifiedIdentity = identity;
           } finally { evidence.pcmVerifyMs = Math.round(performance.now() - pcmStarted); }
         }
+        // Only inspect the whole retained native audit soundtrack. Missing or
+        // non-exact audio remains unknown and never blocks the picture or playback.
+        let soundLevelEvidence: RehearsalSoundLevelEvidence | undefined;
+        if (currentBatch.audit && !initial && !currentBatch.editorialSequenceId && !currentBatch.projectTimeline &&
+            !currentBatch.cancelling && stat.size <= 32n * 1024n * 1024n && currentBatch.continuousFrames?.length) {
+          try {
+            const frames = currentBatch.continuousFrames;
+            const target = project.shots.find(shot => shot.id === currentBatch.audit!.shotId);
+            const fps = currentBatch.fps!;
+            const startMs = frameTimeMs(frames[0]!, fps);
+            const endMs = Math.min(target?.durationMs ?? 0, frameTimeMs(frames.at(-1)! + 1, fps));
+            if (!target || endMs <= startMs || frames.some((frame, index) => frame !== frames[0]! + index))
+              throw new Error('No exact native audit window.');
+            const shotScope = resolveExportScope(project, { kind: 'shot', shotId: target.id });
+            if (range.startMs !== shotScope.startMs + startMs || range.endMs !== shotScope.startMs + endMs)
+              throw new Error('The waveform does not match this native window.');
+            const bytes = await readCapturedFrame(owner, file, currentBatch, { offset: 0, length: Number(stat.size) });
+            if (!bytes || !sameSnapshot(getIdentity(projectRoot), baseline)) throw new Error('The waveform changed.');
+            const { firstRailSampleFrame, ...measurement } = measureObservationPcm16(bytes, endMs - startMs);
+            const firstRail = firstRailSampleFrame === undefined ? undefined : (() => {
+              const sampleTimeMs = startMs + Math.floor(firstRailSampleFrame / 48);
+              const frame = frames.filter(frame => frameTimeMs(frame, fps) <= sampleTimeMs).at(-1)!;
+              return { sampleFrame: firstRailSampleFrame, sampleTimeMs, frame, timeMs: frameTimeMs(frame, fps) };
+            })();
+            soundLevelEvidence = { basis: 'retained-pcm16-lane', startMs, endMs, ...measurement, ...(firstRail && { firstRail }) };
+          } catch { /* Partial or unsupported PCM is not measured. */ }
+        }
         evidence.outcome = 'mixed';
-        return { owner, path: file, identity: verifiedIdentity, sources: currentBatch.frozenMedia.soundtrackSources(projectRoot, input.candidate.project, input.candidate.mediaManifest) };
+        return { owner, path: file, identity: verifiedIdentity, ...(soundLevelEvidence && { soundLevelEvidence }), sources: currentBatch.frozenMedia.soundtrackSources(projectRoot, input.candidate.project, input.candidate.mediaManifest) };
       } finally {
         delete currentBatch.soundtrackCancellation;
         if (snapshotId) await store.finalizeCandidateExport(snapshotId);
@@ -4695,7 +4736,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           ...finding, retainedFrame: lane.frames.has(finding.frame),
         }));
         return [{ candidateId: lane.id, candidateVersion: lane.version, geometryIncomplete: audit.geometryIncomplete,
-          geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, loopSeamEvidence: audit.loopSeamEvidence, jointContinuityEvidence: audit.jointContinuityEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock, contactClockEvidence: audit.contactClockEvidence,
+          geometryUnchecked: audit.geometryUnchecked, supportEvidence: audit.supportEvidence, loopSeamEvidence: audit.loopSeamEvidence, jointContinuityEvidence: audit.jointContinuityEvidence, supportUnchecked: audit.supportUnchecked, soundReview: audit.soundReview, soundClock: audit.soundClock, contactClockEvidence: audit.contactClockEvidence, soundLevelEvidence: audit.soundLevelEvidence,
           authoredNotes: audit.authoredNotes, performanceReview: audit.performanceReview, findings, omittedFindings: audit.omittedFindings + audit.findings.length - findings.length }];
       }) : [];
 
@@ -4753,6 +4794,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             }
           }
         }
+        if (lane.soundLevelEvidence?.firstRail) nominateAudit(lane.candidateId, lane.soundLevelEvidence.firstRail.frame);
         for (const note of lane.authoredNotes) nominateAudit(lane.candidateId, note.frame);
       }
       for (const frame of frames) {

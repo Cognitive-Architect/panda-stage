@@ -8,9 +8,10 @@ import { isCharacterAssemblyPending } from './characterAssemblyPreview';
 const pendingMessage = '请先应用或取消组装更改。';
 
 /** Both character workspaces use the same guard and formal action commands. */
-export function CharacterActionLibrary({ snapshot, characterId }: {
+export function CharacterActionLibrary({ snapshot, characterId, onPreviewAction }: {
   snapshot: EditorProjectSnapshot;
   characterId: string;
+  onPreviewAction?: (actionId: string | null) => void;
 }): React.JSX.Element {
   const session = useSyncExternalStore(
     characterAssemblySessionStore.subscribe,
@@ -34,6 +35,7 @@ export function CharacterActionLibrary({ snapshot, characterId }: {
     character={character}
     project={snapshot.project}
     projectRoot={snapshot.projectRoot}
+    onPreviewAction={onPreviewAction}
     disabled={pending}
     disabledReason={pending ? pendingMessage : undefined}
     onSave={(draft) => {

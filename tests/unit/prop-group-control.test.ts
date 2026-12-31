@@ -83,3 +83,37 @@ it('uses actual persistent group selection and one native history entry per cont
     editor.clear(); container.remove(); vi.unstubAllGlobals();
   }
 });
+
+it('allows the director to choose a role-bound image as independent ordinary props', async () => {
+  const { buildProject, IDS } = await import('./domain/testProject');
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const project = buildProject(), shot = project.shots[0]!;
+  editor.open('/prop-role-reuse.pandastage', project);
+  shotStore.select(shot.id);
+  selectionStore.clear();
+  timelineUiStore.seek(0, shot.durationMs);
+  try {
+    await act(async () => root.render(createElement(PropGroupControl, { snapshot: editor.getEditingSnapshot()!, shot, layer: null, timeMs: 0, suspended: false })));
+    const select = container.querySelector('select')!;
+    expect([...select.options].find(option => option.value === IDS.assetChar)?.textContent).toContain('角色表情原图');
+    await act(async () => { select.value = IDS.assetChar; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    const count = [...container.querySelectorAll('input')].find(el => el.parentElement?.textContent?.includes('数量'))!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(count, '2');
+      count.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => [...container.querySelectorAll('button')].find(row => row.textContent === '铺设道具组')!.click());
+    const after = editor.getEditingSnapshot()!.project;
+    const members = propGroupMembers(after.shots[0]!, selectionStore.getSelectedLayerId()!);
+    expect(members.length).toBeGreaterThan(0);
+    expect(members.every(member => member.source.kind === 'asset' && member.source.assetId === IDS.assetChar)).toBe(true);
+    expect(after.characters).toEqual(project.characters);
+    expect(after.assets).toEqual(project.assets);
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+    editor.clear(); container.remove(); vi.unstubAllGlobals();
+  }
+});

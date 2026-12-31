@@ -1,3 +1,4 @@
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import {
   approveEditorialCutContinuity,
   EditorialCutContinuityConflictError,
@@ -35,6 +36,9 @@ import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../doma
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
+import { retakeEpisode } from './desktopAutomationRetake';
+import { mixedEpisodeUpdateOperationId, planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
+import { compileEpisodeScene } from './desktopAutomationEpisode';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
 import { kneeAuditionReceipt, planKneeAudition } from '../../domain/services/KneeAuditionService';
@@ -221,7 +225,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
-    scriptSources: project.genesisScriptSources?.map(source => ({ id: source.id, name: source.name,
+    scriptSources: project.genesisScriptSources?.map(source => ({ id: source.id, name: source.name, lastOperationId: source.lastOperationId ?? null,
       shots: source.shots.map(shot => ({ id: shot.shotId, name: shot.name,
         dialogues: shot.dialogues.map(line => ({ id: line.dialogueId, text: line.text })),
         performances: shot.performances.map(row => ({ id: row.id, dialogueId: row.dialogueId, layerId: row.layerId })),
@@ -524,7 +528,7 @@ export async function executeDesktopNativeGeometry(request: DesktopAutomationRen
   return executeDesktopAutomation({ ...request, geometry }, previewDraft);
 }
 
-export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry },
+export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry; episodeAudioMs?: ReadonlyMap<string, number> },
   previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined,
   closePreview?: () => void): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
@@ -583,6 +587,71 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'episode.retake') {
+      const result = retakeEpisode(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
+      if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换录已超时，未写入工程。');
+      const preview = command.mode === 'plan';
+      if (!preview && result.project !== current.project)
+        editorProjectStore.editProject(() => result.project, '整组换录');
+      return outcome(current.revision, { status: preview ? 'planned' : result.project === current.project ? 'reused' : 'applied',
+        ...result.receipt });
+    }
+    if (command.name === 'episode.compile') {
+      if (command.sheet.version === 2) {
+        const sheet = command.sheet;
+        if (command.shotId !== undefined || command.mode === 'apply' && sheet.operation !== 'update')
+          return fail('INVALID_REQUEST', '新建整集在编辑器只支持计划模式。');
+        const source = current.project.genesisScriptSources?.find(row => row.id === sheet.update?.sourceId);
+        const sourceOperationId = mixedEpisodeUpdateOperationId(current.project, sheet);
+        if (command.mode === 'apply' && source?.lastOperationId === sourceOperationId) {
+          // Only the last accepted operation identity is durable. Recompute
+          // outstanding rows read-only against the current source version;
+          // never claim the previous draft was complete or still matches.
+          let currentPlan: ReturnType<typeof planMixedEpisodeSheet>['receipt'] | undefined;
+          try {
+            currentPlan = planMixedEpisodeSheet(current.project, { ...sheet, expectedSourceOperationId: sourceOperationId }).receipt;
+          } catch { /* Prior admission is still known; current gaps are not. */ }
+          if (Date.now() >= request.deadlineMs) currentPlan = undefined;
+          return outcome(current.revision, { status: 'reused', sourceId: source.id, sourceOperationId,
+            replayed: true, writtenShots: 0, originalCompletion: 'unknown',
+            ...(currentPlan ? { currentPlan } : { currentPlanStatus: 'unavailable' }),
+            message: '已认回最后一次采纳凭据，原单完整度未留存；当前差额如上，不重新写入。' });
+        }
+        if (command.mode === 'apply' && (!source || (source.lastOperationId ?? null) !== sheet.expectedSourceOperationId))
+          return fail('REVISION_CONFLICT', '保存的剧本来源或来源操作版本不匹配。');
+        const plan = planMixedEpisodeSheet(current.project, sheet);
+        if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '制作单已超时，未写入镜头。');
+        if (command.mode === 'plan') {
+          const previewed = !!(plan.preview && previewDraft(plan.preview.project, plan.preview.shotId));
+          return outcome(current.revision, { ...plan.receipt, previewed });
+        }
+        if (!plan.localUpdate || sheet.productionMode === 'strict' && !plan.receipt.complete)
+          return fail('INVALID_REQUEST', '本次更新含尚未支持的素材、录音、时序或未解决要求，请先核对计划。');
+        const { project, changedShotIds } = plan.localUpdate;
+        if (!changedShotIds.length) return outcome(current.revision, { ...plan.receipt,
+          status: plan.receipt.complete ? 'reused' : 'retained', sourceId: source!.id,
+          sourceOperationId: source!.lastOperationId ?? null });
+        editorProjectStore.editProject(() => ({ ...project, genesisScriptSources: project.genesisScriptSources?.map(row =>
+          row.id === source!.id ? { ...row, lastOperationId: sourceOperationId } : row) }), {
+          label: '采纳整集制作单修改', guard: { snapshot: current, projectInstanceId: command.session.instanceId,
+            onStale: () => Error('工程已变更，请重新预览剧本差异。') },
+        });
+        return outcome(current.revision, { ...plan.receipt, status: 'applied', sourceId: source!.id, sourceOperationId,
+          impact: { ...plan.receipt.impact, writtenShots: changedShotIds.length,
+            affectedOccurrences: (current.project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
+              .filter(occurrence => changedShotIds.includes(occurrence.shotId))
+              .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId }))) }, changedShotIds });
+      }
+      if (!command.shotId) return fail('INVALID_REQUEST', '旧制作单要求镜头编号。');
+      const result = compileEpisodeScene(current.project, { ...command, shotId: command.shotId, sheet: command.sheet }, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
+      if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '制作单已超时，未写入镜头。');
+      const preview = command.mode === 'plan';
+      if (!preview && result.project !== current.project) {
+        editorProjectStore.editProject(() => result.project, '按制作单编排镜头');
+      }
+      return outcome(current.revision, { status: preview ? 'planned' : result.project === current.project ? 'reused' : 'applied',
+        ...result.receipt });
+    }
     if (command.name === 'director.unit.apply') {
       if (!request.productionOperationId) return fail('INVALID_REQUEST', 'A formal production operation is required.');
       const plan = planDesktopDirectorUnit(current.project, command.revision, (target, value) => {
@@ -712,6 +781,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
           case 'subtitle.style.edit':
             return new SubtitleStyleService().update(project, operation.styleId, operation.patch);
           case 'camera.edit':
+            if (operation.edit.kind === 'coverage.inspect') throw new Error('Run coverage.inspect separately; it is a read-only inspection.');
             if (operation.edit.kind === 'preset.plan') throw new Error('Use camera preset.apply to rehearse the result.');
             return applyDesktopCameraEdit(project, { ...scope, ...operation }).project;
           case 'effects.marker.foot-contact':
@@ -902,6 +972,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return outcome(current.revision, { command: command.name, events });
     }
     if (command.name === 'prop.group.create') {
+      editorProjectStore.assertAssetNotDeleting(command.input.assetId);
       const { project, ...receipt } = new PropGroupService().create(current.project, command.shotId, command.input);
       editorProjectStore.updateProject(project, '铺设独立小道具组');
       return outcome(current.revision, receipt);
@@ -1892,6 +1963,10 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'camera.edit') {
+      if (command.edit.kind === 'coverage.inspect') {
+        const change = applyDesktopCameraEdit(current.project, command);
+        return outcome(current.revision, { command: command.name, ...change.value });
+      }
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopCameraEdit(project, command));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
@@ -2134,42 +2209,111 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return outcome(current.revision, { command: command.name, steps, allSucceeded: steps.every(({ result }) => result.ok) });
     }
     if (command.name === 'batch') {
-      const hasShotEdits = command.operations.some(({ name }) => name === 'shot.create' || name === 'shot.rename');
-      if (command.expectedRevision === undefined && hasShotEdits) {
-        return fail('INVALID_REQUEST', 'expectedRevision is required for Shot edits.');
+      const guardedBatch = command.operations.some(({ name }) =>
+        name === 'shot.create' || name === 'shot.rename' || name === 'shot.edit' ||
+        name === 'audio.place' || name === 'audio.edit' || name === 'camera.edit' ||
+        name === 'layer.place' || name === 'layer.edit' || name === 'layer.temporal.edit' ||
+        name === 'dialogue.create' || name === 'dialogue.edit');
+      if (command.expectedRevision === undefined && guardedBatch) {
+        return fail('INVALID_REQUEST', 'expectedRevision is required for scene edits.');
       }
-      const references = new Map<string, string>();
-      const characters = new Set<string>();
-      const { value: steps } = editorProjectStore.editProjectWithResult((project) => {
+      type ReferenceKind = 'Shot' | 'Character' | 'Layer' | 'Dialogue' | 'Audio clip';
+      const references = new Map<string, { id: string; kind: ReferenceKind }>();
+      const resolve = (key: string | { ref: string }, kind: ReferenceKind): string => {
+        if (typeof key === 'string') return key;
+        const target = references.get(key.ref);
+        if (target?.kind !== kind) throw new Error(`Batch reference "${key.ref}" does not identify an earlier created ${kind}.`);
+        return target.id;
+      };
+      const scope = { session: command.session, expectedRevision: command.expectedRevision ?? current.revision };
+      const checkAsset = (id: string) => editorProjectStore.assertAssetNotDeleting(id);
+      const { value: receipt } = editorProjectStore.editProjectWithResult((project) => {
         let next = project;
         const stepResults = command.operations.map((operation, index) => {
           try {
-            let pure: PureEdit;
-            if (operation.name === 'shot.rename') {
-              const shotId = typeof operation.shotId === 'string' ? operation.shotId : references.get(operation.shotId.ref);
-              if (!shotId || (typeof operation.shotId !== 'string' && characters.has(operation.shotId.ref))) throw new Error('Batch reference does not identify an earlier created Shot.');
-              pure = { ...operation, shotId };
-            } else if (operation.name === 'character.definition.edit' || operation.name === 'character.bone.create') {
-              const key = operation.characterId;
-              const characterId = typeof key === 'string' ? key : characters.has(key.ref) && references.get(key.ref);
-              if (!characterId) throw new Error('Expected an earlier Character reference.');
-              pure = { ...operation, characterId };
-            } else {
-              pure = operation;
+            if ('as' in operation && operation.as && references.has(operation.as))
+              throw new Error(`Batch reference "${operation.as}" is already declared.`);
+            let change: Pick<ReturnType<typeof editProject>, 'project' | 'target'>;
+            const formal = (result: { project: Project; value: Record<string, unknown> }) =>
+              ({ project: result.project, target: result.value });
+            switch (operation.name) {
+              case 'shot.rename':
+                change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot') }, request.faceImageBounds);
+                break;
+              case 'character.definition.edit':
+              case 'character.bone.create':
+                change = editProject(next, { ...operation, characterId: resolve(operation.characterId, 'Character') }, request.faceImageBounds);
+                break;
+              case 'dialogue.update':
+              case 'dialogue.anchor':
+              case 'dialogue.timing':
+                change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  dialogueId: resolve(operation.dialogueId, 'Dialogue') }, request.faceImageBounds);
+                break;
+              case 'layer.keyframe':
+                change = editProject(next, { ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  layerId: resolve(operation.layerId, 'Layer') }, request.faceImageBounds);
+                break;
+              case 'layer.place':
+                change = formal(applyDesktopStagingEdit(next, { ...scope, ...operation,
+                  source: operation.source.kind === 'character'
+                    ? { ...operation.source, characterId: resolve(operation.source.characterId, 'Character') }
+                    : operation.source,
+                  shotId: resolve(operation.shotId, 'Shot'),
+                  depth: operation.depth ? { ...operation.depth, layerId: resolve(operation.depth.layerId, 'Layer') } : undefined,
+                }, checkAsset));
+                break;
+              case 'layer.edit':
+                change = formal(applyDesktopStagingEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  layerId: resolve(operation.layerId, 'Layer') }, checkAsset));
+                break;
+              case 'shot.edit':
+                change = formal(applyDesktopStagingEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot') }, checkAsset));
+                break;
+              case 'layer.temporal.edit':
+                change = formal(applyDesktopLayerTemporal(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  layerId: resolve(operation.layerId, 'Layer') }));
+                break;
+              case 'dialogue.create':
+                change = formal(applyDesktopSoundEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  speaker: operation.speaker.kind === 'character'
+                    ? { ...operation.speaker, characterId: resolve(operation.speaker.characterId, 'Character') }
+                    : operation.speaker,
+                }, checkAsset));
+                break;
+              case 'dialogue.edit': {
+                const edit = operation.edit;
+                change = formal(applyDesktopSoundEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  dialogueId: resolve(operation.dialogueId, 'Dialogue'), edit: edit.kind === 'speaker'
+                    ? { ...edit, speaker: edit.speaker.kind === 'character'
+                      ? { ...edit.speaker, characterId: resolve(edit.speaker.characterId, 'Character'),
+                        layerId: edit.speaker.layerId ? resolve(edit.speaker.layerId, 'Layer') : undefined }
+                      : edit.speaker }
+                    : edit,
+                }, checkAsset));
+                break;
+              }
+              case 'audio.place':
+                change = formal(applyDesktopSoundEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot') }, checkAsset));
+                break;
+              case 'audio.edit':
+                change = formal(applyDesktopSoundEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot'),
+                  clipId: resolve(operation.clipId, 'Audio clip') }, checkAsset));
+                break;
+              case 'camera.edit':
+                if (operation.edit.kind === 'preset.plan') throw new Error('Use the standalone camera preset plan before editing.');
+                change = formal(applyDesktopCameraEdit(next, { ...scope, ...operation, shotId: resolve(operation.shotId, 'Shot') }));
+                break;
+              default:
+                change = editProject(next, operation, request.faceImageBounds);
             }
-            const change = editProject(next, pure, request.faceImageBounds);
-            if ('as' in operation && operation.as && operation.name !== 'shot.create') {
-              if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
-              const characterId = change.target.characterId;
-              if (typeof characterId !== 'string') throw new Error('Created Character has no ID.');
-              characters.add(operation.as);
-              references.set(operation.as, characterId);
-            }
-            if (operation.name === 'shot.create' && operation.as) {
-              if (references.has(operation.as)) throw new Error('Batch reference is already declared.');
-              const shotId = change.target.shotId;
-              if (typeof shotId !== 'string') throw new Error('Created Shot has no ID.');
-              references.set(operation.as, shotId);
+            if ('as' in operation && operation.as) {
+              const kind: ReferenceKind = operation.name === 'shot.create' ? 'Shot' : operation.name === 'layer.place' ? 'Layer'
+                : operation.name === 'dialogue.create' ? 'Dialogue' : operation.name === 'audio.place' ? 'Audio clip' : 'Character';
+              const id = change.target[kind === 'Shot' ? 'shotId' : kind === 'Layer' ? 'layerId'
+                : kind === 'Dialogue' ? 'dialogueId' : kind === 'Audio clip' ? 'clipId' : 'characterId'];
+              if (typeof id !== 'string') throw new Error(`Created ${kind} has no ID.`);
+              references.set(operation.as, { id, kind });
             }
             next = change.project;
             return { command: operation.name, ...change.target };
@@ -2177,10 +2321,24 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
             throw new Error(`Batch step ${index + 1} (${operation.name}): ${error instanceof Error ? error.message : 'failed'}`, { cause: error });
           }
         });
-        return { project: next, value: stepResults };
+        const liveReferences = new Map<string, string>();
+        const transientReferences = new Map<string, string>();
+        for (const [name, { id, kind }] of references) {
+          const exists = kind === 'Character' ? next.characters.some(row => row.id === id)
+            : kind === 'Shot' ? next.shots.some(row => row.id === id)
+            : next.shots.some(shot => (kind === 'Layer' ? shot.layers : kind === 'Dialogue' ? shot.dialogues : shot.audioClips)
+              .some(row => row.id === id));
+          (exists ? liveReferences : transientReferences).set(name, id);
+        }
+        // Domain edits stamp updatedAt per step. An atomic group that restores
+        // every other formal field must not commit the intermediate timestamps.
+        const netZero = sameSerializedValue(project, { ...next, updatedAt: project.updatedAt });
+        return { project: netZero ? project : next, value: { steps: stepResults,
+          ...(liveReferences.size > 0 ? { references: Object.fromEntries(liveReferences) } : {}),
+          ...(transientReferences.size > 0 ? { transientReferences: Object.fromEntries(transientReferences) } : {}),
+        } };
       }, '桌面自动化批量编辑');
-      return outcome(current.revision, { command: command.name, steps,
-        ...(references.size > 0 ? { references: Object.fromEntries(references) } : {}) });
+      return outcome(current.revision, { command: command.name, ...receipt });
     }
     if (command.name === 'effects.adjustment.set') {
       const result = editorProjectStore.editProjectWithResult(project => {

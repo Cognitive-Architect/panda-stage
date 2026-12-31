@@ -10,9 +10,11 @@ import type {
   PngOffsetRequest,
   ExportEncodePngBatchRequest,
   ExportEncodeVideoBatchRequest,
+  ExportEncodedVideoBatchSegment,
   ExportVideoBatchSegmentSpec,
 } from '../shared/export-types';
-import { canExpandAvccWithPSkip } from '../shared/h264-pskip';
+import { MAX_RAW_EXPORT_FRAME_BYTES } from '../shared/export-types';
+import { canExpandAvccWithPSkip, expandAvccGopWithPSkip } from '../shared/h264-pskip';
 import {
   buildDialogueSubtitleCues,
   resolveActiveSubtitleCaptions,
@@ -120,6 +122,7 @@ export type DirectBatchWorkerOutMessage =
       readonly totalFrames: number;
       readonly uniqueFrames: number;
       readonly paintedFrames: number;
+      readonly discardedPass?: ExportEncodedVideoBatchSegment['discardedPass'];
       readonly paintMs: number;
       readonly encodeMs: number;
       readonly chunks: Uint8Array<ArrayBuffer>;
@@ -156,6 +159,7 @@ interface ShotDerivedCache {
 }
 
 interface EvaluatedUniqueRun {
+  readonly signature?: string;
   readonly model: StageRenderModel;
   readonly camera: CameraView | null;
   readonly captions: readonly ActiveSubtitleCaption[];
@@ -266,13 +270,21 @@ async function runVideoEncoderPass(
 
   const encoder = new VideoEncoder({
     output: (chunk, metadata) => {
-      if (metadata?.decoderConfig?.description && !avcC) {
+      if (metadata?.decoderConfig?.description) {
         const desc = metadata.decoderConfig.description;
         const src =
           ArrayBuffer.isView(desc)
             ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
             : new Uint8Array(desc);
-        avcC = new Uint8Array(src); // owned copy safe for transfer
+        if (!avcC) {
+          avcC = new Uint8Array(src); // owned copy safe for transfer
+        } else if (src.byteLength !== avcC.byteLength || src.some((byte, index) => byte !== avcC![index])) {
+          // Main muxes each closed segment with exactly one sample description.
+          // Never quietly label later access units with the first decoder config.
+          encodeError = Object.assign(new Error('WebCodecs decoder configuration changed within a segment.'),
+            { fallbackReason: 'decoder-config-changed' });
+          return;
+        }
       }
       if (chunk.timestamp <= lastChunkTimestampUs) {
         hasTimestampReordering = true;
@@ -310,29 +322,51 @@ async function runVideoEncoderPass(
   let paintMs = 0;
   let encodeMs = 0;
 
+  // Keep only pictures referenced by a later non-adjacent run and restrict
+  // retained GPU snapshots to the existing per-worker raw-frame byte budget.
+  // Every submitted frame still gets its own CFR timestamp. This does not
+  // change inter-picture encoder dependencies or join encoded segments.
+  const remainingRuns = new Map<string, number>();
+  for (const run of runs) if (run.signature !== undefined) {
+    remainingRuns.set(run.signature, (remainingRuns.get(run.signature) ?? 0) + 1);
+  }
+  const retained = new Map<string, VideoFrame>();
+  const maxRetained = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
   try {
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
       const run = runs[i]!;
-      await ensureFontsLoaded(run.captions);
+      const signature = run.signature;
+      const remaining = signature === undefined ? 0 : (remainingRuns.get(signature) ?? 1) - 1;
+      if (signature !== undefined) remainingRuns.set(signature, remaining);
+      let retainedFrame = signature === undefined ? undefined : retained.get(signature);
 
-      const paintT0 = performance.now();
-      painter.paintFrame(canvas, run.model, {
-        camera: run.camera,
-        directOutput: currentViewport,
-        solidClear: currentSolidClear,
-        captions: run.captions,
-        captionArea: STAGE_CAPTION_SAFE_AREA,
-      });
-      paintMs += performance.now() - paintT0;
-      paintedFrames++;
+      if (!retainedFrame) {
+        await ensureFontsLoaded(run.captions);
+        const paintT0 = performance.now();
+        painter.paintFrame(canvas, run.model, {
+          camera: run.camera,
+          directOutput: currentViewport,
+          solidClear: currentSolidClear,
+          captions: run.captions,
+          captionArea: STAGE_CAPTION_SAFE_AREA,
+        });
+        paintMs += performance.now() - paintT0;
+        paintedFrames++;
+        if (signature !== undefined && remaining > 0 && retained.size < maxRetained) {
+          try {
+            retainedFrame = new VideoFrame(canvas, { timestamp: 0 });
+            retained.set(signature, retainedFrame);
+          } catch { /* no optional snapshot: submit from the freshly painted canvas */ }
+        }
+      }
 
       const submitCopies = usePSkip ? 1 : run.repeatCount;
       for (let copy = 0; copy < submitCopies; copy++) {
         if (cancelledJobId === jobId || encodeError) break;
         await waitEncoderBackpressure(encoder);
         const encT0 = performance.now();
-        const vf = new VideoFrame(canvas, {
+        const vf = new VideoFrame(retainedFrame ?? canvas, {
           timestamp: Math.round((encodedIndex * 1_000_000) / cfg.fps),
           duration: frameDurationUs,
         });
@@ -344,6 +378,10 @@ async function runVideoEncoderPass(
         encodeMs += performance.now() - encT0;
         chunkRepeatCounts.push(usePSkip ? run.repeatCount : 1);
         encodedIndex++;
+      }
+      if (signature !== undefined && retainedFrame && remaining === 0) {
+        retainedFrame.close();
+        retained.delete(signature);
       }
     }
 
@@ -377,6 +415,7 @@ async function runVideoEncoderPass(
       encodeMs,
     };
   } finally {
+    for (const frame of retained.values()) frame.close();
     try {
       if (encoder.state !== 'closed') encoder.close();
     } catch {
@@ -409,7 +448,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     const project = currentProject;
     const cfg = currentEncoderConfig;
     const runs: EvaluatedUniqueRun[] = [];
-    let lastSig: string | null = null;
+    let lastSig: string | undefined;
 
     // 1. Fast domain evaluation + eligibility gate + run-length deduplication (~0.088 ms/frame)
     for (const frame of segment.frames) {
@@ -501,17 +540,17 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         project.characters,
       );
       const sig = buildDirectFrameSignature(model, camera ?? null, captions);
-      if (sig === lastSig && runs.length > 0) {
+      if (sig !== undefined && sig === lastSig && runs.length > 0) {
         runs[runs.length - 1]!.repeatCount++;
       } else {
         lastSig = sig;
-        runs.push({ model, camera: camera ?? null, captions, repeatCount: 1 });
+        runs.push({ signature: sig, model, camera: camera ?? null, captions, repeatCount: 1 });
       }
     }
 
     // 2. Encode unique frames via zero-copy OffscreenCanvas -> VideoFrame -> WebCodecs VideoEncoder.
     const hasRepeats = runs.length < segment.frames.length;
-    const capKey = `${cfg.codec}:${cfg.hardwareAcceleration}:${cfg.width}x${cfg.height}`;
+    const capKey = `${cfg.codec}:${cfg.hardwareAcceleration}:${cfg.width}x${cfg.height}@${cfg.fps}:${cfg.bitrateKbps}`;
     const knownPSkip = pskipCapabilityCache.get(capKey);
     const tryPSkip = hasRepeats && knownPSkip !== false;
 
@@ -519,10 +558,23 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     const avccSupportsPSkip = canExpandAvccWithPSkip(pass.avcC);
     pskipCapabilityCache.set(capKey, avccSupportsPSkip);
 
-    // If this segment relied on P-Skip but a hardware CABAC encoder produced a
-    // non-P-Skip-expandable avcC, retry cleanly submitting duplicate GPU VideoFrames
-    // (still skipping OffscreenCanvas repaints; subsequent segments know immediately!).
-    if (tryPSkip && !avccSupportsPSkip) {
+    // A supported decoder configuration is necessary but not sufficient. The
+    // actual access units and hold lengths must also meet the same expansion
+    // contract enforced by Main before muxing. If that proof fails, re-encode
+    // only this GOP with ordinary CFR submissions; keep other verified segments.
+    // Remember only avcC support, not a run-specific rejection (e.g. long POC=0
+    // hold), so another compatible GOP can still benefit from P-Skip.
+    let expands = avccSupportsPSkip;
+    if (tryPSkip && expands) {
+      try {
+        expands = Boolean(expandAvccGopWithPSkip(pass.avcC, pass.chunks.map((data, index) => ({
+          data, isSync: pass.chunkFlags[index] === 1, repeatCount: pass.chunkRepeatCounts[index]!,
+        }))));
+      } catch { expands = false; }
+    }
+    let discardedPass: ExportEncodedVideoBatchSegment['discardedPass'];
+    if (tryPSkip && !expands) {
+      discardedPass = { paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
       pass = await runVideoEncoderPass(runs, cfg, false, jobId);
     }
 
@@ -537,8 +589,9 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       totalFrames: segment.frames.length,
       uniqueFrames: runs.length,
       paintedFrames: pass.paintedFrames,
-      paintMs: pass.paintMs,
-      encodeMs: pass.encodeMs,
+      ...(discardedPass && { discardedPass }),
+      paintMs: pass.paintMs + (discardedPass?.paintMs ?? 0),
+      encodeMs: pass.encodeMs + (discardedPass?.encodeMs ?? 0),
       chunks: packedChunks,
       chunkSizes: pass.chunkSizes,
       chunkFlags: pass.chunkFlags,
@@ -680,8 +733,8 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         derived.captionShot,
         project.characters,
       );
-      const sig = sigToUnique ? buildDirectFrameSignature(model, camera ?? null, captions) : '';
-      let uniqueIdx = sigToUnique?.get(sig);
+      const sig = sigToUnique ? buildDirectFrameSignature(model, camera ?? null, captions) : undefined;
+      let uniqueIdx = sig === undefined ? undefined : sigToUnique?.get(sig);
       if (uniqueIdx === undefined) {
         await ensureFontsLoaded(captions);
         const paintT0 = performance.now();
@@ -703,7 +756,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         encodeMs += performance.now() - encT0;
 
         uniqueIdx = uniquePngBuffers.length;
-        sigToUnique?.set(sig, uniqueIdx);
+        if (sig !== undefined) sigToUnique?.set(sig, uniqueIdx);
         uniquePngBuffers.push(pngBytes);
         uniquePngSizes.push(pngBytes.byteLength);
       }

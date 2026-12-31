@@ -29,7 +29,7 @@
 
 import crypto from 'node:crypto';
 import { freemem } from 'node:os';
-import type { FlaInspectionIR } from '../../shared/fla-import-api';
+import type { FlaBitmapMedia, FlaInspectionIR } from '../../shared/fla-import-api';
 import type {
   FlaStaticTextGraphicFraming,
   FlaStaticTextRenderItem,
@@ -49,7 +49,7 @@ import type {
   FlaStaticSnapshotDisplaySourceExecution,
 } from './fla-static-snapshot-display-list-adapter';
 import type { FlaArchiveEntry } from './fla-import-preflight-service';
-import { createFlaStaticSnapshotBitmapMediaLookup } from './fla-static-snapshot-media-resolver';
+import { createFlaSelectedBitmapMediaLoader, createFlaStaticSnapshotBitmapMediaLookup } from './fla-static-snapshot-media-resolver';
 import {
   FLA_STATIC_SNAPSHOT_LIMITS,
   FlaStaticSnapshotCancelRequestSchema,
@@ -118,6 +118,7 @@ export interface FlaStaticSnapshotSource {
   /** Main-owned bitmap metadata or legacy decoded inspection media. */
   media?: FlaInspectionIR['media'];
   loadMedia?: () => Promise<FlaInspectionIR['media']>;
+  hydrateMedia?: (mediaId: string) => Promise<FlaBitmapMedia>;
 }
 
 export interface FlaStaticSnapshotSourceLookup {
@@ -553,9 +554,16 @@ export class FlaStaticSnapshotRenderSession {
       this.settleActive(active, this.previewError(prepared.code, prepared.message, requestId));
       return active.settledPromise;
     }
-    let media: FlaStaticSnapshotSource['media'];
+    const mediaLoader = createFlaSelectedBitmapMediaLoader(source, previewExecution.shouldContinue);
+    let svgResult: Awaited<ReturnType<typeof buildSvgForRenderTarget>>;
     try {
-      media = source.loadMedia ? await source.loadMedia() : source.media;
+      svgResult = await buildSvgForRenderTarget(
+        bytes,
+        target,
+        mediaLoader.lookup,
+        prepared.source,
+        { symbolVisibility: request.symbolVisibility, prepareBitmapMedia: mediaLoader.prepare },
+      );
     } catch (error) {
       this.settleActive(active, this.previewError(
         'RENDER_FAILED',
@@ -565,14 +573,14 @@ export class FlaStaticSnapshotRenderSession {
       return active.settledPromise;
     }
     if (active.settled) return active.settledPromise;
-    const svgResult = await buildSvgForRenderTarget(
-      bytes,
-      target,
-      createFlaStaticSnapshotBitmapMediaLookup(media ?? []),
-      prepared.source,
-      { symbolVisibility: request.symbolVisibility },
-    );
-    if (active.settled) return active.settledPromise;
+    const sourceStillCurrent = () => {
+      const current = this.sourceLookup?.getSource(sessionId);
+      return !this.closed && current?.bytes === source.bytes && current.sha256 === source.sha256;
+    };
+    if (!sourceStillCurrent()) {
+      this.settleActive(active, this.previewError('SESSION_NOT_FOUND', 'The FLA inspection source changed during preview.', requestId));
+      return active.settledPromise;
+    }
     if (!svgResult.ok) {
       this.settleActive(
         active,
@@ -622,6 +630,10 @@ export class FlaStaticSnapshotRenderSession {
             outcome: 'success',
           });
           if (active.settled) return;
+          if (!sourceStillCurrent()) {
+            this.settleActive(active, this.previewError('SESSION_NOT_FOUND', 'The FLA inspection source changed during preview.', requestId));
+            return;
+          }
           const sha256 = crypto
             .createHash('sha256')
             .update(Buffer.from(raster.pngBytes))

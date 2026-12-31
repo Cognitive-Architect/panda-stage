@@ -41,7 +41,7 @@ import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
-import type { DecodedMp4Segments, FFmpegAdapter } from './FFmpegAdapter';
+import { frozenMixFileStamp, type DecodedMp4Segments, type FFmpegAdapter, type PreparedMixProbe } from './FFmpegAdapter';
 import {
   prepareExportVideoFrameSupply,
   type ExportVideoFrameSupply,
@@ -200,6 +200,7 @@ export interface FullProbeMediaAdapter {
   muxAudioMix?(
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
+    preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
   ): Promise<unknown>;
   probeVideo: FFmpegAdapter['probeVideo'];
   setAacEncoder?: FFmpegAdapter['setAacEncoder'];
@@ -2147,9 +2148,10 @@ export class ExportService {
         }
       };
       const mediaDirectory = jobDirectory;
+      const preparedProbes = new Map<string, PreparedMixProbe>();
       const [audioPreparation, videoPreparation] = await Promise.allSettled([
         prepareMedium(() => idle || gif || ('audio' in settings && !settings.audio) ? Promise.resolve(null) :
-          this.prepareFormalAudioMixPlan(input, mediaDirectory, adapter, preparationSignal, undefined, deferred)),
+          this.prepareFormalAudioMixPlan(input, mediaDirectory, adapter, preparationSignal, undefined, deferred, preparedProbes)),
         prepareMedium(() => this.prepareVideoFrameSupply(
           range ? { ...project, shots: range.shots } : project,
           input.media, mediaDirectory, adapter, preparationSignal, record,
@@ -2401,7 +2403,7 @@ export class ExportService {
               canStartEncoders: () => record.drawing?.mode !== 'quiet' &&
                 !this.foregroundRequest && !this.foregroundOwnsRenderer && !this.foregroundWork?.(startedAt),
               intervals,
-            });
+            }, preparedProbes);
             return mixed;
           } catch {
             return undefined;
@@ -2727,8 +2729,11 @@ export class ExportService {
               Object.assign(intervals, directResult.intervals);
               closedStarts = directResult.closedStarts;
               renderedFrames = directResult.paintedFrames;
+              discardedCaptures += directResult.discardedPaintedFrames;
               if (renderedByShot) for (const [id, drawn] of directResult.renderedByShot) renderedByShot.set(id, drawn);
-              encoderInputFrames = directResult.uniqueFrames;
+              // The run count alone is not an encoder submission count: a
+              // failed P-Skip capability check uses the normal CFR input.
+              encoderInputFrames = directResult.totalFrames - directResult.encodedFramesReused - directResult.pskipFrames;
               record.completedFrames = record.totalFrames;
               if (idle && order.layout[0]?.shotId) {
                 firstSegment = {
@@ -2743,6 +2748,9 @@ export class ExportService {
                 elapsedMs: Math.round(performance.now() - batchStartedAt),
                 encodedSegmentsReused: directResult.encodedSegmentsReused,
                 encodedFramesReused: directResult.encodedFramesReused,
+                // Pixel reuse includes skipped adjacent runs and cached
+                // non-adjacent pictures; P-Skip is a subset, not additional output.
+                reusedVisualFrames: directResult.totalFrames - directResult.encodedFramesReused - directResult.paintedFrames,
                 repeatedSegmentFrames: directResult.pskipFrames,
                 segmentEvidence: directResult.segmentEvidence,
                 segmentRecoveryRanges: directResult.segmentRecoveryRanges,
@@ -3194,7 +3202,7 @@ export class ExportService {
           if (!preparedSoundtrack) {
             await measure('muxMs', () => adapter.muxAudioMix!({
               videoPath: silentVideoPath, audioMixPlan, outputPath: deliveryPath, overwrite: false,
-            }, signal), 'audio-composition');
+            }, signal, preparedProbes), 'audio-composition');
           }
         }
         this.throwIfCancelled(active);
@@ -3303,7 +3311,10 @@ export class ExportService {
         ...(render.captureWork ? { captureWork: render.captureWork } : renderedFrames === 0 ? { captureWork: { acceptedCaptures: 0, stages: {} } } : {}), route, checkpoint: checkpoint?.trackOnly ? 'track-only' : checkpointStatus, fallbacks,
         ...(render.timing && { frameWork: render.timing }),
         renderedFrames, discardedCaptures, encoderInputFrames, encoderInputBytes: render.totalBytes,
-        ...(renderedByShot && { renderedByShot: Object.fromEntries(renderedByShot) }),
+        // Parallel WebM supplies only an aggregate paint count. Do not
+        // publish the initialized zero map (or any partially attributed draw).
+        ...(renderedByShot && [...renderedByShot.values()].reduce((sum, count) => sum + count, 0) === renderedFrames &&
+          { renderedByShot: Object.fromEntries(renderedByShot) }),
         visualReuseFrames: render.reusedVisualFrames ?? 0, checkpointFrames: render.resumedFrames ?? 0,
         ...(render.rasterDecisions && { rasterDecisions: render.rasterDecisions }),
         encodedReuseFrames,
@@ -3441,11 +3452,12 @@ export class ExportService {
     const directory = await this.fileSystem.createJobDirectory(randomUUID());
     try {
       const preparedAt = performance.now();
-      const plan = await this.prepareFormalAudioMixPlan(input, directory, this.mediaAdapter, signal);
+      const preparedProbes = new Map<string, PreparedMixProbe>();
+      const plan = await this.prepareFormalAudioMixPlan(input, directory, this.mediaAdapter, signal, undefined, undefined, preparedProbes);
       onStage?.('sourcePreparationMs', Math.round(performance.now() - preparedAt));
       if (!plan) return false;
       const mixingAt = performance.now();
-      await this.mediaAdapter.renderObservationSoundtrack(plan, outputPath, signal);
+      await this.mediaAdapter.renderObservationSoundtrack(plan, outputPath, signal, preparedProbes);
       onStage?.('mixMs', Math.round(performance.now() - mixingAt));
       return true;
     } finally {
@@ -3467,10 +3479,11 @@ export class ExportService {
       const project = input.candidate.project;
       const selection = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : undefined;
       const durationMs = selection?.durationMs ?? projectDurationMs(project);
-      const plan = await this.prepareFormalAudioMixPlan(input, directory, adapter, signal, bus) ??
+      const preparedProbes = new Map<string, PreparedMixProbe>();
+      const plan = await this.prepareFormalAudioMixPlan(input, directory, adapter, signal, bus, undefined, preparedProbes) ??
         { durationMs, clips: [], preserveSilentTail: true };
       signal.throwIfAborted();
-      await adapter.renderAlignedSoundtrack(plan, staging, signal);
+      await adapter.renderAlignedSoundtrack(plan, staging, signal, preparedProbes);
       const probe = await adapter.probeAudioFile(staging, signal);
       if (probe.codecName !== 'pcm_s16le' || probe.sampleRate !== 48000 || probe.channels !== 2 ||
         !Number.isFinite(probe.durationSeconds) || Math.round(probe.durationSeconds * 48000) !== durationMs * 48)
@@ -3493,6 +3506,7 @@ export class ExportService {
     signal: AbortSignal,
     stem?: SeriesAudioBus,
     deferred?: { ensureDirectory(): Promise<string>; sources: Map<string, FrozenExportInput['media'][number]> },
+    preparedProbes?: Map<string, PreparedMixProbe>,
   ): Promise<ExportAudioMixPlan | null> {
     const project = input.candidate.project;
     const range = input.candidate.scope ? resolveExportScope(project, input.candidate.scope) : null;
@@ -3561,7 +3575,16 @@ export class ExportService {
           const sourcePath = pcm ? path.join(jobDirectory, name) :
             await this.fileSystem.writeFrozenAudio(jobDirectory, name, bytes);
           signal.throwIfAborted();
-          const probe = pcm ?? await adapter.probeAudioFile(sourcePath, signal, 'mix');
+          const stamp = !pcm && preparedProbes ? await frozenMixFileStamp(sourcePath) : undefined;
+          const fileProbe = pcm ? undefined : await adapter.probeAudioFile(sourcePath, signal, 'mix');
+          const probe = pcm ?? fileProbe;
+          if (!probe) throw new Error('Frozen audio has no media metadata.');
+          if (fileProbe && stamp && preparedProbes) {
+            if (await frozenMixFileStamp(sourcePath) !== stamp) {
+              throw new Error('Frozen audio staging changed during preflight.');
+            }
+            preparedProbes.set(path.resolve(sourcePath), { stamp, probe: fileProbe });
+          }
           signal.throwIfAborted();
           if (
             !Number.isFinite(probe.durationSeconds) ||

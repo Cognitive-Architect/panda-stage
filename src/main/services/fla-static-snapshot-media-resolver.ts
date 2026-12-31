@@ -4,7 +4,9 @@
  * encoded bytes; parser/runtime objects and filesystem capabilities stay out.
  */
 
-import type { FlaInspectionIR } from '../../shared/fla-import-api';
+import type { FlaBitmapMedia as DecodedFlaBitmapMedia, FlaInspectionIR } from '../../shared/fla-import-api';
+import { FlaParserOperationError } from './fla-parser-operation-error';
+import { finishFlaProfile, startFlaProfile } from '../../shared/fla-performance-profile';
 import type {
   FlaStaticSnapshotBitmapMedia,
   FlaStaticSnapshotBitmapMediaLookup,
@@ -91,4 +93,68 @@ export function createFlaStaticSnapshotBitmapMediaLookup(
     if (exactCandidates?.size) return resolveCandidates(exactCandidates);
     return resolveCandidates(byBasename.get(referenceBasename(key)));
   };
+}
+
+/**
+ * A selected-frame loader uses the complete inspection metadata to resolve
+ * aliases before asking the existing session owner to hydrate those exact IDs.
+ * The owner retains the bounded per-session bytes; this adapter keeps only
+ * references for the current composition/range. A partially loaded catalog
+ * must never accidentally resolve an ambiguous basename.
+ */
+export function createFlaSelectedBitmapMediaLoader(source: {
+  readonly media?: FlaInspectionIR['media'];
+  readonly hydrateMedia?: (mediaId: string) => Promise<DecodedFlaBitmapMedia>;
+  readonly loadMedia?: () => Promise<FlaInspectionIR['media']>;
+}, shouldContinue: () => boolean = () => true) {
+  const metadata = createFlaStaticSnapshotBitmapMediaLookup(source.media ?? []);
+  const hydrated = new Map<string, IndexedBitmapMedia>();
+  const unavailable = new Set<string>();
+  let legacyLookup: FlaStaticSnapshotBitmapMediaLookup | undefined;
+  const lookup: FlaStaticSnapshotBitmapMediaLookup = reference => {
+    if (legacyLookup) return legacyLookup(reference);
+    const result = metadata(reference);
+    if (!result.ok) return result;
+    if (unavailable.has(result.media.id)) return { ok: false, reason: 'missing' };
+    return { ok: true, media: hydrated.get(result.media.id) ?? result.media };
+  };
+  const prepare = async (references: ReadonlySet<string>): Promise<FlaStaticSnapshotBitmapMediaLookup> => {
+    if (!source.hydrateMedia && source.loadMedia) {
+      legacyLookup ??= createFlaStaticSnapshotBitmapMediaLookup(await source.loadMedia());
+      return lookup;
+    }
+    if (source.hydrateMedia) {
+      const startedAt = startFlaProfile();
+      let requestedBitmapCount = 0;
+      let selectedPayloadByteLength = 0;
+      for (const reference of references) {
+        if (!shouldContinue()) throw new Error('Selected FLA preview was cancelled.');
+        const result = lookup(reference);
+        if (!result.ok || result.media.pngBytes) continue;
+        let decoded: DecodedFlaBitmapMedia;
+        try {
+          decoded = await source.hydrateMedia(result.media.id);
+        } catch (error) {
+          if (!shouldContinue()) throw new Error('Selected FLA preview was cancelled.', { cause: error });
+          // Preserve raster-compatibility behavior: only a typed pixel
+          // decode failure becomes unavailable to the compositor. It may
+          // disclose and skip a missing fill, but a missing bitmap
+          // instance still fails. All other parser failures are fatal.
+          if (!(error instanceof FlaParserOperationError) || error.code !== 'MEDIA_DECODE_FAILED') throw error;
+          unavailable.add(result.media.id);
+          continue;
+        }
+        if (!shouldContinue()) throw new Error('Selected FLA preview was cancelled.');
+        if (decoded.id !== result.media.id) throw new Error('FLA selected bitmap identity did not match the inspection');
+        hydrated.set(decoded.id, { id: decoded.id, width: decoded.width, height: decoded.height, pngBytes: decoded.payload.bytes });
+        requestedBitmapCount++;
+        selectedPayloadByteLength += decoded.payload.bytes.byteLength;
+      }
+      finishFlaProfile('fla.preview.selected-bitmap-media', startedAt, {
+        referenceCount: references.size, requestedBitmapCount, selectedPayloadByteLength,
+      });
+    }
+    return lookup;
+  };
+  return { lookup, prepare };
 }

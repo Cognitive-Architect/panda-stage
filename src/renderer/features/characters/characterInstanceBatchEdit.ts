@@ -5,6 +5,7 @@ import {
   isValidFrameTime, resolveCharacterActionInstanceEdit, type Project,
 } from '../../../domain';
 import type { CharacterInstanceItemSelection } from '../../stores/selectionStore';
+import { isIndependentMouthPart } from '../../../domain/character-bone-pose';
 
 const PART_PROPERTIES = [
   'transform.offsetX', 'transform.offsetY', 'transform.scaleX', 'transform.scaleY',
@@ -72,7 +73,8 @@ export function projectCharacterInstanceBatchTargets(project: Project, address: 
   }
   const protectedParts = characterBoneProtectedPartIds(character);
   return selection.ids.flatMap(id => {
-    if (protectedParts.has(id)) return [];
+    if (protectedParts.has(id) &&
+      (autoKey || selection.ids.length !== 1 || !isIndependentMouthPart(character, id))) return [];
     const frozen = layer.shotMotion?.adaptiveBasis?.parts.find(entry => entry.target.partId === id);
     if (layer.shotMotion?.adaptiveBasis ? !frozen : !character.parts.some(entry => entry.partId === id)) return [];
     const input = { shotId, layerId, partId: id, timeMs, autoKey, editScope: 'instance' as const };

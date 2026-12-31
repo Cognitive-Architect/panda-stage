@@ -1,4 +1,5 @@
 import type { Project } from '../../../domain';
+import { isSingleShotAppend } from '../../../domain/models/project';
 import { sameShotExceptOffsets } from '../../../shared/export-types';
 import {
   AUTOSAVE_MAX_SHOT_REPLACEMENTS,
@@ -12,7 +13,7 @@ export interface AutosaveAcknowledgedBaseline {
   readonly token: string;
 }
 
-/** A replace-in-place subset of canonical Shots, never a replay of editor commands. */
+/** The exact end index with one full Shot means append, never an insertion or a gap. */
 export function buildAutosaveShotUpdate(
   baseline: AutosaveAcknowledgedBaseline,
   next: EditorProjectSnapshot,
@@ -28,11 +29,12 @@ export function buildAutosaveShotUpdate(
 
   const beforeShots = before.project.shots;
   const afterShots = next.project.shots;
-  if (beforeShots.length !== afterShots.length) return null;
+  if (beforeShots.length !== afterShots.length && !isSingleShotAppend(beforeShots, afterShots)) return null;
   const replacements: AutosaveShotUpdateRequest['replacements'] = [];
   for (let index = 0; index < afterShots.length; index++) {
     const shot = afterShots[index]!;
-    const old = beforeShots[index]!;
+    const old = beforeShots[index];
+    if (!old) { replacements.push({ index, shot }); continue; }
     if (shot.id !== old.id) return null;
     if (shot !== old) {
       if (replacements.length >= AUTOSAVE_MAX_SHOT_REPLACEMENTS) return null;

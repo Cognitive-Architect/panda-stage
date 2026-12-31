@@ -11,6 +11,7 @@ import { buildAutosaveShotUpdate } from '../../src/renderer/features/recovery/bu
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { ShotService } from '../../src/domain/services/ShotService';
 
 const PROJECT_ROOT = path.resolve('projects', 'autosave.pandastage');
 
@@ -27,6 +28,33 @@ function recoveryService(
 describe('AutosaveService', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it('transfers just the appended shot against the acknowledged prefix, rejecting stale or invalid tails', () => {
+    const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });
+    const store = new EditorProjectStore();
+    store.open(PROJECT_ROOT, project('Append test'));
+    const base = store.getSnapshot()!;
+    const openInstanceId = store.getProjectInstanceId()!;
+    service.track({ ...base, openInstanceId });
+    const baseline = { snapshot: base, instanceId: openInstanceId, token: service.update({ ...base, openInstanceId }) };
+    store.editProject(p => new ShotService().create(p, { name: 'Tail', durationMs: 1000 }));
+    const next = store.getSnapshot()!;
+    const index = base.project.shots.length;
+    const shot = next.project.shots[index]!;
+    const patch = AutosaveShotUpdateRequestSchema.parse(buildAutosaveShotUpdate(baseline, next, openInstanceId));
+    expect(patch.replacements).toEqual([{ index, shot }]);
+    for (const invalid of [{ ...shot, id: base.project.shots[0]!.id }, { ...shot, defaultSubtitleStyleId: crypto.randomUUID() }]) {
+      expect(() => service.updateShots({ ...patch, replacements: [{ index, shot: invalid }] })).toThrow();
+    }
+    expect(() => service.updateShots({ ...patch, replacements: [{ index: index + 1, shot }] })).toThrow();
+    const prefixChange = { ...next.project, shots: next.project.shots.map((s, i) => i ? s : { ...s, name: 'Also changed' }) };
+    expect(buildAutosaveShotUpdate(baseline, { ...next, project: prefixChange }, openInstanceId)).toBeNull();
+    expect(buildAutosaveShotUpdate(baseline, next, openInstanceId + 1)).toBeNull();
+    service.updateShots(patch);
+    expect(service.getProjectSnapshot(PROJECT_ROOT)?.project).toEqual(next.project);
+    expect(() => service.updateShots(patch)).toThrow();
+    service.stopAll();
+  });
 
   it('applies only offset values to the acknowledged shot and rejects stale or incomplete edits', () => {
     const service = new AutosaveService({ recoveryService: recoveryService(vi.fn()) });

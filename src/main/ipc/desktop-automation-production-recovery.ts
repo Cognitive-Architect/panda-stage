@@ -12,6 +12,7 @@ import { verifyPortableClaimTarget, type PortableProductionProgress } from '../s
 import { PortableClaimOriginSchema, portableRootKeyScope, portableTargetOperationId, type PortableRootKeyContinuation } from '../services/portable-production-continuation';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import type { Project } from '../../domain/models/project';
+import type { DesktopAutomationResult, DesktopExportCommand } from '../../shared/desktop-automation-api';
 import { PROJECT_FILE_NAME } from '../services/ProjectFileSystemService';
 import { ProjectService } from '../services/ProjectService';
 import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
@@ -79,11 +80,70 @@ const checkpointKey = (file: string) => {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
 
+// An episode create has no existing project revision or renderer plan. Keep
+// its original admission in the same local production-recovery owner, without
+// retaining the source paths or making a persisted request executable.
+const episodeCompileCheckpointSchema = z.strictObject({
+  version: z.literal(1), operationId: z.uuid(), hash: z.string().regex(/^[0-9a-f]{64}$/u),
+  destination: z.string().min(1), projectId: z.uuid().optional(),
+  kind: z.enum(['compile', 'legacy']).optional(), legacyRetryable: z.literal(true).optional(),
+});
+type EpisodeCompileCheckpoint = z.infer<typeof episodeCompileCheckpointSchema>;
+export interface EpisodeCompileRecoveryStore {
+  read(operationId: string): Promise<EpisodeCompileCheckpoint | null>;
+  reserve(checkpoint: EpisodeCompileCheckpoint): Promise<void>;
+  bindProject(operationId: string, hash: string, destination: string, projectId: string, kind?: 'compile' | 'legacy'): Promise<void>;
+  setLegacyRetryable(operationId: string, hash: string, destination: string, retryable: boolean): Promise<void>;
+}
+
 export function createProductionRecoveryStore(userData: string) {
   function file(operationId: string) {
     return path.join(userData, 'production-recovery', z.uuid().parse(operationId) + '.json');
   }
+  const compileFile = (operationId: string) => path.join(userData, 'production-recovery', 'episode-compile', z.uuid().parse(operationId) + '.json');
+  const episodeCompile: EpisodeCompileRecoveryStore = {
+    read: operationId => {
+      const target = compileFile(operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(target), async () => {
+        const record = await readBoundedJsonFile(target, maxBytes, episodeCompileCheckpointSchema, 'Episode compile checkpoint');
+        if (record && record.operationId !== operationId) throw Error('Episode compile checkpoint identity mismatch.');
+        return record;
+      });
+    },
+    reserve: checkpoint => {
+      const record = episodeCompileCheckpointSchema.parse(checkpoint);
+      const targetPath = compileFile(record.operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), () =>
+        writeDurableJsonFile(record, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+          maxBytes, label: 'Episode compile checkpoint', replaceExisting: false }));
+    },
+    bindProject: (operationId, hash, destination, projectId, kind = 'compile') => {
+      const targetPath = compileFile(operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
+        const prior = await readBoundedJsonFile(targetPath, maxBytes, episodeCompileCheckpointSchema, 'Episode compile checkpoint');
+        if (!prior || (prior.kind ?? 'compile') !== kind || prior.operationId !== operationId || prior.hash !== hash || prior.destination !== destination ||
+            (kind === 'legacy' && prior.projectId && prior.projectId !== projectId))
+          throw Error('Episode compile checkpoint identity mismatch.');
+        if (prior.projectId === projectId) return;
+        const record = episodeCompileCheckpointSchema.parse({ ...prior, projectId });
+        await writeDurableJsonFile(record, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+          maxBytes, label: 'Episode compile checkpoint' });
+      });
+    },
+    setLegacyRetryable: (operationId, hash, destination, retryable) => {
+      const targetPath = compileFile(operationId);
+      return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
+        const prior = await readBoundedJsonFile(targetPath, maxBytes, episodeCompileCheckpointSchema, 'Episode compile checkpoint');
+        if (!prior || prior.kind !== 'legacy' || prior.operationId !== operationId || prior.hash !== hash || prior.destination !== destination)
+          throw Error('Episode production checkpoint identity mismatch.');
+        const record = episodeCompileCheckpointSchema.parse({ ...prior, legacyRetryable: retryable ? true : undefined });
+        await writeDurableJsonFile(record, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+          maxBytes, label: 'Episode compile checkpoint' });
+      });
+    },
+  };
   return {
+    episodeCompile,
     read: async (operationId: string) => {
       const targetPath = file(operationId);
       return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
@@ -131,6 +191,67 @@ export function recoveryAliasesExist(step: ProductionRecoveryStep, project: Proj
 }
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify([value])).digest('hex');
+
+type ExportRequest = Extract<DesktopExportCommand, { name: 'export.prepare' | 'observe.clip' }>;
+const exportCheckpoint = z.strictObject({
+  version: z.literal(1), jobId: z.uuid(), projectId: z.uuid(), revision: z.int().nonnegative(),
+  signature: z.string().regex(/^[a-f0-9]{64}$/u), status: z.enum(['unknown', 'failed', 'cancelled', 'completed']),
+  nativeJobId: z.uuid().optional(), file: z.string().optional(), publishedFileIdentity: z.string().optional(),
+  completedFrames: z.int().nonnegative().optional(), totalFrames: z.int().nonnegative().optional(),
+});
+type ExportCheckpoint = z.infer<typeof exportCheckpoint>;
+
+/** Local receipts only. Nothing on disk here can start, retry or redirect an export. */
+export function createDesktopExportRecovery(userData: string) {
+  const file = (jobId: string) => path.join(userData, 'production-recovery', 'exports', z.uuid().parse(jobId) + '.json');
+  const signature = (command: ExportRequest, root: string) => digest([checkpointKey(root), stableReceiptJson(command)]);
+  const write = (entry: ExportCheckpoint, createOnly = false) => {
+    const targetPath = file(entry.jobId);
+    return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), () =>
+      writeDurableJsonFile(exportCheckpoint.parse(entry), { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
+        maxBytes, label: 'Export checkpoint', ...(createOnly && { replaceExisting: false }) }));
+  };
+  return {
+    ticket(command: ExportRequest, root: string) {
+      const base = { version: 1 as const, jobId: command.jobId, projectId: command.session.projectId,
+        signature: signature(command, root), revision: command.expectedRevision };
+      return {
+        reserve: () => write({ ...base, status: 'unknown' }, true),
+        restart: () => write({ ...base, status: 'unknown' }),
+        settle: (result: Omit<ExportCheckpoint, keyof typeof base>) => write({ ...base, ...result }),
+      };
+    },
+    async lookup(jobId: string, original?: { command: ExportRequest; root: string }, withholdPath = false): Promise<DesktopAutomationResult | undefined> {
+      const target = file(jobId);
+      try {
+        const stored = await productionCheckpointOperations.runExclusive(checkpointKey(target), () =>
+          readBoundedJsonFile(target, maxBytes, exportCheckpoint, 'Export checkpoint'));
+        if (!stored) return;
+        if (stored.jobId !== jobId) throw Error('Export checkpoint identity mismatch.');
+        if (original && signature(original.command, original.root) !== stored.signature)
+          return { ok: false, code: 'INVALID_REQUEST', message: 'This jobId belongs to a different export. Check job.status for the original job.' };
+        const { projectId, revision, nativeJobId, completedFrames, totalFrames } = stored;
+        let status = stored.status;
+        if (status === 'completed') {
+          const stat = stored.file && stored.publishedFileIdentity && stored.nativeJobId
+            ? await productionOutputIdentity(stored.file).catch(() => undefined) : undefined;
+          if (!stat || [stat.device, stat.inode, stat.size, stat.mtime, stat.ctime].join(':') !== stored.publishedFileIdentity)
+            status = 'unknown';
+        }
+        return { ok: true, data: { jobId, projectId, revision, nativeJobId, completedFrames, totalFrames,
+          jobType: 'export', status, phase: status, recovered: true, snapshotAvailable: false,
+          nextActions: status === 'failed' ? ['export.prepare'] : ['job.status'],
+          ...(status === 'completed' && (withholdPath ? { pathWithheld: true } : { outputPath: stored.file })),
+          ...(status === 'failed' && { recovery: 'Resolve the original failure and prepare again with a new jobId.' }),
+          ...(status === 'unknown' && { recovery: 'Check the original desktop job and published output. Do not automatically repeat this export.' }),
+        } };
+      } catch {
+        return { ok: false, code: 'UNAVAILABLE', message: 'The original export receipt cannot be checked. Do not repeat the export.' };
+      }
+    },
+  };
+}
+export type DesktopExportRecovery = ReturnType<typeof createDesktopExportRecovery>;
 export const productionExportSourceDigest = (project: Project) => digest(project);
 
 /** A proved no-op still depends on the selected result being durable. */

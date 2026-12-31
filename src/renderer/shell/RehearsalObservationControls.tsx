@@ -295,7 +295,7 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
     startFrame === endFrame ? 'F' + startFrame : 'F' + startFrame + '–F' + endFrame).join('、');
   const slideApplied = report.intentionalSlideStatus === 'applied' && !!report.intentionalSlide?.boneId &&
     report.intentionalSlide.boneId === report.supportEvidence?.boneId && report.intentionalSlide.layerId === report.supportEvidence?.layerId;
-  return <details><summary>审片疑点 · {report.findings.length + report.omittedFindings + report.authoredNotes.length + (report.performanceReview?.eye?.peak ? 1 : 0) + (report.performanceReview?.grip?.peak ? 1 : 0)} 项</summary>
+  return <details><summary>审片疑点 · {report.findings.length + report.omittedFindings + report.authoredNotes.length + (report.performanceReview?.eye?.peak ? 1 : 0) + (report.performanceReview?.grip?.peak ? 1 : 0) + (report.soundLevelEvidence?.railSamples ? 1 : 0)} 项</summary>
     <p>留有画格：{format(report.retainedFrames) || '无'}。成像、遮挡和听感未自动检查。</p>
     {report.pictureEvidence && (() => {
       const evidence = report.pictureEvidence;
@@ -418,7 +418,15 @@ function AuditReadout({ report, jump, referenceJump, performanceReferenceJump, e
       : `标记响点 ${report.contactClockEvidence.syncPointMs} ms（音效起点 ${report.contactClockEvidence.clipStartMs} ms）`}。
       {report.contactClockEvidence.lanePcm === 'retained-not-listened' ? '本版实际混音留档，未核对单独音效贡献或听感。' : '无已核验本版混音。'}</p>}
     {report.soundClock === 'unavailable' && <p>请检查接触声关联和响点是否在片段内。</p>}
-    {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；自动结果只核排程。</p>}
+    {report.soundReview === 'available-not-listened' && <p>已取同期声音，可播放对照；听感仍待核对。</p>}
+    {report.soundLevelEvidence ? (() => {
+      const level = report.soundLevelEvidence, first = level.firstRail;
+      return <p>同期声 PCM16 实测 {level.startMs}–{level.endMs} ms · 满幅样本 {level.railSamples} 个
+        {level.railSamples > 0 ? '（削波疑点，非成因判断）' : level.peakMagnitude === 0 ? ' · 整段样本全零（可能有意静音）' : ' · 未达数字满幅'}。
+        {first && <> 首见 F{first.frame} · 样本 {first.sampleTimeMs} ms
+          {jump && <Button variant="secondary" onClick={() => jump({ timeMs: first.timeMs, layerIds: [] })}>定位满幅画格</Button>}</>}
+      </p>;
+    })() : report.soundReview === 'available-not-listened' && <p>同期声电平未核验。</p>}
     <ul>{report.findings.map(finding => <li key={[finding.code, ...finding.layerIds, finding.boneId, finding.ruleId, finding.clipId].join(':')}>
       {finding.firstCertainInRange ? '窗口首见 ' : '留档首见 '}F{finding.frame} · {AUDIT_LABEL[finding.code]}
       {finding.distance !== undefined && ' · 舞台位移 ' + finding.distance.toFixed(1) + ' px'}

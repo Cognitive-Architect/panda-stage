@@ -1,3 +1,4 @@
+import { recordingVoiceProfileMatches, voiceProfileHash } from '../../src/domain/selectors/dialogueVoiceProfile';
 import { lstatSync, realpathSync } from 'node:fs';
 import { HashService } from '../../src/main/services/HashService';
 import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
@@ -1271,6 +1272,103 @@ describe('ProjectResourceImportService integration', () => {
     for (const id of images) await expect(readFile(path.join(copy.projectRoot, reopened.assets.find(asset => asset.id === id)!.relativePath))).resolves.toBeInstanceOf(Buffer);
   });
 
+  it('reuses one proven library actor with distinct portable speech and thought voices without merging a same-name actor', async () => {
+    const dir = await makeTempDir('panda-library-multivoice-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(path.join(dir, 'original'));
+    const other = await createSourceFixture(path.join(dir, 'other'));
+    const actor = sourceProject.characters[0]!;
+    const ordinary = sourceProject.voiceProfiles[0]!;
+    const thought = { ...ordinary, id: randomUUID(), name: '心声', thoughtDefault: true as const,
+      rate: 0.8, source: { kind: 'system' as const, voiceId: 'fixture-local-voice' }, settingsEdited: true as const };
+    const source = ProjectSchema.parse({ ...sourceProject,
+      characters: [{ ...actor, defaultSpeechPerformance: 'angry' }],
+      voiceProfiles: [ordinary, thought] });
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(source));
+    const projects = new ProjectService();
+    const library = new LocalResourceLibraryService(projects);
+    const libraryDirectory = path.join(dir, 'library');
+    await mkdir(libraryDirectory);
+    const published = await library.publishCharacter({ libraryDirectory, sourceProjectRoot: sourceRoot, characterId });
+    const packaged = await library.resolveVersion(libraryDirectory, published.entry.id);
+    await rename(sourceRoot, path.join(dir, 'original-offline'));
+    let snapshot = { project: other.sourceProject, revision: 0, openInstanceId: 7, dirty: false };
+    const importer = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: () => snapshot });
+    const scope = () => ({ projectRoot: other.sourceRoot, project: snapshot.project, baseRevision: snapshot.revision, openInstanceId: 7 });
+    const select = async () => {
+      const selected = (await runLibraryOperation({ library, resources: importer, readSnapshot: () => ({ ...snapshot, projectRoot: other.sourceRoot }) },
+        libraryDirectory, { kind: 'select', entryId: published.entry.id }, scope())).selection;
+      if (!selected?.ok || selected.status !== 'selected') throw new Error('missing native library selection');
+      return { ...scope(), sourceToken: selected.sourceToken, resources: [{ kind: 'character' as const, id: packaged.characterId }] };
+    };
+    const first = await importer.importResources(await select());
+    snapshot = { ...snapshot, project: first.project, revision: first.savedRevision };
+    const installed = first.importedCharacters[0]!;
+    expect(installed.id).not.toBe(other.characterId);
+    expect(installed.name).not.toBe(other.sourceProject.characters[0]!.name);
+    expect(installed.defaultSpeechPerformance).toBe('angry');
+    const profiles = first.project.voiceProfiles.filter(row => row.characterId === installed.id);
+    expect(profiles).toHaveLength(2);
+    const thoughtId = profiles.find(row => row.thoughtDefault)!.id;
+    expect(profiles.find(row => row.id === thoughtId)).toMatchObject({ name: '心声', rate: 0.8, source: thought.source, settingsEdited: true });
+    expect(thoughtId).not.toBe(thought.id);
+    expect(installed.defaultVoiceProfileId).not.toBe(ordinary.id);
+    const repeat = await select();
+    const choice = { kind: 'character' as const, sourceId: packaged.characterId, targetId: installed.id };
+    const preview = importer.previewImport(repeat);
+    if (!preview.ok) throw new Error('Could not preview definition reuse.');
+    expect(preview.reusableDefinitions).toContainEqual(expect.objectContaining(choice));
+    const reused = await importer.importResources({ ...repeat, reuseDefinitions: [choice] });
+    expect(reused.reusedCharacterIds).toEqual([installed.id]);
+    expect(reused.importedCharacters).toEqual([]);
+    expect(reused.importedVoiceProfiles).toEqual([]);
+    expect(reused.importedAssets).toEqual([]);
+    expect(reused.project.characters).toEqual(first.project.characters);
+    expect(reused.project.voiceProfiles).toEqual(first.project.voiceProfiles);
+    expect(reused.savedRevision).toBe(snapshot.revision);
+
+    // An otherwise identical actor with changed voice role, recording-settings
+    // evidence or default performance is not an exact definition match.
+    const packedProject = (await projects.openReadOnly(packaged.projectRoot)).project;
+    const closure = collectProjectResourceClosure(packedProject, repeat.resources);
+    const reusable = (targetProject: Project, sourceProject = packedProject) =>
+      analyzeProjectResourceReuse({ sourceProject, targetProject, closure }).reusableDefinitions
+        .some(row => row.kind === 'character' && row.targetId === installed.id);
+    expect(reusable(reused.project)).toBe(true);
+    for (const edit of [
+      (p: Project) => { delete p.voiceProfiles.find(row => row.id === thoughtId)!.thoughtDefault; },
+      (p: Project) => { delete p.voiceProfiles.find(row => row.id === thoughtId)!.settingsEdited; },
+      (p: Project) => { p.characters.find(row => row.id === installed.id)!.defaultSpeechPerformance = 'quiet'; },
+    ]) {
+      const changed = structuredClone(reused.project);
+      edit(changed);
+      expect(reusable(ProjectSchema.parse(changed))).toBe(false);
+    }
+    // Two indistinguishable alternate choices cannot be matched one-to-one
+    // without recording a real identity; never guess based on array order.
+    const ambiguousSource = structuredClone(packedProject), ambiguousTarget = structuredClone(reused.project);
+    const duplicateSource = { ...ambiguousSource.voiceProfiles.find(row => row.id === thought.id)!, thoughtDefault: undefined };
+    const duplicateTarget = { ...ambiguousTarget.voiceProfiles.find(row => row.id === thoughtId)!, thoughtDefault: undefined };
+    for (const copy of [ambiguousSource, ambiguousTarget]) delete copy.voiceProfiles.find(row => row.thoughtDefault &&
+      row.characterId === (copy === ambiguousSource ? characterId : installed.id))!.thoughtDefault;
+    ambiguousSource.voiceProfiles.push({ ...duplicateSource, id: randomUUID() });
+    ambiguousTarget.voiceProfiles.push({ ...duplicateTarget, id: randomUUID() });
+    expect(reusable(ProjectSchema.parse(ambiguousTarget), ProjectSchema.parse(ambiguousSource))).toBe(false);
+    await rename(libraryDirectory, path.join(dir, 'library-offline'));
+    const reopened = (await projects.openReadOnly(other.sourceRoot)).project;
+    const shots = new ShotService(), dialogue = new DialogueService();
+    const withShot = shots.create(reopened, { name: '后续录音', durationMs: 8000 });
+    const shotId = withShot.shots[0]!.id;
+    const placed = new LayerService().createFromAdaptiveCharacter(withShot, shotId, installed.id, { x: 100, y: 100 });
+    const speech = dialogue.create(placed.project, { shotId, characterId: installed.id, text: '正说。', pointTimeMs: 500 });
+    const inner = dialogue.create(speech, { shotId, characterId: installed.id, text: '心声。', pointTimeMs: 4000, voiceContext: 'thought' });
+    expect(inner.shots[0]!.dialogues).toMatchObject([
+      { characterId: installed.id, voiceProfileId: installed.defaultVoiceProfileId, speechPerformance: 'angry' },
+      { characterId: installed.id, voiceProfileId: thoughtId, voiceContext: 'thought', autoSpeechDisabled: true },
+    ]);
+    await projects.save(other.sourceRoot, inner);
+    expect((await projects.openReadOnly(other.sourceRoot)).project.shots[0]!.dialogues).toEqual(inner.shots[0]!.dialogues);
+  });
+
   it('publishes native sound, artwork and Graphic resources through a shared catalog and deduplicates a retried publication', async () => {
     const dir = await makeTempDir('panda-library-types-');
     const { sourceRoot, sourceProject, graphicId, bgAssetId, propAssetId } = await createSourceFixture(dir);
@@ -2028,6 +2126,55 @@ describe('ProjectResourceImportService integration', () => {
     expect(evaluateFlaGraphicInstanceTransform(remappedNode.localTransform, nestedSource.instanceTransformOverrides, 0, nestedPath))
       .toEqual(editedMatrix);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
+  it('rebinds only proven recording voice associations when importing complete Shots', async () => {
+    const dir = await makeTempDir('panda-whole-shot-recording-profile-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
+    const shots = new ShotService(), voices = new DialogueService();
+    const voiceAsset = randomUUID();
+    const audio = await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
+    await writeFile(path.join(sourceRoot, 'assets/voice.wav'), audio);
+    const initial = shots.create({ ...sourceProject, assets: [...sourceProject.assets, {
+      id: voiceAsset, kind: 'audio', name: '短录音', relativePath: 'assets/voice.wav',
+      mimeType: 'audio/wav', durationMs: 250, sha256: sha256(audio),
+    }] }, { name: '原镜', durationMs: 2000 });
+    const shotId = initial.shots[0]!.id;
+    const pending = voices.create(initial, { shotId, characterId, pointTimeMs: 500, text: '原生对白。' });
+    const dialogueId = pending.shots[0]!.dialogues[0]!.id;
+    const timed = voices.setTiming(pending, { shotId, dialogueId, startMs: 500, endMs: 660 });
+    const spoken = voices.bindAudio(timed, { shotId, dialogueId, assetId: voiceAsset, sourceStartMs: 40, sourceEndMs: 200 });
+    const profile = spoken.voiceProfiles.find(row => row.id === spoken.shots[0]!.dialogues[0]!.voiceProfileId)!;
+    const sourceHash = voiceProfileHash(profile);
+    expect(spoken.shots[0]!.dialogues[0]!.recordedVoiceProfileHash).toBe(sourceHash);
+    const historicalHash = voiceProfileHash({ ...profile, rate: profile.rate === 1 ? 0.8 : 1 });
+    const copies = shots.duplicate(shots.duplicate(shots.duplicate(spoken, shotId), shotId), shotId);
+    const expectedPins = [sourceHash, historicalHash, 'unknown', undefined];
+    const source = ProjectSchema.parse({ ...copies, shots: copies.shots.map((shot, index) => ({
+      ...shot, dialogues: shot.dialogues.map(line => ({ ...line, recordedVoiceProfileHash: expectedPins[index] })),
+    })) });
+    await writeFile(path.join(sourceRoot, 'project.json'), JSON.stringify(source));
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: '录音目标' });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService,
+      getCurrentProjectSnapshot: () => ({ project, revision: 0, openInstanceId: 8 }) });
+    const selected = await importer.selectSourceProject(scope, sourceRoot, true, true);
+    if (!selected.ok || selected.status !== 'selected') throw new Error('No formal source.');
+    const resources = source.shots.map(shot => ({ kind: 'whole-shot' as const, id: shot.id }));
+    await importer.importResources({ ...scope, sourceToken: selected.sourceToken, resources });
+    const reopened = (await projectService.openReadOnly(targetRoot)).project;
+    const first = reopened.shots[0]!.dialogues[0]!;
+    const targetProfile = reopened.voiceProfiles.find(row => row.id === first.voiceProfileId)!;
+    expect(targetProfile.id).not.toBe(profile.id);
+    expect(targetProfile.characterId).not.toBe(profile.characterId);
+    expect(first.recordedVoiceProfileHash).toBe(voiceProfileHash(targetProfile));
+    expect(recordingVoiceProfileMatches(first, targetProfile)).toBe(true);
+    expect(reopened.shots.slice(1).map(shot => shot.dialogues[0]!.recordedVoiceProfileHash)).toEqual(expectedPins.slice(1));
+    expect(reopened.shots.slice(1, 3).every(shot => !recordingVoiceProfileMatches(shot.dialogues[0]!, targetProfile))).toBe(true);
+    expect(reopened.shots.every(shot => shot.audioClips.some(clip => clip.id === shot.dialogues[0]!.audioClipId))).toBe(true);
+    expect(JSON.parse(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).shots.map((shot: Project['shots'][number]) => shot.dialogues[0]!.recordedVoiceProfileHash)).toEqual(expectedPins);
   });
 
   it('copies ordered complete Shots through the formal import without losing dialogue or sharing source IDs', async () => {
@@ -3782,6 +3929,83 @@ it('keeps a pending native character version out of default production until exp
   expect(plannedSync.sync).toMatchObject({ installedVersionId: trial.version.id, availableVersionId: newer.version.id });
   expect(readUnchecked).not.toHaveBeenCalled();
   expect((await projects.openReadOnly(next.root)).project).toEqual(current);
+});
+
+it('discloses a same-id Graphic dependency revision on an exact old mirror without blocking independent artwork', async () => {
+  const { ResourceLibraryOperationSchema, ResourceLibraryNativeResponseSchema } = await import('../../src/shared/resource-library-api');
+  const directory = await makeTempDir('panda-vector-mirror-impact-');
+  const source = await createSourceFixture(directory);
+  const folder = path.join(directory, 'library');
+  await mkdir(folder);
+  const projects = new ProjectService();
+  const library = new LocalResourceLibraryService(projects, undefined, undefined, undefined, directory);
+  const sourceActor = source.sourceProject.characters.find(row => row.id === source.characterId)!;
+  if (sourceActor.mode !== 'adaptive-parts') throw new Error('missing source actor');
+  const originalPart = sourceActor.parts[0]!;
+  const vectorPartId = randomUUID();
+  const vectorBitmap = source.sourceProject.assets.find(asset => asset.relativePath === 'assets/body.png')!;
+  const publish = async (incoming: boolean) => {
+    const imageMapping = { sourceWidth: 1, sourceHeight: 1, crop: { x: 0, y: 0, width: 1, height: 1 }, exportScale: 1 };
+    const character = { ...sourceActor, parts: [
+      { ...originalPart, visualSource: { kind: 'image', assetId: incoming ? source.bgAssetId : source.propAssetId, imageMapping } },
+      { ...originalPart, displayName: '矢量帽檐', partId: vectorPartId, drawOrder: 1,
+        source: { ...originalPart.source, sourceId: 'vector-brim' }, visualSource: { kind: 'fla-graphic', animationId: source.graphicId } },
+    ] };
+    // Keep Graphic and Part identities, changing actual dependency bytes only.
+    const vectorBytes = incoming ? TINY_PNG_B : TINY_PNG_A;
+    await writeFile(path.join(source.sourceRoot, vectorBitmap.relativePath), vectorBytes);
+    const saved = ProjectSchema.parse({ ...source.sourceProject, characters: [character],
+      assets: source.sourceProject.assets.map(asset => asset.id === vectorBitmap.id ? { ...asset, sha256: sha256(vectorBytes) } : asset) });
+    await projects.save(source.sourceRoot, saved);
+    return library.publishCharacter({ libraryDirectory: folder, sourceProjectRoot: source.sourceRoot,
+      characterId: source.characterId, ...(incoming ? { pendingReview: true } : {}) });
+  };
+  const old = await publish(false);
+  const next = await publish(true);
+  await library.decideVersion(folder, old.entry.id, next.version.id, 'approved');
+  const host = await projects.create(path.join(directory, 'old.pandastage'), { name: '旧集' });
+  let snapshot = { projectRoot: host.projectRoot, project: host.project, baseRevision: 0, revision: 0, openInstanceId: 3 };
+  const read = () => structuredClone(snapshot);
+  const service = new ProjectResourceImportService({ projectService: projects, getCurrentProjectSnapshot: read });
+  const access = { library, resources: service, readSnapshot: read, readLibraryProject: async (root: string) => (await projects.openReadOnly(root)).project };
+  const picked = await runLibraryOperation(access, folder, { kind: 'select', entryId: old.entry.id, versionId: old.version.id }, snapshot);
+  if (!picked.selection?.ok || picked.selection.status !== 'selected') throw new Error('missing installed version');
+  const imported = await service.importResources({ projectRoot: snapshot.projectRoot, project: snapshot.project,
+    baseRevision: snapshot.baseRevision, openInstanceId: snapshot.openInstanceId, sourceToken: picked.selection.sourceToken,
+    resources: [{ kind: 'character', id: source.characterId }] });
+  const character = imported.project.characters[0]!;
+  const withShot = new ShotService().create(imported.project, { name: '待试旧镜', durationMs: 1000 });
+  const shot = withShot.shots.at(-1)!;
+  const active = new LayerService().createFromAdaptiveCharacter(withShot, shot.id, character.id, { x: 40, y: 30 });
+  const motion = createCharacterPartAnimationClip(active.project, shot.id, active.layer.id);
+  const withMotion = ProjectSchema.parse({ ...active.project, shots: active.project.shots.map(item => item.id !== shot.id ? item : {
+    ...item, layers: item.layers.map(layer => layer.id === active.layer.id ? { ...layer, shotMotion: motion } : layer),
+  }) });
+  const local = await resourcesTestImage(projects, host.projectRoot, withMotion);
+  await projects.save(host.projectRoot, local.project);
+  snapshot = { ...snapshot, project: (await projects.openReadOnly(host.projectRoot)).project };
+  const originals = await readFile(path.join(host.projectRoot, 'project.json'));
+  const scope = { kind: 'instance', shotId: shot.id, layerId: active.layer.id };
+  const inspect = async (proposalPartId?: string) => {
+    const result = await runLibraryOperation(access, folder, ResourceLibraryOperationSchema.parse({
+      kind: 'sync', characterId: character.id, versionId: next.version.id, impactScope: scope, proposalPartId,
+    }), snapshot);
+    const reply = ResourceLibraryNativeResponseSchema.parse({ status: 'sync-plan', sync: result.sync });
+    if (reply.status !== 'sync-plan') throw new Error('incomplete reply');
+    return reply.sync;
+  };
+  const result = await inspect();
+  expect(result.occurrenceImpact?.rows).toMatchObject([{ shotId: shot.id, layerId: active.layer.id, parts: [
+    { sourcePartId: originalPart.partId, status: 'available', artwork: { replacementAssetId: local.assetId } },
+    { sourcePartId: vectorPartId, status: 'blocked', reason: 'Graphic 内容或依赖版本已变化；保留本地矢量精修，需单独核对。' },
+  ] }]);
+  await expect(inspect(vectorPartId)).rejects.toThrow('没有经过认可版本核对');
+  expect((await inspect(originalPart.partId)).verifiedArtworkProposal).toBeDefined();
+  expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
+  const reopened = (await projects.openReadOnly(host.projectRoot)).project;
+  expect(reopened.animations).toEqual(local.project.animations);
+  expect(reopened.characters).toEqual(local.project.characters);
+  expect(reopened.shots).toEqual(local.project.shots);
 });
 
 it('reports exact approved-version reach on nominated old mirrors without offering a shared synchronization', async () => {

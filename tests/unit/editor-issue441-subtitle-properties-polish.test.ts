@@ -228,7 +228,7 @@ describe('Issue #441 day29 subtitle Properties UI polish', () => {
     // The functional "only valid metadata-ready audio may be bound" rule is
     // preserved through the existing metadata gate.
     expect(dialogue).toContain("asset.metadata?.status !== 'error'");
-    expect(dialogue).toContain('disabled={!ready}');
+    expect(dialogue).toContain('disabled={!ready || readOnly || failed}');
   });
 
   it('renders the new product copy on the audio AssetCard markup', () => {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AudioAsset, Project } from '../../../domain';
+import { recordingPermission } from '../../../domain/models/eventSound';
 import { describeScriptLineVoiceTarget, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineSoundCueOptions, scriptLinePerformanceAnchorOptions, type SoundCuePolicy, type BorrowTailManualPolicy, type ScriptLineVoiceRevisionPlan, type ScriptLineVoiceMode } from '../../../domain/scene/scriptLineVoiceRevision';
 import { prepareScriptLineVoiceAdoption, prepareScriptLineVoiceComparison, rememberScriptLineVoiceComparison, previouslyAdmittedVoiceAuditionKey, scriptLineVoiceCandidateScope, type ScriptLineSubtitleOpening } from '../../shell/desktopAutomationScriptLineVoiceRevision';
 import { editShotTake } from '../../../domain/services/ShotTakeService';
@@ -20,6 +21,7 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
   const subsequentDialogues = (shot?.dialogues ?? []).filter(row => row.id !== dialogueId && line && row.startMs >= line.endMs && row.endMs > row.startMs);
   const oldAssetId = shot?.audioClips.find(row => row.id === line?.audioClipId)?.assetId;
   const assets = snapshot.project.assets.filter((row): row is AudioAsset => row.kind === 'audio' && row.id !== oldAssetId && Boolean(row.sha256) && Boolean(row.durationMs) && row.metadata?.status !== 'error');
+  const restrictedRecording = (row: AudioAsset) => recordingPermission(snapshot.project, row) === 'restricted';
   const [assetId, chooseAsset] = useState('');
   const [shortAssetId, chooseShortAsset] = useState('');
   const [cropStart, setCropStart] = useState('0');
@@ -191,13 +193,13 @@ export function ScriptLineVoiceRevisionControl({ snapshot, sourceId, shotId, dia
     }}>切换至作品演法“{target.switchTo.name}”并重新核对</button>}
     <label>新录音<select aria-label="选择本句新录音" value={assetId} disabled={disabled || busy} onChange={event => { chooseAsset(event.target.value); chooseShortAsset(''); setAllowExtendShot(false); setCropStart('0'); setCropEnd(''); setPlan(undefined); setError(''); }}>
       <option value="">从已导入录音选择</option>
-      {assets.map(row => <option key={row.id} value={row.id}>{row.name} · {seconds(row.durationMs!)}</option>)}
+      {assets.map(row => <option key={row.id} value={row.id} disabled={restrictedRecording(row)}>{row.name} · {seconds(row.durationMs!)}{restrictedRecording(row) && ' · 限制工程使用'}</option>)}
     </select></label>
     {selectedAsset && <label>本句另有短录<select aria-label="选择已确认的短录" value={shortAssetId} disabled={disabled || busy}
       onChange={event => { chooseShortAsset(event.target.value); setPlan(undefined); setError(''); }}>
       <option value="">无其他获准短录</option>
       {assets.filter(row => row.id !== selectedAsset.id && row.durationMs! < selectedAsset.durationMs!)
-        .map(row => <option key={row.id} value={row.id}>{row.name} · {seconds(row.durationMs!)}</option>)}
+        .map(row => <option key={row.id} value={row.id} disabled={restrictedRecording(row)}>{row.name} · {seconds(row.durationMs!)}{restrictedRecording(row) && ' · 限制工程使用'}</option>)}
     </select></label>}
     {selectedAsset && <details><summary>只用这份录音的一段</summary>
       <label>源起点（秒）<input type="number" min={0} max={selectedAsset.durationMs! / 1000} step="0.001" value={cropStart} disabled={disabled || busy}

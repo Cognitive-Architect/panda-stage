@@ -5,7 +5,8 @@ import type {
   VisualLocalRect,
 } from '../../../domain';
 import { transformVisualRectByPart } from '../../../domain';
-import { invertAffineMatrix } from '../../../shared/affine-matrix';
+import { FACE_GRID_SIZE, visibleFaceArea } from '../../../domain/geometry/visibleFaceArea';
+import { invertAffineMatrix, projectAffinePoint, type AffineMatrix2D } from '../../../shared/affine-matrix';
 
 export type AdaptivePartAlphaHitMode = 'alpha' | 'transparent' | 'list-only';
 
@@ -224,6 +225,14 @@ export function hitTestAdaptivePartsAtPoint(
   // These parts are painted in ascending draw order, including ties.
   const ordered = parts.filter((part) => part.visible !== false)
     .sort((left, right) => left.drawOrder - right.drawOrder);
+  return hitInDrawOrder(ordered, surfacesByPartId, point);
+}
+
+function hitInDrawOrder(
+  ordered: readonly LayerVisualPart[],
+  surfacesByPartId: ReadonlyMap<string, AdaptivePartHitSurface>,
+  point: Point,
+): LayerVisualPart | null {
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const part = ordered[index]!;
     const surface = surfacesByPartId.get(part.partId);
@@ -238,6 +247,35 @@ export function hitTestAdaptivePartsAtPoint(
     }
   }
   return null;
+}
+
+/** Fit the face's original aspect inside its visible silhouette. The first
+ * drawing is the blank face, followed by the actual foreground in paint order. */
+export function fitVisibleFacePlacement(
+  drawings: readonly LayerVisualPart[],
+  surfaces: ReadonlyMap<string, AdaptivePartHitSurface>,
+  anchor: VisualLocalRect,
+  sourceToStage: AffineMatrix2D,
+  rotationDeg = 0,
+): { scale: number; offsetX: number; offsetY: number } | null {
+  const visible = drawings.filter(part => part.visible !== false && part.opacity !== 0);
+  if (!drawings[0] || visible[0] !== drawings[0] || visible.some(part => {
+    const surface = surfaces.get(part.partId);
+    return !surface || surface.alpha.mode === 'list-only';
+  })) return null;
+  const { size, best, dx, dy } = visibleFaceArea((x, y) => {
+    const point = projectAffinePoint(sourceToStage, {
+      x: anchor.x + (x + 0.5) * anchor.width / FACE_GRID_SIZE,
+      y: anchor.y + (y + 0.5) * anchor.height / FACE_GRID_SIZE,
+    });
+    return hitInDrawOrder(visible, surfaces, point) === drawings[0];
+  });
+  // The expression is fitted into the local anchor before the director's
+  // rotation. Keep its rotated envelope inside the unobstructed rectangle.
+  const rotated = transformVisualRectByPart(anchor, { localRect: anchor, rotationDeg, flipX: false });
+  const scale = (best / size) * Math.min(anchor.width / rotated.width, anchor.height / rotated.height);
+  if (!Number.isFinite(scale) || scale < 0.1) return null;
+  return { scale, offsetX: dx * anchor.width / size, offsetY: dy * anchor.height / size };
 }
 
 export function assemblyMarqueeRect(start: Point, end: Point): VisualLocalRect {

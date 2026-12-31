@@ -22,7 +22,7 @@ const subtreeVisualCache = new WeakMap<
   Map<string, EvaluatedFlaGraphicVisual>
 >();
 
-function sameNodePath(left: readonly string[], right: readonly string[]): boolean {
+export function sameNodePath(left: readonly string[], right: readonly string[]): boolean {
   if (left.length !== right.length) return false;
   for (let index = 0; index < left.length; index += 1) {
     if (left[index] !== right[index]) return false;
@@ -30,7 +30,7 @@ function sameNodePath(left: readonly string[], right: readonly string[]): boolea
   return true;
 }
 
-function isStrictPrefixPath(prefix: readonly string[], full: readonly string[]): boolean {
+export function isStrictPrefixPath(prefix: readonly string[], full: readonly string[]): boolean {
   if (prefix.length >= full.length) return false;
   for (let index = 0; index < prefix.length; index += 1) {
     if (prefix[index] !== full[index]) return false;
@@ -143,7 +143,7 @@ function safeOpaqueFallback(
   );
 }
 
-function collectRetainedResourceIds(
+export function collectRetainedResourceIds(
   nodes: readonly EvaluatedFlaGraphicNode[],
   target: Set<string>,
 ): void {

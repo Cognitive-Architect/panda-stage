@@ -350,6 +350,102 @@ it('isolates typed references in atomic production batches and preserves indepen
   expect(projectNow().assets.find(asset => asset.id === IDS.assetBg)?.name).toBe('Sky');
 });
 
+it('creates and stages a typed-reference scene through one atomic batch', () => {
+  const project = buildProject();
+  const audioId = id(12);
+  const base = ProjectSchema.parse({ ...project, assets: [...project.assets, {
+    id: audioId, name: 'Existing sound', kind: 'audio', relativePath: 'assets/audio.wav',
+    mimeType: 'audio/wav', durationMs: 2000, metadata: { status: 'ready', warnings: [] },
+  }] });
+  const { edit } = open(base);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const shot = { name: 'shot.create', title: 'Second', durationMs: 4000, as: 'scene' };
+  const character = { name: 'character.create', title: 'Hero', assetId: IDS.assetChar2, as: 'hero' };
+  const layer = { name: 'layer.place', shotId: { ref: 'scene' }, source: { kind: 'character', characterId: { ref: 'hero' } },
+    as: 'actor', position: { x: 800, y: 600 } };
+  const dialogue = { name: 'dialogue.create', shotId: { ref: 'scene' }, pointTimeMs: 500,
+    text: 'Hello', speaker: { kind: 'character', characterId: { ref: 'hero' } }, as: 'line' };
+  const operations = [
+    shot, character, layer,
+    { name: 'layer.edit', shotId: { ref: 'scene' }, layerId: { ref: 'actor' },
+      edit: { kind: 'rename', title: 'Hero on stage' } },
+    { name: 'layer.temporal.edit', shotId: { ref: 'scene' }, layerId: { ref: 'actor' }, edit: { kind: 'visibility.set', timeMs: 1000, visible: false } },
+    dialogue,
+    { name: 'dialogue.edit', shotId: { ref: 'scene' }, dialogueId: { ref: 'line' }, edit: { kind: 'speaker',
+      speaker: { kind: 'character', characterId: { ref: 'hero' }, layerId: { ref: 'actor' } } } },
+    { name: 'dialogue.update', shotId: { ref: 'scene' }, dialogueId: { ref: 'line' }, text: 'Hello again' },
+    { name: 'audio.place', shotId: { ref: 'scene' }, assetId: audioId, role: 'sfx', startMs: 1500, endMs: 2500, as: 'sound' },
+    { name: 'audio.edit', shotId: { ref: 'scene' }, clipId: { ref: 'sound' }, edit: { kind: 'volume', volume: 0.5 } },
+    { name: 'camera.edit', shotId: { ref: 'scene' }, edit: { kind: 'mode', mode: 'static' } },
+    { name: 'shot.edit', shotId: { ref: 'scene' }, edit: { kind: 'duration', durationMs: 5000 } },
+  ];
+  for (const invalid of [
+    [shot, layer],
+    [shot, { ...character, as: 'scene' }],
+    [shot, character, { ...layer, shotId: { ref: 'hero' } }],
+    [...operations, { name: 'layer.edit', shotId: { ref: 'scene' }, layerId: id(999), edit: { kind: 'rename', title: 'Missing' } }],
+  ]) {
+    const result = edit({ name: 'batch', operations: invalid });
+    expect(result).toMatchObject({ ok: false, message: expect.stringMatching(/Batch step \d+/) });
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  }
+  const result = edit({ name: 'batch', operations });
+  if (!result.ok) throw new Error(result.message);
+  const refs = result.data.references as Record<string, string>;
+  expect(refs).toEqual({ scene: expect.any(String), hero: expect.any(String), actor: expect.any(String), line: expect.any(String), sound: expect.any(String) });
+  const scene = projectNow().shots.find(row => row.id === refs.scene)!;
+  expect(scene.durationMs).toBe(5000);
+  expect(scene.audioClips).toContainEqual(expect.objectContaining({ id: refs.sound, assetId: audioId,
+    startMs: 1500, endMs: 2500, volume: 0.5 }));
+  expect(scene.layers.find(row => row.id === refs.actor)).toMatchObject({ name: 'Hero on stage', source: { kind: 'character', characterId: refs.hero } });
+  expect(scene.timelineEvents.some(row => row.layerId === refs.actor && row.type === 'visibility')).toBe(true);
+  expect(scene.dialogues.find(row => row.id === refs.line)).toMatchObject({ text: 'Hello again', characterId: refs.hero, speakerLayerId: refs.actor });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const after = projectNow();
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(base);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(projectNow()).toEqual(after);
+  const stableSnapshot = editorProjectStore.getSnapshot()!;
+  expect(edit({ name: 'batch', operations: [
+    { name: 'shot.edit', shotId: refs.scene, edit: { kind: 'duration', durationMs: 5000 } },
+  ] })).toMatchObject({ ok: true, data: { changed: false } });
+  expect(editorProjectStore.getSnapshot()).toBe(stableSnapshot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('leaves no edit history for inverse scene edits and identifies aliases removed within the batch', () => {
+  const { edit } = open(buildProject());
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const originalName = layerNow(IDS.layerAsset).name;
+  const rename = (title: string) => ({ name: 'layer.edit', shotId: IDS.shot, layerId: IDS.layerAsset, edit: { kind: 'rename', title } });
+  expect(edit({ name: 'batch', operations: [rename('Intermediate title'), rename(originalName)] }))
+    .toMatchObject({ ok: true, data: { changed: false, revision: snapshot.revision } });
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+  const create = { name: 'layer.place', shotId: IDS.shot, source: { kind: 'image', assetId: IDS.assetChar2 }, as: 'temporary' };
+  const remove = { name: 'layer.edit', shotId: IDS.shot, layerId: { ref: 'temporary' }, edit: { kind: 'delete', timeMs: 0 } };
+  const transient = edit({ name: 'batch', operations: [create, remove] });
+  if (!transient.ok) throw new Error(transient.message);
+  expect(transient.data).toMatchObject({ changed: false, revision: snapshot.revision,
+    transientReferences: { temporary: expect.any(String) } });
+  expect(transient.data.references).toBeUndefined();
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+  const mixed = edit({ name: 'batch', operations: [create, remove, rename('Final title')] });
+  if (!mixed.ok) throw new Error(mixed.message);
+  expect(mixed.data).toMatchObject({ changed: true, revision: snapshot.revision + 1,
+    transientReferences: { temporary: expect.any(String) } });
+  expect(mixed.data.references).toBeUndefined();
+  expect(layerNow(IDS.layerAsset).name).toBe('Final title');
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(snapshot.project);
+});
+
 it('plans a native motion template without writing and publishes real point event IDs', () => {
   const { edit } = open(buildProject());
   const before = projectNow();

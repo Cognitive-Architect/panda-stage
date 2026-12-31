@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { occurrenceId } from '../composition-audio-occurrences';
 import type { Project, Shot } from '../models';
 import { isNarratorDialogue } from '../models/dialogue';
@@ -112,7 +113,7 @@ export function editorialSpeechTimings(project: Project) {
     if (!occurrence?.dialogueOffsetMs) continue;
     const { shot } = span;
     const shifts = shot.dialogues.flatMap(line => {
-      if (isNarratorDialogue(line) || !line.audioClipId || line.autoSpeechDisabled ||
+      if (isNarratorDialogue(line) || !line.audioClipId || isAutomaticSpeechDisabled(line) ||
           shot.timelineEvents.some(event => event.type === 'mouth-pose' && event.dialogueId === line.id)) return [];
       const actual = voices.get(occurrenceId(occurrence.id, [], line.audioClipId));
       if (!actual) return [];

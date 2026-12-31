@@ -321,6 +321,7 @@ export class DirectBatchCoordinator {
                 totalFrames: msg.totalFrames,
                 uniqueFrames: msg.uniqueFrames,
                 paintedFrames: msg.paintedFrames,
+                ...(msg.discardedPass && { discardedPass: msg.discardedPass }),
                 chunks: msg.chunks,
                 chunkSizes: msg.chunkSizes,
                 chunkFlags: msg.chunkFlags,

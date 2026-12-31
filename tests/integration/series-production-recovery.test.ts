@@ -18,10 +18,10 @@ async function episodeFixture(parentDirectory: string) {
     } });
   const journal = path.join(parentDirectory, 'journal');
   const worker = new SeriesProductionService(journal, projects);
-  const batchId = randomUUID(), episodeId = randomUUID();
-  const submit = (script: string) => worker.command({ kind: 'submit', value: {
+  const batchId = randomUUID(), episodeId = randomUUID(), operationId = randomUUID();
+  const submit = (script: string, service = worker) => service.command({ kind: 'submit', value: {
     batchId, parentDirectory, templateRoot: template.projectRoot,
-    episodes: [{ name: '本集', episode: { episodeId, operationId: randomUUID(), productionOrder: 1,
+    episodes: [{ name: '本集', episode: { episodeId, operationId, productionOrder: 1,
       storyStart: 0, storyEnd: 1, resourceMode: 'frozen' }, input: { script, allowPartial: true } }],
   } });
   return { projects, worker, journal, batchId, episodeId, submit, record: path.join(journal, batchId + '.json') };
@@ -47,6 +47,17 @@ it('resumes the exact newly published episode if the worker stops before acknowl
     expect(projectId).toBeDefined();
     await writeFile(record, atPublication!);
     const restarted = new SeriesProductionService(journal, projects);
+    const beforeRepeat = await readFile(record);
+    const prior = JSON.parse(beforeRepeat.toString()).episodes[0];
+    const published = path.join(parent, '本集.pandastage', 'project.json');
+    const publishedBytes = await readFile(published);
+    const duplicate = await submit('镜头：本集内容\n时长：2s', restarted);
+    expect(duplicate.episodes[0]).toMatchObject({ operationId: prior.attempt.operationId, state: 'pending' });
+    await restarted.settled(batchId);
+    expect(await readFile(record)).toEqual(beforeRepeat);
+    expect(await readFile(published)).toEqual(publishedBytes);
+    await expect(submit('镜头：不同内容\n时长：2s', restarted)).rejects.toThrow(/另一份输入/);
+    expect(await readFile(record)).toEqual(beforeRepeat);
     await restarted.command({ kind: 'recover', batchId });
     await restarted.settled(batchId);
     const [episode] = (await restarted.command({ kind: 'status', batchId })).episodes;

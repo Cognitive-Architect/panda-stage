@@ -533,6 +533,11 @@ function flattenCommandsToPolyline(
   return pts;
 }
 
+/** Preserve subpaths so nonzero fills and holes can be sampled without a canvas. */
+export function flattenSvgPathContours(path: string): readonly (readonly Pt[])[] {
+  return splitSubpathContours(parseSvgPathCommands(path)).map(c => flattenCommandsToPolyline(c.commands));
+}
+
 function signedArea(poly: readonly Pt[]): number {
   if (poly.length < 3) return 0;
   let area = 0;

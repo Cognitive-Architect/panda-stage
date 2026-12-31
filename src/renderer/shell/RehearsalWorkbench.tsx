@@ -1,3 +1,5 @@
+import { isAutomaticSpeechDisabled, SPEECH_ARRANGEMENT_LABELS, SpeechArrangementSchema } from '../../domain/models/speechPerformance';
+import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { AssetReplacementRehearsalControls } from './AssetReplacementRehearsalControls';
 import type { StoryLocation } from '../../domain/models/editorialStoryLocation';
 import { EditorialStorySearch } from './EditorialStorySearch';
@@ -9,7 +11,7 @@ import { EnsembleRhythmRehearsalControls } from './EnsembleRhythmRehearsalContro
 import { ComicArtworkChoiceControls } from './ComicArtworkChoiceControls';
 import { ANY_EVENT_TYPE_LABEL } from '../../domain/services/TimelineEventBatchService';
 import { locateRehearsalDeferredBeat } from '../../domain/services/RehearsalAdoption';
-import { RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
+import { MAX_REHEARSAL_VARIANT_OPERATIONS, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatSchema, RehearsalRequiredCueSchema, type RehearsalDeferredBeat, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { DurableRepairStopSchema } from '../../shared/rehearsal-repair-api';
 import { editorialContinuityChoices, editorialContinuityDetailChoices, editorialReviewOccurrences, editorialReviewTargets, directorReviewOccurrences, liveDirectorKeyOccurrences, locateLiveEditorialReview, saveIntentionalAirborne, saveIntentionalDeformation, type LiveDirectorKeyOccurrence } from '../../shared/rehearsal-editorial-observation';
 import { directorMotionKeyLocator, type DirectorReviewLocation } from '../../shared/desktop-automation-director-api';
@@ -173,6 +175,8 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
   });
   const [dialogueId, setDialogueId] = useState(shot.dialogues[0]?.id ?? '');
   const selectedDialogue = shot.dialogues.find(row => row.id === dialogueId);
+  const arrangementTarget = useRef({ shotId: shot.id, dialogueId });
+  useLayoutEffect(() => { arrangementTarget.current = { shotId: shot.id, dialogueId }; }, [shot.id, dialogueId]);
   const selectedPart = parts.find(row => row.key === dialogueId);
   const contacts = shot.timelineMarkers?.filter(marker => marker.footContact) ?? [];
   const selectedContact = contacts.find(row => row.id === dialogueId);
@@ -858,6 +862,58 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
     })();
   }
 
+  // The normal candidate owner applies each existing speech.arrangement
+  // operation through DialogueService. Scope selection is read-only; never
+  // silently truncate a group to fit the operation budget.
+  type ArrangementScope = 'line' | 'shot' | 'character';
+  function arrangementLines(scope: ArrangementScope) {
+    if (shot.sharedSceneLink || currentProject?.shotFinals?.some(row => row.shotId === shot.id)) return [];
+    const lines = scope === 'line' ? (selectedDialogue ? [selectedDialogue] : [])
+      : scope === 'character' ? (selectedDialogue?.characterId
+        ? shot.dialogues.filter(line => line.characterId === selectedDialogue.characterId) : [])
+        : shot.dialogues;
+    return lines.filter(line => {
+      const speaker = resolveDialogueSpeakerLayer(shot, line);
+      return speaker && !speaker.locked && line.speechPerformance === undefined && !isAutomaticSpeechDisabled(line);
+    });
+  }
+  const lineArrangementLines = arrangementLines('line');
+  const shotArrangementLines = arrangementLines('shot');
+  const characterArrangementLines = arrangementLines('character');
+  const arrangementBlocked = !session || pending || !visible || !!repair || repairReadOnly || currentProject?.id !== projectId;
+  const arrangementScopeBlocked = (lines: typeof shot.dialogues) =>
+    arrangementBlocked || !lines.length || lines.length > MAX_REHEARSAL_VARIANT_OPERATIONS;
+
+  async function trySpeechArrangements(run: Run, selectedScope: ArrangementScope = 'line') {
+    const scope = currentScope.current;
+    const target = arrangementTarget.current;
+    const snapshot = editorProjectStore.getSnapshot();
+    if (!session || !visible || scope.revision !== revision ||
+      snapshot !== currentSnapshot || snapshot?.project.id !== projectId ||
+      snapshot.project.shots.find(row => row.id === shot.id) !== shot ||
+      editorProjectStore.getProjectInstanceId() !== session.instanceId || shotStore.getCurrentShotId() !== shot.id) return;
+    const lines = arrangementLines(selectedScope);
+    if (arrangementScopeBlocked(lines)) return;
+    const roleName = characters.find(row => row.id === selectedDialogue?.characterId)?.name.slice(0, 32) ?? '该角色';
+    const scopeLabel = selectedScope === 'line' ? lines[0]!.text.slice(0, 32)
+      : (selectedScope === 'character' ? '本镜 · ' + roleName : '本镜') + ' · ' + lines.length + ' 句';
+    const arrangementOptions = [...SpeechArrangementSchema.options.map(arrangement => ({
+      arrangement, label: SPEECH_ARRANGEMENT_LABELS[arrangement],
+    })), ...(lines.some(line => line.speechArrangement) ? [{ arrangement: null, label: '恢复原有演法' }] : [])];
+    const opened = await run({ kind: 'start', expectedRevision: revision, shotIds: [shot.id],
+      goal: selectedScope === 'line' ? '单句自动演法对照' : scopeLabel + '自动演法对照',
+      variants: arrangementOptions.map(({ arrangement, label }) => ({ label: label + ' · ' + scopeLabel,
+        operations: lines.map(line => ({ name: 'dialogue.edit', shotId: shot.id, dialogueId: line.id,
+          edit: { kind: 'speech.arrangement', arrangement } })),
+      })) });
+    const openedSetId = String(opened.setId);
+    if (scope !== currentScope.current || target !== arrangementTarget.current || editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id) {
+      await run({ kind: 'release', setId: openedSetId });
+      return;
+    }
+    showCandidates(openedSetId, opened.candidates as Candidate[]);
+  }
+
   async function comparePicks(run: Run) {
     if (!setId) return;
     const scope = currentScope.current;
@@ -962,6 +1018,27 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
       <label>留存名称 <input placeholder="留空仅在当前会话试演" maxLength={120}
         value={label} onChange={e => setLabel(e.target.value)} /></label>
       <Button disabled={!session || pending || !validInput || !!repair || repairReadOnly} onClick={() => handle(run => derive(run))}>试演新版本</Button>
+      {selectedDialogue && <details>
+        <summary>单句自动演法对照</summary>
+        {selectedDialogue.speechPerformance !== undefined || isAutomaticSpeechDisabled(selectedDialogue)
+          ? <p>保留本句显式说话演法或关闭自动说话的设置。</p>
+          : <><span>当前：{selectedDialogue.speechArrangement ? SPEECH_ARRANGEMENT_LABELS[selectedDialogue.speechArrangement] : '原有演法'}。仅改变原镜头此句的自动嘴型节拍和头动（共享出镜沿用本句）。自然表演沿用原有默认节拍，不改录音、时间和手修。</span>
+            <Button variant="secondary" disabled={arrangementScopeBlocked(lineArrangementLines)}
+              onClick={() => handle(run => trySpeechArrangements(run))}>试演三档（仅此句）</Button></>}
+      </details>}
+      {shot.dialogues.length > 0 && <details>
+        <summary>本镜自动演法对照</summary>
+        <span>本镜可选 {shotArrangementLines.length} / {shot.dialogues.length} 句。只替换已有自动对白档位，不设新对白默认值。显式说话、手修、声源与时间保留；共享出镜沿用原镜头。</span>
+        {(shot.sharedSceneLink || currentProject?.shotFinals?.some(row => row.shotId === shot.id)) && <p>共享场景或定稿镜头不可在此批量修改。</p>}
+        {shotArrangementLines.length > MAX_REHEARSAL_VARIANT_OPERATIONS && <p>本镜超出单次对照范围，请按角色或单句试演。</p>}
+        <Button variant="secondary" disabled={arrangementScopeBlocked(shotArrangementLines)}
+          onClick={() => handle(run => trySpeechArrangements(run, 'shot'))}>试演三档（本镜）</Button>
+        {selectedDialogue?.characterId && <>
+          <span>{characters.find(row => row.id === selectedDialogue.characterId)?.name ?? '该角色'}：本镜可选 {characterArrangementLines.length} 句。</span>
+          <Button variant="secondary" disabled={arrangementScopeBlocked(characterArrangementLines)}
+            onClick={() => handle(run => trySpeechArrangements(run, 'character'))}>试演三档（本镜该角色）</Button>
+        </>}
+      </details>}
       {setId && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !validInput || candidates.length >= 32 || !!repair || repairReadOnly}
         onClick={() => handle(run => derive(run, undefined, true))}>从同起点试演</Button>}
     </div>
@@ -1255,7 +1332,7 @@ export function RehearsalWorkbench({ projectId, shot, characters, assets, shots,
           }
         })}>{partialCandidateId === candidate.id ? '接受留存缺件并采纳' : candidate.sharedImpact ? '审阅并采纳角色动作' : '采纳'}</Button></>}
       </div>)}
-      {!repair && !repairReadOnly && candidates.length > 1 && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
+      {!repair && !repairReadOnly && (candidates.length > 1 || (Boolean(candidates[0]?.changed) && !candidates[0]?.historicalOnly && !candidates[0]?.alreadyPresent)) && !candidates[0]?.castingOnly && <Button variant="secondary" disabled={pending || !setId || candidates.length > 32}
         onClick={() => handle(comparePicks)}>比较并合版</Button>}
       {comparison && comparison.setId === setId && <section aria-label="合版选择">
         {comparison.revision !== revision && <p>正式工程已变更，请重新比较后再合版。</p>}

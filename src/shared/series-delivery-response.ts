@@ -48,6 +48,8 @@ export const SeriesArtifactHandbackSchema = z.strictObject({
   }),
   file: z.enum(['original-verified', 'retargeted-verified', 'missing', 'unverified', 'not-completed']),
   disposition: z.enum(['rough-cut', 'local-master', 'unspecified']),
+  // Actual file and frozen scope evidence, independent from a requested approval.
+  deliveryQualification: z.enum(['missing-content-sample', 'review-sample', 'technical-pending', 'technical-verified']).optional(),
   audioTrack: z.enum(['recorded-present', 'recorded-absent', 'unknown']),
   listening: z.literal('unverified'),
   unresolvedAnchors: z.literal('not-certified'),

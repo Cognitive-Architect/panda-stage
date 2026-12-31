@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
 import { claimQueueProfile, ExportQueue } from '../../src/main/services/ExportQueue';
+import { controlQueueJob, liveJobReceipt } from '../../src/main/ipc/desktop-automation-jobs';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { SeriesDeliveryService } from '../../src/main/services/SeriesDeliveryService';
 import { SeriesDeliveryActionSchema } from '../../src/shared/series-delivery-api';
 import type { FrozenExportInput, TrackedProjectSnapshot } from '../../src/main/services/ExportPreparationService';
-import type { ExportJobRecord, FullProbeExportResult } from '../../src/main/services/ExportService';
+import type { ExportJobRecord, FullProbeExportResult, ExportService } from '../../src/main/services/ExportService';
 import { QueueIndexSchema, QueuePageSchema, QueueReceiptSchema, type QueueIndex, type QueueSubmission } from '../../src/shared/export-queue';
 
 beforeEach(() => { vi.useFakeTimers(); });
@@ -17,7 +18,7 @@ const order = (): QueueSubmission => ({ jobId: randomUUID(), outputPath: 'D:/sho
 
 function queueHarness() {
   let disk: QueueIndex = { version: 1, items: [], resumeOnStartup: false, paused: false };
-  const snapshot = { project: { id: randomUUID(), name: '月宫快递' }, revision: 3, openInstanceId: 4, dirty: true } as TrackedProjectSnapshot;
+  const snapshot = { project: { id: randomUUID(), name: '月宫快递', shots: [{id: randomUUID(), name: '开场'}, {id: randomUUID(), name: '中景'}, {id: randomUUID(), name: '片尾'}] }, revision: 3, openInstanceId: 4, dirty: true } as TrackedProjectSnapshot;
   const inputs = new Map<string, FrozenExportInput>();
   const errors = new Map<string, Error>();
   const preparation = new Map<string, Promise<void>>();
@@ -31,7 +32,7 @@ function queueHarness() {
       await preparation.get(request.jobId);
       const stub = { attemptId: request.jobId, snapshotId: randomUUID(), outputIntent: { targetPath: request.outputPath },
         capturedAt: new Date().toISOString(), scope: 'scope' in request.target ? request.target.scope : { kind: 'shot', shotId: request.target.options.shotId }, renderSettings: request.target.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION, cameraMode: request.cameraMode ?? 'static' } as FrozenExportInput['candidate'];
-      const candidate = { ...stub, mediaManifest: [] };
+      const candidate = { ...stub, project: structuredClone(_snapshot.project), mediaManifest: [] };
       inputs.set(request.jobId, { candidate, media: [] });
       return candidate;
     }),
@@ -60,7 +61,8 @@ function queueHarness() {
       };
     }) };
   };
-  const exporter = { getJob: () => stats || phase ? { exportStats: stats, status: 'running', phase, totalFrames: 72, completedFrames: phase ? 24 : 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: (input: FrozenExportInput) => startFormalExport(input),
+  const renderSeriesAudio = vi.fn<ExportService['renderSeriesAudio']>();
+  const exporter = { renderSeriesAudio, getJob: () => stats || phase ? { exportStats: stats, status: 'running', phase, totalFrames: 72, completedFrames: phase ? 24 : 72 } as ExportJobRecord : null, getActiveJobId: () => null, startFormalExport, startPngSequenceExport: (input: FrozenExportInput) => startFormalExport(input),
     interruptIdle: async () => undefined, cancelJob: () => { if (canCancel) process?.cancel(); return canCancel; } };
   const activity = vi.fn();
   const make = () => new ExportQueue(store, exporter, () => busy, undefined, undefined, undefined, undefined, undefined, activity);
@@ -85,11 +87,62 @@ function queueHarness() {
     acceptProof: (input: FrozenExportInput) => queue.accept(input, undefined, ['proof']),
     submitMany: (r: QueueSubmission[]) => queue.submitMany('D:/episodes', snapshot, r),
     submit: (r: QueueSubmission) => queue.submit('D:/episodes', snapshot, r),
-    action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
+    renderSeriesAudio, action: (a: Parameters<ExportQueue['command']>[0]) => queue.command(a),
+    control: async (jobId: string, name: 'job.status' | 'job.cancel' = 'job.status') => {
+      const item = await queue.lookup(jobId);
+      return item && controlQueueJob(queue, item, { name, jobId });
+    },
     page: async () => QueuePageSchema.parse(await queue.command({ kind: 'list' })),
     reopen: async () => { queue.close(); await tick(); queue = make(); await queue.open(); },
   };
 }
+
+it('shows a publishing stem as committing before any pause or cancellation request', async () => {
+  const q = queueHarness(), job = seriesOrder(randomUUID(), 0);
+  const stem = { bus: 'dialogue' as const, durationMs: 1000, originMs: 0 };
+  let finish!: () => void;
+  const release = new Promise<void>(resolve => { finish = resolve; });
+  q.renderSeriesAudio.mockImplementation(async (_, outputPath, _bus, _signal, publishing) => {
+    publishing();
+    await release;
+    return { outputPath, media: { ...stem, sampleRate: 48000, channels: 2, codec: 'pcm_s16le', silence: false } };
+  });
+  await q.submit({ ...job, outputPath: job.outputPath.replace('.mp4', '.wav'), series: { ...job.series!, audioStem: stem } });
+  await tick();
+  expect(await q.control(job.jobId)).toMatchObject({ data: { phase: 'committing', queueActions: [], nextActions: ['job.status'] } });
+  finish();
+  await vi.waitFor(async () => expect(await q.control(job.jobId)).toMatchObject({ data: { status: 'completed' } }));
+});
+
+it.each(['PREPARATION_FAILED', 'OUTPUT_TARGET_CHANGED'])('directs %s during initial preparation to a fresh queue id', async reason => {
+  const q = queueHarness(), job = order();
+  q.store.freeze.mockRejectedValueOnce(Error(reason));
+  await q.submit(job);
+  await tick();
+  expect(await q.control(job.jobId)).toMatchObject({ data: { reason, queueActions: [],
+    nextActions: expect.arrayContaining(['export.enqueue']), recovery: expect.stringContaining('new jobId') } });
+});
+
+it('keeps failed redeliveries in their original batch', async () => {
+  const batchId = randomUUID(), q = queueHarness(), job = seriesOrder(batchId, 0);
+  q.store.freeze.mockRejectedValueOnce(Object.assign(Error('disk full'), { code: 'ENOSPC' }));
+  await q.submit(job);
+  await tick();
+  const saved = await q.store.load();
+  saved.items[0]!.series!.redeliveryOf = randomUUID();
+  await q.store.save(saved);
+  await q.reopen();
+  const receipt = await q.control(job.jobId);
+  expect(receipt).toMatchObject({ data: { batchId, jobId: job.jobId, reason: 'DISK_FULL',
+    nextActions: expect.arrayContaining(['series.delivery']), recovery: expect.stringContaining('retry-item') } });
+  expect(receipt).not.toMatchObject({ data: { nextActions: expect.arrayContaining(['export.enqueue']) } });
+});
+
+it('directs a production-owned ready job back to its production operation', () => {
+  const operationId = randomUUID(), generation = randomUUID();
+  expect(liveJobReceipt('export', { ok: true, data: { phase: 'prepared', status: 'pending' } }, { operationId, generation }))
+    .toMatchObject({ data: { operationId, generation, nextActions: ['production.status'] } });
+});
 
 it('reserves only one production worker for the Windows profile', async () => {
   vi.useRealTimers();
@@ -147,8 +200,10 @@ it('deduplicates an exact submission, guards the ticket and gives one worker the
   expect(q.started).toEqual([b.jobId, a.jobId, b.jobId]);
   q.finishing();
   await expect(q.action({ kind: 'cancel', jobId: b.jobId })).rejects.toThrow('FINISHING');
+  expect(await q.control(b.jobId, 'job.cancel')).toMatchObject({ data: { accepted: false, status: 'running', phase: 'committing' } });
   q.finish();
   await tick();
+  expect(await q.control(b.jobId, 'job.cancel')).toMatchObject({ data: { accepted: false, status: 'completed', outputPath: b.outputPath } });
   expect((await q.page()).counts).toEqual({ completed: 2 });
   expect(await q.submit(a)).toMatchObject({ state: 'completed', attempts: 1, released: true });
   expect(q.store.release).toHaveBeenCalledTimes(2);
@@ -165,6 +220,8 @@ it('restores interrupted work only with consent and never revives a cancelled jo
   await q.reopen();
   await tick();
   expect(await q.page()).toMatchObject({ paused: true, counts: { queued: 1, paused: 1 } });
+  expect(await q.control(a.jobId)).toMatchObject({ data: { status: 'queued', phase: 'paused', reason: 'INTERRUPTED' } });
+  expect(await q.control(b.jobId)).toMatchObject({ data: { status: 'paused', queueActions: ['resume'] } });
   expect(await q.action({ kind: 'status', jobId: a.jobId }))
     .toMatchObject({ state: 'queued', hasStarted: true, reason: 'INTERRUPTED', attempts: 0 });
   expect(await q.action({ kind: 'status', jobId: b.jobId }))
@@ -181,6 +238,7 @@ it('restores interrupted work only with consent and never revives a cancelled jo
   await q.reopen();
   await tick();
   expect((await q.page()).counts).toEqual({ cancelled: 1, paused: 1 });
+  expect(await q.control(a.jobId)).toMatchObject({ data: { status: 'cancelled', queueActions: [] } });
   expect(q.store.release).toHaveBeenCalledTimes(1);
 });
 
@@ -195,6 +253,7 @@ it('keeps a changed target for review, bounds temporary failures and delivers th
   q.finish();
   await tick(5000);
   expect((await q.page()).counts).toEqual({ attention: 1, failed: 1, completed: 1 });
+  expect(await q.control(a.jobId)).toMatchObject({ data: { status: 'attention', reason: 'OUTPUT_TARGET_CHANGED', queueActions: ['retry'] } });
   expect(await q.action({ kind: 'status', jobId: b.jobId })).toMatchObject({ attempts: 3, reason: 'EBUSY' });
   expect(await q.action({ kind: 'status', jobId: a.jobId })).toMatchObject({ reason: 'OUTPUT_TARGET_CHANGED', attempts: 1 });
   q.errors.clear();
@@ -231,11 +290,18 @@ it('keeps distinct picture reuse, mux and fallback measurements in the reopened 
       preparation: { preflightMs: 40, freezeMs: 50 }, submittedToCompletedMs: expect.any(Number) },
   } });
   expect((await q.page()).items[0]?.stats).not.toHaveProperty('frameWork');
+  expect((await q.page()).items[0]?.stats).not.toHaveProperty('shotDrawCounts');
 });
 
 it('persists actual segment recovery reasons through the formal queue receipt after reopening', async () => {
   const q = queueHarness(), request = order();
   await q.reopen();
+  const [opening, middle, ending] = q.snapshot.project.shots;
+  const shotDrawCounts = [
+    { shotId: opening!.id, shotName: '开场', paintedFrames: 12 },
+    { shotId: middle!.id, shotName: '中景', paintedFrames: 0 },
+    { shotId: ending!.id, shotName: '片尾', paintedFrames: 12 },
+  ];
   const segmentRecoveryRanges = [
     { shotId: 'a', shotName: '开场', fromFrame: 0, endFrameExclusive: 12, outcome: 'encoded' as const, reason: 'checkpoint-unavailable' as const },
     { shotId: 'b', shotName: '中景', fromFrame: 12, endFrameExclusive: 60, outcome: 'reused' as const, source: 'retained' as const },
@@ -247,16 +313,38 @@ it('persists actual segment recovery reasons through the formal queue receipt af
   q.setStats({ elapsedMs: 410, intervals: {}, renderedFrames: 24, discardedCaptures: 0, visualReuseFrames: 0,
     checkpointFrames: 0, encodedReuseFrames: 48, encodedSegmentsReused: 2, repeatedSegmentFrames: 0,
     encoderInputFrames: 24, encoderInputBytes: 1024, route: 'segments', avMux: 'performed', checkpoint: 'track-only', fallbacks: [],
+    renderedByShot: Object.fromEntries(shotDrawCounts.map(row => [row.shotId, row.paintedFrames])),
     segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges, segmentEvidence });
   await q.submit(request);
   await tick();
   q.finish();
   await tick();
+  q.snapshot.project.shots[0]!.name = '之后改名';
   await q.reopen();
   expect((await q.page()).items[0]).toMatchObject({ state: 'completed', stats: {
-    encodedReuseFrames: 48, encoderInputFrames: 24,
+    shotDrawCounts, encodedReuseFrames: 48, encoderInputFrames: 24,
     segmentRedrawReasons: { 'checkpoint-unavailable': 12, 'no-indexed-match': 12 }, segmentRecoveryRanges, segmentEvidence,
   } });
+});
+
+it.each([0, 24])('retains a real zero drawing total but omits contradictory per-shot detail (%i draws)', async renderedFrames => {
+  const q = queueHarness(), job = order();
+  const shotDrawCounts = q.snapshot.project.shots.map(shot => ({ shotId: shot.id, shotName: shot.name, paintedFrames: 0 }));
+  q.setStats({ elapsedMs: 410, intervals: {}, renderedFrames, discardedCaptures: 0, visualReuseFrames: 0,
+    checkpointFrames: 0, encodedReuseFrames: 72 - renderedFrames, repeatedSegmentFrames: 0,
+    encoderInputFrames: renderedFrames, encoderInputBytes: 0, route: 'segments', avMux: 'not-needed',
+    checkpoint: 'track-only', fallbacks: [],
+    renderedByShot: Object.fromEntries(shotDrawCounts.map(row => [row.shotId, row.paintedFrames])),
+  });
+  await q.submit(job);
+  await tick();
+  q.finish();
+  await tick();
+  await q.reopen();
+  const stats = (await q.page()).items[0]?.stats;
+  expect(stats).toMatchObject({ renderedFrames });
+  if (renderedFrames === 0) expect(stats?.shotDrawCounts).toEqual(shotDrawCounts);
+  else expect(stats).not.toHaveProperty('shotDrawCounts');
 });
 
 function seriesOrder(batchId: string, priority: number): QueueSubmission {

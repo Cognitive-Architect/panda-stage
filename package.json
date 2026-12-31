@@ -38,7 +38,7 @@
     "ci:measure": "node scripts/ci-measure.cjs",
     "ci:feedback": "node scripts/ci-routing.cjs local",
     "ci:full": "pnpm typecheck && pnpm lint && pnpm test:unit --maxWorkers=2 && pnpm test:integration --maxWorkers=2 && pnpm build:renderer && pnpm build:electron",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "typecheck": "node scripts/ci-local.cjs typecheck",
     "lint": "eslint .",
     "test:unit": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",

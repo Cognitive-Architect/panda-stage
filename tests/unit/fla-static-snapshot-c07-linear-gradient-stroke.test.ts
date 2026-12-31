@@ -106,6 +106,23 @@ function strokePaths(svg: string): string[] {
 }
 
 describe('P2-C07 evidence-bounded linear-gradient stroke reconstruction', () => {
+  it('preserves the interior stop of a full-range fixed-width compact gradient', async () => {
+    const ink = `<StrokeStyle index="1"><SolidStroke scaleMode="normal" weight="1.5"><fill>
+      <LinearGradient><matrix><Matrix a="0.02178955078125" d="0.01641845703125" tx="828.25" ty="877.6"/></matrix>
+        <GradientEntry color="#D8B64E" ratio="0"/><GradientEntry color="#FFEE99" ratio="0.494117647058824"/>
+        <GradientEntry color="#E9AB40" ratio="1"/>
+      </LinearGradient>
+    </fill></SolidStroke></StrokeStyle>`;
+    const edge = '<Edge strokeStyle="1" cubics="!100 100|200 100"/>';
+    const result = await renderScene(ink, edge);
+    if (!result.ok) throw Error(result.message);
+    expect(strokePaths(result.svg)[0]).toContain('stroke-width="1.5"');
+    expect(result.svg).toContain('spreadMethod="pad" color-interpolation="sRGB"');
+    expect(result.svg).toContain('<stop offset="0.494117647058824" stop-color="#FFEE99" stop-opacity="1"/>');
+    expect(await renderScene(ink.replace('ratio="1"', 'ratio="0.75"'), edge))
+      .toMatchObject({ ok: false, code: 'TARGET_UNSUPPORTED' });
+  });
+
   it('renders ordinary two-stop fixed-width ink with a compact matrix and a held end color', async () => {
     const ink = `<StrokeStyle index="1"><SolidStroke scaleMode="normal" weight="2"><fill>
       <LinearGradient><matrix><Matrix a="0.04" d="0.06" tx="17" ty="8"/></matrix>

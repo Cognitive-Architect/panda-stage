@@ -256,6 +256,15 @@ export const RehearsalSupportEvidenceSchema = z.strictObject({
   peakChecked: MeasuredSupportPoint.extend({ distance: z.number().nonnegative() }).optional(),
 });
 export type RehearsalSupportEvidence = z.infer<typeof RehearsalSupportEvidenceSchema>;
+// Local native contiguous-range PCM evidence. A rail hit is not a causal
+// clipping classifier; a silent waveform is not an abnormal silence verdict.
+export const RehearsalSoundLevelEvidenceSchema = z.strictObject({
+  basis: z.literal('retained-pcm16-lane'), startMs: Frame, endMs: Frame,
+  channels: z.int().min(1).max(2), sampleRate: z.literal(48000), sampleFrames: Frame.positive(),
+  peakMagnitude: z.int().min(0).max(32768), railSamples: Frame,
+  firstRail: z.strictObject({ sampleFrame: Frame, sampleTimeMs: Frame, frame: Frame, timeMs: Frame }).optional(),
+});
+export type RehearsalSoundLevelEvidence = z.infer<typeof RehearsalSoundLevelEvidenceSchema>;
 export const RehearsalAuditReportSchema = z.strictObject({
   shotId: z.uuid(), requested: Range, outsideSelection: z.array(Range).max(2), retainedFrames: z.array(Range).max(24),
   missingFrames: z.array(Range).max(24), geometryLayerIds: z.array(z.uuid()).max(24), geometryIncomplete: z.boolean(),
@@ -275,6 +284,7 @@ export const RehearsalAuditReportSchema = z.strictObject({
   pictureReview: z.literal('not-inspected'),
   pictureEvidence: RehearsalPictureEvidenceSchema.optional(),
   soundReview: z.enum(['available-not-listened', 'not-captured']),
+  soundLevelEvidence: RehearsalSoundLevelEvidenceSchema.optional(),
   soundClock: z.enum(['not-requested', 'checked', 'unavailable', 'out-of-range']),
   contactClockEvidence: z.strictObject({ cueId: z.uuid(), clipId: z.uuid(), driver: EffectDriverSchema,
     driverTimeMs: Frame, clipStartMs: Frame, syncPointMs: Frame.optional(), actualOffsetMs: z.int(), expectedOffsetMs: z.int(),

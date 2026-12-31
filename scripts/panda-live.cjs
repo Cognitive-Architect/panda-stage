@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 const fs = require('node:fs/promises');
 const { createHash, randomUUID } = require('node:crypto');
-const { constants } = require('node:fs');
+const { constants, existsSync } = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const LIBRARY_BOARD_CHECKPOINT_LIMIT = 256 * 1024;
+const LOCAL_SHORT_REQUEST_LIMIT = 64 * 1024;
+const LOCAL_PRODUCTION_REQUEST_LIMIT = 256 * 1024;
 const LIBRARY_BOARD_BUSY_WAIT_MS = 15_000;
 const isInspectionBusy = result => !result.ok && result.code === 'UNAVAILABLE' &&
   result.message === 'Another desktop FLA inspection is running.';
@@ -47,10 +51,11 @@ function streamTransport(descriptor) {
     socket = undefined;
     clear();
     if (active) {
-      const { id, reject, timer } = active;
+      const { id, reject, timer, trace, sent } = active;
       active = undefined;
       clearTimeout(timer);
-      reject(Object.assign(error, { wireRequestId: id }));
+      reject(Object.assign(error, { wireRequestId: id, sent,
+        timing: trace(error.code === 'ETIMEDOUT' ? 'timeout' : 'disconnected') }));
     }
     link.destroy();
   }
@@ -59,7 +64,7 @@ function streamTransport(descriptor) {
     const link = net.createConnection({ host: '127.0.0.1', port: descriptor.port });
     socket = link;
     link.once('connect', () => {
-      if (link === socket && active?.timings) active.connectMs = performance.now() - active.started;
+      if (link === socket) active?.send();
     });
     link.on('error', error => disconnect(link, error));
     link.on('close', () => disconnect(link, new Error('Desktop connection closed.')));
@@ -76,12 +81,13 @@ function streamTransport(descriptor) {
         if (frame.id !== active.id || typeof frame.result?.ok !== 'boolean') throw new Error('Desktop reply does not match the request.');
         observationWait = frame.observationWait === true;
         changeToken = typeof frame.changeToken === 'string' ? frame.changeToken : undefined;
-        const { id, resolve, timer, started, connected, connectMs } = active;
+        const { id, resolve, timer, trace } = active;
         active = undefined;
         clearTimeout(timer);
         clear();
         if (['UNAUTHORIZED', 'INVALID_REQUEST'].includes(frame.result.code)) disconnect(link, new Error('Request rejected.'));
-        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result, timing: { elapsedMs: performance.now() - started, reusedConnection: connected, ...(connectMs !== undefined ? { connectMs } : {}), ...frame.timing } });
+        resolve({ result: frame.result.outcomeUnknown ? { ...frame.result, wireRequestId: id } : frame.result,
+          timing: { ...trace('received'), ...frame.timing } });
       } catch (error) {
         disconnect(link, error);
       }
@@ -105,9 +111,20 @@ function streamTransport(descriptor) {
       const connected = Boolean(socket);
       const link = socket ?? connect();
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => disconnect(link, new Error('Desktop command timed out.')), (wait ?? 0) + commandTimeoutMs(command.name, command.action));
-        active = { id, resolve, reject, timer, started, connected, timings };
-        link.write(frame + '\n');
+        const timeoutMs = (wait ?? 0) + commandTimeoutMs(command.name, command.action);
+        const timer = setTimeout(() => disconnect(link, Object.assign(new Error('Desktop command timed out.'), { code: 'ETIMEDOUT' })), timeoutMs);
+        let connectMs;
+        const trace = transport => ({
+          elapsedMs: performance.now() - started, reusedConnection: connected,
+          ...(connectMs !== undefined && { connectMs }),
+          ...(timings && { wireRequestId: id, command: command.name, transport, timeoutMs }),
+        });
+        active = { id, resolve, reject, timer, trace, sent: false, send() {
+          if (!connected && timings) connectMs = performance.now() - started;
+          active.sent = true;
+          link.write(frame + '\n');
+        } };
+        if (connected) active.send();
       });
     },
     close() { if (socket) disconnect(socket, new Error('CLI stream finished.')); },
@@ -124,13 +141,13 @@ async function* streamLines(input) {
       const end = newline < 0 ? bytes.length : newline;
       const part = bytes.subarray(start, end);
       size += part.length;
-      if (size > 64 * 1024) throw new Error('Stream input line exceeds the local request size limit.');
+      if (size > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Stream input line exceeds the production request size limit.');
       pieces.push(part);
       if (newline < 0) break;
-      const line = Buffer.concat(pieces).toString('utf8').trim();
+      const line = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(pieces));
       pieces = [];
       size = 0;
-      if (line) yield line;
+      if (line.trim()) yield line;
       start = end + 1;
     }
   }
@@ -192,11 +209,13 @@ function receiptWatcher(descriptor, command, id, intervalMs, timeoutMs, emit, re
       // A verified restart envelope is actionable, but no work is running.
       // Preserve the eligible/conditional units and release the watch without dispatching them.
       if ((command.name === 'production.status' && status === 'interrupted' && result.data.durable === true) ||
-          (command.name === 'library.inspect.queue' && ['stopped', 'budget-paused'].includes(status))) {
+          (command.name === 'library.inspect.queue' && ['stopped', 'budget-paused'].includes(status)) ||
+          (result.data?.jobType === 'queue' && status === 'attention')) {
         return await notify('interrupted', result);
       }
       if (settledReceiptStatuses.has(status)) return await notify('settled', result, timing);
       if (!activeReceiptStatuses.has(status) &&
+          !(result.data?.jobType === 'queue' && ['preparing', 'queued', 'paused'].includes(status)) &&
           !(command.name === 'library.inspect.queue' && ['queued', 'draining', 'foreground-paused'].includes(status)))
         return await notify('unavailable', { ok: false, code: 'UNAVAILABLE',
         message: 'Unrecognized formal receipt state. Read its status directly before deciding on recovery.' });
@@ -344,6 +363,10 @@ const streamHelp = {
   name: 'stream',
   startup: 'The Windows bundled launcher starts its own editor only when no desktop session is live and no session option was given. Other launches require a live session.',
   framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?,parallelRead?}. Read replies by id; EOF closes the client.',
+  limits: { lineBytes: LOCAL_SHORT_REQUEST_LIMIT, productionSubmitLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
+    episodeCompileCreateLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
+    productionStagedScriptBytes: LOCAL_PRODUCTION_REQUEST_LIMIT, productionChunkBytes: 24 * 1024,
+    note: 'Only production.submit or episode.compile create submit may exceed the ordinary line limit; the client chunks the script or creation action, never media bytes. The authenticated wire limit remains 64 KiB.' },
   parallelReads: { option: 'parallelRead:true', limit: MAX_PARALLEL_STREAM_READS, commands: [...parallelStreamReads],
     ordering: 'Explicit unbound reads may return out of order by request ID. All other requests wait for prior reads and preserve input order.' },
   commands: {
@@ -447,7 +470,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
         if (id && parallel.has(id)) {
           await parallel.get(id);
           await writeResult(output, { id, result: { ok: false, code: 'CLI_ERROR', message: 'A parallel read already used this in-flight ID.' } });
-        } else if (!id || !parsed.command || Array.isArray(parsed.command) || !parallelStreamReads.has(parsed.command.name) ||
+        } else if (!id || Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT || !parsed.command || Array.isArray(parsed.command) || !parallelStreamReads.has(parsed.command.name) ||
             watches.has(id) || (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
             (parsed.useBoundProject !== undefined && parsed.useBoundProject !== false) ||
             Object.keys(parsed).some(key => !['id', 'command', 'timings', 'useBoundProject', 'parallelRead'].includes(key))) {
@@ -475,6 +498,9 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
 
         const request = parsed.command;
+        if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT && request.name !== 'production.submit' && !isEpisodeCreateSubmission(request)) {
+          throw new Error('Only production.submit or episode.compile create submit may exceed the short stream line limit.');
+        }
         const isBind = request.name === 'bind';
         let answer;
         if (watches.has(id)) throw new Error('The request ID is already used by an active watch.');
@@ -564,24 +590,37 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           if (!answer) {
             const command = isBind ? { name: 'query', target: { kind: 'project' } }
               : parsed.useBoundProject ? withBoundProject(request, bound) : request;
-            const retryable = isBind || ['query', 'state', 'session.info', 'help', 'capabilities', 'production.status', 'production.reconcile', 'job.result.read'].includes(command.name);
+            const retryable = parallelStreamReads.has(command.name) ||
+              ['help', 'production.status', 'production.reconcile', 'job.result.read'].includes(command.name);
+            // Validate and stage the local envelope before beginning transport,
+            // so a locally rejected command is never reported as an unknown write.
+            const prepared = command.name === 'production.submit' ? prepareProductionSubmission(command)
+              : isEpisodeCreateSubmission(command) ? prepareEpisodeCompilation(command) : null;
             try {
-              answer = await transport.send(command, parsed.timings === true);
+              answer = prepared ? await submitProductionWith((name, value) =>
+                transport.send({ ...value, name }, parsed.timings === true), prepared)
+                : await transport.send(command, parsed.timings === true);
             } catch (error) {
               if (retryable) {
-                try { answer = await transport.send(command, parsed.timings === true); } catch {
+                try { answer = await transport.send(command, parsed.timings === true); } catch (second) {
                   answer = { result: { ok: false, code: 'UNAVAILABLE', message: 'Could not query the original desktop connection.' },
-                    recovery: await recovery() };
+                    timing: second.timing, recovery: await recovery() };
                 }
+                if (parsed.timings && answer.timing) answer.timing.retry = error.timing;
+              } else if (error.sent === false) {
+                answer = { timing: error.timing, result: { ok: false, code: 'UNAVAILABLE',
+                  message: 'Could not connect. Command was not sent. Verify the selected desktop session.' } };
               } else {
-                answer = { result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+                answer = { timing: error.timing, result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
                   wireRequestId: error.wireRequestId,
                   message: 'Connection ended before a receipt arrived. Verify the original operation or saved state; it was not repeated.' } };
               }
             }
             if (answer.result.outcomeUnknown) {
               if (parsed.useBoundProject || bound?.session.projectId === command.session?.projectId) bound = undefined;
-              if (typeof command.operationId === 'string' && !answer.result.operationId) answer.result.operationId = command.operationId;
+              for (const key of ['operationId', 'generation', 'jobId']) {
+                if (typeof command[key] === 'string' && !answer.result[key]) answer.result[key] = command[key];
+              }
             }
             if (answer.result.code === 'UNAUTHORIZED') answer.recovery = await recovery();
           }
@@ -629,6 +668,25 @@ async function readStdin(maxBytes = 64 * 1024) {
   return input;
 }
 
+function decodeProductionParameters(bytes) {
+  // A lossy decode changes authored text before the upload digest is computed.
+  // TextDecoder strips an optional initial UTF-8 BOM and rejects bad sequences.
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch (cause) { throw new Error('Production parameters must be valid UTF-8.', { cause }); }
+}
+
+async function readProductionStdin(input, maxBytes) {
+  const pieces = [];
+  let size = 0;
+  for await (const chunk of input) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    size += bytes.length;
+    if (size > maxBytes) throw new Error('Command parameters are too large.');
+    pieces.push(bytes);
+  }
+  return decodeProductionParameters(Buffer.concat(pieces, size));
+}
+
 async function readDescriptor(file) {
   const descriptor = JSON.parse(await fs.readFile(file, 'utf8'));
   const { protocol, port, credential } = descriptor;
@@ -644,27 +702,69 @@ function command(descriptor, name, params, timeout) {
   return call(port, { protocol, credential, command: { ...params, name } }, timeout);
 }
 
-async function submitProduction(descriptor, params) {
-  if (Buffer.byteLength(JSON.stringify(params)) <= 60 * 1024) return command(descriptor, 'production.submit', params);
+function isEpisodeCreateSubmission(command) {
+  return command.name === 'episode.compile' && command.mode === 'create' && command.action?.kind === 'submit';
+}
+
+function prepareEpisodeCompilation(input) {
+  const params = { ...input };
+  delete params.name;
+  const size = Buffer.byteLength(JSON.stringify(params));
+  if (size > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Command parameters are too large.');
+  if (size <= 60 * 1024) return { params, name: 'episode.compile' };
+  const bytes = Buffer.from(JSON.stringify(params.action), 'utf8');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const staged = { ...params, action: { kind: 'submit-staged', digest } };
+  if (Buffer.byteLength(JSON.stringify(staged)) > 60 * 1024) throw new Error('Episode compilation options are too large.');
+  return { params: staged, bytes, digest, name: 'episode.compile' };
+}
+
+function prepareProductionSubmission(input) {
+  // command name is determined by the CLI, not an arbitrary payload property.
+  const params = { ...input };
+  delete params.name;
+  const size = Buffer.byteLength(JSON.stringify(params));
+  if (size > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Command parameters are too large.');
+  if (size <= 60 * 1024) return { params };
   if (typeof params.script !== 'string' && params.script?.version !== 1 && !Array.isArray(params.script?.units)) {
     throw new Error('Production upload requires text or a version 1 structured script.');
   }
   const bytes = Buffer.from(JSON.stringify(params.script), 'utf8');
-  if (bytes.length > 256 * 1024) throw new Error('Production script exceeds the staging size limit.');
+  if (bytes.length > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Production script exceeds the staging size limit.');
   const digest = createHash('sha256').update(bytes).digest('hex');
   const staged = { ...params, script: { staged: digest } };
   if (Buffer.byteLength(JSON.stringify(staged)) > 60 * 1024) throw new Error('Production options are too large.');
-  const size = 24 * 1024;
-  const count = Math.ceil(bytes.length / size);
+  return { params: staged, bytes, digest };
+}
+
+async function submitProductionWith(send, { params, bytes, digest, name = 'production.submit' }) {
+  if (!bytes) return send(name, params);
+  const episode = name === 'episode.compile';
+  const session = episode ? { sessionId: params.sessionId, purpose: 'episode.compile.create' } : params.session;
+  const chunkSize = 24 * 1024;
+  const count = Math.ceil(bytes.length / chunkSize);
+  const started = performance.now();
+  let stageRequests = 0;
   for (let index = 0; index < count; index++) {
-    const answer = await command(descriptor, 'production.stage', { session: params.session,
+    const answer = await send('production.stage', { session,
       operationId: params.operationId, ...(params.generation ? { generation: params.generation } : {}), index, count, digest,
-      chunk: bytes.subarray(index * size, (index + 1) * size).toString('base64'),
+      chunk: bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64'),
     });
-    if (!answer.ok) return answer;
-    if (answer.data.status === 'submitted') break;
+    stageRequests++;
+    if (!answer.result.ok) return answer;
+    if (answer.result.data.status === 'submitted') break;
   }
-  return command(descriptor, 'production.submit', staged);
+  const stagedUploadMs = performance.now() - started;
+  const answer = await send(name, params);
+  if (answer.timing) answer.timing = { ...answer.timing, stagedUploadMs, stageRequests };
+  return answer;
+}
+
+async function submitProduction(descriptor, params, name = 'production.submit') {
+  const { result } = await submitProductionWith(async (name, value) => ({
+    result: await command(descriptor, name, value),
+  }), name === 'episode.compile' ? prepareEpisodeCompilation(params) : prepareProductionSubmission(params));
+  return result;
 }
 
 function isArsenalPreview() {
@@ -762,10 +862,73 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode.',
+  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+
+// Match the installed resource layout independently of Node-mode vs packaged
+// application bootstrap. Installed media must never use environment/PATH tools.
+function resolveStoryboardMediaExecutable() {
+  if (process.platform === 'win32') {
+    const scriptDir = path.win32.dirname(__filename);
+    const resourcesDir = path.win32.dirname(scriptDir);
+    if (path.win32.basename(__filename).toLowerCase() === 'panda-live.cjs' &&
+        path.win32.basename(scriptDir).toLowerCase() === 'automation' &&
+        path.win32.basename(resourcesDir).toLowerCase() === 'resources') {
+      return { executable: path.win32.join(resourcesDir, 'media', 'ffmpeg.exe'), installed: true };
+    }
+    const development = path.win32.resolve(scriptDir, '..', 'node_modules', '@ffmpeg-installer', 'win32-x64', 'ffmpeg.exe');
+    return { executable: process.env.PANDA_STAGE_FFMPEG_PATH?.trim() || (existsSync(development) ? development : 'ffmpeg.exe'), installed: false };
+  }
+  return { executable: process.env.PANDA_STAGE_FFMPEG_PATH?.trim() || 'ffmpeg', installed: false };
+}
+
+// Derived overview only: the original observation PNGs stay untouched.
+async function composeStoryboardOverview(dir, cells) {
+  const { executable, installed } = resolveStoryboardMediaExecutable();
+  const fontSource = process.platform === 'win32'
+    ? path.join(process.env.WINDIR || 'C:/Windows', 'Fonts', 'arial.ttf')
+    : '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+  const fontFile = path.join(dir, '.overview-font.ttf');
+  const target = path.join(dir, 'overview.png');
+  const columns = Math.min(3, cells.length);
+  const rows = Math.ceil(cells.length / columns);
+  const args = ['-v', 'error', '-nostdin', '-n', '-filter_complex_threads', '1'];
+  const filters = [];
+  for (let index = 0; index < columns * rows; index++) {
+    const cell = cells[index];
+    const input = cell?.file;
+    if (input) args.push('-threads', '1', '-i', input);
+    else args.push('-f', 'lavfi', '-i', 'color=c=0x282c36:s=384x216:d=0.04');
+    const label = cell ? 'Shot ' + cell.shotId + '  F' + cell.frameIndex : ' ';
+    const status = cell && !input ? 'MISSING - see manifest' : '';
+    filters.push('[' + index + ':v]scale=384:216:force_original_aspect_ratio=decrease,pad=384:216:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24,pad=384:252:0:36:color=0x16181d' +
+      ",drawtext=fontfile=.overview-font.ttf:fontsize=12:fontcolor=white:x=8:y=3:text='" + label + "'" +
+      (status ? ",drawtext=fontfile=.overview-font.ttf:fontsize=13:fontcolor=white:x=8:y=20:text='" + status + "'" : '') + '[c' + index + ']');
+  }
+  for (let row = 0; row < rows; row++) {
+    const inputs = Array.from({ length: columns }, (_, col) => '[c' + (row * columns + col) + ']').join('');
+    filters.push(inputs + (columns === 1 ? 'null' : 'hstack=inputs=' + columns) + '[r' + row + ']');
+  }
+  filters.push(Array.from({ length: rows }, (_, row) => '[r' + row + ']').join('') +
+    (rows === 1 ? 'null' : 'vstack=inputs=' + rows) + '[overview]');
+  try {
+    if (installed) await fs.access(executable, constants.R_OK);
+    await fs.copyFile(fontSource, fontFile, constants.COPYFILE_EXCL);
+    await promisify(execFile)(executable, [...args, '-filter_complex', filters.join(';'), '-map', '[overview]',
+      '-frames:v', '1', '-threads', '1', 'overview.png'],
+    { cwd: dir, windowsHide: true, timeout: 20_000, maxBuffer: 64 * 1024 });
+    if (!(await fs.lstat(target)).isFile()) throw new Error('No overview image published.');
+    return { status: 'completed', file: 'overview.png', columns, rows };
+  } catch {
+    await fs.rm(target, { force: true }).catch(() => {});
+    return { status: 'unavailable', message: (installed && !existsSync(executable) ? 'Installed FFmpeg is missing; reinstall Panda Stage from a complete distribution. ' : '') +
+      'Overview PNG composition unavailable; the original PNGs and exact retry receipt remain in this directory.', columns, rows };
+  } finally {
+    await fs.rm(fontFile, { force: true }).catch(() => {});
+  }
+}
 
 async function runStoryboard(descriptor, input, folder) {
   const { session, expectedRevision, projectPage, sampleLimit = projectPage ? 2 : 4, frameIndexesByShot = {}, output, region, cameraMode } = input;
@@ -854,6 +1017,7 @@ async function runStoryboard(descriptor, input, folder) {
             : data.frames.length > sampleLimit)) {
         throw new Error(data.error || 'No completed formal frame receipt for this exact Project, revision and Shot.');
       }
+      record.snapshotId = data.snapshotId;
       for (const frame of data.frames) {
         if (typeof frame.path !== 'string' || path.dirname(path.resolve(frame.path)) !== path.resolve(data.outputPath) ||
           !(await fs.lstat(frame.path)).isFile() || path.extname(frame.path).toLowerCase() !== '.png') {
@@ -866,7 +1030,6 @@ async function runStoryboard(descriptor, input, folder) {
           width: frame.width, height: frame.height,
           reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
       }
-      record.snapshotId = data.snapshotId;
       if (data.renderSettings) record.renderSettings = data.renderSettings;
       if (data.captureRegion) record.captureRegion = data.captureRegion;
       record.status = 'completed';
@@ -875,23 +1038,43 @@ async function runStoryboard(descriptor, input, folder) {
       if (record.code === 'REVISION_CONFLICT' || record.code === 'STALE_SESSION') break;
     }
   }
-  for (const shotId of shotIds.slice(shots.length)) shots.push({ shotId, ...shotDetails?.get(shotId), status: 'not-started', frames: [] });
+  for (const shotId of shotIds.slice(shots.length)) {
+    const indexes = frameIndexesByShot[shotId];
+    shots.push({ shotId, ...shotDetails?.get(shotId), status: 'not-started',
+      samples: indexes ? { kind: 'frames', frameIndexes: indexes } : { kind: 'milestones', limit: sampleLimit }, frames: [] });
+  }
   if (page && shots.some(shot => ['REVISION_CONFLICT', 'STALE_SESSION'].includes(shot.code))) {
     page = { ...page, nextOffset: null, interrupted: true };
   }
-  const allSucceeded = shots.every(shot => shot.status === 'completed');
+  const exactOverview = shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
+  const cells = exactOverview ? shots.map(shot => {
+    const frameIndex = shot.samples.frameIndexes[0];
+    const frame = shot.frames.find(item => item.frameIndex === frameIndex);
+    return { shotId: shot.shotId, frameIndex, ...(shot.name && { name: shot.name }),
+      ...(frame ? { status: 'completed', file: frame.file, snapshotId: shot.snapshotId }
+        : { status: 'missing', reason: shot.message || shot.status }) };
+  }) : undefined;
+  const missing = shots.flatMap(shot => shot.samples.kind === 'frames'
+    ? shot.samples.frameIndexes.filter(index => !shot.frames.some(frame => frame.frameIndex === index))
+      .map(frameIndex => ({ shotId: shot.shotId, frameIndex })) : []);
+  const retry = missing.length ? { session, expectedRevision, shotIds: [...new Set(missing.map(item => item.shotId))],
+    frameIndexesByShot: Object.fromEntries([...new Set(missing.map(item => item.shotId))].map(shotId =>
+      [shotId, missing.filter(item => item.shotId === shotId).map(item => item.frameIndex)])),
+    ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}) } : undefined;
+  const overview = cells ? { ...await composeStoryboardOverview(dir, cells), cells } : undefined;
+  const allSucceeded = shots.every(shot => shot.status === 'completed') && (!overview || overview.status === 'completed');
   const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
-    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots };
+    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots, ...(overview ? { overview } : {}), ...(retry ? { retry, retryGuidance: 'Retry only while the exact session and revision remain current. Otherwise start a new overview; never merge different revisions.' } : {}) };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
   const markup = shots.map((shot, index) => `<section><h2>Shot ${(shot.index ?? index) + 1} · ${htmlEscape(shot.name ?? shot.shotId)}</h2>
     ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}
-    <div class="frames">${shot.frames.map(frame => `<figure><img src="${frame.file}" alt="Shot frame">
-    <figcaption>${htmlEscape(frame.shotTimeMs)} ms · ${htmlEscape(frame.reasons.join(', '))}</figcaption></figure>`).join('')}</div></section>`).join('');
+    <div class="frames">${shot.frames.map(frame => `<figure><a href="${frame.file}"><img src="${frame.file}" alt="Shot frame"></a>
+    <figcaption>F${htmlEscape(frame.frameIndex)} · ${htmlEscape(frame.shotTimeMs)} ms · ${htmlEscape(frame.reasons.join(', '))}</figcaption></figure>`).join('')}</div></section>`).join('');
   const indexPath = path.join(dir, 'index.html');
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
-    `<h1>Storyboard · revision ${expectedRevision}</h1>${markup}`, { flag: 'wx' });
-  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(page ? { page } : {}) } };
+    `<h1>Storyboard · revision ${expectedRevision}</h1>${overview?.file ? '<p><a href="overview.png">Overview PNG</a></p>' : overview ? '<p>' + htmlEscape(overview.message) + '</p>' : ''}${retry ? '<p>Missing exact frames: see manifest.json retry receipt. Retry at this same revision only.</p>' : ''}${markup}`, { flag: 'wx' });
+  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
 }
 
 const libraryBoard = {
@@ -1585,7 +1768,8 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
     });
   }
   let params = {};
-  const paramsLimit = name === 'production.submit' ? 256 * 1024 : 64 * 1024;
+  const largeInput = name === 'production.submit' || name === 'episode.compile';
+  const paramsLimit = largeInput ? LOCAL_PRODUCTION_REQUEST_LIMIT : LOCAL_SHORT_REQUEST_LIMIT;
   const boardCheckpointFile = name === 'library.board' && rawParams === '--params-file' &&
     path.basename(fileParam) === 'remaining.json' && path.basename(path.dirname(path.resolve(fileParam))).startsWith('panda-board-');
   if (rawParams === '--params-file') {
@@ -1600,14 +1784,16 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
         length += bytesRead;
       }
       if (length === buffer.length) throw new Error('Command parameters are too large.');
-      params = JSON.parse(buffer.subarray(0, length).toString('utf8').replace(/^\uFEFF/u, ''));
+      const bytes = buffer.subarray(0, length);
+      params = JSON.parse(largeInput ? decodeProductionParameters(bytes) : bytes.toString('utf8').replace(/^\uFEFF/u, ''));
       if (length > paramsLimit && (!boardCheckpointFile || !Array.isArray(params?.checkpointItems))) {
         throw new Error('Command parameters are too large.');
       }
     } finally { await file.close(); }
   } else if (rawParams) {
     params = name === 'help' && /^[a-z.]+$/u.test(rawParams)
-      ? { command: rawParams } : JSON.parse(rawParams === '-' ? await readStdin(paramsLimit) : rawParams);
+      ? { command: rawParams } : JSON.parse(rawParams === '-' ? largeInput
+        ? await readProductionStdin(input, paramsLimit) : await readStdin(paramsLimit) : rawParams);
   }
   if (!params || Array.isArray(params) || typeof params !== 'object') throw new Error('Parameters must be a JSON object.');
   const folder = options['--image-dir'];
@@ -1620,7 +1806,10 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
   if (name === 'library.place') return placeLibrarySymbol(descriptor, params);
-  const result = name === 'production.submit' ? await submitProduction(descriptor, params) : await command(descriptor, name, params);
+  const episodeCreate = isEpisodeCreateSubmission({ ...params, name });
+  if (name === 'episode.compile' && !episodeCreate && Buffer.byteLength(JSON.stringify(params)) > LOCAL_SHORT_REQUEST_LIMIT)
+    throw new Error('Only episode.compile create submit may exceed the ordinary request limit.');
+  const result = name === 'production.submit' || episodeCreate ? await submitProduction(descriptor, params, name) : await command(descriptor, name, params);
   const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
   if (fullCapabilities && result.ok) {
     result.data.cliFlaBatch = flaBatch;

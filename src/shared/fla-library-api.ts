@@ -515,6 +515,7 @@ export const LibraryMediaPreview = z.object({
   previewRange: ReferenceMediaRangeSchema.optional(),
   motionBase64: z.base64().optional(), motionDurationMs: z.int().positive().optional(), motionMimeType: z.literal('video/webm').optional(),
   pngBase64: z.base64().optional(), audioBase64: z.base64().optional(), mimeType: z.string().optional(),
+  sourceMimeType: z.string().optional(),
   durationMs: z.int().positive().optional(), frameCount: z.int().positive().optional(),
   width: z.int().positive().optional(), height: z.int().positive().optional(), hasAudio: z.boolean().optional(),
   reason: z.string().optional(),
@@ -605,7 +606,8 @@ const Rehearsal = z.strictObject({
 export type ArsenalRehearsal = z.infer<typeof Rehearsal>;
 const CoverData = { pngBase64: z.base64(), frameCount: LibraryMediaPreview.shape.frameCount,
   durationMs: LibraryMediaPreview.shape.durationMs, playCount: LibraryMediaPreview.shape.playCount,
-  animatedImage: LibraryMediaPreview.shape.animatedImage };
+  animatedImage: LibraryMediaPreview.shape.animatedImage,
+  sourceMimeType: LibraryMediaPreview.shape.sourceMimeType, width: LibraryMediaPreview.shape.width, height: LibraryMediaPreview.shape.height };
 export const LibraryVisualExecutionSchema = z.strictObject({
   requestedDevice: z.enum(['cpu', 'gpu-preferred']),
   configuredProvider: z.enum(['cpu', 'dml']).nullable(), physicalDeviceVerified: z.literal(false), gpuFallback: z.boolean(),

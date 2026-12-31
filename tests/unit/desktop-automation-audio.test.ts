@@ -1137,3 +1137,114 @@ it('compares a sourced take by exact dialogue identity without changing protecte
     ],
   } });
 });
+
+it('tries three automatic dialogue arrangements and adopts only the selected line through one rehearsal history entry', () => {
+  const original = fixture();
+  const project = ProjectSchema.parse({ ...original, characters: original.characters.map(character =>
+    character.id === IDS.character ? { ...character, mouthOpenAssetId: IDS.assetChar2 } : character) });
+  const command = open(project, IDS.shot);
+  const created = command({ name: 'dialogue.create', speaker: { kind: 'character', characterId: IDS.character }, text: '试演', pointTimeMs: 200 });
+  if (!created.ok) throw new Error(created.message);
+  const dialogueId = created.data.dialogueId;
+  expect(command({ name: 'dialogue.edit', dialogueId, edit: { kind: 'voice.prepare', source: { assetId, sourceEndMs: 900 } } })).toMatchObject({ ok: true });
+  expect(command({ name: 'dialogue.edit', dialogueId, edit: { kind: 'arrange', startMs: 200 } })).toMatchObject({ ok: true });
+  expect(command({ name: 'mouth.cue', layerId: IDS.layerChar, edit: { kind: 'set', timeMs: 500, state: 'rest' } })).toMatchObject({ ok: true });
+  const base = editorProjectStore.getSnapshot()!;
+  const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+  const state = run({ name: 'state' });
+  if (!state.ok) throw Error(state.message);
+  const rehearsal = (action: Record<string, unknown>) => run({ name: 'rehearsal', session: state.data.session, action });
+  const trial = rehearsal({ kind: 'start', goal: '三档演法', expectedRevision: base.revision, shotIds: [IDS.shot],
+    variants: ['classic', 'natural', 'refined'].map(arrangement => ({ label: arrangement, operations: [
+      { name: 'dialogue.edit', shotId: IDS.shot, dialogueId, edit: { kind: 'speech.arrangement', arrangement } },
+    ] })) });
+  if (!trial.ok) throw new Error(trial.message);
+  expect(editorProjectStore.getSnapshot()).toBe(base);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+  const candidates = trial.data.candidates as { id: string; label: string }[];
+  expect(candidates.map(row => row.label)).toEqual(expect.arrayContaining(['classic', 'natural', 'refined']));
+  for (const candidate of candidates.filter(row => ['classic', 'natural', 'refined'].includes(row.label))) {
+    let seen: Project | undefined;
+    const result = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId, sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
+      command: { name: 'rehearsal', session: state.data.session, action: {
+        kind: 'preview', setId: trial.data.setId, candidateId: candidate.id, shotId: IDS.shot,
+      } },
+    }), preview => { seen = preview; return true; });
+    expect(result).toMatchObject({ ok: true, data: { status: 'previewed' } });
+    expect(seen?.shots[0]?.dialogues.find(line => line.id === dialogueId)?.speechArrangement).toBe(candidate.label);
+    expect(seen?.shots[0]?.audioClips).toEqual(base.project.shots[0]!.audioClips);
+    expect(seen?.shots[0]?.timelineEvents).toEqual(base.project.shots[0]!.timelineEvents);
+    expect(editorProjectStore.getSnapshot()).toBe(base);
+  }
+  const refined = candidates.find(row => row.label === 'refined')!;
+  expect(rehearsal({ kind: 'confirm', setId: trial.data.setId, candidateId: refined.id,
+    expectedRevision: base.revision })).toMatchObject({ ok: true });
+  const installed = editorProjectStore.getSnapshot()!.project;
+  const beforeShot = base.project.shots[0]!;
+  const afterShot = installed.shots[0]!;
+  expect(afterShot).toEqual({ ...beforeShot, dialogues: beforeShot.dialogues.map(line => line.id === dialogueId
+    ? { ...line, speechArrangement: 'refined' } : line) });
+  expect(ProjectSchema.parse(JSON.parse(JSON.stringify(installed))).shots[0]).toEqual(afterShot);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount + 1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(base.project);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(installed);
+  expect(command({ name: 'dialogue.edit', dialogueId, edit: { kind: 'speech.arrangement', arrangement: null } })).toMatchObject({ ok: true });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]).toEqual(beforeShot);
+  const service = new DialogueService();
+  const explicit = service.update(base.project, { shotId: IDS.shot, dialogueId: String(dialogueId), speechPerformance: 'angry' });
+  expect(() => service.setSpeechArrangement(explicit, IDS.shot, String(dialogueId), 'classic')).toThrow('显式演法');
+  const locked = new LayerService().setLocked(base.project, IDS.shot, IDS.layerChar, true);
+  expect(() => service.setSpeechArrangement(locked, IDS.shot, String(dialogueId), 'classic')).toThrow('未锁定');
+});
+
+it.each(['lock', 'explicit', 'disabled', 'rebind', 'ambiguous', 'unrelated'] as const)(
+  'rechecks every scoped automatic arrangement when a director makes a %s change before adoption',
+  (change) => {
+    const service = new DialogueService(), layers = new LayerService();
+    const project = service.createManyTimed(fixture(), { shotId: IDS.shot, lines: [
+      { characterId: IDS.character, speakerLayerId: IDS.layerChar, text: '第一句', startMs: 0, endMs: 500 },
+      { characterId: IDS.character, text: '第二句', startMs: 500, endMs: 1000 },
+    ] }).project;
+    const shot = project.shots[0]!;
+    const second = shot.dialogues[1]!;
+    open(project, shot.id);
+    const base = editorProjectStore.getSnapshot()!;
+    const state = run({ name: 'state' });
+    if (!state.ok) throw Error(state.message);
+    const rehearse = (action: Record<string, unknown>) => run({ name: 'rehearsal', session: state.data.session, action });
+    const trial = rehearse({ kind: 'start', goal: '本镜演法', expectedRevision: base.revision, shotIds: [shot.id], variants: [{
+      label: '经典沙雕', operations: shot.dialogues.map(line => ({ name: 'dialogue.edit', shotId: shot.id, dialogueId: line.id,
+        edit: { kind: 'speech.arrangement', arrangement: 'classic' } })),
+    }] });
+    if (!trial.ok) throw Error(trial.message);
+    const candidate = (trial.data.candidates as Array<{ id: string; changed: number }>).find(row => row.changed > 0)!;
+    expect(candidate).toBeDefined();
+    expect(editorProjectStore.getSnapshot()).toBe(base);
+    editorProjectStore.editProject(current => {
+      if (change === 'lock') return layers.setLocked(current, shot.id, IDS.layerChar, true);
+      if (change === 'explicit') return service.update(current, { shotId: shot.id, dialogueId: second.id, speechPerformance: 'angry' });
+      if (change === 'disabled') return service.update(current, { shotId: shot.id, dialogueId: second.id, autoSpeechDisabled: true });
+      if (change === 'unrelated') return service.update(current, { shotId: shot.id, dialogueId: second.id, text: '新手改台词' });
+      const added = layers.duplicateLayer(current, shot.id, IDS.layerChar);
+      return change === 'rebind'
+        ? service.update(added.project, { shotId: shot.id, dialogueId: second.id, speakerLayerId: added.layer.id })
+        : added.project;
+    });
+    const afterManualEdit = editorProjectStore.getSnapshot()!;
+    const undoCount = editorProjectStore.history.getSnapshot().undoCount;
+    const result = rehearse({ kind: 'confirm', setId: trial.data.setId, candidateId: candidate.id,
+      expectedRevision: afterManualEdit.revision });
+    if (change === 'unrelated') {
+      expect(result).toMatchObject({ ok: true, data: { changed: true } });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual(
+        afterManualEdit.project.shots[0]!.dialogues.map(line => ({ ...line, speechArrangement: 'classic' })));
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount + 1);
+    } else {
+      expect(result).toMatchObject({ ok: true, data: { status: 'conflict' } });
+      expect(editorProjectStore.getSnapshot()).toBe(afterManualEdit);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoCount);
+    }
+  });

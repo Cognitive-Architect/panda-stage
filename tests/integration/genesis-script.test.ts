@@ -390,6 +390,59 @@ it('uses the real CLI script token to commit the same Main candidate through one
   }
 });
 
+it('replays a partially changed accepted script sheet from durable mappings after reopen without a new save or history entry', async () => {
+  const { root, projects, scripts, editor, sync, capture } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const script = TWO_SHOTS.replace('表演：\n1｜角色动作｜挥手\n', '').replace('\n表演：\n2｜淡入', '');
+  const dialogueDurationByOrdinal = { '1': 800, '2': 800 };
+  const original = capture();
+  const initial = scripts.plan({ ...original, script, dialogueDurationByOrdinal });
+  if (!initial.ok) throw new Error(initial.message);
+  const saved = await controller.startScript({ ...original, token: initial.token, allowPartialConfirm: false },
+    sync, request => scripts.commit(request), '生成两镜', () => true);
+  if (!saved.ok) throw new Error(saved.message);
+  const sourceId = saved.project.genesisScriptSources![0]!.id;
+  const [first, second] = saved.project.shots;
+  const modified = script.replace('再见。', '下次见。');
+  const update = { sourceId, blocks: { '1': first!.id, '2': second!.id },
+    dialogues: { '1': first!.dialogues[0]!.id, '2': second!.dialogues[0]!.id } };
+  const context = capture();
+  const plan = scripts.plan({ ...context, script: modified, dialogueDurationByOrdinal, update });
+  if (!plan.ok) throw new Error(plan.message);
+  expect(plan.update).toMatchObject({ changed: true, hasIssues: false, changedShotIds: [second!.id] });
+  const adopted = await controller.startScript({ ...context, token: plan.token, updateSourceId: sourceId, allowPartialConfirm: false },
+    sync, request => scripts.commit(request), '修改第二镜', () => true);
+  if (!adopted.ok) throw new Error(adopted.message);
+  expect(adopted.project.shots[0]).toEqual(first);
+  expect(adopted.project.shots[1]!.dialogues[0]).toMatchObject({ id: second!.dialogues[0]!.id, text: '下次见。' });
+
+  const reopened = (await projects.openReadOnly(root)).project;
+  const assetsBefore = await readdir(path.join(root, 'assets'));
+  editor.open(root, reopened);
+  const live = editor.getSnapshot()!;
+  const freshContext = { projectRoot: root, project: live.project, baseRevision: live.revision, openInstanceId: editor.getProjectInstanceId()! };
+  const autosave = new AutosaveService({ recoveryService: new RecoveryService(),
+    clock: { setInterval: () => 0 as unknown as ReturnType<typeof setInterval>, clearInterval: () => undefined } });
+  const syncReopened = async () => { const current = editor.getSnapshot()!; autosave.track({ projectRoot: root,
+    project: current.project, revision: current.revision, dirty: current.dirty, openInstanceId: freshContext.openInstanceId }); };
+  await syncReopened();
+  const getSnapshot = (projectRoot: string) => autosave.getProjectSnapshot(projectRoot);
+  const restarted = new GenesisScriptService({ projects, importer: new AssetImportService({ projectService: projects, getCurrentProjectSnapshot: getSnapshot }),
+    getSnapshot, getSavedProject: projectRoot => autosave.getSavedProjectForRoot(projectRoot),
+    settleRecoveredSave: (projectRoot, project, baseRevision, instance) => autosave.settleRecoveredFormalSave(projectRoot, project, baseRevision, instance) });
+  const replay = restarted.plan({ ...freshContext, script: modified, dialogueDurationByOrdinal, update: { sourceId } });
+  if (!replay.ok) throw new Error(replay.message);
+  expect(replay.update).toMatchObject({ changed: false, hasIssues: false, changedShotIds: [], createdShotIds: [] });
+  expect(replay.update?.rows.map(row => row.targetId)).toEqual([first!.id, first!.dialogues[0]!.id, second!.id, second!.dialogues[0]!.id]);
+  const repeated = await new GenesisActorCreationController(editor).startScript({ ...freshContext, token: replay.token,
+    updateSourceId: sourceId, allowPartialConfirm: false }, syncReopened, request => restarted.commit(request), '重复确认同稿', () => true);
+  expect(repeated).toMatchObject({ ok: true, changed: false, savedRevision: live.revision });
+  expect(editor.getSnapshot()).toEqual(live);
+  expect(editor.history.getSnapshot().undoCount).toBe(0);
+  expect(await readdir(path.join(root, 'assets'))).toEqual(assetsBefore);
+  expect((await projects.openReadOnly(root)).project).toEqual(reopened);
+});
+
 it('keeps a default actor when a requested face is missing and binds the only surviving duplicate slot', async () => {
   const { scripts, capture, editor, sync, root, projects } = await harness();
   const controller = new GenesisActorCreationController(editor);

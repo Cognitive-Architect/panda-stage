@@ -14,6 +14,7 @@ import type { Shot } from '../../src/domain/models/shot';
 import { ComicPerfCueSchema, type ComicPerfCue } from '../../src/domain/models/comicPerfCue';
 import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 import { randomUUID } from 'node:crypto';
+import { listenerEndLeadFixture } from '../helpers/listenerEndLeadFixture';
 import { DEFAULT_PARTICLE_EMITTER } from '../../src/domain/models/particleEmitter';
 import { setParticleEmitter } from '../../src/domain/services/ParticleEmitterService';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
@@ -804,6 +805,57 @@ it('uses explicitly authored action and SFX anchors for independent listener cha
   expect(() => trial({ kind: 'sfx', clipId, anchor: 'clip-start' }, 'immediate')).toThrow();
   expect(() => trial({ kind: 'action', eventId: randomUUID() }, 'immediate')).toThrow();
   expect(ComicPerfCueSchema.safeParse({ listenerGaze: { ...selection, dialogueId, eventTrigger: { kind: 'action', eventId: triggerId }, mode: 'immediate' } }).success).toBe(false);
+});
+
+it('compares an explicit lead before the selected dialogue end for only the named occurrence, previews and adopts native expression keys', async () => {
+  const { source, listener, dialogueId, authored } = listenerEndLeadFixture();
+  const shot = source.shots[0]!;
+  editorProjectStore.open('listener-before-end.pandastage', source);
+  const before = editorProjectStore.getSnapshot()!, sessionId = randomUUID();
+  const session = { sessionId, projectId: source.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host), seen: Project[] = [];
+  const run: Parameters<Parameters<Parameters<typeof ComicBeatControls>[0]['dispatch']>[0]>[0] = async action => {
+    const response = executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({ sessionId, requestId: randomUUID(), appVersion: 'test',
+      deadlineMs: Date.now() + 5000, command: { name: 'rehearsal', session, action } }), model => { seen.push(model); return true; });
+    if (!response.ok) throw Error(response.message);
+    return response.data;
+  };
+  let task: Promise<void> | undefined;
+  const dispatch: Parameters<typeof ComicBeatControls>[0]['dispatch'] = work => { task = work(run); };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  try {
+    await act(() => root.render(createElement(ComicBeatControls, { shot, project: source, characters: source.characters, revision: before.revision,
+      blocked: false, dispatch, release: async id => { await run({ kind: 'release', setId: id }); } })));
+    const select = (label: string, value: string) => {
+      const node = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith(label))!.querySelector('select')!;
+      act(() => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); });
+    };
+    select('触发对白原声', dialogueId); select('作者知情标记', 'heard');
+    select('表情听者', listener); select('听者表情', IDS.expressionAngry);
+    const lead = [...host.querySelectorAll('label')].find(row => row.textContent?.startsWith('句尾提前帧数'))!.querySelector('input')!;
+    act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(lead, '8');
+      lead.dispatchEvent(new Event('input', { bubbles: true })); });
+    const start = [...host.querySelectorAll('button')].find(node => node.textContent === '匿名比较三版')!;
+    expect(start.disabled).toBe(false);
+    await act(async () => { start.click(); await task; });
+    const rows = [...host.querySelectorAll('span')].filter(node => /^方案 [123]$/u.test(node.textContent ?? '')).map(node => node.parentElement!);
+    expect(rows).toHaveLength(3);
+    let chosen: HTMLElement | undefined;
+    for (const row of rows) {
+      await act(async () => { [...row.querySelectorAll('button')].find(node => node.textContent === '原速带声回看')!.click(); await task; });
+      if (seen.at(-1)?.shots[0]!.timelineEvents.some(event => event.layerId === listener && event.startMs === 667)) chosen = row;
+    }
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(chosen).toBeDefined();
+    await act(async () => { [...chosen!.querySelectorAll('button')].find(node => node.textContent === '采纳此版')!.click(); await task; });
+    const accepted = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(accepted.timelineEvents.filter(row => row.layerId === listener)).toEqual([expect.objectContaining({ startMs: 667, type: 'expression', expressionId: IDS.expressionAngry }),
+      expect.objectContaining({ startMs: 833, type: 'expression', expressionId: IDS.expressionNormal })]);
+    expect({ ...accepted, timelineEvents: [authored] }).toEqual(shot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(source.shots);
+  } finally { act(() => root.unmount()); host.remove(); editorProjectStore.clear(); vi.unstubAllGlobals(); }
 });
 
 it('creates immediate and delayed expression candidates from a named SFX anchor, previews and adopts only the selected listener channel', async () => {

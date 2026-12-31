@@ -67,6 +67,19 @@ describe('Issue #402 Stage F presentation contract', () => {
     );
   });
 
+  it('identifies the source frame and bounded gradient stroke reason without exposing raw internals', () => {
+    const unsupportedReason = 'Shape sensitive-shape-id StrokeStyle 3 has unsupported linear-gradient SolidStroke semantics with unproven defaults or paint properties; P2-C07 adds evidence-bounded fixed-width linear-gradient paint';
+    const html = renderToStaticMarkup(createElement(FlaStageF2UnavailableDetails, {
+      entry: { ...unavailableEntry, target: { ...unavailableEntry.target, selectedFrameIndex: 1 }, unsupportedReason },
+    }));
+    expect(html).toContain('源帧：第 2 帧');
+    expect(html).toContain('渐变描边（样式 3）');
+    expect(html).toContain('尚不能确认默认值或绘制属性');
+    expect(html).not.toContain('sensitive-shape-id');
+    expect(html).not.toContain('P2-C07');
+    expect(boundedUnsupportedReason('Shape source StrokeStyle 7 has an invalid or out-of-order gradient stop ratio')).toContain('渐变描边（样式 7）的色标位置无效或顺序错误');
+  });
+
   it('places the three F3 elements in a dialog and keeps diagnostics in closed details', () => {
     const html = renderToStaticMarkup(
       createElement(FlaStageF3Blocked, { response: blockedResponse, onClose: () => undefined }),

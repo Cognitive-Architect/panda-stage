@@ -130,6 +130,40 @@ it.each([
 });
 
 it.each([
+  { script: installedCli, platform: 'win32', override: 'C:\\untrusted\\ffmpeg.exe', expected: 'C:\\动画工具\\resources\\media\\ffmpeg.exe', installed: true },
+  { script: installedCli, platform: 'win32', override: undefined, expected: 'C:\\动画工具\\resources\\media\\ffmpeg.exe', installed: true },
+  { script: sourceCli, platform: 'win32', override: 'C:\\dev-tools\\ffmpeg.exe', expected: 'C:\\dev-tools\\ffmpeg.exe', installed: false },
+  { script: sourceCli, platform: 'linux', override: undefined, expected: 'ffmpeg', installed: false },
+])('selects storyboard media executable exclusively from installed resources when packaged ($platform, $installed, $override)', ({ script, platform, override, expected, installed }) => {
+  const existsSync = vi.fn(() => false);
+  const imports = (id: string) => id === 'node:fs' ? { ...require(id), existsSync } : require(id);
+  const result = runInNewContext(readFileSync('scripts/panda-live.cjs', 'utf8') + '\nresolveStoryboardMediaExecutable();', {
+    require: imports, module: { exports: {} }, __filename: script, process: { platform, env: { PANDA_STAGE_FFMPEG_PATH: override } },
+  });
+  expect(result).toEqual({ executable: expected, installed });
+  if (installed) expect(existsSync).not.toHaveBeenCalled();
+});
+
+it('reports missing installed storyboard media without starting an override executable', async () => {
+  const access = vi.fn(async () => { throw new Error('Missing bundled resource'); });
+  const execFile = vi.fn();
+  const imports = (id: string) => {
+    if (id === 'node:fs') return { ...require(id), existsSync: () => false };
+    if (id === 'node:fs/promises') return { access, rm: vi.fn(async () => {}) };
+    if (id === 'node:child_process') return { execFile };
+    return require(id);
+  };
+  const result = await runInNewContext(readFileSync('scripts/panda-live.cjs', 'utf8') +
+    '\ncomposeStoryboardOverview("output", [{shotId:"shot",frameIndex:12},{shotId:"other",frameIndex:12}]);', {
+      require: imports, module: { exports: {} }, __filename: installedCli,
+      process: { platform: 'win32', env: { PANDA_STAGE_FFMPEG_PATH: 'C:\\untrusted\\ffmpeg.exe' } },
+    });
+  expect(access).toHaveBeenCalledExactlyOnceWith('C:\\动画工具\\resources\\media\\ffmpeg.exe', expect.any(Number));
+  expect(execFile).not.toHaveBeenCalled();
+  expect(result).toMatchObject({ status: 'unavailable', message: expect.stringContaining('reinstall Panda Stage') });
+});
+
+it.each([
   [true, ['Panda Stage.exe'], undefined, 'bundle.js'],
   [true, ['Panda Stage.exe'], '0', 'bundle.js'],
   [false, ['electron', '--panda-stage-cli', '--', 'sessions'], undefined, 'index.js'],

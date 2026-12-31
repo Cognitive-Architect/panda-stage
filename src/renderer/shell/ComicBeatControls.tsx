@@ -52,7 +52,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   const [ensembleOffset, setEnsembleOffset] = useState(0);
   const [silentListener, setSilentListener] = useState('');
 
-  const [expression, setExpression] = useState({ listener: '', face: '', hold: 4 });
+  const [expression, setExpression] = useState({ listener: '', face: '', hold: 4, beforeEnd: 0 });
   const [effects, setEffects] = useState<string[]>([]);
   const [dialogueId, setDialogue] = useState('');
   const [visualDialogueId, setVisualDialogue] = useState('');
@@ -155,10 +155,12 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
   }) : [];
   const expressionActor = expressionActors.find(row => row.layer.id === expression.listener);
   const expressionReady = !!expressionActor?.actor.expressions?.some(row => row.id === expression.face) && Number.isInteger(expression.hold) && expression.hold > 0 && expression.hold <= 120;
+  const beforeEndFrames = listenLine ? expression.beforeEnd : 0;
+  const expressionTrialReady = expressionReady && Number.isInteger(beforeEndFrames) && beforeEndFrames >= 0 && beforeEndFrames <= 120;
   const gazeTargets = reactionShot.layers.filter(layer => layer.id !== reactionShot.backgroundLayerId &&
     (layer.source.kind === 'asset' || layer.source.kind === 'animation'));
   const knowledgeLabels = { saw: '已看见', heard: '已听见', misread: '误解', pretends: '假装知道', unaware: '尚不知情' } as const;
-  const trialModeReady = !privateAppearance && !!triggerInput && !!knowledge && (!!listenerReaction || expressionReady || !!gazeActor && !!gaze.target && !!gaze.head && !!gaze.eye);
+  const trialModeReady = !privateAppearance && !!triggerInput && !!knowledge && (!!listenerReaction || expressionTrialReady || !!gazeActor && !!gaze.target && !!gaze.head && !!gaze.eye);
   const members = ensemble?.members ?? [];
   const ensembleEditable = !ensemble || ensemble.revision === revision;
   const addMember = (member: ComicListenerEnsemble['members'][number]) => {
@@ -335,7 +337,7 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
         }}><option value="">独立完整源镜</option>{appearances.map(row => <option key={row.occurrenceId} value={row.occurrenceId}>第 {row.index} 次出场 · 私有演法</option>)}</select></label>}
         {privateAppearance && !privateAvailable && <p>此出场的演法、变速或保护关系不支持独立换脸，保留原版。</p>}
         {privateAvailable && <p>本次出场仅试演整脸换表情，其它出场与原镜保持。</p>}
-        <label>触发对白原声／动作／拟音<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setEnsemble(undefined); setSilentListener(''); setListenReaction(''); setKnowledge(''); setExpression(previous => ({ ...previous, listener: '', face: '' })); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' })); }}>
+        <label>触发对白原声／动作／拟音<select value={listenLineId} onChange={event => { setListenLine(event.target.value); setEnsemble(undefined); setSilentListener(''); setListenReaction(''); setKnowledge(''); setExpression(previous => ({ ...previous, listener: '', face: '', beforeEnd: 0 })); setGaze(previous => ({ ...previous, listener: '', target: '', head: '', eye: '' })); }}>
           <option value="">选择明确触发</option>{reactionShot.dialogues.filter(row => row.speakerLayerId && row.audioClipId && !row.voiceSplice).map(row =>
             <option key={row.id} value={row.id}>{row.text.slice(0, 60)}</option>)}
           {eventOptions.map(row => <option key={row.key} value={row.key}>{row.label}</option>)}</select></label>
@@ -372,7 +374,9 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
           }}><option value="">选择可独立换脸角色</option>{expressionActors.map(row => <option key={row.layer.id} value={row.layer.id}>{row.layer.name}</option>)}</select></label>
           {expressionActor && <><label>听者表情<select value={expression.face} onChange={event => setExpression(previous => ({ ...previous, face: event.target.value }))}>
             <option value="">选择实际表情</option>{expressionActor.actor.expressions?.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
-            <label>表情持续帧数<input type="number" min={1} max={120} value={expression.hold} onChange={event => setExpression(previous => ({ ...previous, hold: Number(event.target.value) }))} /></label></>}
+            <label>表情持续帧数<input type="number" min={1} max={120} value={expression.hold} onChange={event => setExpression(previous => ({ ...previous, hold: Number(event.target.value) }))} /></label>
+            {listenLine && !privateAppearance && <label>句尾提前帧数（独立试演，0 为句首）<input type="number" min={0} max={120}
+              value={expression.beforeEnd} onChange={event => setExpression(previous => ({ ...previous, beforeEnd: Number(event.target.value) }))} /></label>}</>}
         </details>}
         {project && triggerInput && <details><summary>多人共同节拍</summary>
           <p>用上方明确知情及表情、眼神／偏头设置加入听者；不参与者保留原编排。不同帧数决定先后。</p>
@@ -433,13 +437,14 @@ export function ComicBeatControls({ shot, project, characters = [], revision, bl
             setLocalObservationId(undefined); setSeen([]); setNotice(''); setPartial(undefined);
           })}>试演多人反应</Button>
         </details>}
-        <p>{listenerReaction ? '原编排、晚两帧、略去所选反应。' : expressionReady ? '原版、立即换脸、停顿两帧再换脸，随后恢复。' : '保留原版、立即看向目标、停顿两帧再看。'} 只调整指定通道；不猜剧情。</p>
+        <p>{listenerReaction ? '原编排、晚两帧、略去所选反应。' : expressionReady ? (beforeEndFrames > 0 ? '原版、句尾前换脸、晚两帧换脸，随后恢复。' : '原版、立即换脸、停顿两帧再换脸，随后恢复。') : '保留原版、立即看向目标、停顿两帧再看。'} 只调整指定通道；不猜剧情。</p>
         <Button disabled={blocked || !trialModeReady} onClick={() => dispatch(async run => {
           if (!triggerInput || !knowledge) return;
           const inputs: ComicPerfCue[] = listenerReaction ? (['delay-two', 'omit'] as const).map(mode => ({
             listenerReaction: { ...triggerInput, listenerLayerId: listenerReaction.layerId, eventId: listenerReaction.id, knowledge, mode },
-          })) : expressionReady ? (['immediate', 'pause-two'] as const).map(mode => ({ listenerExpression: {
-            ...triggerInput, listenerLayerId: expression.listener, expressionId: expression.face, holdFrames: expression.hold, knowledge, mode,
+          })) : expressionTrialReady ? (['immediate', 'pause-two'] as const).map(mode => ({ listenerExpression: {
+            ...triggerInput, listenerLayerId: expression.listener, expressionId: expression.face, holdFrames: expression.hold,
+            ...(beforeEndFrames > 0 && { beforeEndFrames }), knowledge, mode,
           } })) : (['immediate', 'pause-two'] as const).map(mode => ({ listenerGaze: {
             ...triggerInput, listenerLayerId: gaze.listener, targetLayerId: gaze.target, originPartId: gaze.head,
             ...(gaze.eye !== 'head-only' && { eyePartId: gaze.eye }), knowledge, holdFrames: gaze.hold, travel: gaze.travel, mode,

@@ -5,7 +5,7 @@ import type { AnimationFrame, ProjectAnimationDefinition } from '../models/anima
 import { isTalkingAnimationPlaybackInRange, resolveConfiguredAnimationFrameIndex, resolveFlaGraphicPreviewTimeline, sampleTimedFrames, timedPlaybackFrames } from './animationSourceTimeline';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { findAnimationById, findAssetById } from './projectCollectionIndex';
-import { isFlaGraphicDefinition, type Character, type CharacterFaceSource, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
+import { isFlaGraphicDefinition, resolveMouthVisualSource, type Character, type CharacterFaceSource, type MouthPose, type MouthPoseSource, type Project, type TalkingAnimationPlayback } from '../models';
 
 type ResolvedFace = {
   width: number;
@@ -14,6 +14,50 @@ type ResolvedFace = {
   flaGraphic?: NonNullable<ReturnType<typeof evaluateFlaGraphicVisual>>;
   rasterFrame?: AnimationFrame;
 };
+
+/** Only explicit whole-face sources suppress a separate mouth. Transparent expressions stay independent. */
+export function isWholeFaceMouthSource(character: Character, source: MouthPoseSource): boolean {
+  const matches = (other: MouthPoseSource | null) => source.kind === 'image'
+    ? other?.kind === 'image' && other.assetId === source.assetId
+    : other?.kind === 'fla-graphic' && other.animationId === source.animationId &&
+      other.firstFrame === source.firstFrame && (other.internalTimeMs ?? 0) === (source.internalTimeMs ?? 0);
+  return matches(resolveMouthVisualSource(character)) ||
+    Boolean(character.mouthPoseSet?.poses.some(pose => pose.target.kind === 'face' && matches(pose.source)));
+}
+
+/** A two-state cue can drive a separate mouth without a whole-face open image. */
+export function independentMouthPair(character: Character) {
+  const set = character.mouthPoseSet;
+  if (character.mode !== 'adaptive-parts' || !character.faceBinding?.keepBase || set?.driveMode !== 'mouth-poses') return;
+  const rest = set.poses.find(pose => pose.id === set.restPoseId);
+  if (rest?.target.kind !== 'mouth' || rest.target.partId === character.faceBinding.targetPartId) return;
+  const mapping = set.analyzerMapping;
+  // New sets map every category to rest. Reuse a configured opening on this same Part.
+  const candidates = mapping.open === rest.id ? [mapping.wide, mapping.round] : [mapping.open];
+  for (const id of candidates) {
+    const open = set.poses.find(pose => pose.id === id);
+    if (open?.target.kind === 'mouth' && open.id !== rest.id && open.target.partId === rest.target.partId) {
+      return { rest, open };
+    }
+  }
+}
+
+/** Only the actor's mapped openings on the same artwork are interchangeable. */
+export function compatibleMouthOpenings(character: Character, pose: MouthPose): MouthPose[] {
+  const set = character.mouthPoseSet;
+  const target = pose.target;
+  if (!set || target.kind !== 'mouth' || set.restPoseId === pose.id) return [];
+  const { open, wide, round, closed } = set.analyzerMapping;
+  const ids = new Set([open, wide, round]);
+  if (!ids.delete(pose.id)) return [];
+  ids.delete(set.restPoseId);
+  ids.delete(closed);
+  return [...ids].flatMap(id => {
+    const candidate = set.poses.find(other => other.id === id);
+    return candidate?.target.kind === 'mouth' && candidate.target.partId === target.partId &&
+      !isWholeFaceMouthSource(character, candidate.source) ? [candidate] : [];
+  });
+}
 
 export function findTalkingAnimation(project: Project, animationId: string | undefined): ProjectAnimationDefinition | undefined {
   return findAnimationById(project.animations, animationId);

@@ -161,6 +161,14 @@ describe('asset import floating feedback', () => {
     )).toBeNull();
   });
 
+  it('identifies a failed item by input number when two selected names are identical', () => {
+    const feedback = createAssetImportFeedback(completed([
+      { ...result('imported', 'same.png'), inputIndex: 0 },
+      { ...result('rejected', 'same.png'), inputIndex: 1, message: '该来源无法读取。' },
+    ]), 'ignored');
+    expect(feedback?.details).toEqual([{ sourceName: '第 2 项 · same.png', message: '该来源无法读取。' }]);
+  });
+
   it('creates progress feedback without auto-dismiss', () => {
     expect(createAssetImportProgressFeedback()).toEqual({
       kind: 'progress',

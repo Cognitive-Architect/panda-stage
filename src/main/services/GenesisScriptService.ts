@@ -11,7 +11,7 @@ import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveProjectAssetPath } from './project-asset-path';
 import type { ImageAsset } from '../../domain/models/asset';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
-import { captureGenesisScriptSource, genesisUsesDirectorBaseline, planGenesisScriptUpdate, retainGenesisActionDependencies, settleGenesisScriptMaterialization,
+import { genesisScriptUpdateCandidateBase, captureGenesisScriptSource, genesisUsesDirectorBaseline, planGenesisScriptUpdate, retainGenesisActionDependencies, settleGenesisScriptMaterialization,
   type GenesisScriptUpdatePlan, type MissingDialogueRecording } from '../../domain/scene/genesisScriptUpdate';
 import { extractSharedSceneFromShot, linkExistingShotToSharedScene } from '../../domain/services/SharedSceneService';
 import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
@@ -112,9 +112,7 @@ export class GenesisScriptService {
       const sharedActorArt = new Map<string, ImageAsset>();
       // Updating matches authoritative formal IDs later; the creation planner must
       // not mistake a matching Shot name for a duplicate new Shot.
-      let candidateBase: Project = request.update ? { ...request.project, shots: [],
-        editorialSequences: undefined, activeEditorialSequenceId: undefined, shotFinals: undefined, shotTakes: undefined,
-        shotSplitReceipts: undefined, genesisScriptSources: undefined } : request.project;
+      let candidateBase: Project = request.update ? genesisScriptUpdateCandidateBase(request.project) : request.project;
       const addImage = (name: string, bytes: Uint8Array, usage: ImageAsset['usage']): ImageAsset => {
         const sha256 = createHash('sha256').update(bytes).digest('hex');
         const encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);

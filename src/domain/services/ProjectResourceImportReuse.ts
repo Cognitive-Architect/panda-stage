@@ -31,7 +31,7 @@ export interface ProjectResourceReusableDefinition {
   readonly targetName: string;
   readonly partIdMap?: Readonly<Record<string, string>>;
   readonly actionIdMap?: Readonly<Record<string, string>>;
-  readonly voiceProfileId?: string;
+  readonly voiceProfileIdMap?: Readonly<Record<string, string>>;
   readonly dependencyAnimationIds: readonly string[];
   readonly dependencyAssetIds: readonly string[];
 }
@@ -525,19 +525,30 @@ function evaluateAnimationCompatibility(
   return { ok: true, assetPairs };
 }
 
-function compareVoiceProfile(
-  src: VoiceProfile | undefined,
-  tgt: VoiceProfile | undefined,
-  targetCharacterId: string,
-): boolean {
-  if (!src || !tgt) return false;
-  if (tgt.characterId !== targetCharacterId) return false;
-  return (
-    src.name === tgt.name &&
-    src.locale === tgt.locale &&
-    src.rate === tgt.rate &&
-    src.pitch === tgt.pitch
-  );
+/** Voice IDs are local to the owning Character. A definition may be reused
+ * only when its default and every alternate profile have an exact, unique
+ * target counterpart. Equal display names alone do not identify a voice. */
+function matchVoiceProfiles(sourceProject: Project, sourceChar: Character,
+  targetProject: Project, targetChar: Character): Record<string, string> | null {
+  const source = sourceProject.voiceProfiles.filter(row => row.characterId === sourceChar.id);
+  const target = targetProject.voiceProfiles.filter(row => row.characterId === targetChar.id);
+  if (!source.length || source.length !== target.length) return null;
+  const comparable = ({ id, characterId, ...settings }: VoiceProfile) => {
+    void id; void characterId;
+    return settings;
+  };
+  const pairs = new Map<string, string>();
+  const usedTargets = new Set<string>();
+  for (const profile of source) {
+    const isDefault = profile.id === sourceChar.defaultVoiceProfileId;
+    const matches = target.filter(candidate => (candidate.id === targetChar.defaultVoiceProfileId) === isDefault &&
+      stableJsonEqual(comparable(profile), comparable(candidate)));
+    if (matches.length !== 1 || usedTargets.has(matches[0]!.id)) return null;
+    usedTargets.add(matches[0]!.id);
+    pairs.set(profile.id, matches[0]!.id);
+  }
+  if (pairs.get(sourceChar.defaultVoiceProfileId) !== targetChar.defaultVoiceProfileId) return null;
+  return Object.fromEntries(pairs);
 }
 
 function validateBijectiveIdMap(
@@ -725,8 +736,9 @@ function compareActions(
         }
       }
     } else if (!('kind' in sa) && !('kind' in ta)) {
-      const { id: _sid, animationId: sAnim, ...sRest } = sa;
-      const { id: _tid, animationId: tAnim, ...tRest } = ta;
+      const { id: _sid, animationId: sAnim, nativeFaceFrameOffsets: sOffsets, ...sRest } = sa;
+      const { id: _tid, animationId: tAnim, nativeFaceFrameOffsets: tOffsets, ...tRest } = ta;
+      if (!stableJsonEqual(sOffsets?.map(row => ({ ...row, targetPartId: partIdMap.get(row.targetPartId) })) ?? [], tOffsets ?? [])) return false;
       void _sid;
       void _tid;
       if (!stableJsonEqual(sRest, tRest) || !checkAnim(sAnim, tAnim)) {
@@ -908,6 +920,7 @@ function evaluateCharacterCompatibility(options: {
       ok: true;
       partIdMap?: Record<string, string>;
       actionIdMap?: Record<string, string>;
+      voiceProfileIdMap: Record<string, string>;
       dependencyAnimationIds: string[];
       assetPairs: Map<string, string>;
     }
@@ -956,26 +969,22 @@ function evaluateCharacterCompatibility(options: {
   if (
     sourceChar.defaultScale !== targetChar.defaultScale ||
     sourceChar.defaultFlipX !== targetChar.defaultFlipX ||
-    srcHeadMotion !== tgtHeadMotion
+    srcHeadMotion !== tgtHeadMotion ||
+    sourceChar.defaultSpeechPerformance !== targetChar.defaultSpeechPerformance
   ) {
     return {
       ok: false,
       code: 'TARGET_MODIFIED',
-      reason: '角色默认缩放、翻转或口型头部摆动设置已变化，将复制为独立定义。',
+      reason: '角色默认缩放、翻转、说话演法或口型头部摆动设置已变化，将复制为独立定义。',
     };
   }
 
-  const srcVoice = sourceProject.voiceProfiles.find(
-    (v) => v.id === sourceChar.defaultVoiceProfileId,
-  );
-  const tgtVoice = targetProject.voiceProfiles.find(
-    (v) => v.id === targetChar.defaultVoiceProfileId,
-  );
-  if (!compareVoiceProfile(srcVoice, tgtVoice, targetChar.id)) {
+  const voiceProfileIdMap = matchVoiceProfiles(sourceProject, sourceChar, targetProject, targetChar);
+  if (!voiceProfileIdMap) {
     return {
       ok: false,
       code: 'SOURCE_OR_DEPENDENCY_CHANGED',
-      reason: '角色配音档案已变化，将复制为独立定义。',
+      reason: '角色声音配置已变化或无法唯一对应，将复制为独立定义。',
     };
   }
 
@@ -1137,41 +1146,6 @@ function evaluateCharacterCompatibility(options: {
             };
           }
         }
-      }
-    }
-
-    // faceBinding
-    if (Boolean(sourceChar.faceBinding) !== Boolean(targetChar.faceBinding)) {
-      return {
-        ok: false,
-        code: 'TARGET_MODIFIED',
-        reason: '角色面部绑定已变化，将复制为独立定义。',
-      };
-    }
-    if (sourceChar.faceBinding && targetChar.faceBinding) {
-      const {
-        targetPartId: sTgt,
-        replacePartIds: sRep,
-        ...sFbRest
-      } = sourceChar.faceBinding;
-      const {
-        targetPartId: tTgt,
-        replacePartIds: tRep,
-        ...tFbRest
-      } = targetChar.faceBinding;
-      if (
-        partIdMap.get(sTgt) !== tTgt ||
-        !stableJsonEqual(
-          sRep.map((id) => partIdMap.get(id)),
-          tRep,
-        ) ||
-        !stableJsonEqual(sFbRest, tFbRest)
-      ) {
-        return {
-          ok: false,
-          code: 'TARGET_MODIFIED',
-          reason: '角色面部绑定参数已变化，将复制为独立定义。',
-        };
       }
     }
 
@@ -1404,6 +1378,51 @@ function evaluateCharacterCompatibility(options: {
     };
   }
 
+  // A repeated import has new Part and Expression IDs, even when the
+  // authored placement values are identical.
+  if (sourceChar.mode === 'adaptive-parts' && targetChar.mode === 'adaptive-parts') {
+    if (Boolean(sourceChar.faceBinding) !== Boolean(targetChar.faceBinding)) {
+      return {
+        ok: false,
+        code: 'TARGET_MODIFIED',
+        reason: '角色面部绑定已变化，将复制为独立定义。',
+      };
+    }
+    if (sourceChar.faceBinding && targetChar.faceBinding) {
+      const {
+        targetPartId: sTgt,
+        replacePartIds: sRep,
+        expressionPlacements: sPlacements = {},
+        ...sFbRest
+      } = sourceChar.faceBinding;
+      const {
+        targetPartId: tTgt,
+        replacePartIds: tRep,
+        expressionPlacements: tPlacements = {},
+        ...tFbRest
+      } = targetChar.faceBinding;
+      if (
+        partIdMap.get(sTgt) !== tTgt ||
+        !stableJsonEqual(
+          sRep.map((id) => partIdMap.get(id)),
+          tRep,
+        ) ||
+        !stableJsonEqual(sFbRest, tFbRest) ||
+        Object.keys(sPlacements).length !== Object.keys(tPlacements).length ||
+        Object.entries(sPlacements).some(([id, placement]) => {
+          const mapped = expressionIdMap.get(id);
+          return !mapped || !stableJsonEqual(placement, tPlacements[mapped]);
+        })
+      ) {
+        return {
+          ok: false,
+          code: 'TARGET_MODIFIED',
+          reason: '角色面部绑定参数已变化，将复制为独立定义。',
+        };
+      }
+    }
+  }
+
   // expressionTalkingSources
   const srcETS = sourceChar.expressionTalkingSources ?? {};
   const tgtETS = targetChar.expressionTalkingSources ?? {};
@@ -1566,6 +1585,7 @@ function evaluateCharacterCompatibility(options: {
     ...(actionIdMap.size > 0
       ? { actionIdMap: Object.fromEntries(actionIdMap.entries()) }
       : {}),
+    voiceProfileIdMap,
     dependencyAnimationIds: [...dependencyAnimationIds],
     assetPairs,
   };
@@ -1740,6 +1760,7 @@ export function analyzeProjectResourceReuse(options: {
       targetChar: Character;
       partIdMap?: Record<string, string>;
       actionIdMap?: Record<string, string>;
+      voiceProfileIdMap: Record<string, string>;
       dependencyAnimationIds: string[];
       assetPairs: Map<string, string>;
     }> = [];
@@ -1764,6 +1785,7 @@ export function analyzeProjectResourceReuse(options: {
           targetChar,
           partIdMap: res.partIdMap,
           actionIdMap: res.actionIdMap,
+          voiceProfileIdMap: res.voiceProfileIdMap,
           dependencyAnimationIds: res.dependencyAnimationIds,
           assetPairs: res.assetPairs,
         });
@@ -1794,7 +1816,7 @@ export function analyzeProjectResourceReuse(options: {
         targetName: winner.targetChar.name,
         ...(winner.partIdMap ? { partIdMap: winner.partIdMap } : {}),
         ...(winner.actionIdMap ? { actionIdMap: winner.actionIdMap } : {}),
-        voiceProfileId: winner.targetChar.defaultVoiceProfileId,
+        voiceProfileIdMap: winner.voiceProfileIdMap,
         dependencyAnimationIds: winner.dependencyAnimationIds,
         dependencyAssetIds: [...allAssetPairs.keys()],
       };

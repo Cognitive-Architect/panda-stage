@@ -1,0 +1,1105 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { realpathSync, rmSync, symlinkSync } from 'node:fs';
+import * as fsPromises from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { IpcMain } from 'electron';
+import { expect, it, vi } from 'vitest';
+import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
+import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
+import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
+import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { EpisodeCompileCreateCommand } from '../../src/shared/episode-production';
+import { OwnedTreeLedger } from '../../src/main/services/owned-directory';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
+
+vi.mock('node:fs/promises', { spy: true });
+vi.mock('electron', () => ({ BrowserWindow: class {} }));
+
+it('compiles authorized local media and exact recorded dialogue to a reopenable native project without an editor', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-compile-create-'));
+  const source = path.join(root, 'sources'), output = path.join(root, 'output');
+  await mkdir(source); await mkdir(output);
+  const background = path.join(source, '背景.png'), voice = path.join(source, '旁白.wav');
+  const png = await readFile('demo-project/assets/bamboo-background.png');
+  const wave = Buffer.alloc(44 + 8000);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8); wave.writeUInt32LE(16, 16);
+  wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22); wave.writeUInt32LE(8000, 24);
+  wave.writeUInt32LE(16000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+  wave.write('data', 36); wave.writeUInt32LE(wave.length - 44, 40);
+  await writeFile(background, png); await writeFile(voice, wave);
+  const shelf = createArsenalShelf(root);
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const audioProbe = new FFmpegAdapter(process.platform === 'win32' ? { ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
+    ffprobePath: path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') } : { ffmpegPath: 'ffmpeg', ffprobePath: 'ffprobe' });
+  const owner = () => new EpisodeProductionService({ audioProbe } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
+  const service = owner();
+  const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
+    userData: root, appVersion: 'test', cliFile: 'test', libraryShelf: shelf, episodeProduction: service });
+  try {
+    const descriptor = (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!;
+    const run = await desktopAutomationSocket(path.join(root, descriptor));
+    const { data: { sessionId } } = await run('session.info');
+    const operationId = randomUUID();
+    const command = { mode: 'create', sessionId, operationId };
+    const action = { kind: 'submit', parentDirectory: output, name: '正式合成', media: { bg: background, voice },
+      recordings: { '1': 'voice' }, sheet: { version: 2, source: { key: 'opening', version: '1' }, operation: 'create',
+        productionMode: 'strict', authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'first', fidelity: 'script-cast',
+          script: '镜头：开场\n时长：1800ms\n背景：背景\n对白：\n旁白：开始了。' }] } };
+    const submit = () => run('episode.compile', { ...command, action });
+    const status = () => run('episode.compile', { ...command, action: { kind: 'status' } });
+    const admit = (params: object) => vi.waitFor(async () => expect(await run('episode.compile', params)).toMatchObject({ data: { status: 'running' } }), { timeout: 5000 });
+    await shelf.setAgentAccess(source, { level: 4 }); await shelf.setAgentAccess(output, { level: 5 });
+    expect(await submit()).toMatchObject({ data: { status: 'running' } });
+    await vi.waitFor(async () => expect((await status()).data.status).not.toBe('running'), { timeout: 5000 });
+    const data = (await status()).data;
+    expect(data, JSON.stringify(data)).toMatchObject({ status: 'completed', projectRoot: expect.any(String) });
+    const reopened = await new ProjectService().openReadOnly(data.projectRoot);
+    expect(reopened.project.shots).toHaveLength(1);
+    const shot = reopened.project.shots[0]!;
+    expect(shot.name).toBe('开场'); expect(shot.backgroundLayerId).toBeTruthy();
+    expect(shot.dialogues[0]).toMatchObject({ text: '开始了。', speakerType: 'narrator' });
+    const clip = shot.audioClips.find(clip => clip.id === shot.dialogues[0]!.audioClipId)!;
+    expect(clip.endMs - clip.startMs).toBe(500);
+    const asset = reopened.project.assets.find(asset => asset.id === clip.assetId)!;
+    expect(asset.sha256).toBe(createHash('sha256').update(wave).digest('hex'));
+    expect(await readFile(path.join(data.projectRoot, asset.relativePath))).toEqual(wave);
+    const receipt = JSON.parse(await readFile(data.receiptPath, 'utf8'));
+    expect(receipt).toMatchObject({ operationId, projectId: reopened.project.id, shots: [{ key: 'first', shotId: shot.id }] });
+    expect(JSON.stringify(receipt)).not.toContain(source);
+    expect(await submit()).toMatchObject({ data: { status: 'completed', projectId: reopened.project.id, phase: '复用' } });
+    expect(await readdir(output)).toEqual(['正式合成.pandastage']);
+    const restarted = owner();
+    const request = EpisodeCompileCreateCommand.parse({ name: 'episode.compile', ...command, action });
+    const compileRecovery = createProductionRecoveryStore(root).episodeCompile;
+    await restarted.runCompile(request, shelf, compileRecovery);
+    await vi.waitFor(async () => expect(await restarted.runCompile({ ...request, action: { kind: 'status' } }, shelf, compileRecovery)).toMatchObject({
+      status: 'completed', phase: '复用', projectId: reopened.project.id }));
+    expect(await run('help', { command: 'episode.compile' })).toMatchObject({ data: { headlessModes: ['create'], requiresEditor: false } });
+
+    const settle = async (name: string, productionMode: 'strict' | 'draft') => {
+      const params = { ...command, operationId: randomUUID() };
+      await admit({ ...params, action: { ...action, name, recordings: {}, sheet: { ...action.sheet, productionMode } } });
+      const current = () => run('episode.compile', { ...params, action: { kind: 'status' } });
+      await vi.waitFor(async () => expect((await current()).data.status).not.toBe('running'), { timeout: 5000 });
+      return (await current()).data;
+    };
+    const strict = await settle('缺录音严格', 'strict');
+    expect(strict).toMatchObject({ status: 'failed', gaps: { missingRecordings: [1] } });
+    expect(await readdir(output)).not.toContain('缺录音严格.pandastage');
+    const draft = await settle('缺录音草稿', 'draft');
+    expect(draft, JSON.stringify(draft)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps: { missingRecordings: [1] } });
+    const pending = await new ProjectService().openReadOnly(draft.projectRoot);
+    expect(pending.project.shots[0]!.dialogues[0]).toMatchObject({ text: '开始了。' });
+    expect(pending.project.shots[0]!.audioClips).toHaveLength(0);
+    const beforeCancel = new Set(await readdir(output));
+    let release!: () => void, entered = false;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const actualImport = AssetImportService.prototype.importCandidates;
+    const probe = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      entered = true; await gate; return actualImport.apply(this, args);
+    });
+    const cancelOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...cancelOp, action: { ...action, name: '已取消' } });
+      await vi.waitFor(() => expect(entered).toBe(true));
+      await shelf.setAgentAccess(output, { level: 4 });
+      expect(await run('episode.compile', { ...cancelOp, action: { kind: 'cancel' } })).toMatchObject({ data: { status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L5' } });
+      await shelf.setAgentAccess(output, { level: 3 });
+      expect(await run('episode.compile', { ...cancelOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' } });
+      await shelf.setAgentAccess(output, { level: 5 });
+      expect(await run('episode.compile', { ...cancelOp, action: { kind: 'cancel' } })).toMatchObject({ data: { cancelAccepted: true } });
+      release();
+      await vi.waitFor(async () => expect(await run('episode.compile', { ...cancelOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'cancelled' } }), { timeout: 5000 });
+      expect(new Set(await readdir(output))).toEqual(beforeCancel);
+    } finally { release(); probe.mockRestore(); }
+    // Unknown content may appear even inside our still-identical directory.
+    // A cancelled job can retire only the outputs it actually created.
+    let releaseUnknown!: () => void, unknownEntered = false;
+    const unknownGate = new Promise<void>(resolve => { releaseUnknown = resolve; });
+    const unknownProbe = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      unknownEntered = true; await unknownGate; return actualImport.apply(this, args);
+    });
+    const unknownOp = { ...command, operationId: randomUUID() };
+    let stageWithUnknown: string | undefined;
+    try {
+      await admit({ ...unknownOp, action: { ...action, name: '暂存未知文件' } });
+      await vi.waitFor(() => expect(unknownEntered).toBe(true));
+      stageWithUnknown = path.join(output, (await readdir(output)).find(name => name.startsWith('.episode-'))!);
+      await writeFile(path.join(stageWithUnknown, 'independent-user-file.txt'), 'not created by this task');
+      expect(await run('episode.compile', { ...unknownOp, action: { kind: 'cancel' } })).toMatchObject({ data: { cancelAccepted: true } });
+      releaseUnknown();
+      await vi.waitFor(async () => expect(await run('episode.compile', { ...unknownOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'cancelled' } }), { timeout: 5000 });
+      expect(await readFile(path.join(stageWithUnknown, 'independent-user-file.txt'), 'utf8')).toBe('not created by this task');
+      expect(await readdir(stageWithUnknown)).toEqual(['independent-user-file.txt']);
+      expect(await run('episode.compile', { ...unknownOp, action: { kind: 'status' } })).toMatchObject({ data: { cleanupPending: true } });
+    } finally { releaseUnknown(); unknownProbe.mockRestore(); if (stageWithUnknown) await rm(stageWithUnknown, { recursive: true, force: true }); }
+
+    // Cancellation must never recursively clean up a different directory at
+    // the same staging spelling after an asynchronous import dispatch.
+    let releaseMoved!: () => void, movedEntered = false;
+    const movedGate = new Promise<void>(resolve => { releaseMoved = resolve; });
+    const movedProbe = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      movedEntered = true; await movedGate; return actualImport.apply(this, args);
+    });
+    const movedOp = { ...command, operationId: randomUUID() };
+    const moved = path.join(output, 'original-staging-moved');
+    let replacement: string | undefined;
+    try {
+      await admit({ ...movedOp, action: { ...action, name: '替换目录取消' } });
+      await vi.waitFor(() => expect(movedEntered).toBe(true));
+      replacement = path.join(output, (await readdir(output)).find(name => name.startsWith('.episode-'))!);
+      await rename(replacement, moved);
+      await mkdir(replacement);
+      await writeFile(path.join(replacement, 'unrelated.txt'), 'must preserve unknown replacement');
+      expect(await run('episode.compile', { ...movedOp, action: { kind: 'cancel' } })).toMatchObject({ data: { cancelAccepted: true } });
+      releaseMoved();
+      await vi.waitFor(async () => expect((await run('episode.compile', { ...movedOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+      expect(await readFile(path.join(replacement, 'unrelated.txt'), 'utf8')).toBe('must preserve unknown replacement');
+      expect(await readdir(moved)).toContain('Assembly.pandastage');
+      expect(await run('episode.compile', { ...movedOp, action: { kind: 'status' } })).toMatchObject({ data: { cleanupPending: true } });
+      expect(await readdir(output)).not.toContain('替换目录取消.pandastage');
+    } finally {
+      releaseMoved(); movedProbe.mockRestore();
+      if (replacement) await rm(replacement, { recursive: true, force: true });
+      await rm(moved, { recursive: true, force: true });
+    }
+    // The same identity holds through the formal ProjectService publication
+    // boundary: a different directory at the reserved destination survives.
+    const finalName = '最终预约替换', finalRoot = path.join(output, finalName + '.pandastage');
+    const movedFinal = path.join(output, 'original-final-moved');
+    const realCreate = ProjectFileSystemService.prototype.createProjectTree;
+    const finalProbe = vi.spyOn(ProjectFileSystemService.prototype, 'createProjectTree').mockImplementation(async function (this: ProjectFileSystemService, ...args) {
+      await realCreate.apply(this, args);
+      if (path.basename(args[0]) !== path.basename(finalRoot)) return;
+      await rename(finalRoot, movedFinal);
+      await mkdir(finalRoot);
+      await writeFile(path.join(finalRoot, 'unrelated.txt'), 'do not overwrite');
+    });
+    const finalOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...finalOp, action: { ...action, name: finalName } });
+      await vi.waitFor(async () => expect(await run('episode.compile', { ...finalOp, action: { kind: 'status' } })).toMatchObject({
+        data: { status: 'failed', cleanupPending: true } }), { timeout: 5000 });
+      expect(await readFile(path.join(finalRoot, 'unrelated.txt'), 'utf8')).toBe('do not overwrite');
+      expect(await readdir(finalRoot)).toEqual(['unrelated.txt']);
+      expect(await readdir(movedFinal)).toContain('assets');
+    } finally {
+      finalProbe.mockRestore();
+      await rm(finalRoot, { recursive: true, force: true }); await rm(movedFinal, { recursive: true, force: true });
+    }
+    // The raw spelling's default grant must not override a downgraded
+    // canonical grant while a request through an output directory alias waits.
+    const alias = path.join(root, 'output-alias');
+    await symlink(output, alias, 'junction');
+    let releaseAlias!: () => void, aliasEntered = false;
+    const aliasGate = new Promise<void>(resolve => { releaseAlias = resolve; });
+    const aliasProbe = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      aliasEntered = true; await aliasGate; return actualImport.apply(this, args);
+    });
+    const aliasOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...aliasOp, action: { ...action, parentDirectory: alias, name: '别名授权' } });
+      await vi.waitFor(() => expect(aliasEntered).toBe(true));
+      const otherOutput = path.join(root, 'different-output');
+      await mkdir(otherOutput);
+      await rm(alias, { force: true });
+      await symlink(otherOutput, alias, 'junction');
+      expect(await run('episode.compile', { ...aliasOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+      expect(await run('episode.compile', { ...aliasOp, action: { kind: 'cancel' } })).toMatchObject({ data: { status: 'failed' } });
+      expect(await readdir(otherOutput)).toEqual([]);
+      await rm(alias, { force: true }); await symlink(output, alias, 'junction');
+      await shelf.setAgentAccess(output, { level: 4 });
+      expect(await run('episode.compile', { ...aliasOp, action: { kind: 'cancel' } })).toMatchObject({ data: { status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L5' } });
+      await shelf.setAgentAccess(output, { level: 3 });
+      expect(await run('episode.compile', { ...aliasOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' } });
+      await shelf.setAgentAccess(output, { level: 5 });
+      expect(await run('episode.compile', { ...aliasOp, action: { kind: 'cancel' } })).toMatchObject({ data: { cancelAccepted: true } });
+      releaseAlias();
+      await vi.waitFor(async () => expect(await run('episode.compile', { ...aliasOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'cancelled' } }), { timeout: 5000 });
+    } finally { releaseAlias(); aliasProbe.mockRestore(); await rm(alias, { force: true }); }
+
+    // Even in an owned assets directory, a leaf inserted by another writer
+    // is not this job's output. Fail exclusive publication, keep its bytes.
+    const collisionName = '素材文件冲突', collisionRoot = path.join(output, collisionName + '.pandastage');
+    let unknownLeaf: string | undefined;
+    const foreign = path.join(source, 'foreign.bin');
+    await writeFile(foreign, 'foreign bytes');
+    const realCopy = ProjectFileSystemService.prototype.copyProjectAssets;
+    const collisionProbe = vi.spyOn(ProjectFileSystemService.prototype, 'copyProjectAssets').mockImplementation(async function (this: ProjectFileSystemService, ...args) {
+      if (path.basename(args[1]) === path.basename(collisionRoot)) {
+        unknownLeaf = path.join(collisionRoot, args[2][0]!);
+        try { await symlink(foreign, unknownLeaf, 'file'); }
+        catch (error) {
+          if (process.platform !== 'win32' || !['EPERM','EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+          await writeFile(unknownLeaf, 'foreign bytes');
+        }
+      }
+      return realCopy.apply(this, args);
+    });
+    const collisionOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...collisionOp, action: { ...action, name: collisionName } });
+      await vi.waitFor(async () => expect((await run('episode.compile', { ...collisionOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+      expect(await readFile(foreign, 'utf8')).toBe('foreign bytes');
+      expect(await readFile(unknownLeaf!, 'utf8')).toBe('foreign bytes');
+      expect(await run('episode.compile', { ...collisionOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+      expect(await readdir(collisionRoot)).not.toContain('project.json');
+    } finally { collisionProbe.mockRestore(); await rm(collisionRoot, { recursive: true, force: true }); }
+    // The staged native asset is mutable until formal publication. The
+    // final project must not claim its original digest after a byte change.
+    const mutateName = '已导入素材篡改';
+    const realPublish = ProjectService.prototype.publishEpisode;
+    const mutateProbe = vi.spyOn(ProjectService.prototype, 'publishEpisode').mockImplementationOnce(async function (this: ProjectService, ...args) {
+      const changed = path.join(args[2], args[1].assets[0]!.relativePath);
+      const data = await readFile(changed);
+      data[data.length - 1] = data[data.length - 1]! ^ 1;
+      await writeFile(changed, data);
+      return realPublish.apply(this, args);
+    });
+    const mutateOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...mutateOp, action: { ...action, name: mutateName } });
+      await vi.waitFor(async () => expect(await run('episode.compile', { ...mutateOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', operationId: mutateOp.operationId } }), { timeout: 5000 });
+      expect(mutateProbe).toHaveBeenCalledOnce();
+      expect(await readdir(output)).not.toContain(mutateName + '.pandastage');
+      expect(await readFile(voice)).toEqual(wave);
+    } finally { mutateProbe.mockRestore(); }
+
+    // A guarded final asset's incoming digest does not establish the bytes
+    // left at its destination after the writer closes.
+    const outputMutateName = '成片素材同文件篡改';
+    const outputMutateRoot = path.join(output, outputMutateName + '.pandastage');
+    let modifiedAsset: string | undefined, modifiedBytes: Buffer | undefined;
+    const { open: actualOpen } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const outputMutateProbe = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      const handle = await actualOpen(...args);
+      if (args[1] === 'wx' && typeof args[0] === 'string' &&
+          path.basename(path.dirname(args[0])) === 'assets' &&
+          path.basename(path.dirname(path.dirname(args[0]))) === path.basename(outputMutateRoot)) {
+        const target = args[0];
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          if (modifiedAsset) return;
+          modifiedAsset = target; modifiedBytes = await readFile(target);
+          modifiedBytes[modifiedBytes.length - 1] = modifiedBytes[modifiedBytes.length - 1]! ^ 1;
+          await writeFile(target, modifiedBytes);
+        };
+      }
+      return handle;
+    });
+    const outputMutateOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...outputMutateOp, action: { ...action, name: outputMutateName } });
+      await vi.waitFor(async () => expect((await run('episode.compile', { ...outputMutateOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+      expect(modifiedAsset).toBeDefined();
+      expect(await run('episode.compile', { ...outputMutateOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+      expect(await readFile(modifiedAsset!)).toEqual(modifiedBytes);
+      expect(await readdir(outputMutateRoot)).not.toContain('project.json');
+    } finally { outputMutateProbe.mockRestore(); await rm(outputMutateRoot, { recursive: true, force: true }); }
+
+    // A receipt is a formal recovery contract, not merely an owned inode.
+    // Same-inode edits after its writer closes invalidate publication.
+    const receiptName = '回执同文件篡改', receiptRoot = path.join(output, receiptName + '.pandastage');
+    const realWrite = ProjectFileSystemService.prototype.writeProjectFileAtomically;
+    let editedReceipt: Buffer | undefined;
+    const receiptProbe = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically').mockImplementation(async function (this: ProjectFileSystemService, ...args) {
+      if (path.basename(args[0]) === path.basename(receiptRoot)) {
+        const receiptPath = path.join(receiptRoot, 'episode-receipt.json');
+        editedReceipt = await readFile(receiptPath);
+        // Keep the same inode and size; alter a valid JSON value.
+        const offset = editedReceipt.indexOf('editable-project');
+        expect(offset).toBeGreaterThan(-1);
+        editedReceipt[offset] = 'X'.charCodeAt(0);
+        await writeFile(receiptPath, editedReceipt);
+      }
+      return realWrite.apply(this, args);
+    });
+    const receiptOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...receiptOp, action: { ...action, name: receiptName } });
+      await vi.waitFor(async () => expect((await run('episode.compile', { ...receiptOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+      expect(await run('episode.compile', { ...receiptOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+      expect(await readFile(path.join(receiptRoot, 'episode-receipt.json'))).toEqual(editedReceipt);
+      expect(await readdir(receiptRoot)).not.toContain('project.json');
+    } finally { receiptProbe.mockRestore(); await rm(receiptRoot, { recursive: true, force: true }); }
+
+    // The private temporary project document must also match the authored
+    // bytes before its exclusive link can become a formal project.json.
+    const tempName = '工程临时同文件篡改', tempRoot = path.join(output, tempName + '.pandastage');
+    let editedTemp: Buffer | undefined, editedTempPath: string | undefined;
+    const tempProbe = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically').mockImplementation(async function (this: ProjectFileSystemService, ...args) {
+      if (path.basename(args[0]) !== path.basename(tempRoot)) return realWrite.apply(this, args);
+      const injected = new ProjectFileSystemService({ beforeAtomicReplace: async ({ temporaryPath }) => {
+        editedTempPath = temporaryPath;
+        editedTemp = await readFile(temporaryPath);
+        const offset = editedTemp.indexOf('schemaVersion');
+        expect(offset).toBeGreaterThan(-1);
+        editedTemp[offset] = 'X'.charCodeAt(0);
+        await writeFile(temporaryPath, editedTemp);
+      } });
+      return realWrite.apply(injected, args);
+    });
+    const tempOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...tempOp, action: { ...action, name: tempName } });
+      await vi.waitFor(async () => expect((await run('episode.compile', { ...tempOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+      expect(await run('episode.compile', { ...tempOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+      expect(await readFile(editedTempPath!)).toEqual(editedTemp);
+      expect(await readdir(tempRoot)).not.toContain('project.json');
+    } finally { tempProbe.mockRestore(); await rm(tempRoot, { recursive: true, force: true }); }
+
+    // The write owner may have linked the document already, but a changed
+    // receipt or document before final acknowledgement remains incompatible.
+    for (const [leaf, needle] of [['episode-receipt.json', 'editable-project'], ['project.json', 'schemaVersion']] as const) {
+      const name = '发布后篡改-' + leaf, targetRoot = path.join(output, name + '.pandastage');
+      let edited: Buffer | undefined;
+      const afterProbe = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically').mockImplementation(async function (this: ProjectFileSystemService, ...args) {
+        await realWrite.apply(this, args);
+        if (path.basename(args[0]) !== path.basename(targetRoot)) return;
+        const target = path.join(targetRoot, leaf);
+        edited = await readFile(target);
+        const offset = edited.indexOf(needle);
+        expect(offset).toBeGreaterThan(-1);
+        edited[offset] = 'X'.charCodeAt(0);
+        await writeFile(target, edited);
+      });
+      const afterOp = { ...command, operationId: randomUUID() };
+      try {
+        await admit({ ...afterOp, action: { ...action, name } });
+        await vi.waitFor(async () => expect((await run('episode.compile', { ...afterOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+        expect(await run('episode.compile', { ...afterOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+        expect(await readFile(path.join(targetRoot, leaf))).toEqual(edited);
+      } finally { afterProbe.mockRestore(); await rm(targetRoot, { recursive: true, force: true }); }
+    }
+
+    // A valid installation must remain compatible all the way through the
+    // asynchronous cleanup of its private staging tree and acknowledgement.
+    const lateName = '清理结算后回执变化', lateRoot = path.join(output, lateName + '.pandastage');
+    const realCleanup = OwnedTreeLedger.prototype.cleanupWithin;
+    let lateReceipt: Buffer | undefined;
+    const lateProbe = vi.spyOn(OwnedTreeLedger.prototype, 'cleanupWithin').mockImplementationOnce(async function (this: OwnedTreeLedger, ...args) {
+      const result = await realCleanup.apply(this, args);
+      const receiptPath = path.join(lateRoot, 'episode-receipt.json');
+      lateReceipt = await readFile(receiptPath);
+      lateReceipt[lateReceipt.indexOf('editable-project')] = 'X'.charCodeAt(0);
+      await writeFile(receiptPath, lateReceipt);
+      return result;
+    });
+    const lateOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...lateOp, action: { ...action, name: lateName } });
+      await vi.waitFor(async () => expect((await run('episode.compile', { ...lateOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+      expect(await run('episode.compile', { ...lateOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+      expect(await readFile(path.join(lateRoot, 'episode-receipt.json'))).toEqual(lateReceipt);
+      expect(await readdir(lateRoot)).toContain('project.json');
+    } finally { lateProbe.mockRestore(); await rm(lateRoot, { recursive: true, force: true }); }
+
+    // The final project.json is also a reserved new file, not a normal
+    // edit replacement. A foreign document appearing before install wins.
+    const documentName = '工程文档冲突', documentRoot = path.join(output, documentName + '.pandastage');
+    const documentProbe = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically').mockImplementation(async function (this: ProjectFileSystemService, ...args) {
+      if (path.basename(args[0]) === path.basename(documentRoot)) await writeFile(path.join(documentRoot, 'project.json'), 'foreign document');
+      return realWrite.apply(this, args);
+    });
+    const documentOp = { ...command, operationId: randomUUID() };
+    try {
+      await admit({ ...documentOp, action: { ...action, name: documentName } });
+      await vi.waitFor(async () => expect((await run('episode.compile', { ...documentOp, action: { kind: 'status' } })).data.status).not.toBe('running'), { timeout: 5000 });
+      const documentStatus = (await run('episode.compile', { ...documentOp, action: { kind: 'status' } })).data;
+      expect(documentStatus, JSON.stringify(documentStatus)).toMatchObject({ status: 'failed', cleanupPending: true });
+      expect(await readFile(path.join(documentRoot, 'project.json'), 'utf8')).toBe('foreign document');
+      expect(await run('episode.compile', { ...documentOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
+    } finally { documentProbe.mockRestore(); await rm(documentRoot, { recursive: true, force: true }); }
+    await shelf.setAgentAccess(source, { level: 3 });
+    const denied = { ...command, operationId: randomUUID() };
+    await admit({ ...denied, action: { ...action, name: '越权新建' } });
+    await vi.waitFor(async () => expect(await run('episode.compile', { ...denied, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' } }));
+    expect(new Set(await readdir(output))).toEqual(beforeCancel);
+  } finally { await stop(); shelf.close(); await rm(root, { recursive: true, force: true }); }
+}, 20000);
+
+type CompileFixtureResult = { status: string; projectRoot: string; projectId: string; receiptPath: string; gaps?: unknown };
+
+async function withCompileRecoveryFixture(check: (fixture: {
+  root: string; output: string; source: string; wave: Buffer;
+  action: Extract<ReturnType<typeof EpisodeCompileCreateCommand.parse>['action'], { kind: 'submit' }>;
+  submit: (operationId: string, action: Extract<ReturnType<typeof EpisodeCompileCreateCommand.parse>['action'], { kind: 'submit' }>) => Promise<CompileFixtureResult>;
+  status: (operationId: string) => Promise<CompileFixtureResult>;
+  settle: (operationId: string) => Promise<CompileFixtureResult>;
+  restart: () => Promise<void>;
+  call: (name: string, params: object) => Promise<CompileFixtureResult>;
+  shelf: ReturnType<typeof createArsenalShelf>;
+}) => Promise<void>) {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-compile-recovery-'));
+  const source = path.join(root, 'sources'), output = path.join(root, 'output');
+  await mkdir(source); await mkdir(output);
+  const background = path.join(source, '背景.png'), voice = path.join(source, '旁白.wav');
+  const png = await readFile('demo-project/assets/bamboo-background.png');
+  const wave = Buffer.alloc(44 + 8000);
+  wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8); wave.writeUInt32LE(16, 16);
+  wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22); wave.writeUInt32LE(8000, 24);
+  wave.writeUInt32LE(16000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+  wave.write('data', 36); wave.writeUInt32LE(wave.length - 44, 40);
+  await writeFile(background, png); await writeFile(voice, wave);
+  const shelf = createArsenalShelf(root);
+  const audioProbe = new FFmpegAdapter(process.platform === 'win32' ? { ffmpegPath: path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe'),
+    ffprobePath: path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') } : { ffmpegPath: 'ffmpeg', ffprobePath: 'ffprobe' });
+  let stop: Awaited<ReturnType<typeof startDesktopAutomation>> | undefined;
+  let run: Awaited<ReturnType<typeof desktopAutomationSocket>>;
+  let sessionId: string;
+  const restart = async () => {
+    await stop?.();
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const service = new EpisodeProductionService({ audioProbe } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
+    stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
+      userData: root, appVersion: 'test', cliFile: 'test', libraryShelf: shelf, episodeProduction: service });
+    const descriptor = (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!;
+    run = await desktopAutomationSocket(path.join(root, descriptor));
+    sessionId = (await run('session.info')).data.sessionId;
+  };
+  try {
+    await shelf.setAgentAccess(source, { level: 4 }); await shelf.setAgentAccess(output, { level: 5 });
+    await restart();
+    const action = EpisodeCompileCreateCommand.parse({ name: 'episode.compile', mode: 'create', sessionId: sessionId!, operationId: randomUUID(),
+      action: { kind: 'submit', parentDirectory: output, name: '第一次', media: { bg: background, voice },
+        recordings: { '1': 'voice' }, sheet: { version: 2, source: { key: 'opening', version: '1' }, operation: 'create',
+          productionMode: 'strict', authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'first', fidelity: 'script-cast',
+            script: '镜头：开场\n时长：1800ms\n背景：背景\n对白：\n旁白：开始了。' }] } } }).action;
+    if (action.kind !== 'submit') throw new Error('missing fixture submission');
+    const submit = async (operationId: string, submission: typeof action) => (await run('episode.compile',
+      { mode: 'create', sessionId, operationId, action: submission })).data;
+    const status = async (operationId: string) => (await run('episode.compile',
+      { mode: 'create', sessionId, operationId, action: { kind: 'status' } })).data;
+    const settle = (operationId: string) => vi.waitFor(async () => {
+      const result = await status(operationId);
+      expect(result.status).not.toBe('running');
+      return result;
+    }, { timeout: 5000 });
+    const call = async (name: string, params: object) => (await run(name, { ...params, sessionId })).data;
+    await check({ root, output, source, wave, action, submit, status, settle, restart, call, shelf });
+  } finally { await stop?.(); shelf.close(); await rm(root, { recursive: true, force: true }); }
+}
+
+it('keeps a compile operation bound to its original delivery after a service restart', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {
+    const id = randomUUID();
+    expect(await submit(id, action)).toMatchObject({ status: 'running' });
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed' });
+    await restart();
+    expect(await submit(id, { ...action, name: '第二次' })).toMatchObject({ status: 'conflict' });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectRoot: original.projectRoot, projectId: original.projectId });
+    expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    await shelf.setAgentAccess(output, { level: 3 });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(JSON.stringify(await status(id))).not.toContain(original.projectRoot);
+    await shelf.setAgentAccess(output, { level: 5 });
+    await rename(original.projectRoot, path.join(output, '保留旧件'));
+    await restart();
+    expect(await submit(id, action)).toMatchObject({ status: 'unknown' });
+    expect(await readdir(output)).toEqual(['保留旧件']);
+  });
+});
+
+it('rechecks missing or replaced owned recording bytes without modifying the editable delivered project', async () => {
+  await withCompileRecoveryFixture(async ({ wave, action, submit, settle, status, restart }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed' });
+    const project = (await new ProjectService().openReadOnly(original.projectRoot)).project;
+    const shot = project.shots[0]!;
+    const line = shot.dialogues[0]!;
+    const asset = project.assets.find(asset => asset.id === shot.audioClips.find(clip => clip.id === line.audioClipId)?.assetId)!;
+    const file = path.join(original.projectRoot, asset.relativePath);
+    const before = await readFile(path.join(original.projectRoot, 'project.json'));
+    await rename(file, file + '.backup');
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: { missingRecordings: [1] } });
+    await restart();
+    expect(await submit(id, action)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [1], recordingIssues: [ { ordinal: 1, shotId: shot.id, dialogueId: line.id, audioAssetId: asset.id, reason: 'missing' } ] } });
+    const wrong = Buffer.from(wave); wrong[wrong.length - 1] = 1;
+    await writeFile(file, wrong);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [1], recordingIssues: [ { ordinal: 1, reason: 'changed-or-unavailable' } ] } });
+    await writeFile(file, wave);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    expect(await readFile(path.join(original.projectRoot, 'project.json'))).toEqual(before);
+  });
+});
+
+it('keeps usable draft media with exact key mapping when an authorized spare image is malformed', async () => {
+  await withCompileRecoveryFixture(async ({ source, output, action, submit, settle, restart, status }) => {
+    const invalid = path.join(source, '备用.png');
+    await writeFile(invalid, 'not a PNG');
+    const id = randomUUID();
+    const draftAction = { ...action, media: { bad: invalid, ...action.media },
+      sheet: { ...action.sheet, productionMode: 'draft' as const } };
+    await submit(id, draftAction);
+    const draft = await settle(id);
+    expect(draft, JSON.stringify(draft)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [], failedMedia: [{ key: 'bad', sourceName: '备用.png' }] } });
+    const project = (await new ProjectService().openReadOnly(draft.projectRoot)).project;
+    expect(project.shots[0]!.backgroundLayerId).toBeTruthy();
+    expect(project.shots[0]!.dialogues[0]!.audioClipId).toBeTruthy();
+    const receipt = JSON.parse(await readFile(draft.receiptPath, 'utf8'));
+    expect(receipt.media).toEqual(expect.arrayContaining([{ key: 'bad', sourceName: '备用.png', importStatus: 'rejected', code: expect.any(String) },
+      expect.objectContaining({ key: 'bg', kind: 'image' }), expect.objectContaining({ key: 'voice', kind: 'audio' })]));
+    await restart();
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: draft.gaps });
+    const strict = randomUUID();
+    await submit(strict, { ...draftAction, name: '严格', recordings: { '1': 'bad' }, sheet: { ...action.sheet, productionMode: 'strict' } });
+    expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: { missingRecordings: [1], failedMedia: [{ key: 'bad' }] } });
+    expect(await readdir(output)).not.toContain('严格.pandastage');
+  });
+});
+
+it('recovers an existing draft and its original missing recording ordinals with the exterior source offline', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, status, restart, shelf }) => {
+    const id = randomUUID();
+    const draft = { ...action, recordings: {}, sheet: { ...action.sheet, productionMode: 'draft' as const } };
+    await submit(id, draft);
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed', gaps: { missingRecordings: [1] } });
+    await rename(source, path.join(root, 'offline'));
+    await shelf.setAgentAccess(output, { level: 4 });
+    await restart();
+    expect(await submit(id, draft)).toMatchObject({ status: 'completed', projectId: original.projectId, gaps: { missingRecordings: [1] } });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId, gaps: { missingRecordings: [1] } });
+    await shelf.setAgentAccess(output, { level: 5 });
+    const newId = randomUUID();
+    await submit(newId, { ...draft, name: '新作' });
+    expect(await settle(newId)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+  });
+});
+
+it('never binds a compile admission to one alias target and writes to another', async () => {
+  await withCompileRecoveryFixture(async ({ root, output, action, submit, settle }) => {
+    const otherOutput = path.join(root, 'second-output'), alias = path.join(root, 'output-alias-at-admission');
+    await mkdir(otherOutput);
+    await symlink(output, alias, 'junction');
+    const id = randomUUID();
+    const actualNative = realpathSync.native;
+    let retargeted = false;
+    const resolve = vi.spyOn(realpathSync, 'native').mockImplementation((...args) => {
+      const result = actualNative(...args);
+      if (!retargeted && path.resolve(String(args[0])) === alias) {
+        retargeted = true;
+        rmSync(alias, { force: true });
+        symlinkSync(otherOutput, alias, 'junction');
+      }
+      return result;
+    });
+    try {
+      const response = await submit(id, { ...action, parentDirectory: alias });
+      const current = response.status === 'running' ? await settle(id) : response;
+      expect(retargeted).toBe(true);
+      expect(current).toMatchObject({ status: 'failed' });
+      expect(await readdir(output)).toEqual([]);
+      expect(await readdir(otherOutput)).toEqual([]);
+      expect(await createProductionRecoveryStore(root).episodeCompile.read(id)).toBeNull();
+    } finally { resolve.mockRestore(); await rm(alias, { force: true }); }
+  });
+});
+
+it('does not admit a competing legacy production while compile identity is being committed', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, call }) => {
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    const id = randomUUID();
+    const { link: actualLink, realpath: actualRealpath } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let linkEntered = false, releaseLink!: () => void, releaseLegacy!: () => void;
+    const linkGate = new Promise<void>(resolve => { releaseLink = resolve; });
+    const legacyGate = new Promise<void>(resolve => { releaseLegacy = resolve; });
+    const linkProbe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      if (String(args[1]).endsWith(path.join('episode-compile', id + '.json'))) {
+        linkEntered = true;
+        await linkGate;
+      }
+      return actualLink(...args);
+    });
+    // In the RED case the legacy owner attempts to start. Keep it at its
+    // original root read and never run a real external speech provider.
+    const legacyProbe = vi.spyOn(fsPromises, 'realpath').mockImplementation(async (...args) => {
+      if (String(args[0]) === legacyOutput) {
+        await legacyGate;
+        throw Error('legacy test intentionally stops before speech');
+      }
+      return actualRealpath(...args);
+    });
+    const pending = submit(id, action);
+    try {
+      await vi.waitFor(() => expect(linkEntered).toBe(true));
+      const legacyId = randomUUID();
+      const competing = await call('episode.produce', { operationId: legacyId, action: { kind: 'submit',
+        parentDirectory: legacyOutput, sheet: { version: 1, name: '其他工程', voice: '测试', faceLibraryPath: path.join(source, 'unused.fla'),
+          cast: [{ role: 'actor', name: '角色', sourcePath: path.join(source, 'unused.fla'), poses: { idle: 'idle' } }],
+          media: { bg: path.join(source, '背景.png') }, shots: [{ id: 'first', title: '镜头', text: '台词', speaker: 'actor',
+            voice: { rate: 0, pitch: 0 }, pauseMs: 0, background: 'bg', actors: [], camera: [{ at: 0, zoom: 1, x: 0, y: 0 }] }] } } });
+      releaseLink();
+      const admitted = await pending;
+      expect(competing).toMatchObject({ status: 'busy' });
+      expect(admitted).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+      expect(await readdir(legacyOutput)).toEqual([]);
+    } finally {
+      releaseLink(); releaseLegacy();
+      await pending.catch(() => undefined);
+      linkProbe.mockRestore(); legacyProbe.mockRestore();
+    }
+  });
+});
+
+it('keeps a known undispatched admission available for explicit same-operation retry after grant restoration', async () => {
+  await withCompileRecoveryFixture(async ({ output, root, action, submit, settle, status, shelf }) => {
+    const id = randomUUID();
+    const { link: actualLink } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let revoked = false;
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      await actualLink(...args);
+      if (!revoked && String(args[1]).endsWith(path.join('episode-compile', id + '.json'))) {
+        revoked = true;
+        await shelf.setAgentAccess(output, { level: 4 });
+      }
+    });
+    try {
+      expect(await submit(id, action)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L5' });
+      expect(revoked).toBe(true);
+      expect(await readdir(output)).toEqual([]);
+      expect(await createProductionRecoveryStore(root).episodeCompile.read(id)).toMatchObject({ operationId: id });
+      expect(await status(id)).toMatchObject({ status: 'failed' });
+      await shelf.setAgentAccess(output, { level: 5 });
+      expect(await submit(id, { ...action, name: '改名' })).toMatchObject({ status: 'conflict' });
+      expect(await submit(id, action)).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    } finally { probe.mockRestore(); }
+  });
+});
+
+it('retains the original parent pin through durable reservation and never redirects a retry', async () => {
+  await withCompileRecoveryFixture(async ({ root, output, action, submit, settle }) => {
+    const otherOutput = path.join(root, 'second-output'), alias = path.join(root, 'output-alias-before-dispatch');
+    await mkdir(otherOutput);
+    await symlink(output, alias, 'junction');
+    const id = randomUUID(), submission = { ...action, parentDirectory: alias };
+    const { link: actualLink } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let retargeted = false;
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      await actualLink(...args);
+      if (!retargeted && String(args[1]).endsWith(path.join('episode-compile', id + '.json'))) {
+        retargeted = true;
+        await rm(alias, { force: true });
+        await symlink(otherOutput, alias, 'junction');
+      }
+    });
+    try {
+      expect(await submit(id, submission)).toMatchObject({ status: 'failed' });
+      expect(retargeted).toBe(true);
+      expect(await readdir(output)).toEqual([]);
+      expect(await readdir(otherOutput)).toEqual([]);
+      expect(await submit(id, submission)).toMatchObject({ status: 'failed' });
+      expect(await readdir(otherOutput)).toEqual([]);
+      await rm(alias, { force: true });
+      await symlink(output, alias, 'junction');
+      expect(await submit(id, submission)).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+      expect(await readdir(otherOutput)).toEqual([]);
+    } finally { probe.mockRestore(); await rm(alias, { force: true }); }
+  });
+});
+
+function unavailableLegacySubmission(source: string, output: string) {
+  // The missing source parent makes the RED path stop before local speech.
+  const unavailable = path.join(source, 'unavailable', 'unused.fla');
+  return { kind: 'submit', parentDirectory: output, sheet: { version: 1, name: '其他工程', voice: '测试',
+    faceLibraryPath: unavailable, cast: [{ role: 'actor', name: '角色', sourcePath: unavailable, poses: { idle: 'idle' } }],
+    media: { bg: path.join(source, '背景.png') }, shots: [{ id: 'first', title: '镜头', text: '台词', speaker: 'actor',
+      voice: { rate: 0, pitch: 0 }, pauseMs: 0, background: 'bg', actors: [], camera: [{ at: 0, zoom: 1, x: 0, y: 0 }] }] } };
+}
+
+it('holds the common production admission before the durable compile identity lookup', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, call, restart }) => {
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    const prior = randomUUID();
+    await submit(prior, { ...action, name: '已交付', parentDirectory: legacyOutput });
+    expect(await settle(prior)).toMatchObject({ status: 'completed' });
+    await restart();
+    const id = randomUUID();
+    const { stat: actualStat } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let entered = false, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const probe = vi.spyOn(fsPromises, 'stat').mockImplementation(async (...args) => {
+      if (String(args[0]).endsWith(path.join('episode-compile', id + '.json'))) {
+        entered = true;
+        await gate;
+      }
+      return actualStat(...args);
+    });
+    const pending = submit(id, action);
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      const conflict = await call('episode.produce', { operationId: prior, action: unavailableLegacySubmission(source, legacyOutput) });
+      const competing = await call('episode.produce', { operationId: id, action: unavailableLegacySubmission(source, legacyOutput) });
+      if (competing.status === 'running') {
+        // RED: the stale compile capture can miss an already-settled legacy
+        // operation, even when it checks for running jobs after the read.
+        await vi.waitFor(async () => expect(await call('episode.produce', { operationId: id, action: { kind: 'status' } }))
+          .toMatchObject({ status: 'failed' }));
+      }
+      release();
+      const admitted = await pending;
+      expect(competing).toMatchObject({ status: 'busy' });
+      expect(admitted).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+      expect(await readdir(legacyOutput)).toEqual(['已交付.pandastage']);
+      expect(conflict).toMatchObject({ status: 'conflict' });
+    } finally { release(); await pending.catch(() => undefined); probe.mockRestore(); }
+  });
+});
+
+it('does not allow a legacy submit to claim a previously admitted compile identity after restart', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, status, restart, call }) => {
+    const id = randomUUID();
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    expect(await submit(id, action)).toMatchObject({ status: 'running' });
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed' });
+    await restart();
+    const compete = () => call('episode.produce', { operationId: id, action: unavailableLegacySubmission(source, legacyOutput) });
+    const { open } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let duringRead: CompileFixtureResult | undefined;
+    const probe = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === original.receiptPath && args[1] === 'r') duringRead = await compete();
+      return open(...args);
+    });
+    try {
+      expect(await submit(id, action)).toMatchObject({ status: 'completed', projectId: original.projectId });
+      expect(duringRead).toMatchObject({ status: 'conflict' });
+    } finally { probe.mockRestore(); }
+    const competing = await compete();
+    expect(competing).toMatchObject({ status: 'conflict' });
+    expect(JSON.stringify(competing)).not.toContain(original.projectRoot);
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId, projectRoot: original.projectRoot });
+    expect(await readdir(legacyOutput)).toEqual([]);
+    expect(await readdir(output)).toEqual(['第一次.pandastage']);
+  });
+});
+
+it.each([24, 33, -12])('rejects a truncated required PNG (end %i) and identifies the editable draft gap', async end => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, restart, status }) => {
+    const background = action.media.bg!;
+    const originalImage = await readFile(background);
+    await writeFile(background, originalImage.subarray(0, end));
+    const strict = randomUUID();
+    await submit(strict, action);
+    expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: {
+      shotKeys: ['first'], missingRecordings: [], failedMedia: [{ key: 'bg', sourceName: '背景.png', code: 'ASSET_IMPORT_INVALID_CONTENT' }],
+    } });
+    expect(await readdir(output)).toEqual([]);
+    const draftId = randomUUID();
+    await submit(draftId, { ...action, name: '背景缺项', sheet: { ...action.sheet, productionMode: 'draft' } });
+    const draft = await settle(draftId);
+    expect(draft).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps: {
+      shotKeys: ['first'], failedMedia: [{ key: 'bg', sourceName: '背景.png' }],
+    } });
+    const saved = (await new ProjectService().openReadOnly(draft.projectRoot)).project;
+    expect(saved.shots[0]!.backgroundLayerId).toBeFalsy();
+    expect(saved.shots[0]!.dialogues[0]!.audioClipId).toBeTruthy();
+    await restart();
+    expect(await status(draftId)).toMatchObject({ status: 'completed', gaps: draft.gaps });
+    await writeFile(background, originalImage);
+    const rebuilt = randomUUID();
+    await submit(rebuilt, { ...action, name: '已换回有效背景' });
+    expect(await settle(rebuilt)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+  });
+});
+
+it.each([0, 33])('isolates a %i-byte authorized spare without changing the valid background or recording binding', async size => {
+  await withCompileRecoveryFixture(async ({ source, wave, action, submit, settle, restart, status }) => {
+    const empty = path.join(source, '空备用.png');
+    await writeFile(empty, (await readFile(action.media.bg!)).subarray(0, size));
+    const id = randomUUID();
+    await submit(id, { ...action, media: { empty, ...action.media },
+      sheet: { ...action.sheet, productionMode: 'draft' } });
+    const draft = await settle(id);
+    expect(draft).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { missingRecordings: [], failedMedia: [{ key: 'empty', sourceName: '空备用.png', code: 'ASSET_IMPORT_INVALID_CONTENT' }] } });
+    const saved = (await new ProjectService().openReadOnly(draft.projectRoot)).project;
+    const shot = saved.shots[0]!;
+    expect(shot.backgroundLayerId).toBeTruthy();
+    const voice = saved.assets.find(asset => asset.id === shot.audioClips.find(clip => clip.id === shot.dialogues[0]!.audioClipId)?.assetId)!;
+    expect(await readFile(path.join(draft.projectRoot, voice.relativePath))).toEqual(wave);
+    const receipt = JSON.parse(await readFile(draft.receiptPath, 'utf8'));
+    expect(receipt.media).toEqual(expect.arrayContaining([{ key: 'empty', sourceName: '空备用.png', importStatus: 'rejected', code: 'ASSET_IMPORT_INVALID_CONTENT' },
+      expect.objectContaining({ key: 'bg', kind: 'image' }), expect.objectContaining({ key: 'voice', kind: 'audio' })]));
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'completed', gaps: draft.gaps });
+  });
+});
+
+it('does not classify a real staging read failure as an optional malformed image', async () => {
+  await withCompileRecoveryFixture(async ({ source, output, action, submit, settle }) => {
+    const spare = path.join(source, '备用读取失败.png');
+    await writeFile(spare, await readFile(action.media.bg!));
+    const originalImport = AssetImportService.prototype.importCandidates;
+    const { open: originalOpen } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let failed = false;
+    const wrapped = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      const read = vi.spyOn(fsPromises, 'open').mockImplementation(async (file, flags, mode) => {
+        if (path.basename(String(file)) === path.basename(spare) && flags === 'r') {
+          failed = true;
+          throw Object.assign(Error('staging file read failed'), { code: 'EIO' });
+        }
+        return originalOpen(file, flags, mode);
+      });
+      try { return await originalImport.apply(this, args); }
+      finally { read.mockRestore(); }
+    });
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, media: { spare, ...action.media },
+        sheet: { ...action.sheet, productionMode: 'draft' } });
+      const result = await settle(id);
+      expect(failed).toBe(true);
+      expect(result).toMatchObject({ status: 'failed' });
+      expect(await readdir(output)).toEqual([]);
+    } finally { wrapped.mockRestore(); }
+  });
+});
+
+it('reports the missing owned assets directory and affected original lines without requiring source access', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, submit, settle, restart, status, shelf }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const delivery = await settle(id);
+    const saved = (await new ProjectService().openReadOnly(delivery.projectRoot)).project;
+    const shot = saved.shots[0]!, line = shot.dialogues[0]!;
+    const assets = path.join(delivery.projectRoot, 'assets'), offline = path.join(root, 'assets-offline');
+    const projectBytes = await readFile(path.join(delivery.projectRoot, 'project.json'));
+    await rename(assets, offline);
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { assetsDirectoryMissing: true, shotKeys: ['first'], missingRecordings: [1],
+        recordingIssues: [{ ordinal: 1, shotId: shot.id, dialogueId: line.id, reason: 'missing' }] } });
+    const background = saved.assets.find(asset => asset.kind === 'image')!;
+    const movedBackground = path.join(root, 'offline.png');
+    await rename(path.join(offline, path.basename(background.relativePath)), movedBackground);
+    await rename(offline, assets);
+    const partial = await status(id);
+    expect(partial).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { shotKeys: ['first'], missingRecordings: [], failedMedia: [
+        { key: 'bg', sourceName: '背景.png', code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' },
+      ] } });
+    expect(partial.gaps).not.toHaveProperty('assetsDirectoryMissing');
+    const restoredFile = path.join(delivery.projectRoot, background.relativePath);
+    await writeFile(restoredFile, (await readFile(movedBackground)).subarray(0, 33));
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: { shotKeys: ['first'] } });
+    await rm(restoredFile);
+    await rename(movedBackground, restoredFile);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    expect(await readFile(path.join(delivery.projectRoot, 'project.json'))).toEqual(projectBytes);
+    await shelf.setAgentAccess(assets, { level: 3 });
+    await rename(assets, offline);
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    await rename(offline, assets);
+    await shelf.setAgentAccess(assets, { level: 5 });
+    await rename(assets, offline);
+    await symlink(offline, assets, 'junction');
+    expect(await status(id)).toMatchObject({ status: 'failed' });
+    await rm(assets, { force: true }); await rename(offline, assets);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+  });
+});
+
+it('uses the original durable project identity for project-scoped recovery and does not widen that grant', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, restart, status, shelf }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const delivery = await settle(id);
+    expect(delivery.status).toBe('completed');
+    const bytes = await readFile(path.join(delivery.projectRoot, 'project.json'));
+    await restart();
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 4, projectId: delivery.projectId });
+    expect(shelf.canOperate(delivery.projectRoot, 4, delivery.projectId)).toBe(true);
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: delivery.projectId });
+    expect(await submit(id, action)).toMatchObject({ status: 'completed', projectId: delivery.projectId });
+    expect(await submit(randomUUID(), action)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 4, projectId: randomUUID() });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(JSON.stringify(await status(id))).not.toContain(delivery.projectRoot);
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 3 });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 5 });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: delivery.projectId });
+    expect(await readFile(path.join(delivery.projectRoot, 'project.json'))).toEqual(bytes);
+  });
+});
+
+it('allows the original legacy job to retry after permission was revoked during admission', async () => {
+  await withCompileRecoveryFixture(async ({ output, source, shelf, restart, call }) => {
+    const operationId = randomUUID(), action = unavailableLegacySubmission(source, output);
+    const submit = () => call('episode.produce', { operationId, action });
+    const { link } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (...args) => {
+      await link(...args);
+      if (String(args[1]).endsWith(path.join('episode-compile', operationId + '.json')))
+        await shelf.setAgentAccess(output, { level: 4 });
+    });
+    try {
+      expect(await submit()).toMatchObject({ status: 'failed', phase: '权限暂停', message: 'AGENT_ACCESS_REQUIRED_L5' });
+      expect(await readdir(output)).toEqual([]);
+    } finally { probe.mockRestore(); }
+    await shelf.setAgentAccess(output, { level: 5 });
+    await restart();
+    expect(await call('episode.produce', { operationId, action: { ...action, sheet: { ...action.sheet, name: '另一单' } } }))
+      .toMatchObject({ status: 'conflict' });
+    expect(await submit()).toMatchObject({ status: 'running' });
+    // The deliberately absent source stops the retry before speech, as for a fresh submission.
+    await vi.waitFor(async () => expect(await call('episode.produce', { operationId, action: { kind: 'status' } }))
+      .toMatchObject({ status: 'failed' }));
+  });
+});
+
+it('retains the legacy-first operation identity across failed production and a fresh automation service', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, restart, call }) => {
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    const id = randomUUID(), original = unavailableLegacySubmission(source, legacyOutput);
+    const legacy = (submission: object) => call('episode.produce', { operationId: id, action: submission });
+    const legacyStatus = () => legacy({ kind: 'status' });
+    expect(await legacy(original)).toMatchObject({ status: 'running' });
+    await vi.waitFor(async () => expect(await legacyStatus()).toMatchObject({ status: 'failed' }));
+    expect(await submit(id, action)).toMatchObject({ status: 'conflict' });
+    await restart();
+    expect(await submit(id, action)).toMatchObject({ status: 'conflict' });
+    expect(await legacy({ ...original, sheet: { ...original.sheet, name: '另单' } })).toMatchObject({ status: 'conflict' });
+    expect(await legacy(original)).toMatchObject({ status: 'running' });
+    await vi.waitFor(async () => expect(await legacyStatus()).toMatchObject({ status: 'failed' }));
+    expect(await readdir(output)).toEqual([]);
+    expect(await readdir(legacyOutput)).toEqual([]);
+  });
+});
+
+it('cancels a running compile before an unrelated completed receipt read finishes', async () => {
+  await withCompileRecoveryFixture(async ({ output, source, action, submit, settle, status, call, shelf, restart }) => {
+    const old = randomUUID(), fresh = randomUUID();
+    await submit(old, action);
+    const original = await settle(old);
+    expect(original).toMatchObject({ status: 'completed' });
+    const oldBytes = await readFile(original.receiptPath);
+    await restart();
+    let enteredImport = false, enteredRead = false;
+    let releaseImport!: () => void, releaseRead!: () => void;
+    const importGate = new Promise<void>(resolve => { releaseImport = resolve; });
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    const actualImport = AssetImportService.prototype.importCandidates;
+    const importProbe = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      enteredImport = true; await importGate; return actualImport.apply(this, args);
+    });
+    const { open: actualOpen } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const readProbe = vi.spyOn(fsPromises, 'open').mockImplementation(async (file, flags, mode) => {
+      if (path.basename(String(file)) === 'episode-receipt.json' && String(file) === original.receiptPath && flags === 'r') {
+        enteredRead = true; await readGate;
+      }
+      return actualOpen(file, flags, mode);
+    });
+    let previousQuery: Promise<CompileFixtureResult> | undefined;
+    let cancellation: Promise<CompileFixtureResult> | undefined;
+    try {
+      expect(await submit(fresh, { ...action, name: '被取消新单' })).toMatchObject({ status: 'running' });
+      await vi.waitFor(() => expect(enteredImport).toBe(true));
+      expect(await call('episode.produce', { operationId: old, action: unavailableLegacySubmission(source, output) }))
+        .toMatchObject({ status: 'conflict' });
+      previousQuery = status(old);
+      await vi.waitFor(() => expect(enteredRead).toBe(true));
+      // Even while the unrelated history read is blocked, scoped cancellation
+      // must still reject insufficient grants and immediately accept L5.
+      const cancel = () => call('episode.compile', { mode: 'create', operationId: fresh, action: { kind: 'cancel' } });
+      await shelf.setAgentAccess(output, { level: 4 });
+      let response: CompileFixtureResult | undefined;
+      cancellation = cancel().then(result => { response = result; return result; });
+      await vi.waitFor(() => expect(response).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L5' }), { timeout: 1000 });
+      await shelf.setAgentAccess(output, { level: 5 });
+      response = undefined;
+      cancellation = cancel().then(result => { response = result; return result; });
+      await vi.waitFor(() => expect(response).toMatchObject({ cancelAccepted: true }), { timeout: 1000 });
+      releaseImport();
+      expect(await settle(fresh)).toMatchObject({ status: 'cancelled' });
+      releaseRead();
+      expect(await previousQuery).toMatchObject({ status: 'completed', projectId: original.projectId });
+      expect(await readFile(original.receiptPath)).toEqual(oldBytes);
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    } finally {
+      releaseImport(); releaseRead();
+      await previousQuery?.catch(() => undefined);
+      await cancellation?.catch(() => undefined);
+      await settle(fresh).catch(() => undefined);
+      importProbe.mockRestore(); readProbe.mockRestore();
+    }
+  });
+});
+
+it('does not use project-only authorization to discover an old unbound receipt identity', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, submit, settle, restart, status, shelf }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const original = await settle(id);
+    const checkpoint = path.join(root, 'production-recovery', 'episode-compile', id + '.json');
+    const record = JSON.parse(await readFile(checkpoint, 'utf8'));
+    expect(record.projectId).toBe(original.projectId);
+    delete record.projectId;
+    await writeFile(checkpoint, JSON.stringify(record));
+    await restart();
+    // Before the trusted store is upgraded, a caller's grant for a claimed
+    // identity cannot serve as evidence of which project the operation owns.
+    await shelf.setAgentAccess(original.projectRoot, { level: 4, projectId: original.projectId });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(JSON.parse(await readFile(checkpoint, 'utf8'))).not.toHaveProperty('projectId');
+    await shelf.setAgentAccess(original.projectRoot, { level: 5 });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId });
+    expect(JSON.parse(await readFile(checkpoint, 'utf8'))).toMatchObject({ projectId: original.projectId });
+    await shelf.setAgentAccess(original.projectRoot, { level: 4, projectId: original.projectId });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId });
+    const receipt = JSON.parse(await readFile(original.receiptPath, 'utf8'));
+    await writeFile(original.receiptPath, JSON.stringify({ ...receipt, projectId: randomUUID() }));
+    expect(await status(id)).toMatchObject({ status: 'failed' });
+    await writeFile(original.receiptPath, JSON.stringify(receipt));
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId });
+  });
+});
+
+it('does not accept a cancellation after the native publication phase begins', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, call }) => {
+    const original = ProjectService.prototype.publishEpisode;
+    let entered = false, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const probe = vi.spyOn(ProjectService.prototype, 'publishEpisode').mockImplementationOnce(async function (this: ProjectService, ...args) {
+      entered = true; await gate; return original.apply(this, args);
+    });
+    const id = randomUUID();
+    try {
+      expect(await submit(id, action)).toMatchObject({ status: 'running' });
+      await vi.waitFor(() => expect(entered).toBe(true));
+      expect(await call('episode.compile', { mode: 'create', operationId: id, action: { kind: 'cancel' } }))
+        .toMatchObject({ status: 'running', phase: '交付', cancelAccepted: false });
+      release();
+      expect(await settle(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    } finally { release(); await settle(id).catch(() => undefined); probe.mockRestore(); }
+  });
+});

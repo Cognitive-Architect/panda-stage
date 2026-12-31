@@ -50,6 +50,13 @@ export function characterBoneProtectedPartIds(
   ]);
 }
 
+/** Calibrate the mouth slot without detaching its poses or the head rig. */
+export function isIndependentMouthPart(character: AdaptivePartsCharacter, partId: string): boolean {
+  return partId !== character.faceBinding?.targetPartId && Boolean(character.mouthPoseSet?.poses.some(
+    ({ target }) => target.kind === 'mouth' && target.partId === partId,
+  ));
+}
+
 export type CharacterBoneTreeErrorCode =
   | 'too-many-bones'
   | 'duplicate-bone-id'

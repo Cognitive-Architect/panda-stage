@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled, speechPerformanceMotion } from '../models/speechPerformance';
 import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { applyLayerParenting, resolveLayerParentBindingAtTime } from '../layer-parent-space';
@@ -8,7 +9,7 @@ import type {
 } from '../evaluate-shot-at-time';
 import { audioClipSourceTimeMs } from '../audio-contract';
 import { resolveMouthPoseEvent } from '../services/mouthPoses';
-import { isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
+import { compatibleMouthOpenings, independentMouthPair, isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
 import type { AudioClip, CharacterPartVisualSource, FlaGraphicDefinition, ImageAsset, Layer, Project, Shot } from '../models';
 import { selectDialoguePerformanceBySpeakerLayer } from './dialogue-speaker';
 import { isFlaGraphicDefinition } from '../models/animation';
@@ -251,16 +252,16 @@ export function listShotRuntimeImageAssets(
     const set = character.mouthPoseSet;
     if (!characterIds.has(character.id) || !set) continue;
     const events = eventsByCharacter.get(character.id);
+    const openId = independentMouthPair(character)?.open.id;
     for (const pose of set.poses) {
       const used = set.driveMode === 'mouth-poses'
-        ? pose.id === set.restPoseId || events?.has(pose.id)
+        ? pose.id === set.restPoseId || pose.id === openId || events?.has(pose.id)
         : events?.get(pose.id) === true;
       if (!used) continue;
-      const face = resolveCharacterFaceSourceOrNull(project, pose.source);
-      const resourceIds = face?.flaGraphic?.resourceAssetIds ?? (face?.assetId ? [face.assetId] : []);
-      for (const id of resourceIds) {
-        const asset = assetIndex.get(id);
-        if (asset?.kind === 'image') assets.set(id, asset);
+      for (const option of [pose, ...compatibleMouthOpenings(character, pose)]) {
+        const face = resolveCharacterFaceSourceOrNull(project, option.source);
+        const resourceIds = face?.flaGraphic?.resourceAssetIds ?? (face?.assetId ? [face.assetId] : []);
+        resourceIds.forEach(addImage);
       }
     }
   }
@@ -272,6 +273,13 @@ export function listShotRuntimeImageAssets(
       ...visual.resources.candidates,
       ...visual.resources.fallback,
     ];
+    if (layer.characterAction) {
+      // A shot starting on an action still needs the ordinary character when it ends.
+      const ordinary = resolveLayerVisualParts(project, shot, {
+        ...layer, characterAction: undefined, animationFrame: undefined,
+      });
+      resources.push(...ordinary.resources.required, ...ordinary.resources.candidates, ...ordinary.resources.fallback);
+    }
     for (const resource of resources) {
       const asset = assetIndex.get(resource.assetId);
       if (asset?.kind === 'image') {
@@ -427,7 +435,7 @@ function projectResolvedMouth(
   for (const [layerId, { line, voice }] of activeByLayer) {
     // Explicitly timed silent dialogue can rehearse with the existing
     // open/closed art. Do not reinterpret older legacy/no-source projections.
-    if (line.autoSpeechDisabled || (!voice && (line.audioClipId || !line.audioDurationMode))) continue;
+    if (isAutomaticSpeechDisabled(line) || (!voice && (line.audioClipId || !line.audioDurationMode))) continue;
     const startMs = voice?.clip.startMs ?? line.startMs;
     const silence = voice && dialogueSilence?.[voice.asset.id];
     if (line.voiceSplice && voice && silence?.sha256 === voice.asset.sha256 && silence?.intervals.some(([start, end]) => {
@@ -435,9 +443,10 @@ function projectResolvedMouth(
       return sourceTime >= start && sourceTime < end;
     })) continue;
     const character = project.characters.find(({ id }) => id === line.characterId);
-    if ((timeMs - startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
+    const motion = speechPerformanceMotion(line.speechPerformance, line.speechArrangement);
+    if ((timeMs - startMs) % motion.periodMs >= motion.openMs ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
-      (!character.mouthOpenAssetId && !character.mouthOpenVisualSource)) continue;
+      (!character.mouthOpenAssetId && !character.mouthOpenVisualSource && !independentMouthPair(character))) continue;
     fallbackOpenLayers.add(layerId);
   }
   const talkingCharacters = new Set(project.characters.filter((character) =>
@@ -449,7 +458,7 @@ function projectResolvedMouth(
   const dedicatedByLayer = activeDialogueId === undefined ? activeByLayer
     : resolveFrameDialoguePerformance(project, speechShot, evaluatedShot);
   for (const [layerId, { line, voice }] of dedicatedByLayer) {
-    if (line.autoSpeechDisabled || !line.characterId || !talkingCharacters.has(line.characterId) || !voice) continue;
+    if (isAutomaticSpeechDisabled(line) || !line.characterId || !talkingCharacters.has(line.characterId) || !voice) continue;
     const { clip, asset } = voice;
     const analysis = dialogueSilence?.[asset.id];
     const sourceTime = audioClipSourceTimeMs(clip, timeMs);
@@ -476,7 +485,7 @@ function projectResolvedMouth(
     const performance = activeByLayer.get(layer.id);
     const voiceForLayer = performance?.line;
     const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, timeMs, (generated) => {
-      return Boolean(performance?.voice && voiceForLayer && voiceForLayer.id === generated.dialogueId && !voiceForLayer.autoSpeechDisabled &&
+      return Boolean(performance?.voice && voiceForLayer && voiceForLayer.id === generated.dialogueId && !isAutomaticSpeechDisabled(voiceForLayer) &&
         !((voiceForLayer.voiceSplice?.beforeGeneratedMouthPoses?.includes(generated.id)) &&
           timeMs >= voiceForLayer.voiceSplice.changedStartMs && timeMs < voiceForLayer.voiceSplice.changedEndMs));
     }) : undefined;
@@ -500,6 +509,11 @@ function projectResolvedMouth(
       return layer;
     }
 
+    const independent = independentMouthPair(layerCharacter);
+    if (cue !== 'none' && independent) {
+      changed = true;
+      return { ...layer, mouthPose: independent[cue] };
+    }
     const expressionId = layer.currentExpressionId ?? layerCharacter.defaultExpressionId;
     const talking = talkingClips.get(layer.id);
     const dedicated = expressionId ? layerCharacter.expressionTalkingSources?.[expressionId] : undefined;
@@ -522,7 +536,7 @@ function projectResolvedMouth(
         changed = true;
         return {
           ...restored,
-          assetId:
+          assetId: layer.characterAction ? layer.assetId :
             expression?.assetId ??
             (layerCharacter.mode === 'adaptive-parts' ? '' : layer.assetId),
           mouthOverrideAssetId: null,
@@ -531,7 +545,7 @@ function projectResolvedMouth(
       return layer;
     }
 
-    if (cue === 'none' && voiceForLayer && !voiceForLayer.autoSpeechDisabled &&
+    if (cue === 'none' && voiceForLayer && !isAutomaticSpeechDisabled(voiceForLayer) &&
       !voiceForLayer.audioClipId && hasTalkingSource) {
       changed = true;
       return { ...layer, talkingAnimationElapsedMs: timeMs - voiceForLayer.startMs };
@@ -561,9 +575,10 @@ function projectResolvedMouth(
     }
 
     if (shouldOpenFromDialogue && restPose?.target.kind === 'mouth') {
-      const openPose = poseSet?.poses.find(({ id }) => id === poseSet.analyzerMapping.open);
+      const openPose = independent?.open ?? poseSet?.poses.find(({ id }) => id === poseSet.analyzerMapping.open);
       changed = true;
-      return { ...layer, mouthPose: openPose?.target.kind === 'mouth' ? openPose : restPose };
+      const sameSlot = openPose?.target.kind === 'mouth' && openPose.target.partId === restPose.target.partId;
+      return { ...layer, mouthPose: sameSlot ? openPose : restPose };
     }
 
     if (
@@ -591,7 +606,7 @@ function projectResolvedMouth(
     changed = true;
     return {
       ...layer,
-      assetId: mouthAsset?.id ?? layer.assetId,
+      assetId: layer.characterAction ? layer.assetId : mouthAsset?.id ?? layer.assetId,
       mouthOverrideAssetId: mouthAsset?.id ?? null,
       ...(layerCharacter.mouthOpenVisualSource ? { mouthOpen: true } : {}),
     };
@@ -610,6 +625,7 @@ function clearHeadGroupMotion(evaluatedShot: EvaluatedShot): EvaluatedShot {
       if (!layer.headGroupTransform) return layer;
       const neutralLayer = { ...layer };
       delete neutralLayer.headGroupTransform;
+      delete neutralLayer.speechHeadPartIds;
       return neutralLayer;
     }),
   };
@@ -625,20 +641,20 @@ function projectResolvedHeadMotion(
   let changed = false;
   const layers = neutralShot.layers.map((layer) => {
     const performance = activeByLayer.get(layer.id);
-    if (!performance || performance.line.autoSpeechDisabled) return layer;
+    if (!performance || isAutomaticSpeechDisabled(performance.line)) return layer;
     const { line, startMs, endMs } = performance;
     const character = project.characters.find(({ id }) => id === line.characterId);
     const supportsHeadMotion =
       (character?.mode === 'composite' && Boolean(character.head)) ||
-      (character?.mode === 'adaptive-parts' && Boolean(character.headMotionBinding?.partIds.length));
+      (character?.mode === 'adaptive-parts' && Boolean(line.speechHeadPartIds?.length || character.headMotionBinding?.partIds.length));
     if (!character || !supportsHeadMotion) return layer;
     const headGroupTransform = resolveTalkingHeadMotionTransform(
       neutralShot.timeMs - startMs, endMs - startMs,
-      character.talkingHeadMotionIntensityPercent ?? 100,
+      (character.talkingHeadMotionIntensityPercent ?? 100) * speechPerformanceMotion(line.speechPerformance, line.speechArrangement).headPercent / 100,
     );
     if (!headGroupTransform.translateX && !headGroupTransform.translateY && !headGroupTransform.rotationDeg) return layer;
     changed = true;
-    return { ...layer, headGroupTransform };
+    return { ...layer, headGroupTransform, speechHeadPartIds: line.speechHeadPartIds };
   });
   return changed ? { ...neutralShot, layers } : neutralShot;
 }

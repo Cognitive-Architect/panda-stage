@@ -1176,8 +1176,8 @@ function matchesEvidenceBoundLinearStroke(
 
 // Compact XFL uses the same round fixed-width stroke as solid ink and
 // ordinary pad/sRGB paint. Validate color stops and matrix values below in
-// parseLinearGradientPaint, including the held color after the second stop.
-function isSimpleTwoStopStroke(solidStrokeXml: string, gradientBlock: string): boolean {
+// parseLinearGradientPaint, including the held color after the last stop.
+function isSimpleFixedWidthGradientStroke(solidStrokeXml: string, gradientBlock: string): boolean {
   const ink = xmlAttributes(solidStrokeXml.match(/<SolidStroke\b[^>]*>/u)?.[0]);
   if (!ink || !hasExactAttributeNames(ink, ['scaleMode', 'weight']) ||
       ink.scaleMode !== 'normal' || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
@@ -1186,7 +1186,10 @@ function isSimpleTwoStopStroke(solidStrokeXml: string, gradientBlock: string): b
   if (!hasExactAttributeNames(matrix, ['a', 'd', 'tx', 'ty']) &&
       !hasExactAttributeNames(matrix, ['a', 'b', 'c', 'd', 'tx', 'ty'])) return false;
   const stops = extractSelfClosingTags(gradientBlock, 'GradientEntry');
-  return stops.length === 2 && stops.every(tag => hasExactAttributeNames(xmlAttributes(tag), ['color', 'ratio']));
+  const fullRangeTriple = stops.length === 3 && xmlAttributes(stops[0])?.ratio === '0' &&
+    xmlAttributes(stops[2])?.ratio === '1';
+  return (stops.length === 2 || fullRangeTriple) &&
+    stops.every(tag => hasExactAttributeNames(xmlAttributes(tag), ['color', 'ratio']));
 }
 
 function hasExplicitSafeLinearStrokeSemantics(
@@ -1939,7 +1942,7 @@ function parseSolidStrokeStyle(
     if (!gradientBlock) return unsupported('linear-gradient stroke paint structure');
     const matchesEvidence = matchesEvidenceBoundLinearStroke(style, solidStrokeXml);
     const supportedPaint = hasExplicitSafeLinearStrokeSemantics(solidStrokeXml, gradientBlock) ||
-      (!variableWidth.block && isSimpleTwoStopStroke(solidStrokeXml, gradientBlock));
+      (!variableWidth.block && isSimpleFixedWidthGradientStroke(solidStrokeXml, gradientBlock));
     const closedStructure = hasClosedLinearStrokeStructure(
       style,
       solidStrokeXml,
@@ -3310,6 +3313,39 @@ export async function buildRenderableTargetCatalog(
   return { ok: true, entries, omittedCandidateCount, omittedDirectory, summary };
 }
 
+/** Bitmap names reachable in the resolved source frame, including bitmap fills.
+ * Source names remain unresolved here: the inspection metadata index is the
+ * authority for exact/ambiguous aliases, even when no pixel payload is loaded.
+ */
+export function collectFlaResolvedBitmapReferences(
+  displayList: FlaResolvedDisplayList,
+  shapeBlocks: ReadonlyMap<string, string>,
+): ReadonlySet<string> {
+  const references = new Set<string>();
+  const seenShapes = new Set<string>();
+  const visit = (node: FlaResolvedDisplayNode): void => {
+    if (node.kind === 'group') {
+      for (const child of node.children) visit(child);
+    } else if (node.kind === 'bitmap') {
+      references.add(node.libraryItemName);
+    } else if (node.kind === 'shape' && !seenShapes.has(node.shapeId)) {
+      seenShapes.add(node.shapeId);
+      const block = shapeBlocks.get(node.shapeId);
+      if (!block) return;
+      const shape = parseShapeAt(block);
+      if (shape.issue) return;
+      const used = new Set(shape.edgeStrings.flatMap(edge => [edge.fillStyle0, edge.fillStyle1]));
+      for (const style of shape.fillStyles) {
+        if (style.type !== 'bitmap' || !used.has(style.index)) continue;
+        const paint = parseBitmapFillPaint(style, node.shapeId);
+        if (paint.ok) references.add(paint.paint.bitmapPath);
+      }
+    }
+  };
+  for (const layer of displayList.layers) for (const node of layer.children) visit(node);
+  return references;
+}
+
 // ---- Public SVG builder for a given render target ----
 export async function buildSvgForRenderTarget(
   bytes: Uint8Array,
@@ -3318,6 +3354,7 @@ export async function buildSvgForRenderTarget(
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   options?: {
     readonly observeDisplayList?: (displayList: FlaResolvedDisplayList) => void;
+    readonly prepareBitmapMedia?: (references: ReadonlySet<string>) => Promise<FlaStaticSnapshotBitmapMediaLookup>;
     readonly isolatedAddress?: string;
     readonly symbolVisibility?: FlaSymbolVisibility;
     readonly maxPathCommandsPerShape?: number;
@@ -3340,8 +3377,11 @@ export async function buildSvgForRenderTarget(
   if (!resolved.ok) return resolved;
   options?.observeDisplayList?.(resolved.displayList);
   finishFlaProfile('fla.preview.display-list-resolve', resolveStartedAt, details);
+  const selectedMediaLookup = options?.prepareBitmapMedia
+    ? await options.prepareBitmapMedia(collectFlaResolvedBitmapReferences(resolved.displayList, resolved.shapeBlocks))
+    : resolveBitmapMedia;
   if (target.compatibility.includes('unknown') &&
-      catalogSupportReason(resolved.shapeBlocks, resolved.displayList, resolveBitmapMedia, true, resolved.staticTextBlocks).isBlank) {
+      catalogSupportReason(resolved.shapeBlocks, resolved.displayList, selectedMediaLookup, true, resolved.staticTextBlocks).isBlank) {
     return { ok: false, code: 'TARGET_EMPTY', message: '此源帧没有可见内容。' };
   }
   const svgStartedAt = startFlaProfile();
@@ -3352,7 +3392,7 @@ export async function buildSvgForRenderTarget(
     stageHeight: source.stageHeight,
     shapeBlocks: resolved.shapeBlocks,
     staticTextBlocks: resolved.staticTextBlocks,
-    resolveBitmapMedia,
+    resolveBitmapMedia: selectedMediaLookup,
     symbolVisibility: options?.symbolVisibility,
     maxPathCommandsPerShape: options?.maxPathCommandsPerShape,
     maxPathCommandsPerComposition: options?.maxPathCommandsPerComposition,

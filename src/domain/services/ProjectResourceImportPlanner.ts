@@ -14,6 +14,7 @@ import { characterBoneProtectedPartIds } from '../character-bone-pose';
 import { resolveCharacterPartAttachmentsAtTime } from '../character-part-instance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { DialogueService } from './DialogueService';
+import { voiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import type { ActionRecipe } from '../models/actionRecipe';
 import type { ReusableAnimationSegment } from '../models/reusableAnimationSegment';
 import { resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
@@ -960,6 +961,14 @@ function collectResourceClosure(
   for (const selection of selections) {
     if (selection.kind === 'character') {
       collectCharacter(selection.id);
+      // The explicit standalone character package retains all its voice choices;
+      // a shot dependency keeps only its existing default and used line voices.
+      if (collectedCharacters.has(selection.id)) for (const profile of voiceProfilesById.values()) {
+        if (profile.characterId !== selection.id || visited.has(`voiceProfile:${profile.id}`)) continue;
+        visited.add(`voiceProfile:${profile.id}`);
+        collectedVoiceProfiles.set(profile.id, profile);
+      }
+
     } else if (selection.kind === 'animation') {
       collectAnimation(selection.id, '所选素材');
     } else if (selection.kind === 'image') {
@@ -2050,6 +2059,7 @@ function remapCharacterActions(
   allocateId: () => string,
   preallocatedActionIdMap?: ReadonlyMap<string, string>,
   remapBoneId: (sourceId: string) => string = id => id,
+  remapCalibrationPartId?: (sourceId: string) => string | undefined,
 ): { actions?: CharacterAction[]; actionIdMap: Map<string, string> } {
   // The preallocated map covers every imported shared action, plus every
   // importable private copy as an alias of its imported shared origin.
@@ -2100,13 +2110,20 @@ function remapCharacterActions(
       });
       continue;
     }
-    const { borrowedAction: _borrowedAction, ...definition } = action;
+    const { borrowedAction: _borrowedAction, nativeFaceFrameOffsets, ...definition } = action;
+    // Only a complete actor import has a verified face binding map. Borrowing
+    // an artwork action alone must remain legal and must not change another actor's face.
+    const mappedCalibration = nativeFaceFrameOffsets?.flatMap(row => {
+      const targetPartId = remapCalibrationPartId?.(row.targetPartId);
+      return targetPartId ? [{ ...row, targetPartId, targetPath: [...row.targetPath] }] : [];
+    });
     void _borrowedAction;
     mapped.push({
       ...definition,
       id: nextId,
       animationId: remapAnimation(action.animationId),
       placement: { ...action.placement },
+      ...(mappedCalibration?.length ? { nativeFaceFrameOffsets: mappedCalibration } : {}),
     });
   }
   return {
@@ -2252,7 +2269,7 @@ export function buildImportedProjectCandidate(options: {
   // expression, and action identities, so only those characters are copied;
   // unrelated character reuse choices in the same batch stay valid.
   const templateCharacterIds = new Set(closure.templateCharacterIds);
-  const effectiveReusedCharacters = new Map(
+  const effectiveReusedCharacters = new Map<string, ProjectResourceReusableDefinition>(
     [...reusedCharacters].filter(
       ([sourceId]) => !templateCharacterIds.has(sourceId),
     ),
@@ -2360,11 +2377,8 @@ export function buildImportedProjectCandidate(options: {
     if (reused) {
       characterIdMap.set(character.id, reused.targetId);
       reusedCharacterIds.push(reused.targetId);
-      if (reused.voiceProfileId) {
-        voiceProfileIdMap.set(
-          character.defaultVoiceProfileId,
-          reused.voiceProfileId,
-        );
+      for (const [sourceId, targetId] of Object.entries(reused.voiceProfileIdMap ?? {})) {
+        voiceProfileIdMap.set(sourceId, targetId);
       }
       if (reused.partIdMap) {
         characterPartIdMaps.set(
@@ -2684,6 +2698,8 @@ export function buildImportedProjectCandidate(options: {
         remapPartId,
         allocateId,
         characterActionIdMaps.get(character.id),
+        undefined,
+        id => partIdMap.get(id),
       );
       const bodyPoses: CharacterBodyPose[] | undefined = character.bodyPoses?.map(
         (pose) => ({
@@ -2890,6 +2906,14 @@ export function buildImportedProjectCandidate(options: {
           ? {
               faceBinding: {
                 ...character.faceBinding,
+                ...(character.faceBinding.expressionPlacements ? {
+                  expressionPlacements: Object.fromEntries(
+                    Object.entries(character.faceBinding.expressionPlacements).flatMap(([id, placement]) => {
+                      const mapped = expressionIdMap.get(id);
+                      return mapped ? [[mapped, placement]] : [];
+                    }),
+                  ),
+                } : {}),
                 targetPartId: remapPartId(character.faceBinding.targetPartId),
                 replacePartIds:
                   character.faceBinding.replacePartIds.map(remapPartId),
@@ -3201,6 +3225,23 @@ export function buildImportedProjectCandidate(options: {
     return mapped;
   };
   const sourceCompositions = new Map(sourceProject.compositions?.map(row => [row.id, row]));
+  const sourceVoiceProfiles = new Map(sourceProject.voiceProfiles.map(profile => [profile.id, profile]));
+  const targetVoiceProfiles = new Map([...targetProject.voiceProfiles, ...importedVoiceProfiles].map(profile => [profile.id, profile]));
+  const remapRecordedVoiceProfileHash = (line: Shot['dialogues'][number]): string | undefined => {
+    const recorded = line.recordedVoiceProfileHash;
+    if (!recorded || recorded === 'unknown' || (!line.audioClipId && !line.preparedAudio) ||
+      !line.voiceProfileId || !line.characterId) return recorded;
+    const source = sourceVoiceProfiles.get(line.voiceProfileId);
+    const targetId = voiceProfileIdMap.get(line.voiceProfileId);
+    const target = targetId ? targetVoiceProfiles.get(targetId) : undefined;
+    if (!source || !target || source.characterId !== line.characterId ||
+      target.characterId !== characterIdMap.get(line.characterId) || voiceProfileHash(source) !== recorded) return recorded;
+    // A transfer may change the profile and actor IDs, not the configuration
+    // associated with the existing recording. Never promote unknown or stale evidence.
+    const remappedSource = voiceProfileHash({ ...source, id: target.id, characterId: target.characterId });
+    const targetHash = voiceProfileHash(target);
+    return remappedSource === targetHash ? targetHash : recorded;
+  };
   const definitionRemap = {
     assetId: remapAsset, animationId: remapAnimation, characterId: remapCharacter,
     expressionId: remapExpression, actionId: remapAction, partId: remapPart, poseId: remapMouthPose,
@@ -3214,6 +3255,7 @@ export function buildImportedProjectCandidate(options: {
       if (!target) throw new Error(`Missing remapped voice profile ${id}.`);
       return target;
     },
+    recordedVoiceProfileHash: remapRecordedVoiceProfileHash,
     parkedCharacterId: (id: string) => characterIdMap.get(id),
     parkedActionId: (owner: string, id: string) => characterActionIdMaps.get(owner)?.get(id),
     parkedExpressionId: (owner: string, id: string) => characterExpressionIdMaps.get(owner)?.get(id),

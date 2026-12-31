@@ -16,6 +16,7 @@ import { sampleCompositionSource } from '../composition-source-time';
 import { effectiveCompositionContent } from '../services/CompositionParameterService';
 import { projectShotDialogueVisual } from './temporalRender';
 import { resolveLayerCharacter, singleImageArtTransform } from './layerCharacterAppearance';
+import { projectNativeActionFace } from './nativeActionLayers';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
@@ -62,7 +63,7 @@ import {
 import {
   captureCharacterPartAnimationBasis, composeAnimatedCharacterPartTransform, resolveLayeredCharacterPartTransforms,
 } from '../character-part-animation';
-import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, type EvaluatedCharacterBonePose } from '../character-bone-pose';
+import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, isIndependentMouthPart, type EvaluatedCharacterBonePose } from '../character-bone-pose';
 import type { AdaptiveShotMotion } from '../models/animationCore';
 import { evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from '../evaluate-animation-core';
 import {
@@ -93,6 +94,8 @@ import { animationTargetIdentity } from '../models/animationCore';
 import {
   resolveCharacterFaceSource,
   resolveCharacterFaceSourceOrNull,
+  isWholeFaceMouthSource,
+  compatibleMouthOpenings,
   findTalkingAnimation,
   listCharacterTalkingSources,
   listTalkingAnimationImageIds,
@@ -279,6 +282,7 @@ export interface ActiveCharacterFace {
   visualSource?: CharacterFaceSource;
   fallbackVisualSource?: CharacterFaceSource;
   mouthResourceAssetIds?: readonly string[];
+  compatibleMouthAssetIds?: readonly string[];
   currentExpressionId: string;
   currentExpressionAssetId: string;
   source: 'expression' | 'mouth';
@@ -349,6 +353,8 @@ export interface LayerVisualParts {
   compositionSize?: { width: number; height: number };
   compositionCrop?: VisualLocalRect;
   compositionMaskIssues?: readonly CoverageMaskGeometryIssue[];
+  /** Exact exposed native face target, only when the composite was safely resolved. */
+  nativeFaceCalibrationTarget?: NonNullable<ReturnType<typeof projectNativeActionFace>>['calibrationTarget'];
   /** Exact per-frame Definition/Instance result for structured FLA Graphics. */
   flaGraphic?: EvaluatedFlaGraphicVisual;
 }
@@ -921,22 +927,43 @@ function projectAdaptivePartsFaceVisual(input: {
     project,
     character,
     visualDefinition,
-    parts: inputParts,
+    parts: assembledParts,
     evaluated,
     sourceExpressionId,
     validImageAssetIds,
     isImageUnavailable,
   } = input;
   const faceBinding = character.faceBinding;
-  const poseSource = input.expressionOnly ? undefined : evaluated.mouthPose?.source;
-  const resolvedPose = poseSource ? resolveCharacterFaceSourceOrNull(project, poseSource) : null;
-  const poseAsset = resolvedPose?.assetId && isImageUnavailable?.(resolvedPose.assetId) ? null : resolvedPose;
-  const independentTarget = evaluated.mouthPose?.target.kind === 'mouth' &&
-    isResolvedFaceRenderable(poseAsset, validImageAssetIds)
-    ? evaluated.mouthPose.target.partId : undefined;
-  const expressionProjection = independentTarget && independentTarget !== faceBinding?.targetPartId &&
-    inputParts.some((part) => adaptivePartIdOfSource(part.source) === independentTarget)
+  // Mouth slots are mutually exclusive even on an unpainted face or when
+  // its expression cannot be loaded. Leave all other source parts intact.
+  const inputParts = input.preservePartId && character.mouthPoseSet
+    ? assembledParts.map(part => {
+        const id = adaptivePartIdOfSource(part.source);
+        return id && id !== input.preservePartId && isIndependentMouthPart(character, id)
+          ? { ...part, visible: false } : part;
+      }) : assembledParts;
+  const pose = input.expressionOnly ? undefined : evaluated.mouthPose;
+  const independentTarget = pose?.target.kind === 'mouth' ? pose.target.partId : undefined;
+  const compatibleMouthAssetIds = new Set<string>();
+  let poseSource = pose?.source;
+  let poseAsset: ReturnType<typeof resolveCharacterFaceSourceOrNull> = null;
+  for (const option of pose ? [pose, ...compatibleMouthOpenings(character, pose)] : []) {
+    const resolved = resolveCharacterFaceSourceOrNull(project, option.source);
+    if (!isResolvedFaceRenderable(resolved, validImageAssetIds)) continue;
+    const ids = resolved.flaGraphic?.resourceAssetIds ?? (resolved.assetId ? [resolved.assetId] : []);
+    if (option !== pose) ids.forEach(id => compatibleMouthAssetIds.add(id));
+    if (poseAsset || (option === pose && evaluated.mouthFallbackPartId) ||
+      ids.some(id => !validImageAssetIds.has(id) || isImageUnavailable?.(id))) continue;
+    poseSource = option.source;
+    poseAsset = resolved;
+  }
+  const expressionProjection = independentTarget && independentTarget !== faceBinding?.targetPartId
     ? projectAdaptivePartsFaceVisual({ ...input, expressionOnly: true, preservePartId: independentTarget }) : undefined;
+  // Never fit an expression to a missing mouth slot, or a mouth to the entire face.
+  if (expressionProjection && (!isResolvedFaceRenderable(poseAsset, validImageAssetIds) ||
+      !expressionProjection.parts.some(part => adaptivePartIdOfSource(part.source) === independentTarget && part.visible !== false))) {
+    return expressionProjection;
+  }
   const parts = expressionProjection?.parts ?? inputParts;
   const fallbackAssetIds = new Set(expressionProjection?.fallbackAssetIds);
   const targetPartId = independentTarget ?? faceBinding?.targetPartId;
@@ -1011,6 +1038,13 @@ function projectAdaptivePartsFaceVisual(input: {
   }
   const replaceSet = new Set(independentTarget ? [] : faceBinding?.replacePartIds ?? []);
   if (input.preservePartId) replaceSet.delete(input.preservePartId);
+  if (!independentTarget && faceBinding?.keepBase && character.mouthPoseSet) {
+    const wholeFace = chosenKind === 'mouth' || (chosenSource && isWholeFaceMouthSource(character, chosenSource));
+    for (const { target } of character.mouthPoseSet.poses) {
+      if (target.kind !== 'mouth') continue;
+      if (wholeFace || (input.preservePartId && target.partId !== input.preservePartId)) replaceSet.add(target.partId);
+    }
+  }
   for (const part of parts) {
     const partCharId = adaptivePartIdOfSource(part.source);
     if (partCharId === targetPartId || (partCharId !== undefined && replaceSet.has(partCharId))) {
@@ -1050,6 +1084,8 @@ function projectAdaptivePartsFaceVisual(input: {
   const placementMatrix = composeAdaptiveFaceReplacementMatrix({
     targetBaseTransform,
     anchorRect: independentTarget ? targetVisual.localRect : faceBinding!.anchorRect,
+    expressionPlacement: !independentTarget && expression
+      ? faceBinding?.expressionPlacements?.[expression.id] : undefined,
     placement: withExpressionDirection(
       independentTarget ? { scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0, flipX: false } : faceBinding!.placement,
       chosenKind === 'expression' && expression?.flipX,
@@ -1082,6 +1118,7 @@ function projectAdaptivePartsFaceVisual(input: {
     flipX: false,
     imageTransform: replacedImageTransform,
     visible: targetVisual.visible,
+    ...(independentTarget && targetVisual.opacity !== undefined ? { opacity: targetVisual.opacity } : {}),
     drawOrder: targetVisual.drawOrder,
     ownerZIndex: targetVisual.ownerZIndex,
   };
@@ -1095,10 +1132,17 @@ function projectAdaptivePartsFaceVisual(input: {
     return part;
   });
 
+  if (!independentTarget && faceBinding?.keepBase) {
+    // Keep both drawings at the original stack position. The source Part still
+    // drives head motion and selection, but each visual needs its own raster.
+    nextParts.splice(targetPartIndex, 0, { ...targetVisual, partId: `${targetVisual.partId}:base` });
+  }
+
   const activeFace: ActiveCharacterFace = {
     currentExpressionId: expression?.id ?? '',
     ...(chosenSource.kind === 'fla-graphic' ? { visualSource: chosenSource } : {}),
     ...(mouthAsset?.flaGraphic ? { mouthResourceAssetIds: mouthAsset.flaGraphic.resourceAssetIds } : {}),
+    ...(compatibleMouthAssetIds.size ? { compatibleMouthAssetIds: [...compatibleMouthAssetIds] } : {}),
     ...(chosenKind === 'mouth' && expressionSource?.kind === 'fla-graphic'
       ? { fallbackVisualSource: expressionSource }
       : {}),
@@ -1114,7 +1158,7 @@ function projectAdaptivePartsFaceVisual(input: {
       : {}),
     fallbackAssetId:
       chosenKind === 'mouth'
-        ? (expressionAsset?.assetId ?? null)
+        ? (independentTarget ? targetVisual.assetId : undefined) ?? expressionAsset?.assetId ?? null
         : (targetVisual.assetId ?? null),
   };
 
@@ -1862,6 +1906,7 @@ function resolveLayerVisualPartsBase(
     throw new Error(`Cannot resolve visual owner Layer ${evaluated.id}.`);
   }
 
+  let nativeAction: LayerVisualParts | undefined;
   if (evaluated.characterAction) {
     const actionLayer: Layer = {
       ...layer,
@@ -1872,13 +1917,16 @@ function resolveLayerVisualPartsBase(
       ...resolveCharacterActionRenderTransform(evaluated),
       characterAction: undefined,
     };
-    return resolveLayerVisualPartsBase(
+    nativeAction = resolveLayerVisualPartsBase(
       project,
       { layers: shot.layers.map((candidate) => candidate.id === layer.id ? actionLayer : candidate) },
       actionEvaluated,
       timeMs,
       isImageUnavailable,
     );
+    const actor = layer.source.kind === 'character' && resolveLayerCharacter(project, layer, evaluated.activeSkinId);
+    if (!nativeAction.flaGraphic?.structureFrame || !actor || actor.mode !== 'adaptive-parts' ||
+        (!actor.faceBinding && !actor.mouthPoseSet)) return nativeAction;
   }
 
   const source = layer.source;
@@ -2193,6 +2241,8 @@ function resolveLayerVisualPartsBase(
       ? resolveLiveCharacterPoseBasis(project, character, layer.id, Boolean(layeredAction)) : undefined);
     const protectedParts = characterBoneProtectedPartIds(character);
     const partOverrides = layer.characterPartOverrides;
+    const lockedAdjustments = partOverrides && character.mouthPoseSet
+      ? new Set([...protectedParts].filter(id => !isIndependentMouthPart(character, id))) : protectedParts;
     const replacements = new Map<string, CharacterPartInstanceVisual>();
     const rigidPartIds = new Set<string>();
     const originalBitmapFallbackIds = new Set<string>();
@@ -2266,7 +2316,7 @@ function resolveLayerVisualPartsBase(
       });
       if (invalid || remaining.size > 0 || [...syntheticBones].some(boneId => boneSlots.get(boneId) !== 5))
         throw new Error('Animation Clip requires complete Shot-time evaluation.');
-      const poseClip = withCharacterPartInstanceBasisAdjustments(clip, layer, protectedParts);
+      const poseClip = withCharacterPartInstanceBasisAdjustments(clip, layer, lockedAdjustments);
       const layeredTransforms = layeredAction ? resolveLayeredCharacterPartTransforms(poseClip, character, values, layeredAction) : undefined;
       // One authored Bone delta on top of one authored Part pose. Parts without
       // a Bone keep today's matrices exactly; protected face/mouth/head Parts
@@ -2373,7 +2423,7 @@ function resolveLayerVisualPartsBase(
           sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
           parts: character.parts.map(part => {
             const partId = part.partId;
-            const adjustment = protectedParts.has(partId) ? undefined : partOverrides?.[partId]?.adjustment;
+            const adjustment = lockedAdjustments.has(partId) ? undefined : partOverrides?.[partId]?.adjustment;
             const replacement = replacements.get(partId);
             const base = multiplyAffineMatrices(character.sourceRootTransform, part.restTransform);
             const reference = adjustment ? characterPartInstanceBase(project, layer, character, partId) : undefined;
@@ -2433,7 +2483,7 @@ function resolveLayerVisualPartsBase(
     }
     const appearanceByPart = new Map<string, { opacity?: number; visible?: boolean }>();
     for (const [partId, { opacity, visible }] of Object.entries(partOverrides ?? {})) {
-      if (!protectedParts.has(partId) && (opacity !== undefined || visible !== undefined)) {
+      if (!lockedAdjustments.has(partId) && (opacity !== undefined || visible !== undefined)) {
         appearanceByPart.set(partId, { opacity, visible });
       }
     }
@@ -2509,6 +2559,7 @@ function resolveLayerVisualPartsBase(
         .filter((candidate) => candidate.kind === 'image')
         .map((candidate) => candidate.id),
     );
+    const assembly = parts;
     const faceProjection = projectAdaptivePartsFaceVisual({
       project,
       character,
@@ -2516,14 +2567,16 @@ function resolveLayerVisualPartsBase(
       parts,
       evaluated,
       sourceExpressionId: source.expressionId,
+      preservePartId: evaluated.mouthFallbackPartId,
       validImageAssetIds,
       isImageUnavailable,
     });
     parts = [...faceProjection.parts];
     const headDelta = evaluated.headGroupTransform;
-    const boundHeadPartIds = character.headMotionBinding?.partIds;
+    const boundHeadPartIds = evaluated.speechHeadPartIds ?? character.headMotionBinding?.partIds;
     if (
       headDelta &&
+      !(nativeAction && evaluated.speechHeadPartIds) &&
       boundHeadPartIds &&
       boundHeadPartIds.length > 0 &&
       (headDelta.translateX !== 0 || headDelta.translateY !== 0)
@@ -2547,6 +2600,15 @@ function resolveLayerVisualPartsBase(
           imageTransform: composeAffine(deltaMatrix, part.imageTransform),
         };
       });
+    }
+    let nativeFaceCalibrationTarget: LayerVisualParts['nativeFaceCalibrationTarget'];
+    if (nativeAction) {
+      const composite = projectNativeActionFace(project, character, nativeAction, assembly, parts,
+        evaluated.speechHeadPartIds && headDelta ? { ids: evaluated.speechHeadPartIds, ...headDelta } : undefined,
+        evaluated.characterAction);
+      if (!composite) return nativeAction;
+      parts = composite.parts;
+      nativeFaceCalibrationTarget = composite.calibrationTarget;
     }
     const requiredAssetIds = new Set<string>();
     const candidateAssetIds = new Set<string>();
@@ -2622,8 +2684,8 @@ function resolveLayerVisualPartsBase(
         }
       }
     }
-    return baseResult(
-      evaluated,
+    return { ...baseResult(
+      nativeAction ? { ...evaluated, ...nativeAction.ownerTransform } : evaluated,
       'adaptive-parts-character',
       null,
       parts,
@@ -2642,7 +2704,7 @@ function resolveLayerVisualPartsBase(
           reason: 'current-expression-fallback' as const,
         })),
       },
-    );
+    ), ...(nativeFaceCalibrationTarget && { nativeFaceCalibrationTarget }) };
   }
   const resolved = resolveCharacterFace(
     project,

@@ -12,6 +12,7 @@ interface CharacterActionEditorProps {
   disabledReason?: string;
   onSave: (draft: CharacterActionDraft) => void;
   onDelete: (actionId: string) => void;
+  onPreviewAction?: (actionId: string | null) => void;
 }
 
 /** Draft locally; only the Save action writes to the formal Project. */
@@ -23,6 +24,7 @@ export function CharacterActionEditor({
   disabledReason,
   onSave,
   onDelete,
+  onPreviewAction,
 }: CharacterActionEditorProps): React.JSX.Element | null {
   const titleId = useId();
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -55,6 +57,7 @@ export function CharacterActionEditor({
   if (!character || !project) return null;
 
   const beginNew = (): void => {
+    onPreviewAction?.(null);
     setEditingId(null);
     setName('');
     setAnimationId('');
@@ -68,6 +71,7 @@ export function CharacterActionEditor({
     setEditing(true);
   };
   const beginEdit = (action: CharacterAction): void => {
+    onPreviewAction?.('kind' in action ? null : action.id);
     setEditingId(action.id);
     setName(action.name);
     if ('kind' in action) {
@@ -103,6 +107,7 @@ export function CharacterActionEditor({
         placement: { offsetX: x, offsetY: y, scale: zoom },
       });
       setEditing(false);
+      onPreviewAction?.(null);
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法保存动作。');
@@ -156,11 +161,11 @@ export function CharacterActionEditor({
           </ul> : <p className="character-action-empty">没有匹配的动画</p>}
         </> : <div className="character-action-item">
           <span>{selectedAnimation?.name ?? '请选择动画'}</span>
-          <button type="button" onClick={() => { setSearch(''); setPreviewId(animationId); setChoosingSource(true); }}>
+          <button type="button" onClick={() => { setSearch(''); setPreviewId(animationId); setChoosingSource(true); onPreviewAction?.(null); }}>
             {selectedAnimation ? '更换' : '选择动画'}
           </button>
         </div>}
-        {previewAnimation && projectRoot ? <AnimationPreview
+        {previewAnimation && projectRoot && (choosingSource || !onPreviewAction || !currentAction || 'kind' in currentAction || currentAction.animationId !== animationId || !('kind' in previewAnimation && previewAnimation.kind === 'fla-graphic' && previewAnimation.structure)) ? <AnimationPreview
           key={previewAnimation.id}
           animation={previewAnimation}
           project={project}
@@ -170,7 +175,17 @@ export function CharacterActionEditor({
         /> : null}
         {choosingSource && previewAnimation ? <button type="button" onClick={() => {
           setAnimationId(previewAnimation.id); setChoosingSource(false);
+          // The saved native action is again the central preview owner only
+          // when its exact structured source is restored. Unsaved replacements
+          // keep their source preview in this editor.
+          onPreviewAction?.(currentAction && !('kind' in currentAction) &&
+            currentAction.animationId === previewAnimation.id &&
+            'kind' in previewAnimation && previewAnimation.kind === 'fla-graphic' && previewAnimation.structure
+            ? currentAction.id : null);
         }}>使用此动画</button> : null}
+        {currentAction && !('kind' in currentAction) && currentAction.nativeFaceFrameOffsets?.length &&
+          currentAction.animationId !== animationId && !choosingSource
+          ? <p role="status">更换动作源后，原来的画格校准不适用于新动作；可取消或撤销来恢复。</p> : null}
         <details key={editingId ?? 'new'}>
           <summary>位置微调</summary>
           <div className="character-action-placement">
@@ -185,13 +200,14 @@ export function CharacterActionEditor({
             if (disabled) return;
             try {
               onDelete(editingId);
+              onPreviewAction?.(null);
               setEditing(false);
               setEditingId(null);
             } catch (cause) {
               setError(cause instanceof Error ? cause.message : '无法删除动作。');
             }
           }}>删除</button> : null}
-          <button type="button" onClick={() => { setEditing(false); setError(''); }}>取消</button>
+          <button type="button" onClick={() => { setEditing(false); onPreviewAction?.(null); setError(''); }}>取消</button>
           <button type="submit" disabled={disabled || !name.trim() || !selectedAnimation || choosingSource}>保存</button>
         </footer>
       </form> : null}

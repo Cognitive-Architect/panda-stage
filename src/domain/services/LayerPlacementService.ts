@@ -14,6 +14,8 @@ export interface LayerPlacementOptions {
   initialScale?: number;
   depth?: { side: 'behind' | 'in-front-of'; layerId: string };
   cameraSpace?: 'world' | 'screen';
+  /** The director explicitly picked this source as an ordinary image, not automatic selection. */
+  explicitImage?: boolean;
 }
 
 /** A trial box requests a fit within the layer's supported scale range. */
@@ -57,7 +59,9 @@ export function placeLayerWithOptions(project: Project, shotId: string, source: 
         return layers.createControl(project, shotId);
       case 'image':
         assertAssetAvailable(source.assetId);
-        return layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: source.assetId, position }, requestedLayerId, source.snapshotPlacement);
+        return options.explicitImage
+          ? layers.createExplicitImage(project, shotId, source.assetId, position, requestedLayerId, source.snapshotPlacement)
+          : layers.createFromAsset(project, shotId, { version: 2, type: 'asset-image', assetId: source.assetId, position }, requestedLayerId, source.snapshotPlacement);
       case 'animation':
         return layers.createFromAnimation(project, shotId, { animationId: source.animationId, startTimeMs: source.startTimeMs, position, requestedLayerId });
       case 'character': {

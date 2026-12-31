@@ -1,5 +1,5 @@
 import { seriesQuotaMetricLabel } from './series-quota-view';
-import { blankSeriesBrief, seriesPolicyLabels, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
+import { blankSeriesBrief, seriesAssistantModeLabels, seriesPolicyLabels, SeriesProductionBrief, SeriesProductionPlanSummary } from './SeriesProductionBrief';
 import { exactSeriesHandoff, seriesHandoffQuotaMatches, seriesHandoffStamp, seriesPlanFocus, visibleSeriesPlan } from './series-production-view';
 import { SeriesRoughCutReviewPanel } from './SeriesRoughCutReviewPanel';
 import { SeriesDeliveryPanel } from './SeriesDeliveryPanel';
@@ -86,6 +86,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState('');
   const [statusIssue, setStatusIssue] = useState('');
+  const [pausing, setPausing] = useState(false);
   const draftPlanInput = JSON.stringify([count, visible, brief, directory, defaults, template.templateRoot, template.series?.spec.versionId]);
   async function invoke(action: SeriesBatchAction, background = false) {
     if (background && (action.kind !== 'status' || explicitBatchLookup.current !== undefined ||
@@ -106,6 +107,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       }
     }
     if (!background) { setBusy(true); setIssue(''); setStatusIssue(''); }
+    if (action.kind === 'pause') setPausing(true);
     const reportIssue = (message: string) => {
       if (action.kind !== 'status') setIssue(message);
       else if (order >= receiptClock.current.applied) setStatusIssue(message);
@@ -198,10 +200,12 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       reportIssue(error instanceof Error ? error.message : String(error));
     } finally {
       if (explicitBatchLookup.current === order) explicitBatchLookup.current = undefined;
+      if (action.kind === 'pause') setPausing(false);
       if (!background) setBusy(false);
     }
   }
-  const running = receipt?.episodes.some(row => row.state === 'running' || row.state === 'pending');
+  const outstanding = receipt?.episodes.some(row => row.state === 'running' || row.state === 'pending' || row.state === 'uncertain');
+  const running = !receipt?.paused && receipt?.episodes.some(row => row.state === 'running' || row.state === 'pending');
   const pollingBatch = running && expanded && !busy ? receipt?.batchId : undefined;
   useEffect(() => {
     if (!pollingBatch) return;
@@ -247,7 +251,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   }
   const request = (preview: boolean) => {
     const versionId = template.series?.spec.versionId;
-    if (!versionId) return;
+    if (!versionId || (!preview && (brief.assistantMode === 'assist' || (brief.assistantMode && !brief.goal.trim())))) return;
     const value = { batchId, parentDirectory: directory, templateRoot: template.templateRoot,
       episodes: visible.map((row, order) => ({ name: row.name, productionPolicy: row.productionPolicy,
         episode: { ...defaults, episodeId: row.episodeId, operationId: row.operationId, templateVersionId: versionId,
@@ -307,7 +311,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           <button type="button" disabled={!canRequest || !brief.goal.trim() || brief.source !== 'authorized-text'}
             onClick={() => request(true)}>核对计划</button>
         </details>
-        <button type="button" disabled={!canRequest || !!brief.goal.trim() && brief.source !== 'authorized-text'}
+        <button type="button" disabled={!canRequest || brief.assistantMode === 'assist' || (Boolean(brief.assistantMode) && !brief.goal.trim()) || !!brief.goal.trim() && brief.source !== 'authorized-text'}
           onClick={() => request(false)}>提交 {count} 集本地制作</button>
       </fieldset>
       <fieldset disabled={busy}>
@@ -315,10 +319,19 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
         <label>批次 ID<input value={batchId} onChange={event => setBatchId(event.target.value)} /></label>
         <button type="button" onClick={() => void invoke({ kind: 'status', batchId })}>查询批次</button>
         <button type="button" onClick={() => void invoke({ kind: 'recover', batchId })}>恢复待运行分集</button>
+        {receipt && outstanding && !receipt.paused && <button type="button" onClick={() => void invoke({
+          kind: 'pause', batchId: receipt.batchId,
+        })}>当前集结算后暂停</button>}
         {receipt?.urgentEpisodeId && <button type="button" onClick={() => void invoke({
           kind: 'urgent-episode', batchId: receipt.batchId, episodeId: null,
         })}>恢复原制作顺序</button>}
       </fieldset>
+      {pausing && <p role="status">等待当前分集结算后确认暂停；不打断正在保存的工程。</p>}
+      {receipt?.paused && <p role="status">原批次已暂停，保留现有工程与记录。
+        <button type="button" disabled={busy} onClick={() => void invoke({ kind: 'recover', batchId: receipt.batchId })}>
+          继续此批次
+        </button>
+      </p>}
       {receipt && <fieldset disabled={busy}>
         <legend>系列模板升级与试用</legend>
         {!upgradePreview && receipt.sceneComparisons?.map(proof => <button type="button" key={proof.candidateProjectId}
@@ -424,6 +437,14 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       {draftPreview && <SeriesProductionPlanSummary plan={draftPreview} />}
       {currentPlan && !draftPreview && <SeriesProductionPlanSummary plan={currentPlan} />}
       {receipt?.urgentEpisodeId && <p>临时优先只影响待运行分集，不打断当前集，不改变制作策略。</p>}
+      {receipt && <p aria-label="分集制作进度">
+        共 {receipt.episodes.length} 集：{receipt.episodes.filter(row => row.state === 'completed').length} 集完成，
+        {receipt.episodes.filter(row => row.state === 'partial').length} 集部分完成，
+        {receipt.episodes.filter(row => row.state === 'failed').length} 集有缺项，
+        {receipt.episodes.filter(row => row.state === 'uncertain').length} 集待核对，
+        {receipt.episodes.filter(row => row.state === 'running').length} 集记录为正在生产，
+        {receipt.episodes.filter(row => row.state === 'pending').length} 集待开始。
+      </p>}
       {visibleResults && <ul>{visibleResults.map(row => {
         const focus = seriesPlanFocus(currentPlan, row);
         return <li key={row.episodeId}>{row.name} · {({
@@ -443,7 +464,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           void invoke({ kind: 'takeover', batchId: receipt.batchId, episodeId: row.episodeId,
             projectId: row.projectId!, projectRoot: row.projectRoot! });
         }}>查看本集交接</button>}
-        {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" disabled={busy || !!running}
+        {row.projectUpdatedAt && row.state !== 'uncertain' && <button type="button" disabled={busy || !!running || !!receipt?.paused}
           onClick={() => void selectEpisode(row.episodeId)}>局部续作</button>}
       </li>})}</ul>}
       {handoffValue && <section aria-label="本集交接">
@@ -456,7 +477,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           'skip-completed': '已有正式保存结果，不重复提交原要求。',
           'review-pending': '尚无可确认的正式结果，先检查原请求。',
         }[handoffValue.next]}</p>
-        {handoffValue.brief && <p>导演目标：{handoffValue.brief.goal}</p>}
+        {handoffValue.brief && <p>导演目标：{handoffValue.brief.goal}{handoffValue.brief.assistantMode && ' · ' + seriesAssistantModeLabels[handoffValue.brief.assistantMode]}</p>}
         <p>原操作：{handoffValue.originalOperationId}；已保存：{handoffValue.saved.updatedAt}</p>
         <details><summary>原剧本</summary><pre>{handoffValue.originalInput.script}</pre></details>
         {handoffValue.latestRequest && <details><summary>最近续作请求</summary>
@@ -506,7 +527,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
       </details>}
       {receipt && <SeriesRoughCutReviewPanel key={receipt.batchId} batchId={receipt.batchId} episodes={receipt.episodes}
         busy={busy} invoke={invoke} onOpen={onOpen} onOpenScene={onOpenScene} onContinue={(episodeId, gap) => void selectEpisode(episodeId, gap)} />}
-      {selectedEpisode && editing && <fieldset disabled={busy || !!running}>
+      {selectedEpisode && editing && <fieldset disabled={busy || !!running || !!receipt?.paused}>
         <legend>续作 {selectedEpisode.name}</legend>
         {editing.sourceId && <>
           <label>镜头<select value={shotId} onChange={event => {

@@ -4,7 +4,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'nod
 import JSZip from 'jszip';
 import { queryWindowsFileAvailability } from './windows-volume';
 import { readZipFla } from './fla-library-zip';
-import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion } from './selected-source-version';
+import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion, SelectedSourceAccessDenied } from './selected-source-version';
 import { promisify } from 'node:util';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { inflateRaw, inflateRawSync } from 'node:zlib';
@@ -833,20 +833,53 @@ export async function readFlaSourceBytes(
   sourcePath: string,
   signal?: AbortSignal,
   expectedSourceVersion?: string,
+  assertSourceAccess?: (source: string, lexicalOnly: boolean) => void,
 ): Promise<FlaSourceBytes> {
   // The native Windows attribute probe can reject with AbortError. Keep
   // cancellation in the existing FLA preflight error contract on every OS.
   const checkCancellation = () => {
     if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
   };
+  const selectedPath = sourcePath;
+  let localConfirmed = false;
+  const guard = () => {
+    if (!assertSourceAccess) return;
+    try {
+      assertSourceAccess(selectedPath, !localConfirmed);
+      if (sourcePath !== selectedPath) assertSourceAccess(sourcePath, !localConfirmed);
+    } catch (error) { throw new SelectedSourceAccessDenied(error); }
+  };
   checkCancellation();
+  guard();
   const availability = await queryWindowsFileAvailability(sourcePath, signal).catch(error => {
     checkCancellation();
     throw error;
   });
   checkCancellation();
+  guard();
   if (availability !== 'local') {
     fail('SOURCE_CHANGED', 'The selected FLA source is not confirmed local. Retrieve that original before inspection.');
+  }
+  if (assertSourceAccess) {
+    // This production entrypoint has no explicit expanded XFL or archive-member
+    // grant contract; fail closed rather than silently authorize sibling reads.
+    if (extname(selectedPath).toLowerCase() !== '.fla')
+      fail('UNSUPPORTED_FLA_CONTAINER', 'Scoped episode production requires a local packaged FLA file.');
+    sourcePath = await fs.realpath(selectedPath);
+    guard();
+    if (sourcePath !== selectedPath) {
+      const canonicalAvailability = await queryWindowsFileAvailability(sourcePath, signal);
+      checkCancellation();
+      guard();
+      if (canonicalAvailability !== 'local')
+        fail('SOURCE_CHANGED', 'The resolved FLA source is not confirmed local.');
+    }
+    localConfirmed = true;
+    guard();
+    const pinned = await fs.lstat(sourcePath, { bigint: true });
+    guard();
+    if (!pinned.isFile()) fail('UNSUPPORTED_FLA_CONTAINER', 'Scoped episode production requires a local packaged FLA file.');
+    expectedSourceVersion ??= selectedSourceVersion(pinned);
   }
   if (expectedSourceVersion) {
     // Pin the selected regular file with a handle. Every later FLA operation
@@ -867,10 +900,12 @@ export async function readFlaSourceBytes(
     }
     const changed = () => fail('SOURCE_CHANGED', 'The selected FLA source changed; select it again.');
     if (!(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
+    guard();
     const opened = await fs.open(sourcePath, 'r').catch(() => changed());
     try {
       const before = await opened.stat({ bigint: true });
       if (!before.isFile() || selectedSourceVersion(before) !== expected.metadata) return changed();
+      guard();
       const size = Number(before.size);
       if (size > FLA_IMPORT_LIMITS.maxSourceBytes) {
         fail('ARCHIVE_LIMIT_EXCEEDED', 'The FLA source exceeds the byte limit');
@@ -879,18 +914,24 @@ export async function readFlaSourceBytes(
       let offset = 0;
       while (offset < size) {
         if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
+        if (assertSourceAccess && selectedSourceVersion(await opened.stat({ bigint: true })) !== expected.metadata) return changed();
+        guard();
         const { bytesRead } = await opened.read(bytes, offset, Math.min(1024 * 1024, size - offset), offset);
+        guard();
+        if (assertSourceAccess && selectedSourceVersion(await opened.stat({ bigint: true })) !== expected.metadata) return changed();
+        guard();
         if (!bytesRead) return changed();
         offset += bytesRead;
       }
       if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
       if (selectedSourceVersion(await opened.stat({ bigint: true })) !== expected.metadata ||
           !(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
+      guard();
       const digest = sha256(bytes);
       if (expected.digest && digest !== expected.digest) return changed();
       return { sourcePath, basename: basename(sourcePath), byteLength: bytes.byteLength, sha256: digest, bytes };
     } catch (error) {
-      if (error instanceof FlaPreflightError) throw error;
+      if (error instanceof FlaPreflightError || error instanceof SelectedSourceAccessDenied) throw error;
       if (!(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
       return fail('UNSUPPORTED_FLA_CONTAINER', 'The selected FLA source is not readable.');
     } finally { await opened.close(); }

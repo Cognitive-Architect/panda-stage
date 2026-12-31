@@ -7,6 +7,101 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject } from '../unit/domain/testProject';
 
+it.each([false, true])('allows only opted-in isolated work to finish across a revision (liveReview=%s)', async liveReview => {
+  vi.useFakeTimers();
+  try {
+    const project = buildProject(), shot = project.shots[0]!, layer = shot.layers[1]!;
+    editorProjectStore.open('live-review.pandastage', project);
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const setId = randomUUID();
+    const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), () => true);
+    const move = { name: 'layer.edit', shotId: shot.id, layerId: layer.id,
+      edit: { kind: 'transform', scope: 'base', mode: 'absolute', transform: { x: 730 } } };
+    expect(run({ kind: 'start-sequence', planId: setId, shotIds: [shot.id], goal: '站位',
+      expectedRevision: editorProjectStore.getSnapshot()!.revision, ...(liveReview && { liveReview }),
+      variant: { label: '调整', operations: [move] } })).toMatchObject({ ok: true, data: { status: 'running' } });
+    editorProjectStore.editProject(p => ({ ...p, name: '导演手改' }), '改名');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(run({ kind: 'sequence-status', setId })).toMatchObject({ ok: true,
+      data: { status: liveReview ? 'ready' : 'stopped-revision' } });
+    const current = editorProjectStore.getSnapshot()!.project;
+    expect(current.name).toBe('导演手改');
+    expect(current.shots).toEqual(project.shots);
+  } finally {
+    editorProjectStore.clear();
+    vi.useRealTimers();
+  }
+});
+
+it('returns one background candidate across unsaved edits, combining only safe paths as one undo', async () => {
+  vi.useFakeTimers();
+  try {
+    const project = buildProject(), shot = project.shots[0]!;
+    const prop = shot.layers[1]!, actor = shot.layers[2]!;
+    editorProjectStore.open('live-review-adoption.pandastage', project);
+    const initial = editorProjectStore.getSnapshot()!;
+    const session = { sessionId: randomUUID(), projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+    const setId = randomUUID();
+    const run = (action: unknown) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      sessionId: session.sessionId, requestId: randomUUID(), deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), () => true);
+    const data = (action: unknown) => {
+      const answer = run(action);
+      if (!answer.ok) throw Error(answer.message);
+      return answer.data;
+    };
+    const move = (layerId: string, transform: { x?: number; y?: number }) => ({
+      name: 'layer.edit', shotId: shot.id, layerId,
+      edit: { kind: 'transform', scope: 'base', mode: 'absolute', transform },
+    });
+    data({ kind: 'start-sequence', planId: setId, shotIds: [shot.id], goal: '背景生成', liveReview: true,
+      expectedRevision: initial.revision, variant: { label: '返回候选', operations: [move(prop.id, { x: 730 }), move(actor.id, { y: 750 })] } });
+    editorProjectStore.editProject(p => ({ ...p, name: '导演手改', shots: p.shots.map(s => ({
+      ...s, layers: s.layers.map(l => l.id === prop.id ? { ...l, x: 840 } : l),
+    })) }), '导演未保存手改');
+    await vi.advanceTimersByTimeAsync(100);
+    const director = editorProjectStore.getSnapshot()!;
+    expect(director.dirty).toBe(true);
+    const progress = data({ kind: 'sequence-status', setId });
+    expect(progress.status).toBe('ready');
+    const candidateId = (progress.candidate as { id: string }).id;
+    const comparison = data({ kind: 'compare', setId, candidateIds: [candidateId], includeValues: true });
+    expect(comparison.currentRevision).toBe(director.revision);
+    const details = (comparison.candidates as Array<{ details: Array<{ path: unknown; before: unknown; current: unknown; after: unknown }> }>)[0]!.details;
+    expect(details).toEqual(expect.arrayContaining([
+      expect.objectContaining({ before: prop.x, current: 840, after: 730 }),
+      expect.objectContaining({ before: actor.y, current: actor.y, after: 750 }),
+    ]));
+    const pick = { kind: 'combine', setId, label: '无冲突部分', conflictPolicy: 'skip-conflicts',
+      picks: [{ candidateId, paths: details.map(row => row.path) }] };
+    expect(run({ ...pick, expectedRevision: initial.revision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    const combined = data({ ...pick, expectedRevision: director.revision });
+    expect(combined).toMatchObject({ appliedCount: 1, skippedConflicts: [details.find(row => row.current === 840)!.path] });
+    const partial = (combined.candidate as { id: string }).id;
+    expect(data({ kind: 'preview', setId, candidateId: partial, shotId: shot.id })).toMatchObject({ status: 'previewed', candidateId: partial, shotId: shot.id });
+    expect(editorProjectStore.getSnapshot()).toBe(director);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(data({ kind: 'confirm', setId, candidateId: partial, expectedRevision: director.revision })).toMatchObject({ changed: true });
+    const adopted = editorProjectStore.getSnapshot()!;
+    expect(adopted.dirty).toBe(true);
+    expect(adopted.project.name).toBe(director.project.name);
+    expect(adopted.project.shots[0]!.layers).toEqual(director.project.shots[0]!.layers.map(layer =>
+      layer.id === actor.id ? { ...layer, y: 750 } : layer));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(director.project);
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(adopted.project);
+  } finally {
+    editorProjectStore.clear();
+    vi.useRealTimers();
+  }
+});
+
 it('automatically computes 48/49 ordered operations privately and confirms both Shots as one edit', async () => {
   vi.useFakeTimers();
   try {

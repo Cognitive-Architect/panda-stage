@@ -39,7 +39,7 @@ import {
   type FlaGraphicInternalTimeline,
 } from './models/flaGraphicTimeline';
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from './constants';
-import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime, resolveExportFrameAuthoringTime } from './timeline/frame-grid';
+import { TIMELINE_FPS, frameIndexForTimeMs, frameTimeMs, isValidFrameTime, isValidSignedFrameTime, resolveExportFrameAuthoringTime } from './timeline/frame-grid';
 import {
   compareTimelineEventOrder,
   evaluateLayerMotionAtTime,
@@ -170,6 +170,8 @@ export interface EvaluatedLayer {
   mouthOverrideAssetId?: string | null;
   mouthOpen?: boolean;
   mouthPose?: MouthPose;
+  /** After a pose fails to load, preserve this native Part even when it has no bitmap ID. */
+  mouthFallbackPartId?: string;
   /** Transient named Character action replacing the base Character visual. */
   characterAction?: BakedCharacterAction;
   /**
@@ -208,6 +210,7 @@ export interface EvaluatedLayer {
   };
   /** Runtime-only Head Group transform projected from the active Dialogue. */
   headGroupTransform?: EvaluatedHeadGroupTransform;
+  speechHeadPartIds?: readonly string[];
   anchor: 'center';
   x: number;
   y: number;
@@ -940,7 +943,9 @@ export function assertLayerClipFinalScalesInBounds(
         finalScale > LAYER_MAX_SCALE + FINAL_SCALE_TOLERANCE
       ) {
         throw new Error(
-          `图层最终显示缩放 ${axis}=${finalScale} 超出合法范围（${LAYER_MIN_SCALE}–${LAYER_MAX_SCALE}）。`,
+          `镜头“${shot.name}” F${frameIndexForTimeMs(timeMs, project.fps)} 图层“${layer.name}”最终显示缩放 ${axis}：` +
+          `${preScale} × ${multiplier} = ${Number(finalScale.toPrecision(12))}，超出合法范围（${LAYER_MIN_SCALE}–${LAYER_MAX_SCALE}）。` +
+          `请${finalScale < LAYER_MIN_SCALE ? '调高' : '调低'}该轴的基础缩放或关键帧倍率。`,
         );
       }
     }

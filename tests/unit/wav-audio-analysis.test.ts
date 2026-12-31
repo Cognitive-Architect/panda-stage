@@ -209,3 +209,16 @@ describe('Phase D2 in-process WAV silence detection and 8kHz mouth-pose decoding
     }
   });
 });
+
+it('uses one local WAV decode for distinct open-close and strength drafts, keeping actual silent intervals', async () => {
+  const wav = buildPcm16Wav({ sampleRate: 48_000, channels: 1, durationMs: 400,
+    sampleAt: t => (t < .08 || t >= .32 ? 0 : t < .20 ? .08 : .65) * Math.sin(2 * Math.PI * 300 * t) });
+  const pcm = await decodeWavMouthPosePcm(wav, 0, 400);
+  expect(pcm).not.toBeNull();
+  const binary = await analyzeMouthPosePcm(pcm!, 400, undefined, 'open-close');
+  const energy = await analyzeMouthPosePcm(pcm!, 400, undefined, 'energy');
+  expect(binary.map(segment => segment.category)).toEqual(['rest', 'open', 'rest']);
+  expect(energy.map(segment => segment.category)).toEqual(['rest', 'closed', 'wide', 'rest']);
+  expect(binary[0]?.endMs).toBe(80);
+  expect(energy.at(-1)?.startMs).toBe(320);
+});

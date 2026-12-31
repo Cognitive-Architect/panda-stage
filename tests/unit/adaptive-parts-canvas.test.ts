@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { calculateViewportTransform, type LayerVisualPart } from '../../src/domain';
+import { calculateViewportTransform, composeAdaptiveFaceReplacementMatrix, transformVisualRectByPart, type LayerVisualPart } from '../../src/domain';
 import {
   assemblyMarqueeRect,
   createAdaptivePartAlphaHitMapFromRgba,
+  fitVisibleFacePlacement,
   hitTestAdaptivePartsAtPoint,
   selectAdaptivePartsInMarquee,
   viewportClientToAssemblyPoint,
@@ -31,6 +32,40 @@ describe('Adaptive Parts assembly camera and hit testing', () => {
     expect(zoomAssemblyViewportTransformAtPoint(fit, anchor, 99).scale).toBe(4);
     const distantFit = { ...fit, scale: 0.02 };
     expect(zoomAssemblyViewportTransformAtPoint(distantFit, anchor, 0.016).scale).toBe(0.02);
+  });
+
+  it('fits transparent features below a hat in face coordinates, independent of mirror, angle and colour', () => {
+    const transform = { a: 0, b: -2, c: -2, d: 0, tx: 120, ty: 120 };
+    const rect = { x: 0, y: 0, width: 60, height: 60 };
+    const base = {
+      partId: 'base', ownerLayerId: 'layer', ownerZIndex: 0,
+      slot: 'adaptive-part', source: { kind: 'adaptive-part', characterPartId: 'face', assetId: 'blank' },
+      localRect: rect, imageTransform: transform, drawOrder: 0, rotationDeg: 0, flipX: false,
+    } satisfies LayerVisualPart;
+    const hat = { ...base, partId: 'hat', drawOrder: 1 };
+    const solid = createAdaptivePartAlphaHitMapFromRgba(Uint8ClampedArray.of(0, 0, 0, 255), 1, 1);
+    const surfaces = new Map([
+      ['base', { rect, alpha: solid }],
+      ['hat', { rect: { ...rect, height: 20 }, alpha: solid }],
+    ]);
+    const placement = fitVisibleFacePlacement([base, hat], surfaces, rect, transform);
+    expect(placement?.offsetX).toBeCloseTo(0);
+    expect(placement?.offsetY).toBeCloseTo(10);
+    expect(placement?.scale).toBeCloseTo(2 / 3);
+    const rotated = fitVisibleFacePlacement([base, hat], surfaces, rect, transform, 45)!;
+    expect(rotated.scale).toBeCloseTo(Math.SQRT2 / 3);
+    const imageTransform = composeAdaptiveFaceReplacementMatrix({
+      targetBaseTransform: transform, anchorRect: rect, resolvedWidth: 60, resolvedHeight: 60,
+      placement: { ...rotated, rotationDeg: 45, flipX: false },
+    });
+    const centered = { ...rect, x: -30, y: -30 };
+    const bounds = transformVisualRectByPart(centered, { ...base, imageTransform });
+    expect(bounds.x).toBeCloseTo(0);
+    expect(bounds.y).toBeCloseTo(20);
+    expect(bounds.width).toBeCloseTo(80);
+    expect(bounds.height).toBeCloseTo(80);
+    surfaces.set('hat', { rect, alpha: solid });
+    expect(fitVisibleFacePlacement([base, hat], surfaces, rect, transform)).toBeNull();
   });
 
   it('hits Graphic and image alpha in painter order with an off-center mirrored raster', () => {

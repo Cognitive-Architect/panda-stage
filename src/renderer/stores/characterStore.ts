@@ -45,6 +45,22 @@ export class CharacterStore {
     private readonly service: CharacterService,
   ) {}
 
+  createVoiceProfile(characterId: string, draft: Parameters<CharacterService['createVoiceProfile']>[2], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.createVoiceProfile(project, characterId, draft), '新增声音配置', expected);
+  }
+  updateVoiceProfile(characterId: string, profileId: string, draft: Parameters<CharacterService['updateVoiceProfile']>[3], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.updateVoiceProfile(project, characterId, profileId, draft), '修改声音配置', expected);
+  }
+  setDefaultSpeechPerformance(characterId: string, performance: Parameters<CharacterService['setDefaultSpeechPerformance']>[2], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setDefaultSpeechPerformance(project, characterId, performance), '设置默认说话演法', expected);
+  }
+  setDefaultVoiceProfile(characterId: string, profileId: string, expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setDefaultVoiceProfile(project, characterId, profileId), '设置默认声音', expected);
+  }
+  setThoughtVoiceProfile(characterId: string, profileId: string | null, expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setThoughtVoiceProfile(project, characterId, profileId), '设置心声配置', expected);
+  }
+
   create(input: CreateCharacterInput): Project {
     return this.apply(
       (project) => this.service.create(project, input),
@@ -334,6 +350,11 @@ export class CharacterStore {
   setExpressionTalkingAnimation(characterId: string, expressionId: string, animationId: string | null,
     playback?: Parameters<CharacterService['setExpressionTalkingAnimation']>[4]): Project {
     return this.apply(project => this.service.setExpressionTalkingAnimation(project, characterId, expressionId, animationId, playback), '设置表情说话来源');
+  }
+
+  setNativeFaceFrameOffset(characterId: string, actionId: string,
+    input: Parameters<CharacterService['setNativeFaceFrameOffset']>[3], expected: EditorProjectSnapshot): Project {
+    return this.apply(project => this.service.setNativeFaceFrameOffset(project, characterId, actionId, input), '单动作画格校准', expected);
   }
 
   setAction(characterId: string, draft: CharacterActionDraft): Project {

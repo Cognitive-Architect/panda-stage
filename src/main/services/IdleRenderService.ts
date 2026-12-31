@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../../domain/models';
-import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs, frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
+import { isAutomaticSpeechDisabled } from '../../domain/models/speechPerformance';
+import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan, IdleShotHints } from '../../shared/export-idle';
 import type { ExportIdleStatus } from '../../shared/export-resources';
@@ -44,6 +46,7 @@ type Task = Work & {
   pressureSequence?: number;
   prediction?: Prediction;
   phase: Phase; interruptions: number; completedFrames: number; totalFrames: number;
+  preparingScope?: IdleRenderPlan['scope']; waitingRecordingShots?: number;
   result?: IdleRenderResult; reason?: string; evidence?: ScopeEvidence; retainedFrames?: number; checkpointIdentity?: string;
   timing: AttemptTiming; interruptedAt?: number; sealedSegments?: readonly RetainedIdleSegment[];
 };
@@ -72,6 +75,57 @@ export class IdleRenderService {
     private readonly samplePressure?: () => Promise<PressureSample>,
     private readonly reclaimPressure?: (target: Identity, canContinue: () => boolean) => Promise<{ expiredCandidates: number; cacheBytes?: number } | undefined>,
     private readonly visualReuse?: { readonly invalidated: boolean }) {}
+
+  /** Defer only proven pending automatic on-stage dialogue in ordinary project
+   * plans. Keep one native contiguous range, its original timeline clock and
+   * the usual frozen media/segment verification. Explicit scopes remain usable. */
+  private recordingScope(work: Work): { scope?: IdleRenderPlan['scope']; waiting: number } | undefined {
+    const { plan } = work;
+    if (plan.scope.kind !== 'project' || plan.output?.audio === false || plan.edition?.mutedRoles?.includes('dialogue')) return;
+    const snapshot = this.getSnapshot?.(work.root);
+    if (!snapshot || snapshot.openInstanceId !== work.instanceId || snapshot.revision !== work.revision ||
+        snapshot.project.id !== work.projectId || snapshot.project.activeEditorialSequenceId) return;
+    const { shots, shotFinals } = snapshot.project;
+    // Shared scenes/compositions have a separate performance projection. Do
+    // not infer recording readiness from their unprojected source rows.
+    if (shots.some(shot => shot.sharedSceneLink || shot.projectedCompositionId)) return;
+    const finalized = new Set(shotFinals?.map(item => item.shotId));
+    const runs: { startMs: number; endMs: number; shotIds: string[] }[] = [];
+    let waiting = 0, cursor = 0, run: typeof runs[number] | undefined;
+    for (const shot of shots) {
+      const pending = !finalized.has(shot.id) && shot.dialogues.some(line =>
+        line.startMs < line.endMs && !line.audioClipId && !isAutomaticSpeechDisabled(line) &&
+        Boolean(resolveDialogueSpeakerLayer(shot, line)));
+      if (pending) {
+        waiting++;
+        run = undefined;
+      } else {
+        if (!run) { run = { startMs: cursor, endMs: cursor, shotIds: [] }; runs.push(run); }
+        run.endMs = cursor + shot.durationMs;
+        run.shotIds.push(shot.id);
+      }
+      cursor += shot.durationMs;
+    }
+    if (!waiting) return;
+    // A range starts a new output grid. Advance to an exact global-frame
+    // millisecond (within one second) so its samples agree with whole-film
+    // delivery rather than warming a differently rounded set of poses.
+    const fps = plan.output?.fps ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION.fps;
+    const alignedRuns = runs.flatMap(row => {
+      let frame = exportFrameIndexAtOrAfter(row.startMs, fps);
+      while ((frame * 1000) % fps) frame++;
+      const startMs = exportFrameTimeMs(frame, fps);
+      return startMs < row.endMs ? [{ ...row, startMs }] : [];
+    });
+    const later = new Set(plan.hints?.later);
+    const focus = plan.hints?.focus?.shotId;
+    const priority = [...(plan.hints?.first ?? []), ...(focus && !later.has(focus) ? [focus] : [])];
+    const prioritized = priority.flatMap(id => alignedRuns.find(row => row.shotIds.includes(id)) ?? [])[0];
+    const ordinary = alignedRuns.filter(row => row.shotIds.some(id => !later.has(id)));
+    const selected = prioritized ?? (ordinary.length ? ordinary : alignedRuns).reduce<typeof runs[number] | undefined>((best, row) =>
+      !best || row.endMs - row.startMs > best.endMs - best.startMs ? row : best, undefined);
+    return { waiting, ...(selected && { scope: { kind: 'range', startMs: selected.startMs, endMs: selected.endMs } }) };
+  }
 
   private scopeEvidence(work: Work, revision: number): ScopeEvidence | undefined {
     const { scope, edition } = work.plan;
@@ -175,6 +229,7 @@ export class IdleRenderService {
       if (task.revision !== target.revision) {
         this.expirePredictions(task);
         task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
+        task.preparingScope = task.waitingRecordingShots = undefined;
         this.preserveInterruptedPrefix(task);
       }
       task.revision = target.revision;
@@ -183,6 +238,8 @@ export class IdleRenderService {
     }
     return { phase: task.phase, revision: task.revision, mode: task.plan.mode ?? 'balanced', scope: task.plan.scope,
       ...(task.plan.hints && { hints: task.plan.hints }),
+      ...(task.preparingScope && { preparingScope: task.preparingScope }),
+      ...(task.waitingRecordingShots && { waitingRecordingShots: task.waitingRecordingShots }),
       completedFrames: task.completedFrames, totalFrames: task.totalFrames, interruptions: task.interruptions,
       timing: { ...task.timing },
       ...(task.pressure && { pressure: task.pressure }),
@@ -210,6 +267,7 @@ export class IdleRenderService {
     if (task.revision !== revision) {
       this.expirePredictions(task);
       task.sealedSegments = undefined;
+      task.preparingScope = task.waitingRecordingShots = undefined;
     }
     task.revision = revision;
     this.noteDialogue(task);
@@ -236,6 +294,7 @@ export class IdleRenderService {
     this.expirePredictions(task);
     task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
     task.completedFrames = task.totalFrames = 0;
+    task.preparingScope = task.waitingRecordingShots = undefined;
     task.result = task.reason = undefined;
     if (task.phase !== 'paused') {
       task.phase = 'waiting';
@@ -427,7 +486,18 @@ export class IdleRenderService {
       const { root, projectId, instanceId, revision, plan } = task;
       const predictionLimit = Math.max(0, this.predictionLimit(task) - (task.prediction?.pending.size ?? 0));
       const work = { root, projectId, instanceId, revision, plan, predictionLimit, nearby: this.nearbyFrames(task) };
+      const recording = this.recordingScope(work);
+      task.preparingScope = recording?.scope;
+      task.waitingRecordingShots = recording?.waiting;
       task.sealedSegments = undefined; // Every new attempt must recheck the slots.
+      if (recording && !recording.scope) {
+        task.phase = 'skipped';
+        task.result = skip('awaiting-recording');
+        task.completedFrames = task.totalFrames = 0;
+        task.evidence = task.retainedFrames = task.checkpointIdentity = undefined;
+        return;
+      }
+      if (recording?.scope) work.plan = { ...plan, scope: recording.scope };
       const evidence = this.scopeEvidence(work, revision);
       if (!evidence || !isDeepStrictEqual(task.evidence, evidence)) task.retainedFrames = undefined;
       task.evidence = evidence;
@@ -461,8 +531,10 @@ export class IdleRenderService {
         task.phase = 'waiting';
         return;
       }
-      task.phase = result.status;
-      task.result = result;
+      // Complete scoped work is only partial completion of the requested project.
+      task.phase = recording?.scope && result.status === 'ready' ? 'partial' : result.status;
+      task.result = recording?.scope && result.status === 'ready'
+        ? { ...result, status: 'partial', reason: 'awaiting-recording' } : result;
       finished = result.status === 'ready' || result.status === 'partial';
       // Whole-track hits can return ready without entering the frame loop.
       if (result.status === 'ready') task.completedFrames = result.totalFrames;

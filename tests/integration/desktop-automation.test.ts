@@ -1,5 +1,6 @@
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -109,7 +110,9 @@ it('accepts session queries while export.queue waits for restored jobs', async (
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   let finish!: () => void;
   const queueReady = new Promise<void>(resolve => { finish = resolve; });
-  const worker = { command: vi.fn().mockResolvedValue({ items: [] }), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const jobId = crypto.randomUUID();
+  const worker = { command: vi.fn().mockResolvedValue({ items: [] }), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn(),
+    lookup: vi.fn().mockResolvedValue({ jobId, state: 'queued', queuePaused: true }) };
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
     cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3', getWindow: () => null,
     queueReady, exportQueue: { worker, snapshot: () => null } });
@@ -117,10 +120,17 @@ it('accepts session queries while export.queue waits for restored jobs', async (
     const run = await desktopAutomationSocket(path.join(dir, (await readdir(dir))[0]!));
     const { sessionId } = (await run('session.info')).data;
     const pending = run('export.queue', { sessionId, action: { kind: 'list' } });
+    const restored = run('job.status', { jobId, receiptMode: 'standard' }).catch(error => error);
     expect((await run('session.info')).data.sessionId).toBe(sessionId);
     expect(worker.command).not.toHaveBeenCalled();
+    expect(worker.lookup).not.toHaveBeenCalled();
     finish();
     await expect(pending).resolves.toMatchObject({ ok: true, data: { items: [] } });
+    await expect(restored).resolves.toMatchObject({ ok: true, data: { jobType: 'queue', jobId,
+      status: 'queued', state: 'queued', phase: 'paused', queueActions: ['resume'] } });
+    await expect(run('job.status', { jobId, session: {} })).rejects.toThrow(/remove.*session/i);
+    await expect(run('export.start', { jobId, session: { sessionId, projectId: crypto.randomUUID(), instanceId: 3 } }))
+      .rejects.toThrow(/export\.queue/);
   } finally {
     finish();
     close();
@@ -190,6 +200,23 @@ it('discovers a live session and describes real commands without a project or re
       name: 'dialogue.update', category: 'edit', requiresProject: true, requiresEditor: true,
       registered: true, availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' },
     });
+    const direct = await run('capabilities', JSON.stringify({ workflow: 'direct-edit' }));
+    expect(direct.data).toMatchObject({ workflow: 'direct-edit', commands: expect.arrayContaining([
+      expect.objectContaining({ name: 'layer.edit', availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' }, workflowUse: expect.any(String) }),
+      expect.objectContaining({ name: 'character.part.instance.edit' }),
+    ]) });
+    expect(direct.data.commands.map(({ name }: { name: string }) => name)).not.toContain('episode.produce');
+    const whole = await run('capabilities', JSON.stringify({ workflow: 'whole-episode' }));
+    expect(whole.data.commands).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'episode.produce', requiresProject: false, requiresEditor: false,
+        availability: { status: 'blocked', reason: 'EPISODE_PRODUCTION_UNAVAILABLE' } }),
+      expect.objectContaining({ name: 'script.plan', workflowUse: expect.any(String) }),
+    ]));
+    for (const [workflow, entry] of [['local-repair', 'episode.retake'], ['observe', 'observe.frames'], ['export', 'export.prepare']]) {
+      const scoped = await run('capabilities', JSON.stringify({ workflow }));
+      expect(scoped.data.commands).toEqual(expect.arrayContaining([expect.objectContaining({ name: entry, workflowUse: expect.any(String) })]));
+    }
+    expect((await run('help', 'layer.edit')).data.productionWorkflows).toContainEqual({ workflow: 'direct-edit', use: expect.any(String) });
     const filtered = await run('capabilities', JSON.stringify({ prefix: 'script.', availability: 'blocked', limit: 1 }));
     expect(filtered).toMatchObject({ ok: true, data: {
       total: 14, nextOffset: 1, commands: [{ availability: { status: 'blocked', reason: 'EDITOR_UNAVAILABLE' } }],
@@ -338,6 +365,12 @@ it('explains live command availability without replaying a command or exposing e
       expect.objectContaining({ name: 'project.close', availability: { status: 'conditional', reason: 'UNSAVED_CHANGES' } }),
       expect.objectContaining({ name: 'recipe.preview', availability: { status: 'conditional', reason: 'PREVIEW_TARGET_REQUIRED' } }),
     ]));
+    const beforeWorkflow = sender.send.mock.calls.length;
+    const local = await run('capabilities', JSON.stringify({ workflow: 'direct-edit', availability: 'available' }));
+    expect(sender.send).toHaveBeenCalledTimes(beforeWorkflow + 1);
+    expect(local.data.commands).toEqual(expect.arrayContaining([expect.objectContaining({
+      name: 'layer.edit', availability: { status: 'available' }, workflowUse: expect.any(String),
+    })]));
     context = { ...context, busy: true };
     const help = await run('help', 'shot.create');
     expect(help).toMatchObject({ ok: true, data: {
@@ -351,7 +384,8 @@ it('explains live command availability without replaying a command or exposing e
     replyMode = 'untrusted';
     const unknown = await run('help', 'query');
     expect(unknown).toMatchObject({ ok: true, data: { availability: { status: 'unknown', reason: 'EDITOR_STATUS_UNKNOWN' } } });
-    expect(sender.send).toHaveBeenCalledTimes(5);
+    // The extra workflow discovery also performs exactly one verified read-only query.
+    expect(sender.send).toHaveBeenCalledTimes(6);
   } finally {
     close();
     await rm(dir, { recursive: true, force: true });
@@ -432,14 +466,14 @@ it('routes formal export jobs only after authenticating the live project, and po
   const formalRequest = vi.fn(() => ({ ok: true as const, data: { status: 'running' } }));
   const inspect = vi.fn(() => ({ ok: true as const, data: { status: 'pending' } }));
   const cache = vi.fn(async () => ({ ok: true as const, data: { projectBytes: 200 } }));
-  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const worker = { command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn(), lookup: vi.fn() };
   const snapshot = vi.fn().mockReturnValue({ openInstanceId: 3, project: { id: projectId }, revision: 7 });
   worker.submit.mockResolvedValue({ state: 'preparing' });
   worker.command.mockResolvedValue({ items: [] });
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir, cliFile: cli, appVersion: '1.2.3',
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
     exportQueue: { worker, snapshot },
-    exportJobs: { request: formalRequest, inspect, cache, has: () => false, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
+    exportJobs: { request: formalRequest, inspect, cache, has: () => formalRequest.mock.calls.length > 0, whenCopySettled: () => undefined, whenPrepared: () => undefined, whenExportSettled: async () => {} } });
   try {
     const descriptor = path.join(dir, (await readdir(dir))[0]!);
     const run = async (command: string, params?: object) =>
@@ -485,9 +519,26 @@ it('routes formal export jobs only after authenticating the live project, and po
     const dispatches = sender.send.mock.calls.length;
     expect(await run('job.status', { jobId })).toMatchObject({ ok: true, data: { status: 'pending' } });
     expect(inspect).toHaveBeenCalledWith({ name: 'job.status', jobId });
+    worker.lookup.mockResolvedValue({ jobId, state: 'running', phase: 'rendering', completedFrames: 2, totalFrames: 50 });
+    await expect(run('job.cancel', { jobId })).rejects.toMatchObject({ stdout: expect.stringContaining('jobType') });
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(await run('job.status', { jobId, jobType: 'queue' })).toMatchObject({ data: {
+      status: 'running', phase: 'rendering', completedFrames: 2, totalFrames: 50 } });
+    expect(await run('job.status', { jobId, jobType: 'export' })).toMatchObject({ data: {
+      status: 'pending', jobType: 'export' } });
+    await expect(run('job.cancel', { jobId, jobType: 'queue', sessionId: randomUUID() }))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
     await expect(run('export.queue', { sessionId: randomUUID(), action: { kind: 'list' } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
     expect(worker.command).not.toHaveBeenCalled();
+    worker.command.mockResolvedValueOnce({ jobId, state: 'cancelled' });
+    expect(await run('job.cancel', { jobId, jobType: 'queue', sessionId: session.sessionId }))
+      .toMatchObject({ data: { jobType: 'queue', status: 'cancelled', accepted: true } });
+    expect(worker.command).toHaveBeenCalledExactlyOnceWith({ kind: 'cancel', jobId });
+    worker.lookup.mockResolvedValue({ jobId, state: 'completed', outputPath: params.outputPath });
+    expect(await run('job.cancel', { jobId, jobType: 'queue', sessionId: session.sessionId }))
+      .toMatchObject({ data: { status: 'completed', outputPath: params.outputPath, accepted: false } });
+    expect(worker.command).toHaveBeenCalledOnce();
     const derived = { jobId: randomUUID(), sourceJobId: jobId, target: { kind: 'audit' } };
     worker.derive.mockResolvedValue({ state: 'queued' });
     expect(await run('export.derive', { sessionId: session.sessionId, ...derived })).toMatchObject({ ok: true, data: { state: 'queued' } });
@@ -839,7 +890,7 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
   const projectId = IDS.project;
   const shotIds = [IDS.shot, 'e778b11d-8746-4075-84dc-a77d2a8af64a'];
   const pngPath = path.join(dir, 'verified.png');
-  await writeFile(pngPath, Buffer.from('89504e470d0a1a0a', 'hex'));
+  await writeFile(pngPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAFUlEQVR4nGNgYPhHIhrVMKph2GoAAAvM/gFuVngMAAAAAElFTkSuQmCC', 'base64'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
   const senderFrame = { routingId: 14 };
   const sender = { id: 21, mainFrame: senderFrame, isLoadingMainFrame: () => false,
@@ -899,8 +950,14 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     expect(await readFile(path.join(path.dirname(storyboard.data.indexPath), 'frame-1.png')))
       .toEqual(await readFile(pngPath));
     const scopedInput = { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [12] } };
-    const scoped = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput));
+    // A previously supported one-Shot exact frame must succeed even when the
+    // optional cross-Shot composition executable cannot be launched.
+    const scoped = JSON.parse((await exec(process.execPath,
+      [cli, '--session-dir', dir, '--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput)],
+      { env: { ...process.env, PANDA_STAGE_FFMPEG_PATH: path.join(dir, 'no-ffmpeg-executable') } })).stdout);
     expect(scoped).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true } });
+    expect(scoped.data).not.toHaveProperty('overviewStatus');
+    expect(await readFile(path.join(path.dirname(scoped.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
     expect(frameObservation.request).toHaveBeenLastCalledWith(expect.objectContaining({
       shotId: shotIds[1], expectedRevision: 10, samples: { kind: 'frames', frameIndexes: [12] },
     }), expect.any(String));
@@ -939,6 +996,25 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     const oldPage = await pageRun(1, 9);
     expect(oldPage).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(frameObservation.request).toHaveBeenCalledTimes(6);
+
+    const sixShotIds = [...shotIds, ...Array.from({ length: 4 }, () => randomUUID())];
+    const exactInputs = { session, expectedRevision: 10, shotIds: sixShotIds,
+      frameIndexesByShot: Object.fromEntries(sixShotIds.map(id => [id, [id === shotIds[1] ? 11 : 12]])) };
+    const partial = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(exactInputs))
+      .catch(error => JSON.parse(error.stdout));
+    expect(partial).toMatchObject({ ok: true, data: { allSucceeded: false, frameCount: 5, overviewStatus: 'completed',
+      retry: { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [11] } } } });
+    const partialManifest = JSON.parse(await readFile(partial.data.manifestPath, 'utf8'));
+    expect(partialManifest.overview).toMatchObject({ columns: 3, rows: 2, file: 'overview.png', cells: [
+      { shotId: shotIds[0], frameIndex: 12, status: 'completed', file: 'frame-1.png', snapshotId: 'frozen' },
+      { shotId: shotIds[1], frameIndex: 11, status: 'missing' },
+      ...sixShotIds.slice(2).map((shotId, index) => ({ shotId, frameIndex: 12, status: 'completed', file: 'frame-' + (index + 2) + '.png' })),
+    ] });
+    const sheet = await readFile(partial.data.overviewPath);
+    expect(sheet.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+    expect([sheet.readUInt32BE(16), sheet.readUInt32BE(20)]).toEqual([1152, 504]);
+    expect(await readFile(path.join(path.dirname(partial.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
+    expect(await readFile(partial.data.indexPath, 'utf8')).toContain('href="frame-1.png"');
 
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });

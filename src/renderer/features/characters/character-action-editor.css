@@ -7,7 +7,8 @@
   background: var(--ui-color-surface-panel);
 }
 
-.adaptive-parts-assembly-list > .character-action-library {
+.adaptive-parts-assembly-list > .character-action-library,
+.adaptive-native-action-panel > .character-action-library {
   min-height: 0;
   overflow-y: auto;
   padding: var(--ui-space-2) 0;
@@ -61,3 +62,22 @@
 .character-action-placement { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--ui-space-2); }
 .character-action-form footer { justify-content: flex-end; }
 .character-action-form [role='alert'] { margin: 0; color: var(--ui-color-danger); }
+
+.adaptive-native-action-panel {
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  display: grid;
+  align-content: start;
+  gap: var(--ui-space-2);
+}
+.adaptive-native-action-panel > .character-action-library { overflow: visible; }
+.adaptive-native-action-panel .character-action-form footer { flex-wrap: wrap; }
+.native-action-calibration-offsets {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+.native-action-calibration-offsets button { min-height: var(--ui-touch-regular); }
+.native-action-calibration-offsets output { text-align: center; }

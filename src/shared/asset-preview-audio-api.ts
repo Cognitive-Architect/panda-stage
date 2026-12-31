@@ -28,7 +28,7 @@ export const AssetPreviewAudioReadRequestSchema = z
   .strict();
 
 export const AssetDialogueSilenceRequestSchema = AssetPreviewAudioReadRequestSchema.omit({ expectedByteLength: true })
-  .extend({ purpose: z.literal('onset').optional() });
+  .extend({ purpose: z.enum(['onset', 'trim']).optional() });
 export type AssetDialogueSilenceRequest = z.infer<typeof AssetDialogueSilenceRequestSchema>;
 
 const AssetPreviewAudioReadyResponseSchema = z
@@ -63,6 +63,7 @@ const AssetPreviewAudioErrorResponseSchema = z
           'ASSET_PREVIEW_AUDIO_NOT_AUDIO',
           'ASSET_PREVIEW_AUDIO_HASH_MISMATCH',
           'ASSET_PREVIEW_AUDIO_READ_FAILED',
+          'ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED',
         ]),
         message: z.string().trim().min(1).max(1_000),
         assetId: z.string().trim().min(1).max(200),

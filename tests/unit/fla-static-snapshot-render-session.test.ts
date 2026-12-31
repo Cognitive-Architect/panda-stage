@@ -10,6 +10,8 @@
 
 import { createHash } from 'node:crypto';
 import JSZip from 'jszip';
+import { FlaParserOperationError } from '../../src/main/services/fla-parser-operation-error';
+import { createFlaSelectedBitmapMediaLoader } from '../../src/main/services/fla-static-snapshot-media-resolver';
 import { describe, expect, it, vi } from 'vitest';
 import {
   FlaStaticSnapshotRenderSession,
@@ -373,6 +375,107 @@ describe('FlaStaticSnapshotRenderSession', () => {
       if (previousSink) profileGlobal.__pandaStageIssue762ProfileSink = previousSink;
       else delete profileGlobal.__pandaStageIssue762ProfileSink;
     }
+  });
+
+  it('hydrates only the selected pose dependencies, keeping the full name index for ambiguity', async () => {
+    const zip = new JSZip();
+    zip.file('DOMDocument.xml', '<DOMDocument width="100" height="100"><timelines><DOMTimeline name="Scene"><layers><DOMLayer><frames><DOMFrame index="0"><elements/></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>');
+    const graphic = (name: string, content: string) => `<DOMSymbolItem name="${name}" symbolType="graphic"><timeline><DOMTimeline name="${name}"><layers><DOMLayer><frames><DOMFrame index="0"><elements>${content}</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>`;
+    const bitmap = (name: string) => `<DOMBitmapInstance libraryItemName="${name}"/>`;
+    const shared = '<DOMSymbolInstance libraryItemName="Shared" symbolType="graphic" firstFrame="0" loop="single frame"/>';
+    zip.file('LIBRARY/Stand.xml', graphic('Stand', shared));
+    const painted = '<DOMShape><fills><FillStyle index="1"><BitmapFill bitmapPath="paint.png"/></FillStyle></fills>' +
+      '<edges><Edge fillStyle1="1" edges="!0 0|160 0|160 160|0 160|0 0"/></edges></DOMShape>';
+    zip.file('LIBRARY/Slouch.xml', graphic('Slouch', shared + bitmap('second.png') + painted));
+    zip.file('LIBRARY/Shared.xml', graphic('Shared', bitmap('shared.png')));
+    zip.file('LIBRARY/Unrelated.xml', graphic('Unrelated', bitmap('broken.png')));
+    zip.file('LIBRARY/FillFallback.xml', graphic('FillFallback', shared + painted.replace('paint.png', 'broken.png')));
+    zip.file('LIBRARY/Ambiguous.xml', graphic('Ambiguous', bitmap('duplicate.png')));
+    const bytes = await zip.generateAsync({ type: 'uint8array' });
+    const media = ['shared.png', 'second.png', 'paint.png', 'broken.png', 'a/duplicate.png', 'b/duplicate.png'].map((name, index) => ({
+      id: `fla-media-${index}`, name, sourceReference: name, bitmapDataReference: null,
+      width: 8, height: 8, sourceFormat: 'png' as const,
+    }));
+    const loadMedia = vi.fn(async () => { throw new Error('Unrelated broken bitmap should not be hydrated'); });
+    const decode = vi.fn(async (id: string) => {
+      const item = media.find(entry => entry.id === id)!;
+      if (item.name === 'broken.png') throw new FlaParserOperationError('MEDIA_DECODE_FAILED', 'The selected bitmap is corrupt');
+      return { ...item, payload: { mimeType: 'image/png' as const, width: 8, height: 8, bytes: FIXED_PNG,
+        alpha: { kind: 'opaque' as const, zeroAlphaPixels: 0, partialAlphaPixels: 0 } } };
+    });
+    const retained = new Map<string, ReturnType<typeof decode>>();
+    const hydrateMedia = (id: string) => {
+      const existing = retained.get(id);
+      if (existing) return existing;
+      const pending = decode(id);
+      retained.set(id, pending);
+      return pending;
+    };
+    const rasterizer = resolvingRasterizer();
+    const rasterize = vi.spyOn(rasterizer, 'rasterize');
+    const session = new FlaStaticSnapshotRenderSession({ rasterizer,
+      sourceLookup: { getSource: id => id === SESSION_ID ? { bytes, basename: SOURCE.basename,
+        sha256: SOURCE.sha256, media, loadMedia, hydrateMedia } : null },
+    });
+    try {
+      const catalog = await session.catalog(SESSION_ID, { directoryFor: { search: '', offset: 0 } });
+      if (!catalog.ok || !catalog.directory) throw new Error('Expected pose directory');
+      const preview = (name: string, requestId: string) => {
+        const target = catalog.directory!.items.find(({ target }) => target.sourceLibraryItemName === name)?.target;
+        if (!target) throw new Error('Missing pose ' + name);
+        return session.preview({ format: 'fla-static-snapshot-preview', version: 1, requestId, sessionId: SESSION_ID, target });
+      };
+      expect(await preview('Stand', PREVIEW_A)).toMatchObject({ ok: true });
+      expect(decode.mock.calls.map(([id]) => id)).toEqual(['fla-media-0']);
+      expect(await preview('Slouch', PREVIEW_B)).toMatchObject({ ok: true });
+      expect(decode.mock.calls.map(([id]) => id)).toEqual(['fla-media-0', 'fla-media-1', 'fla-media-2']);
+      expect(await preview('Stand', '27000000-0000-4000-8000-0000000000a4')).toMatchObject({ ok: true });
+      expect(decode.mock.calls.map(([id]) => id)).toEqual(['fla-media-0', 'fla-media-1', 'fla-media-2']);
+      expect(await preview('Ambiguous', '27000000-0000-4000-8000-0000000000a5')).toMatchObject({ ok: false });
+      expect(decode.mock.calls.map(([id]) => id)).toEqual(['fla-media-0', 'fla-media-1', 'fla-media-2']);
+      expect(loadMedia).not.toHaveBeenCalled();
+      expect(rasterize.mock.calls[0]?.[0].svg).toContain('data:image/png;base64,');
+      expect(rasterize.mock.calls[1]?.[0].svg).toContain('<pattern');
+      // Preserve the full compatibility path's distinction: an unavailable
+      // fill is disclosed and skipped, but an unavailable bitmap instance
+      // cannot masquerade as a successful preview.
+      expect(await preview('FillFallback', '27000000-0000-4000-8000-0000000000a6')).toMatchObject({ ok: true });
+      expect(rasterize.mock.calls.at(-1)?.[0].svg).toContain('skippedBitmapFills=1');
+      expect(await preview('Unrelated', '27000000-0000-4000-8000-0000000000a7')).toMatchObject({
+        ok: false, error: { code: 'TARGET_UNSUPPORTED' },
+      });
+      expect(await preview('Stand', '27000000-0000-4000-8000-0000000000a8')).toMatchObject({ ok: true });
+    } finally { session.close(); }
+  });
+
+  it.each(['MEDIA_LIMIT_EXCEEDED', 'USER_CANCELLED', 'PARSER_CRASH'] as const)(
+    'does not convert %s to a missing optional bitmap', async code => {
+      const media = [{ id: 'fla-media-failure', name: 'fill.png', sourceReference: 'fill.png',
+        bitmapDataReference: null, width: 8, height: 8, sourceFormat: 'png' as const }];
+      const failure = new FlaParserOperationError(code, 'Worker failed');
+      const loader = createFlaSelectedBitmapMediaLoader({ media, hydrateMedia: async () => { throw failure; } });
+      await expect(loader.prepare(new Set(['fill.png']))).rejects.toBe(failure);
+      expect(loader.lookup('fill.png')).toMatchObject({ ok: true, media: { id: 'fla-media-failure' } });
+    },
+  );
+
+  it('rejects incorrect hydrated identity and stops after cancellation instead of decoding another part', async () => {
+    const media = ['first.png', 'second.png'].map((name, index) => ({
+      id: 'fla-media-' + index, name, sourceReference: name, bitmapDataReference: null,
+      width: 8, height: 8, sourceFormat: 'png' as const,
+    }));
+    const decoded = { ...media[0]!, id: 'wrong-id', payload: { mimeType: 'image/png' as const,
+      width: 8, height: 8, bytes: FIXED_PNG, alpha: { kind: 'opaque' as const, zeroAlphaPixels: 0, partialAlphaPixels: 0 } } };
+    const badIdentity = createFlaSelectedBitmapMediaLoader({ media, hydrateMedia: async () => decoded });
+    await expect(badIdentity.prepare(new Set(['first.png']))).rejects.toThrow('identity');
+    let continueWork = true;
+    const hydrateMedia = vi.fn(async () => {
+      continueWork = false;
+      return { ...decoded, id: media[0]!.id };
+    });
+    const cancelled = createFlaSelectedBitmapMediaLoader({ media, hydrateMedia }, () => continueWork);
+    await expect(cancelled.prepare(new Set(['first.png', 'second.png']))).rejects.toThrow('cancelled');
+    expect(hydrateMedia).toHaveBeenCalledExactlyOnceWith(media[0]!.id);
   });
 
   it('records a confirmed, latest-accepted preview on success', async () => {

@@ -6,6 +6,7 @@ import { analyzeDesktopDialogueSplice, executeDesktopDialogueSplice } from './de
 import { executeDesktopScriptLineVoiceRevision } from './desktopAutomationScriptLineVoiceRevision';
 import { inspectAudioOnset } from './desktopAutomationAudioOnset';
 import { prepareDesktopVoiceAudition } from './desktopAutomationVoiceAudition';
+import { prepareEpisodeAudio } from './desktopAutomationEpisode';
 import { readDesktopPartSource } from './desktopAutomationPartSource';
 import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
 import { runRegionOcclusionSource } from './regionOcclusionSource';
@@ -50,7 +51,9 @@ interface EditorTransportState {
 }
 type EditorState = { closePreview?: () => void; readPreviewGeneration?: () => number | undefined; autoCameraEnabled?: boolean; readTransport?: () => EditorTransportState; syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>; canNavigate?: () => boolean; lifecycle?: DesktopProjectLifecycle; genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean };
 
-function canCoalescePresentation(name: DesktopAutomationRendererRequest['command']['name']): boolean {
+function canCoalescePresentation(command: DesktopAutomationRendererRequest['command']): boolean {
+  const { name } = command;
+  if (name === 'layer.edit') return command.edit.kind === 'visibility' || command.edit.kind === 'transform';
   return name === 'dialogue.update' || name === 'dialogue.anchor' || name === 'dialogue.timing' ||
     name === 'layer.keyframe' || name === 'shot.rename' || name === 'audio.edit' || name === 'camera.edit';
 }
@@ -91,7 +94,7 @@ export function useDesktopAutomation(state: EditorState): void {
         }
         queue.shift();
         // A previously busy queue can drain several writes before a save or undo.
-        if (!canCoalescePresentation(request.command.name)) editorProjectStore.flushPresentation();
+        if (!canCoalescePresentation(request.command)) editorProjectStore.flushPresentation();
         const pauseGeneration = getDesktopAutomationPauseGeneration();
         const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy() &&
           !isDesktopAutomationPaused() && pauseGeneration === getDesktopAutomationPauseGeneration();
@@ -112,7 +115,10 @@ export function useDesktopAutomation(state: EditorState): void {
         }
         // Main freezes the committed revision for observeAfter. Publish the editor
         // snapshot before replying, without turning a sync failure into a failed edit.
-        const asynchronous = request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
+        const asynchronous = !expired && (request.command.name === 'episode.compile' && request.command.sheet.version === 1 || request.command.name === 'episode.retake')
+          ? prepareEpisodeAudio(request, request.command, canCommit,
+              episodeAudioMs => executeDesktopAutomation({ ...request, episodeAudioMs }, latest.current.previewDraft))
+          : request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
             && request.command.action.observeAfter && syncAssetImport
           ? (async () => {
               const result = executeDesktopAutomationEdit(request, latest.current.previewDraft, latest.current.readPreviewGeneration);
@@ -233,7 +239,7 @@ export function useDesktopAutomation(state: EditorState): void {
         const execute = () => executeDesktopAutomationEdit(
           request, latest.current.previewDraft, latest.current.readPreviewGeneration, latest.current.closePreview,
         );
-        const result = canCoalescePresentation(name)
+        const result = canCoalescePresentation(request.command)
           ? editorProjectStore.runCoalescedPresentation(execute)
           : execute();
         bridge?.respond({ requestId: request.requestId, result });
@@ -277,7 +283,7 @@ export function useDesktopAutomation(state: EditorState): void {
       const snapshotRead = request.captureProductionBaseline && request.command.name === 'query' &&
         request.command.target.kind === 'project';
       if (request.command.name !== 'layer.keyframe') afterCapture = Boolean(snapshotRead);
-      if (!snapshotRead && !canCoalescePresentation(request.command.name)) {
+      if (!snapshotRead && !canCoalescePresentation(request.command)) {
         editorProjectStore.flushPresentation();
       }
       if (request.command.name === 'production.reconcile') {

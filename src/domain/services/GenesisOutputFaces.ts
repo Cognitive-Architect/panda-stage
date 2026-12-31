@@ -1,8 +1,9 @@
+import { isAutomaticSpeechDisabled, speechPerformanceMotion } from '../models/speechPerformance';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { resolveDialogueVoice } from '../selectors/dialogue-voice';
-import { projectShotDialogueVisual, MOUTH_FLAP_PERIOD_MS } from '../selectors/temporalRender';
+import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { resolveLayerVisualParts } from '../selectors/visualParts';
 import { exportFrameIndexAtOrAfter, exportFrameTimeMs, resolveExportFrameAuthoringTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import { listLayerGenesisFaceResources } from './CharacterAppearanceService';
@@ -15,12 +16,12 @@ interface FaceOutputScope {
   fps?: number;
 }
 
-function* representativeFrames(first: number, last: number, speaking: boolean, fps: number): Generator<number> {
+function* representativeFrames(first: number, last: number, speakingPeriodMs: number, fps: number): Generator<number> {
   // Between authored changes, a full speech cycle on the actual frame grid
   // sees both phases regardless of the clip's phase at the cut. Allow one
   // extra sample so a zero-opacity endpoint can't hide the rest of a fade.
   // Sample both ends for fades in either direction; never walk a long hold.
-  const edge = speaking ? exportFrameIndexAtOrAfter(MOUTH_FLAP_PERIOD_MS, fps) + 1 : 2;
+  const edge = speakingPeriodMs > 0 ? exportFrameIndexAtOrAfter(speakingPeriodMs, fps) + 1 : 2;
   const leadingEnd = Math.min(last, first + edge);
   for (let index = first; index < leadingEnd; index += 1) yield index;
   for (let index = Math.max(leadingEnd, last - edge); index < last; index += 1) yield index;
@@ -63,16 +64,17 @@ export function countGenesisOutputFaces(project: Project, shots: readonly Shot[]
       if (line.audioClipId && !voice) return [];
       const { startMs, endMs } = voice ?? line;
       add(startMs); add(endMs);
-      return line.autoSpeechDisabled ? [] : [{ startMs, endMs }];
+      return isAutomaticSpeechDisabled(line) ? [] : [{ startMs, endMs, periodMs: speechPerformanceMotion(line.speechPerformance, line.speechArrangement).periodMs }];
     });
     const times = [...changes].sort((a, b) => a - b);
     for (const [i, first] of times.entries()) {
       if (!remaining.size) break;
       const until = times[i + 1] ?? end;
-      const speaking = speakingWindows.some(window => window.startMs < until && window.endMs > first);
+      const speakingPeriodMs = speakingWindows.reduce((longest, window) =>
+        window.startMs < until && window.endMs > first ? Math.max(longest, window.periodMs) : longest, 0);
       const firstFrame = exportFrameIndexAtOrAfter(offset + first, fps);
       const lastFrame = exportFrameIndexAtOrAfter(offset + until, fps);
-      for (const index of representativeFrames(firstFrame, lastFrame, speaking, fps)) {
+      for (const index of representativeFrames(firstFrame, lastFrame, speakingPeriodMs, fps)) {
         if (!remaining.size) break;
         const time = exportFrameTimeMs(index, fps) - offset;
         const frame = projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, time, project, {

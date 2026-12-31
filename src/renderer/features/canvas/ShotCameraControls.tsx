@@ -1,3 +1,4 @@
+import { inspectCameraBackgroundCoverage } from '../../../domain/camera-background-coverage';
 import { snapBezierHandleY } from '../timeline/curveHandleSnapping';
 import { selectCameraTimelineTarget } from '../timeline/cameraTimelineSelection';
 import { NumericField } from '../../ui/NumericField';
@@ -108,7 +109,7 @@ function defaultAmplitudeForPreset(preset: CameraMotionPresetId): number {
   }
 }
 
-export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft, embedded = false, readOnly = false }: {
+export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft, embedded = false, readOnly = false, legacyCameraMode = 'static' }: {
   shot: Shot;
   timeMs: number;
   throughCamera?: boolean;
@@ -117,9 +118,19 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   onToolChange?: (enabled: boolean) => void;
   embedded?: boolean;
   readOnly?: boolean;
+  /** The caller's current default playback camera choice, not editor frame projection. */
+  legacyCameraMode?: 'static' | 'speaker-focus';
   onCurveDraft?: (draft: ShotCameraCurveDraft | null) => void;
 }): React.JSX.Element {
   const [error, setError] = useState('');
+  const [coverage, setCoverage] = useState<{ project: Project; shot: Shot;
+    receipt: ReturnType<typeof inspectCameraBackgroundCoverage> } | null>(null);
+  const [coverageModeChoice, setCoverageModeChoice] = useState<'follow-playback' | 'static' | 'speaker-focus'>('follow-playback');
+  const coverageMode = coverageModeChoice === 'follow-playback' ? legacyCameraMode : coverageModeChoice;
+  const currentProject = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot,
+    editorProjectStore.getSnapshot)?.project;
+  const coverageReceipt = coverage && coverage.project === currentProject && coverage.shot === shot &&
+    coverage.receipt.legacyMode === coverageMode ? coverage.receipt : null;
   const selectedOverrideId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getSelectedCameraOverrideId,
@@ -442,6 +453,45 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
         <option value="manual">手工运镜</option>
         <option value="hybrid">自动+手工接管</option>
       </select></label>
+      <div className="shot-camera-actions">
+        {(!mode || shot.camera?.inheritLegacyMode) && <label>检查默认运镜<select aria-label="检查默认运镜" value={coverageModeChoice}
+          onChange={event => {
+            const value = event.currentTarget.value;
+            setCoverageModeChoice(value === 'speaker-focus' || value === 'static' ? value : 'follow-playback');
+          }}>
+          <option value="follow-playback">跟随当前播放设置（{legacyCameraMode === 'static' ? '固定' : '自动运镜'}）</option>
+          <option value="static">指定固定</option><option value="speaker-focus">指定自动运镜</option>
+        </select></label>}
+        <Button variant="secondary" onClick={() => {
+          const snapshot = currentSnapshot();
+          if (!snapshot) return;
+          setCoverage({ project: snapshot.project, shot,
+            receipt: inspectCameraBackgroundCoverage(snapshot.project, shot, coverageMode) });
+        }}>检查整段露边</Button>
+      </div>
+      {coverageReceipt && <div role="status">
+        {coverageReceipt.status === 'no-background' ? '未设置背景，不判断露边。'
+          : <>
+            {(!mode || shot.camera?.inheritLegacyMode) && `检查采用${coverageReceipt.legacyMode === 'static' ? '固定' : '自动运镜'}作为默认输出相机；`}
+            已检查 {coverageReceipt.inspectedFrames}/{coverageReceipt.totalFrames} 帧；
+            {coverageReceipt.status === 'geometric-gap' ? `背景矩形露边风险 ${coverageReceipt.gapFrames} 帧。`
+              : coverageReceipt.status === 'rectangle-covered' ? '背景矩形覆盖画面四角。' : '几何覆盖未能全部确认。'}
+            {coverageReceipt.unknownFrames > 0 && `其中 ${coverageReceipt.unknownFrames} 帧存在隐藏或复杂背景等未知情况。`}
+            {'partialOpacityFrames' in coverageReceipt && coverageReceipt.partialOpacityFrames > 0 &&
+              `背景半透明 ${coverageReceipt.partialOpacityFrames} 帧。`}
+            未检查透明像素、其他图层遮盖和主体构图。
+            {([
+              ['未知', 'firstUnknown' in coverageReceipt ? coverageReceipt.firstUnknown : undefined],
+              ['风险', 'firstGap' in coverageReceipt ? coverageReceipt.firstGap : undefined],
+            ] as const).map(([label, frame]) => frame && <div key={label}>
+              首个{label}输出帧 F{frame.frameIndex}（从 0 计），采样 {frame.timeMs}ms。
+              <Button variant="secondary" onClick={() => {
+                if (currentSnapshot()) timelineUiStore.seek(frame.authoringTimeMs, shot.durationMs);
+              }}>跳至附近编辑帧 {frame.authoringTimeMs}ms</Button>
+              编辑画面可能因帧取整或运镜设置与上述输出样本不同。
+            </div>)}
+          </>}
+      </div>}
       {(mode === 'speaker-focus' || mode === 'hybrid' || !mode) && (
         <ShotAutoFramingControls shot={shot} onEdit={edit} onError={setError} />
       )}

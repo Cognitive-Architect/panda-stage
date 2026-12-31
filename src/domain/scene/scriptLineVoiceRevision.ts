@@ -1,3 +1,5 @@
+import { recordingPermission } from '../models/eventSound';
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { isNarratorDialogue, type AudioClip, type Dialogue, type Project, type Shot } from '../models';
 import { editorialClock, editorialView } from '../selectors/editorialClock';
 import { readShotTake } from '../services/RehearsalChanges';
@@ -209,9 +211,10 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
   const recordingTiming = { startMs: recordingStartMs, endMs: recordingStartMs + sourceEndMs - sourceStartMs };
   const fixedEnd = Math.max(line.endMs, oldRecording.endMs);
   const layer = resolveDialogueSpeakerLayer(shot, line);
-  const mouth = isNarratorDialogue(line) || line.autoSpeechDisabled || line.speakerLayerId === null ? 'none' as const : !layer ? 'unresolved' as const :
+  const mouth = isNarratorDialogue(line) || isAutomaticSpeechDisabled(line) || line.speakerLayerId === null ? 'none' as const : !layer ? 'unresolved' as const :
     project.characters.find(row => row.id === line.characterId)?.mouthPoseSet?.driveMode === 'mouth-poses' ? 'analyze' as const : 'native' as const;
   const common: string[] = [];
+  if (recordingPermission(project, asset) === 'restricted') common.push('此版录音已限制工程使用，请选择另一份获准录音。');
   if (revision.impact.blockedReason) common.push(revision.impact.blockedReason);
   if (mouth === 'unresolved') common.push('请先确认本句说话实例。');
   if (line.endMs <= line.startMs && input.recordingStartMs === undefined || line.preparedAudio) common.push('请先完成本句排轴，保留待用录音。');
@@ -339,7 +342,7 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
             blockers.push(label);
             borrowConflicts.push({ kind: 'locked-dialogue', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,
               startMs: row.startMs, endMs: row.endMs, label });
-          } else if (!isNarratorDialogue(row) && !row.autoSpeechDisabled && row.speakerLayerId !== null && !movedSpeaker) {
+          } else if (!isNarratorDialogue(row) && !isAutomaticSpeechDisabled(row) && row.speakerLayerId !== null && !movedSpeaker) {
             const label = `后续对白“${row.text}”说话实例未确认，保留原版。`;
             blockers.push(label);
             borrowConflicts.push({ kind: 'uncertain-association', severity: 'blocker', dialogueId: row.id, dialogueText: row.text,
@@ -747,6 +750,9 @@ interface ScriptLineVoiceExtensionSummary {
 function planScriptLineVoiceRevisionChoices(project: Project, input: ScriptLineVoiceRevisionInput) {
   const base = planScriptLineVoiceRevisionCore(project, input);
   const choices: VoiceChoice[] = [...base.choices];
+  // Increasing space cannot make a restricted source a legal recording.
+  const recording = project.assets.find(row => row.id === base.assetId);
+  if (recording?.kind === 'audio' && recordingPermission(project, recording) === 'restricted') return { ...base, choices };
   const hasOrdinaryChoice = choices.some(choice => choice.project);
   const shot = getShot(project, input.shotId);
   const borrow = base.choices.find(choice => choice.mode === 'borrow-tail')!;
@@ -955,7 +961,7 @@ export function scriptLineVoiceTimingImpact(base: Project, candidate: Project, s
     const next = nextShot.dialogues.find(item => item.id === row.id);
     add('dialogue', row.id, row.text, row, next, row.id === dialogueId && row.text !== next?.text);
     add('subtitle', row.id, row.text, row.subtitleHidden ? undefined : row.subtitleWindow ?? row,
-      !next || next.subtitleHidden ? undefined : next.subtitleWindow ?? next);
+      !next || next.subtitleHidden ? undefined : next.subtitleWindow ?? next, row.id === dialogueId && row.text !== next?.text);
     const before = getClip(oldShot, row), after = next && getClip(nextShot, next);
     add('recording', row.id, row.text, before, after, row.id === dialogueId && (before?.assetId !== after?.assetId || before?.offsetMs !== after?.offsetMs));
   }
@@ -975,8 +981,9 @@ export function scriptLineVoiceTimingImpact(base: Project, candidate: Project, s
       label + (event.type === 'mouth-pose' ? event.origin === 'manual' ? ' · 手调口型' : ' · 自动口型' : ' · 表演'),
       event, next, false, detached);
   }
-  for (const event of nextEvents.values()) if (event.type === 'mouth-pose') {
-    add('mouth', event.id, (nextShot.layers.find(row => row.id === event.layerId)?.name ?? '表演') + ' · 自动口型', undefined, event);
+  for (const event of nextEvents.values()) if (event.type === 'mouth-pose' || event.type === 'expression' || event.type === 'character-action') {
+    add(event.type === 'mouth-pose' ? 'mouth' : 'performance', event.id,
+      (nextShot.layers.find(row => row.id === event.layerId)?.name ?? '表演') + (event.type === 'mouth-pose' ? ' · 自动口型' : ' · 表演'), undefined, event);
   }
   return rows;
 }

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SpeechArrangementSchema, SpeechPerformanceSchema } from './speechPerformance';
 import { AudioClipSchema } from './audio';
 import { SubtitleRevealMsSchema, SubtitleStyleOverrideSchema } from './subtitle';
 import {
@@ -88,6 +89,8 @@ function refineDialogueSpeaker(
     speakerType?: DialogueSpeakerType;
     characterId?: string;
     voiceProfileId?: string;
+    voiceProfileInherits?: boolean;
+    voiceContext?: 'thought';
     speakerLayerId?: string | null;
   },
   context: z.RefinementCtx,
@@ -106,6 +109,9 @@ function refineDialogueSpeaker(
         message: 'Narration dialogue must not reference a voice profile.',
         path: ['voiceProfileId'],
       });
+    }
+    if (dialogue.voiceProfileInherits !== undefined || dialogue.voiceContext !== undefined) {
+      context.addIssue({ code: 'custom', path: ['voiceContext'], message: 'Narration does not inherit character voices.' });
     }
     if (dialogue.speakerLayerId !== undefined) {
       context.addIssue({
@@ -162,6 +168,12 @@ export const DialogueV22Schema = z
     speakerType: DialogueSpeakerTypeV22Schema.optional(),
     characterId: IdSchema.optional(),
     voiceProfileId: IdSchema.optional(),
+    // Absent on legacy and explicitly selected lines: keep their existing binding.
+    voiceProfileInherits: z.literal(true).optional(),
+    voiceContext: z.literal('thought').optional(),
+    voiceContextSuppressedSpeech: z.literal(true).optional(),
+    recordedVoiceProfileHash: z.union([z.literal('unknown'), z.string().regex(/^[a-f0-9]{64}$/u)]).optional(),
+
     audioClipId: IdSchema.optional(),
     speakerLayerId: IdSchema.nullable().optional(),
     subtitleHidden: z.boolean().optional(),
@@ -169,7 +181,10 @@ export const DialogueV22Schema = z
     subtitleLocalStyle: SubtitleStyleOverrideSchema.optional(),
     subtitleAnchorY: z.number().finite().min(0).max(1).optional(),
     subtitleRevealMs: SubtitleRevealMsSchema.optional(),
+    speechPerformance: SpeechPerformanceSchema.optional(),
+    speechArrangement: SpeechArrangementSchema.optional(),
     autoSpeechDisabled: z.boolean().optional(),
+    speechHeadPartIds: z.array(IdSchema).min(1).max(128).optional(),
     preparedAudio: PreparedDialogueAudioSchema.optional(),
     voiceSplice: DialogueVoiceSpliceSchema.optional(),
     audioDurationMode: z.enum(['auto', 'manual']).optional(),

@@ -1,3 +1,4 @@
+import { CharacterVoiceProfileEditor } from './CharacterVoiceProfileEditor';
 import { MouthPoseSetEditor } from './MouthPoseSetEditor';
 import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
@@ -1393,7 +1394,8 @@ export function CharacterEditor({
                 </div>
               ) : null}
             </section>
-            {floatMode ? null : talkingHeadSettings}</>);
+            {floatMode ? null : talkingHeadSettings}
+            <CharacterVoiceProfileEditor characterId={character.id} disabled={disabled || assemblyPending} /></>);
   const singleMouth = singleImageCharacter && expressionCharacter ? (() => {
             const mouthVisualSource = expressionCharacter.mouthOpenVisualSource;
             const mouthGraphicDef = mouthVisualSource
@@ -2580,7 +2582,7 @@ export function CharacterEditor({
           </button>
         </section>
       ) : null}
-      {view !== 'expression' && !landscapeDetail ? talkingHeadSettings : null}
+      {view !== 'expression' && !landscapeDetail ? <>{talkingHeadSettings}<CharacterVoiceProfileEditor characterId={character.id} disabled={disabled || assemblyPending} /></> : null}
             <MouthPoseSetEditor characterId={character.id} disabled={disabled || assemblyPending} />
       {view === 'detail' && !landscapeDetail && expressionCharacter ? (
         <section

@@ -1140,3 +1140,11 @@ export function evaluateFlaGraphicVisual(input: {
   setLruVisual(cache, cacheKey, visual);
   return visual;
 }
+
+// Neutral wrappers draw into the parent's canvas. Only a composited ancestor
+// starts a fresh backdrop and isolates a descendant blend from earlier siblings.
+export function blendsWithBackdrop(node: EvaluatedFlaGraphicNode): boolean {
+  const plan = evaluateFlaGraphicNodeCompositePlan(node);
+  if (plan.needsComposite) return plan.blendMode !== 'normal';
+  return node.children.some(blendsWithBackdrop);
+}

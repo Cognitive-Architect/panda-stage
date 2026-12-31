@@ -19,6 +19,7 @@ export const SeriesScriptInputSchema = z.strictObject({
   update: GenesisScriptUpdateRequestSchema.optional(),
   allowPartial: z.boolean().default(true),
 });
+export const SeriesAssistantModeSchema = z.enum(['assist', 'collaborate', 'autonomous']);
 export const SeriesEpisodeProductionPolicySchema = z.enum(['quality', 'balanced', 'deadline']);
 export const SeriesEpisodeProductionInputSchema = z.strictObject({
   name: ProjectNameSchema, episode: SeriesEpisodeOptionsSchema, input: SeriesScriptInputSchema,
@@ -34,6 +35,7 @@ export const SeriesProductionBriefSchema = z.strictObject({
   source: z.enum(['authorized-text', 'saved-episodes']),
   goal: z.string().trim().min(1).max(2000),
   freedom: z.enum(['faithful', 'adaptable']),
+  assistantMode: SeriesAssistantModeSchema.optional(),
   mustKeep: z.array(z.string().trim().min(1).max(500)).max(20),
   deadline: z.iso.datetime({ offset: true }).optional(),
   deliverables: z.array(z.enum(['editable-cut', 'preview', 'final-delivery'])).min(1).max(3),
@@ -180,6 +182,7 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('check-template-scene-import'), batchId: z.uuid(), operationId: z.uuid() }),
   z.strictObject({ kind: z.literal('urgent-episode'), batchId: z.uuid(), episodeId: z.uuid().nullable() }),
   z.strictObject({ kind: z.literal('recover'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('pause'), batchId: z.uuid() }),
   z.strictObject({ kind: z.literal('takeover'), ...EpisodeLocation }),
   z.strictObject({ kind: z.literal('prepare-portable-episode-check'), ...EpisodeLocation, shareMetadata: z.literal(true), assetIds: ListedAssets, shotIds: PortableShotIds.optional(), shareOperation: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal('inspect-portable-episode-check'), projectRoot: Location, packet: PortableEpisodeCheckPacketSchema, incomingProjectRoot: Location.optional() }),
@@ -270,7 +273,7 @@ const EpisodeTakeover = z.strictObject({
   originalInput: SeriesScriptInputSchema, latestRequest: z.strictObject({ operationId: z.uuid(), input: SeriesScriptInputSchema,
     expectedProjectUpdatedAt: z.string().optional() }).optional(),
   priorOperationIds: z.array(z.uuid()).max(32),
-  brief: SeriesProductionBriefSchema.pick({ source: true, goal: true, mustKeep: true, freedom: true, deadline: true, deliverables: true }).optional(),
+  brief: SeriesProductionBriefSchema.pick({ source: true, goal: true, mustKeep: true, freedom: true, deadline: true, deliverables: true, assistantMode: true }).optional(),
   plan: PlanningEpisode.optional(), bindings: z.record(z.uuid(), z.string()).optional(),
   state: EpisodeResult.shape.state,
   next: z.enum(['verify-original-first', 'await-running', 'review-saved-edits', 'review-local-gaps', 'skip-completed', 'review-pending']),
@@ -302,7 +305,7 @@ const TemplateSceneCopy = z.strictObject({ episodeId: z.uuid(), originalProjectI
     originalWritten: z.literal(false), qualification: z.literal('isolated-editable-scene-not-rendered') });
 export const SceneComparisonSchema = TemplateSceneCopy.extend({ templateRoot: Location, candidateSavedDigest: ManifestDigest });
 
-export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), urgentEpisodeId: z.uuid().optional(), quota: SeriesQuotaReceiptSchema.optional(),
+export const SeriesBatchReceiptSchema = z.strictObject({ batchId: z.uuid(), templateVersionId: z.uuid(), urgentEpisodeId: z.uuid().optional(), paused: z.literal(true).optional(), quota: SeriesQuotaReceiptSchema.optional(),
   episodes: z.array(EpisodeResult), preset: SeriesProductionPresetSchema.optional(), planning: SeriesProductionPlanSchema.optional(), review: SeriesCutReview.optional(), propFill: SeriesPropFillReceiptSchema.optional(), continuation: SeriesContinuePreview.optional(), editing: SeriesEpisodeEditingSchema.optional(), takeover: EpisodeTakeover.optional(),
   templateUpgrade: SeriesTemplateUpgradePreview.optional(),
   pendingTemplateSceneImports: z.array(z.strictObject({ operationId: z.uuid(), episodeId: z.uuid(),

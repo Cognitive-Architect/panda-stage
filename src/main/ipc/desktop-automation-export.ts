@@ -3,7 +3,7 @@ import path from 'node:path';
 import { lstat, open } from 'node:fs/promises';
 import { constants, type BigIntStats } from 'node:fs';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
-import { productionExportSourceDigest } from './desktop-automation-production-recovery';
+import { productionExportSourceDigest, type DesktopExportRecovery } from './desktop-automation-production-recovery';
 import { type PortableProductionProgress, publishPortableProjectSeal, readPortableProjectSealChunk, sealPortableProject } from '../services/portable-project-seal';
 import type { Project } from '../../domain';
 import type { ProductionCheck } from '../../shared/export-production-check';
@@ -34,12 +34,17 @@ type Job = {
   preflight?: ProductionCheck;
   estimating?: AbortController;
   nativeJobId?: string;
+  startRequested?: boolean;
   cancelling?: boolean;
   issues?: ExportPreparationIssue[];
   error?: string;
   copySettlement?: Promise<void>;
   prepareSettlement?: Promise<void>;
   launchSettlement?: Promise<void>;
+  ticket?: ReturnType<DesktopExportRecovery['ticket']>;
+  admission?: Promise<void>;
+  checkpoint?: Promise<void>;
+  checkpointFailed?: boolean;
   launching?: AbortController;
   nativeCopy?: { projectId: string; projectRoot: string; assetCount: number };
   media?: Omit<FullProbeExportResult['probe'], 'raw'>;
@@ -113,6 +118,12 @@ export function createDesktopExportJobs(
     const retry = candidate && (current === 'pending' || current === 'failed')
       ? preparation.peekSnapshotRetryStatus(candidate.snapshotId) : undefined;
     const expired = current === 'pending' && !retry?.available;
+    const recovery = job.startRequested === undefined && !candidate ? undefined
+      : expired || current === 'cancelled' || (current === 'failed' && (!retry?.available || job.error === 'PROJECT_SNAPSHOT_CHANGED'))
+        ? 'Check the Project and output target, then run export.prepare with a new jobId.'
+        : current === 'failed' ? 'Check the failure, then use export.start with retry: true if safe.'
+        : current === 'pending' && job.error ? 'Wait for the active export to settle, then use export.start with this jobId.'
+        : undefined;
     const published = publishedVideo(job);
     // Expiry is an availability projection of a prepared snapshot, not a
     // settled CLI job. Its cleanup may still be running, and a subsequent
@@ -122,7 +133,9 @@ export function createDesktopExportJobs(
       jobId: job.id, status: expired ? 'failed' : current, phase: expired ? 'expired' : native?.phase ?? job.phase,
       cancelling: job.cancelling === true || native?.status === 'cancelling',
       ...(retry && { snapshotAvailable: retry.available, expiresAt: retry.expiresAt }),
-      ...(retry && !retry.available && { recovery: 'Run export.prepare with a new jobId.' }),
+      ...(job.startRequested !== undefined && { startRequested: job.startRequested }),
+      ...(job.checkpointFailed && { checkpointFailed: true }),
+      ...(recovery && { recovery }),
       projectId: job.projectId, instanceId: job.instanceId, revision: job.revision,
       ...(job.estimate && { reuseEstimate: job.estimate }),
       ...(job.preflight && { preflight: job.preflight }),
@@ -156,6 +169,29 @@ export function createDesktopExportJobs(
   const busy = () => Boolean(exporter.getActiveJobId()) || [...jobs.values()].some(({ phase }) =>
     phase === 'preparing' || phase === 'starting');
 
+  async function recordSettlement(job: Job) {
+    if (!job.ticket) return;
+    const nativeId = job.nativeJobId;
+    try {
+      if (nativeId) await exporter.waitForJob?.(nativeId);
+      if (job.nativeJobId !== nativeId) return;
+      const native = nativeId ? exporter.getJob(nativeId) : undefined;
+      const status = native?.status ?? job.phase;
+      if (status !== 'cancelled' && status !== 'completed' && status !== 'failed') return;
+      await job.ticket.settle({ status, nativeJobId: nativeId, completedFrames: native?.completedFrames, totalFrames: native?.totalFrames,
+        ...(status === 'completed' && native && { file: exporter.getCompletedOutputPath(native.jobId) ?? native.outputPath,
+          publishedFileIdentity: native.publishedFileIdentity }) });
+      if (job.checkpointFailed) {
+        delete job.checkpointFailed;
+        changed();
+      }
+    } catch {
+      // The admission remains unresolved on disk. A write error must not turn a published file into a failed export.
+      job.checkpointFailed = true;
+      changed();
+    }
+  }
+
   async function discard(job: Job, candidate: FrozenReceipt): Promise<void> {
     job.cleanupPending = true;
     try { await preparation.discard(undefined, candidate.snapshotId); }
@@ -166,22 +202,34 @@ export function createDesktopExportJobs(
     }
   }
 
-  function launch(job: Job): void {
+  function launch(job: Job, retry = false): DesktopAutomationResult {
+    const receipt = describe(job);
     const candidate = job.candidate;
-    if (!candidate) return;
+    if (!candidate || !receipt.snapshotAvailable || (job.phase !== 'prepared' && !(retry && receipt.status === 'failed'))) {
+      return ok(receipt);
+    }
+    if (busy()) {
+      if (job.phase === 'prepared') job.error = 'Another formal export is active.';
+      return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active. Wait, then repeat export.start with this jobId.' };
+    }
     job.phase = 'starting';
     job.error = undefined;
     job.nativeJobId = undefined;
     job.diagnostic = undefined;
     job.media = undefined;
     const launching = job.launching = new AbortController();
-    job.launchSettlement = startFormalExport({ snapshotId: candidate.snapshotId, reuseSnapshot: false }, media => {
+    const dispatch = () => startFormalExport({ snapshotId: candidate.snapshotId, reuseSnapshot: false }, media => {
       job.media = { codecName: media.codecName, pixelFormat: media.pixelFormat,
         width: media.width, height: media.height, fps: media.fps, frameCount: media.frameCount, durationSeconds: media.durationSeconds,
         hasAudio: media.hasAudio, audioCodecName: media.audioCodecName, audioSampleRate: media.audioSampleRate,
         audioChannels: media.audioChannels, audioStartSeconds: media.audioStartSeconds, audioDurationSeconds: media.audioDurationSeconds,
         formatDurationSeconds: media.formatDurationSeconds };
-    }, launching.signal).then((started) => {
+    }, launching.signal);
+    const dispatchResult = retry && job.ticket ? job.ticket.restart().then(() => {
+      launching.signal.throwIfAborted();
+      return dispatch();
+    }) : dispatch();
+    job.launchSettlement = dispatchResult.then((started) => {
       job.nativeJobId = started.jobId;
       job.phase = 'running';
       if (job.cancelling && !exporter.cancelJob(started.jobId)) job.cancelling = false;
@@ -195,7 +243,12 @@ export function createDesktopExportJobs(
       job.phase = 'failed';
       job.cancelling = false;
       job.error = error instanceof Error ? error.message : 'Formal export could not start.';
-    }).finally(() => { delete job.launching; changed(); });
+    }).finally(() => {
+      delete job.launching;
+      if (job.ticket) job.checkpoint = recordSettlement(job);
+      changed();
+    });
+    return ok(describe(job));
   }
 
   async function prepare(job: Job, root: string, snapshot: NonNullable<ReturnType<typeof getSnapshot>>, cmd: PrepareCommand): Promise<void> {
@@ -262,11 +315,17 @@ export function createDesktopExportJobs(
       job.candidate = { snapshotId, scope, renderSettings, pngSequence: sequence, composition: prepared.candidate.composition,
         ...(!sequence && { plannedDurationMs: resolveExportScope(frozenProject, scope ?? { kind: 'project' }).durationMs }) };
       job.phase = 'prepared';
-      if (cmd.name === 'observe.clip') launch(job);
+      if (cmd.name === 'observe.clip' || job.startRequested) {
+        if (job.startRequested) job.startRequested = false;
+        launch(job);
+      }
     } catch (error) {
       if (selectionId) await preparation.discard(selectionId).catch(() => false);
       job.phase = job.cancelling ? 'cancelled' : 'failed';
       job.error = error instanceof Error ? error.message : 'Formal export preflight failed.';
+    } finally {
+      if (job.startRequested) job.startRequested = false;
+      if (job.phase === 'cancelled') job.cancelling = false;
     }
   }
 
@@ -386,8 +445,10 @@ export function createDesktopExportJobs(
     async whenExportSettled(jobId: string) {
       const job = jobs.get(jobId);
       if (!job) return;
+      await job.prepareSettlement;
       await job.launchSettlement;
-      if (job.nativeJobId) await exporter.waitForJob?.(job.nativeJobId);
+      if (job.checkpoint) await job.checkpoint;
+      else if (job.nativeJobId) await exporter.waitForJob?.(job.nativeJobId);
     },
     /** Retrieve the exact sealed-copy job without replay or arbitrary job reads. */
     inspectPortableCopyJob(command: Extract<DesktopExportCommand, { name: 'project.save-as' }>): DesktopAutomationResult {
@@ -403,6 +464,7 @@ export function createDesktopExportJobs(
       if (job.nativeJobId) accepted = exporter.cancelJob(job.nativeJobId);
       else if (job.phase === 'preparing' || job.phase === 'starting') {
         job.cancelling = true;
+        if (job.startRequested) job.startRequested = false;
         job.estimating?.abort();
         job.launching?.abort();
         preparation.cancel(job.id);
@@ -410,31 +472,49 @@ export function createDesktopExportJobs(
       } else if (job.phase === 'prepared' && job.candidate) {
         const candidate = job.candidate;
         job.phase = 'cancelled';
+        if (job.ticket) job.checkpoint = recordSettlement(job);
         void discard(job, candidate);
         accepted = true;
       }
+      if (accepted) changed();
       return ok({ ...describe(job), accepted });
+    },
+    async requestTracked(command: PrepareCommand, projectRoot: string, store: DesktopExportRecovery): Promise<DesktopAutomationResult> {
+      if (!jobs.has(command.jobId)) {
+        const previous = await store.lookup(command.jobId, { command, root: projectRoot });
+        if (previous && !jobs.has(command.jobId)) return previous;
+      }
+      const result = this.request(command, projectRoot, false, undefined, undefined, store.ticket(command, projectRoot));
+      if (!result.ok) return result;
+      try {
+        await jobs.get(command.jobId)?.admission;
+        return result;
+      } catch {
+        return { ok: false, code: 'UNAVAILABLE', message: 'Could not reserve this export. Check job.status before retrying.' };
+      }
     },
     request(command: Exclude<DesktopExportCommand, { name: 'job.status' | 'job.cancel' }>, projectRoot: string,
       captureProductionExport = false, canSealPackage?: () => boolean,
-      captureProgress?: () => Promise<PortableProductionProgress>): DesktopAutomationResult {
+      captureProgress?: () => Promise<PortableProductionProgress>, ticket?: Job['ticket']): DesktopAutomationResult {
       const existing = jobs.get(command.jobId);
       if (command.name === 'project.save-as' && ((command.sourceOperationId && (!command.sealPackage || !captureProgress)) || ((command.splitManifest || command.handoffNoteIds !== undefined) && !command.sealPackage)))
         return { ok: false, code: 'INVALID_REQUEST', message: 'Select a stopped source operation, split manifest or specific handoff notes only when sealing a saved copy.' };
       if (command.name === 'export.start' || command.name === 'export.mode') {
-        if (!existing || existing.projectId !== command.session.projectId ||
+        if (!existing || existing.sessionId !== command.session.sessionId || existing.projectId !== command.session.projectId ||
+          path.relative(existing.projectRoot, projectRoot) !== '' ||
           existing.instanceId !== command.session.instanceId) return missing();
         if (command.name === 'export.mode') {
           const accepted = !!existing.nativeJobId && !!exporter.setDrawingMode?.(existing.nativeJobId, command.mode);
           return ok({ ...describe(existing), accepted });
         }
-        const receipt = describe(existing);
-        if (!receipt.snapshotAvailable || (existing.phase !== 'prepared' && !(command.retry && receipt.status === 'failed'))) {
-          return ok(receipt); // A repeated request never queues another export.
+        if (existing.phase === 'preparing') {
+          if (existing.startRequested === false && !existing.cancelling) {
+            existing.startRequested = true;
+            changed();
+          }
+          return ok(describe(existing));
         }
-        if (busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
-        launch(existing);
-        return ok(describe(existing));
+        return launch(existing, command.retry);
       }
       const requestedPath = command.name === 'project.save-as' ? command.parentDirectory : command.outputPath;
       if (!path.isAbsolute(requestedPath)) return { ok: false, code: 'INVALID_REQUEST', message: 'Use an absolute path on this desktop.' };
@@ -460,6 +540,7 @@ export function createDesktopExportJobs(
       }
       const job: Job = { id: command.jobId, projectRoot, sessionId: command.session.sessionId, projectId: command.session.projectId, instanceId: command.session.instanceId,
         revision: snapshot.revision, phase: 'preparing', signature: JSON.stringify(command),
+        ...(command.name === 'export.prepare' && { startRequested: false }),
         ...(captureProductionExport && command.name === 'export.prepare' && { productionSourceDigest: productionExportSourceDigest(snapshot.project) }) };
       jobs.set(job.id, job);
       for (const [id, older] of jobs) {
@@ -499,6 +580,17 @@ export function createDesktopExportJobs(
           job.error = error instanceof Error ? error.message : 'Native Project copy failed.';
           job.phase = 'failed';
         }).finally(changed);
+      } else if (ticket) {
+        job.ticket = ticket;
+        job.admission = ticket.reserve();
+        job.prepareSettlement = job.admission.then(async () => {
+          if (job.cancelling) {
+            job.phase = 'cancelled';
+            job.cancelling = false;
+          } else await prepare(job, projectRoot, snapshot, command);
+          if (!job.launchSettlement && (job.phase === 'failed' || job.phase === 'cancelled'))
+            job.checkpoint = recordSettlement(job);
+        }, () => { if (jobs.get(job.id) === job) jobs.delete(job.id); }).finally(changed);
       } else job.prepareSettlement = prepare(job, projectRoot, snapshot, command).finally(changed);
       return ok(describe(job));
     },

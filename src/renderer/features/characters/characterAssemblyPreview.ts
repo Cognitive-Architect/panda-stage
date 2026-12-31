@@ -1,3 +1,4 @@
+import { resolveAnimationPlaybackFrameState } from "../../../domain/evaluate-shot-at-time";
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
@@ -8,6 +9,7 @@ import {
   isFlaGraphicDefinition,
   resolveCharacterPartVisualSource,
   resolveLayerVisualParts,
+  sameNodePath,
   withExpressionArtwork,
   transformVisualRectByPart,
   type Character,
@@ -18,6 +20,7 @@ import {
   type ImageAsset,
   type Layer,
   type LayerVisualParts,
+  type NativeFaceFrameOffset,
   type Project,
   type Size,
   type VisualLocalRect,
@@ -847,6 +850,7 @@ export function buildAdaptivePartsAssemblyPreviewVisual(
   previewMouthOpen = false,
   previewMouthPoseId?: string,
   talkingAnimationElapsedMs?: number,
+  actionPreview?: { actionId: string; frameOrdinal: number; proposed?: NativeFaceFrameOffset },
 ): LayerVisualParts | null {
   const existing = project.characters.find(
     (candidate): candidate is AdaptivePartsCharacter =>
@@ -938,5 +942,44 @@ export function buildAdaptivePartsAssemblyPreviewVisual(
     visible: layer.visible,
     zIndex: layer.zIndex,
   };
-  return resolveLayerVisualParts(previewProject, { layers: [layer] }, evaluated);
+  if (!actionPreview) return resolveLayerVisualParts(previewProject, { layers: [layer] }, evaluated);
+  const action = character.actions?.find(item => item.id === actionPreview.actionId);
+  if (!action || 'kind' in action) return null;
+  const animation = project.animations.find(item => item.id === action.animationId);
+  if (!animation || !isFlaGraphicDefinition(animation) || !animation.structure) return null;
+  const index = animation.frames.findIndex(item => item.ordinal === actionPreview.frameOrdinal);
+  if (index < 0) return null;
+  const sample = resolveAnimationPlaybackFrameState(animation, 0, index, { mode: 'single-frame', endBehavior: 'hold' }, 0);
+  if (!sample) return null;
+  const frame = sample.frame;
+  const proposal = actionPreview.proposed;
+  const effectiveAction = proposal ? { ...action, nativeFaceFrameOffsets: [
+    ...(action.nativeFaceFrameOffsets ?? []).filter(item => item.frameOrdinal !== proposal.frameOrdinal ||
+      item.targetPartId !== proposal.targetPartId || !sameNodePath(item.targetPath, proposal.targetPath)), proposal,
+  ] } : action;
+  const visual = resolveLayerVisualParts(previewProject, { layers: [layer] }, {
+    ...evaluated, characterAction: effectiveAction, assetId: frame.assetId ?? '',
+    animationFrame: { animationId: animation.id, frameOrdinal: frame.ordinal, internalTimeMs: sample.internalTimeMs,
+      offset: frame.offset, viewport: { width: frame.sourceViewport.width, height: frame.sourceViewport.height },
+      canvas: animation.source.canvas },
+  });
+  // Normalise the same native owner into the assembly stage's existing
+  // center-local Part canvas. Raw fallback remains an honest native visual.
+  const raw = visual.flaGraphic;
+  const parts = raw ? visual.parts.map(part => ({
+    ...part, flaGraphic: raw, assetId: undefined,
+    imageTransform: { a: 1, b: 0, c: 0, d: 1, tx: -raw.canvas.width / 2, ty: -raw.canvas.height / 2 },
+    localRect: { x: 0, y: 0, width: raw.canvas.width, height: raw.canvas.height },
+  })) : visual.parts;
+  const owner = visual.ownerTransform;
+  return { ...visual, parts: parts.map(part => {
+    const matrix = part.imageTransform;
+    if (!matrix) return part;
+    return { ...part, imageTransform: {
+      a: matrix.a * owner.scaleX, b: matrix.b * owner.scaleY,
+      c: matrix.c * owner.scaleX, d: matrix.d * owner.scaleY,
+      tx: matrix.tx * owner.scaleX + owner.x - project.width / 2,
+      ty: matrix.ty * owner.scaleY + owner.y - project.height / 2,
+    } };
+  }) };
 }

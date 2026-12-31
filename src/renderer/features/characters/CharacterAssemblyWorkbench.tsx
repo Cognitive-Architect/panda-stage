@@ -1,4 +1,5 @@
-import { MouthPoseSetEditor } from './MouthPoseSetEditor';
+import { MouthPoseSetEditor, type MouthOpeningTrial } from './MouthPoseSetEditor';
+import { speechPerformanceMotion } from '../../../domain/models/speechPerformance';
 import {
   useCallback,
   useEffect,
@@ -10,7 +11,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Eye, EyeOff, Minus, MoreHorizontal, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Eye, EyeOff, Minus, MoreHorizontal, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
 import { DecorativeIcon, useConfirmDialog } from '../../ui';
 import { CharacterBoneControl } from '../properties/CharacterBoneControl';
 import { CharacterVectorSkinControl } from '../properties/CharacterVectorSkinControl';
@@ -34,11 +35,13 @@ import {
   scanAdaptivePartReferences,
   hasCharacterFaceTimelineEvents,
   selectFlaGraphicSubtreeVisual,
+  stripCropTransformFromAdaptivePartMatrix,
   transformVisualRectByPart,
   type AdaptivePartsCharacterDefinition,
   type CharacterPartStaticAdjustment,
   type ImageAsset,
   type LayerVisualPart,
+  type NativeFaceFrameOffset,
   type Point,
   type BodyPlacement,
   type CharacterHead,
@@ -113,6 +116,7 @@ import {
 } from './characterAssemblyPreview';
 import {
   assemblyMarqueeRect,
+  fitVisibleFacePlacement,
   getAdaptivePartAlphaHitMap,
   hitTestAdaptivePartsAtPoint,
   selectAdaptivePartsInMarquee,
@@ -130,6 +134,7 @@ import {
   type CharacterLayoutReuseTarget,
 } from './characterLayoutReuse';
 import { AdaptiveCharacterManagement } from './AdaptiveCharacterManagement';
+import { CharacterVoiceProfileEditor } from './CharacterVoiceProfileEditor';
 import { CharacterActionLibrary } from './CharacterActionLibrary';
 import { placeCharacterInCurrentShot } from './placeCharacterInCurrentShot';
 import type {
@@ -1081,6 +1086,32 @@ function AdaptivePartsAssemblyWorkbench({
   const [professionalView, setProfessionalView] = useState(professionalOrigin);
   const [professionalVisited, setProfessionalVisited] = useState(professionalOrigin);
   const [leftTab, setLeftTab] = useState<'parts' | 'expressions' | 'mouth' | 'actions'>('parts');
+  const [previewActionId, setPreviewActionId] = useState<string | null>(null);
+  const [previewActionFrame, setPreviewActionFrame] = useState<number>();
+  const [previewCalibration, setPreviewCalibration] = useState<{ basis: EditorProjectSnapshot; value: NativeFaceFrameOffset }>();
+  const [showOriginalAction, setShowOriginalAction] = useState(false);
+  const selectedNativeAction = assemblyCharacter?.actions?.find(action => action.id === previewActionId);
+  const nativeAction = selectedNativeAction && !('kind' in selectedNativeAction) ? selectedNativeAction : undefined;
+  const nativeSource = nativeAction && project.animations.find(animation => animation.id === nativeAction.animationId);
+  const nativeFrames = nativeSource && isFlaGraphicDefinition(nativeSource) && nativeSource.structure
+    ? nativeSource.structure.frames : undefined;
+  const activeActionFrame = nativeFrames?.find(frame => frame.ordinal === previewActionFrame) ?? nativeFrames?.[0];
+  const actionPoseActive = leftTab === 'actions' && Boolean(nativeAction && activeActionFrame);
+  const resetActionPreview = (id: string | null) => {
+    setPreviewActionId(id); setPreviewActionFrame(undefined); setPreviewCalibration(undefined); setShowOriginalAction(false);
+  };
+  useEffect(() => {
+    setPreviewCalibration(undefined);
+    setShowOriginalAction(false);
+  }, [projectSnapshot, session.generation, session.sessionId]);
+  useEffect(() => {
+    setPreviewActionId(null);
+    setPreviewActionFrame(undefined);
+    setPreviewCalibration(undefined);
+    setShowOriginalAction(false);
+  }, [projectRoot, session.characterId, leftTab]);
+
+
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorContext, setInspectorContext] = useState<'part' | 'character' | 'face' | 'rig'>('part');
   const [renamingPartId, setRenamingPartId] = useState<string | null>(null);
@@ -1095,6 +1126,7 @@ function AdaptivePartsAssemblyWorkbench({
   const [talkingExpressionId, setTalkingExpressionId] = useState<string>();
   const [previewMouthOpen, setPreviewMouthOpen] = useState(false);
   const [mouthPosePreviewId, setMouthPosePreviewId] = useState<string>();
+  const [mouthOpeningTrial, setMouthOpeningTrial] = useState<MouthOpeningTrial | null>(null);
   const [talkingPreviewPlaying, setTalkingPreviewPlaying] = useState(false);
   const [talkingPreviewElapsedMs, setTalkingPreviewElapsedMs] = useState(0);
   const [headMotionPreviewPlaying, setHeadMotionPreviewPlaying] = useState(false);
@@ -1223,7 +1255,7 @@ function AdaptivePartsAssemblyWorkbench({
     : undefined;
   const isAdaptiveMouthConfigured = Boolean(adaptiveMouthVisualSource || adaptiveMouthAsset);
   const effectivePreviewMouthOpen =
-    leftTab === 'mouth' && previewMouthOpen && isAdaptiveMouthConfigured;
+    (leftTab === 'mouth' || actionPoseActive) && previewMouthOpen && isAdaptiveMouthConfigured;
   const activeAdaptiveTalkingExpressionId =
     adaptiveExpressions.find((expr) => expr.id === talkingExpressionId)?.id ??
     (typeof effectivePreviewExpressionId === 'string'
@@ -1249,16 +1281,26 @@ function AdaptivePartsAssemblyWorkbench({
             assemblyCharacter.talkingAnimationPlayback,
           ))),
   );
+  const openingTrialScope = session.sessionId + ':' + session.generation;
+  const activeOpeningTrial = mouthOpeningTrial && leftTab === 'mouth' && mouthOpeningTrial.scope === openingTrialScope &&
+    mouthOpeningTrial.base === project && mouthOpeningTrial.characterId === session.characterId &&
+    mouthOpeningTrial.instanceId === editorProjectStore.getProjectInstanceId() &&
+    !isCharacterAssemblyPending(project, session) ? mouthOpeningTrial : null;
+  const trialCadence = speechPerformanceMotion();
+  const trialPoseId = activeOpeningTrial && talkingPreviewPlaying &&
+    talkingPreviewElapsedMs % trialCadence.periodMs >= trialCadence.openMs
+      ? activeOpeningTrial.restPoseId : activeOpeningTrial?.openPoseId;
   useEffect(() => {
     setTalkingExpressionId(undefined);
     setTalkingPreviewPlaying(false);
     setTalkingPreviewElapsedMs(0);
     setPreviewMouthOpen(false);
     setMouthPosePreviewId(undefined);
+    setMouthOpeningTrial(null);
     setHeadMotionPreviewPlaying(false);
   }, [projectRoot, session.characterId]);
   useEffect(() => {
-    if (!talkingPreviewPlaying || leftTab !== 'mouth' || !hasAvailableAdaptiveTalkingSource) {
+    if (!talkingPreviewPlaying || leftTab !== 'mouth' || (!hasAvailableAdaptiveTalkingSource && !activeOpeningTrial)) {
       setTalkingPreviewPlaying(false);
       setTalkingPreviewElapsedMs(0);
       return undefined;
@@ -1271,20 +1313,24 @@ function AdaptivePartsAssemblyWorkbench({
     };
     frameId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frameId);
-  }, [hasAvailableAdaptiveTalkingSource, leftTab, talkingPreviewPlaying]);
+  }, [activeOpeningTrial, hasAvailableAdaptiveTalkingSource, leftTab, talkingPreviewPlaying]);
   const visual = useMemo(
     () =>
       buildAdaptivePartsAssemblyPreviewVisual(
-        project,
+        activeOpeningTrial?.candidate ?? project,
         session,
-        leftTab === 'mouth' && talkingPreviewPlaying && activeAdaptiveTalkingExpressionId
+        !activeOpeningTrial && leftTab === 'mouth' && talkingPreviewPlaying && activeAdaptiveTalkingExpressionId
           ? activeAdaptiveTalkingExpressionId
           : effectivePreviewExpressionId,
-        effectivePreviewMouthOpen,
-        leftTab === 'mouth' ? mouthPosePreviewId : undefined,
-        leftTab === 'mouth' && talkingPreviewPlaying ? talkingPreviewElapsedMs : undefined,
+        !activeOpeningTrial && effectivePreviewMouthOpen,
+        trialPoseId ?? (leftTab === 'mouth' || actionPoseActive ? mouthPosePreviewId : undefined),
+        !activeOpeningTrial && leftTab === 'mouth' && talkingPreviewPlaying ? talkingPreviewElapsedMs : undefined,
+        actionPoseActive && nativeAction && activeActionFrame ? { actionId: nativeAction.id,
+          frameOrdinal: activeActionFrame.ordinal,
+          ...(previewCalibration?.basis === projectSnapshot && !showOriginalAction ? { proposed: previewCalibration.value } : {}),
+        } : undefined,
       ),
-    [activeAdaptiveTalkingExpressionId, effectivePreviewExpressionId, effectivePreviewMouthOpen, leftTab, mouthPosePreviewId, project, session, talkingPreviewElapsedMs, talkingPreviewPlaying],
+    [activeAdaptiveTalkingExpressionId, activeOpeningTrial, effectivePreviewExpressionId, effectivePreviewMouthOpen, leftTab, mouthPosePreviewId, project, session, talkingPreviewElapsedMs, talkingPreviewPlaying, trialPoseId, actionPoseActive, nativeAction, activeActionFrame, previewCalibration, projectSnapshot, showOriginalAction],
   );
   const imageAssets = useMemo(() => {
     const ids = new Set<string>();
@@ -1811,7 +1857,7 @@ function AdaptivePartsAssemblyWorkbench({
     const currentSelection = activeHandle()?.getSnapshot()?.selectedPartIds ?? [];
     if (currentSelection.length > 1) changeHeadMotionParts(currentSelection, operation);
   };
-  const updateFacePlacementDraft = (patch: Partial<FacePlacement>): void => {
+  const updateFacePlacementDraft = ({ keepBase, ...patch }: Partial<FacePlacement> & { keepBase?: boolean }): void => {
     setDefinition((definition) => {
       const currentBinding =
         definition.faceBinding ??
@@ -1823,12 +1869,30 @@ function AdaptivePartsAssemblyWorkbench({
         ...definition,
         faceBinding: {
           ...currentBinding,
+          ...(keepBase === undefined ? {} : { keepBase }),
           placement: {
             ...currentBinding.placement,
             ...patch,
           },
         },
       };
+    });
+  };
+  const alignedExpression = adaptiveExpressions.find(item => item.id === visual?.activeFace?.currentExpressionId);
+  const expressionPlacement = alignedExpression && activeFaceBinding?.expressionPlacements?.[alignedExpression.id];
+  const updateExpressionPlacement = (patch: { offsetX?: number; offsetY?: number; allowOverflow?: boolean } | null) => {
+    if (!alignedExpression || !activeFaceBinding) return;
+    setDefinition(definition => {
+      const faceBinding = { ...(definition.faceBinding ?? activeFaceBinding) };
+      const entries = { ...faceBinding.expressionPlacements };
+      const id = alignedExpression.id;
+      if (patch) {
+        const current = entries[id] ?? { offsetX: 0, offsetY: 0, allowOverflow: false };
+        entries[id] = { ...current, ...patch };
+      } else delete entries[id];
+      if (Object.keys(entries).length) faceBinding.expressionPlacements = entries;
+      else delete faceBinding.expressionPlacements;
+      return { ...definition, faceBinding };
     });
   };
   const selectedPartIds = new Set(session.selectedPartIds);
@@ -1860,11 +1924,11 @@ function AdaptivePartsAssemblyWorkbench({
     );
     for (const part of visual?.parts ?? []) {
       const characterPartId = adaptiveCharacterPartIdOf(part);
-      if (!characterPartId || !part.flaGraphic) continue;
+      if ((!characterPartId && !actionPoseActive) || !part.flaGraphic) continue;
       const isReplacedExpressionFace = Boolean(
         visual?.activeFace && characterPartId === activeFaceBinding?.targetPartId,
       );
-      const partSource = sourceByPartId.get(characterPartId);
+      const partSource = characterPartId ? sourceByPartId.get(characterPartId) : undefined;
       if (
         !isReplacedExpressionFace &&
         partSource?.kind === 'fla-graphic' &&
@@ -1884,7 +1948,7 @@ function AdaptivePartsAssemblyWorkbench({
       }
       const dataUrl = renderAdaptivePartsAssemblyGraphicDataUrl(rendered);
       if (rendered && dataUrl) {
-        result.set(characterPartId, {
+        result.set(part.partId, {
           rect: rendered.rect,
           dataUrl,
           canvasWidth: part.flaGraphic.canvas.width,
@@ -1894,13 +1958,27 @@ function AdaptivePartsAssemblyWorkbench({
       }
     }
     return result;
-  }, [activeFaceBinding?.targetPartId, imageState.images, session.draft.parts, visual?.activeFace, visual?.parts]);
+  }, [actionPoseActive, activeFaceBinding?.targetPartId, imageState.images, session.draft.parts, visual?.activeFace, visual?.parts]);
+  const trialOpenPose = activeOpeningTrial?.candidate.characters.find(actor => actor.id === session.characterId)
+    ?.mouthPoseSet?.poses.find(pose => pose.id === activeOpeningTrial.openPoseId);
+  const trialTarget = trialOpenPose?.target.kind === 'mouth' ? trialOpenPose.target.partId : undefined;
+  const trialSource = trialOpenPose?.source;
+  const trialVisualPart = trialTarget && trialSource && visual?.parts.find(part =>
+    part.visible !== false && part.opacity !== 0 && adaptiveCharacterPartIdOf(part) === trialTarget &&
+    (trialSource.kind === 'image' ? part.assetId === trialSource.assetId :
+      part.source.kind === 'adaptive-part-fla-graphic' && part.source.animationId === trialSource.animationId));
+  const trialPreviewReady = Boolean(activeOpeningTrial && !talkingPreviewPlaying && trialVisualPart && trialVisualPart.imageTransform &&
+    (trialVisualPart.flaGraphic ? graphicPartRasters.get(trialVisualPart.partId)?.visibleRect &&
+      trialVisualPart.flaGraphic.resourceAssetIds.every(id => imageState.images.has(id) &&
+        imageState.sourceKeys.get(id) === project.assets.find(asset => asset.id === id)?.sha256)
+      : trialVisualPart.assetId && imageState.images.has(trialVisualPart.assetId) &&
+        imageState.sourceKeys.get(trialVisualPart.assetId) === project.assets.find(asset => asset.id === trialVisualPart.assetId)?.sha256));
   const hitSurfaces = useMemo(() => {
     const surfaces = new Map<string, AdaptivePartHitSurface>();
     for (const part of visual?.parts ?? []) {
       if (part.visible === false) continue;
       if (part.flaGraphic) {
-        const raster = graphicPartRasters.get(adaptiveCharacterPartIdOf(part) ?? '');
+        const raster = graphicPartRasters.get(part.partId);
         if (!raster) continue;
         surfaces.set(part.partId, {
           rect: {
@@ -1935,7 +2013,7 @@ function AdaptivePartsAssemblyWorkbench({
   const hasVisibleParts = partVisibleRects.size > 0;
   useLayoutEffect(() => {
     if (hasVisibleParts && !manualCamera.current && !dragRef.current) fitPreview();
-  }, [fitPreview, hasVisibleParts]);
+  }, [fitPreview, hasVisibleParts, activeActionFrame, actionPoseActive]);
   const canvasParts = useMemo(() => {
     const parts = visual?.parts ?? [];
     if (!adaptiveHeadPreviewActive) return parts;
@@ -1952,6 +2030,37 @@ function AdaptivePartsAssemblyWorkbench({
       };
     });
   }, [activeHeadMotionPartSet, adaptiveHeadPreviewActive, headMotionPreviewOffset, visual?.parts]);
+  const fitFace = (): void => {
+    if (!activeFaceBinding?.keepBase) return;
+    const { targetPartId, anchorRect } = activeFaceBinding;
+    const original = session.draft.parts.find(part => part.partId === targetPartId);
+    const index = canvasParts.findIndex(part => adaptiveCharacterPartIdOf(part) === targetPartId);
+    const base = canvasParts[index];
+    if (!original || !base?.imageTransform) return;
+    // Fit against the face and actual occluders, never the controls being fitted.
+    const controls = new Set([targetPartId, ...activeFaceBinding.replacePartIds]);
+    if (assemblyCharacter?.mode === 'adaptive-parts') {
+      for (const { target } of assemblyCharacter.mouthPoseSet?.poses ?? []) {
+        if (target.kind === 'mouth') controls.add(target.partId);
+      }
+    }
+    const foreground = canvasParts.slice(index + 1).filter(part => !controls.has(adaptiveCharacterPartIdOf(part) ?? ''));
+    const placement = fitVisibleFacePlacement([base, ...foreground], hitSurfaces, anchorRect,
+      stripCropTransformFromAdaptivePartMatrix(original, base.imageTransform), activeFaceBinding.placement.rotationDeg);
+    if (placement) updateFacePlacementDraft(placement);
+    else setMessage('未找到可用脸区，请手动对齐。');
+  };
+  // A face base and its transparent features share one editable Part. Keep
+  // both hit surfaces, but give the original visible bounds one set of controls.
+  const controlByPart = new Map<string, LayerVisualPart>();
+  for (const part of actionPoseActive ? [] : canvasParts) {
+    const id = adaptiveCharacterPartIdOf(part);
+    if (!id || part.visible === false || !hitSurfaces.has(part.partId)) continue;
+    const current = controlByPart.get(id);
+    if (!current || (!partVisibleRects.has(current.partId) && partVisibleRects.has(part.partId))) {
+      controlByPart.set(id, part);
+    }
+  }
   const rows = [...session.draft.parts].sort(
     (left, right) => right.drawOrder - left.drawOrder,
   );
@@ -2306,7 +2415,7 @@ function AdaptivePartsAssemblyWorkbench({
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const beginMove = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (event.button !== 0 || dragRef.current) return;
+    if (actionPoseActive || event.button !== 0 || dragRef.current) return;
     if ((event.target as Element).closest('.adaptive-parts-assembly-canvas-toolbar')) return;
     event.currentTarget.focus({ preventScroll: true });
     const point = pointerToLocal(event.clientX, event.clientY);
@@ -2376,7 +2485,7 @@ function AdaptivePartsAssemblyWorkbench({
   }, []);
   useLayoutEffect(() => {
     finishPointer();
-  }, [finishPointer, session.generation, session.sessionId]);
+  }, [finishPointer, session.generation, session.sessionId, actionPoseActive]);
   const commitMarqueeRef = useRef<(drag: Extract<AdaptivePartPointerDrag, { kind: 'marquee' }>, end: Point) => void>(() => {});
   commitMarqueeRef.current = (drag, end) => {
     const handle = activeHandle();
@@ -2759,7 +2868,59 @@ function AdaptivePartsAssemblyWorkbench({
           </button>
         </nav> : null}
         {leftTab === 'actions' ? (
-          <CharacterActionLibrary snapshot={projectSnapshot} characterId={session.characterId} />
+          <div className="adaptive-native-action-panel">
+            <CharacterActionLibrary snapshot={projectSnapshot} characterId={session.characterId}
+              onPreviewAction={resetActionPreview} />
+            {actionPoseActive && nativeAction && activeActionFrame && nativeFrames ? <div className="character-action-form" data-testid="native-action-pose-preview">
+              <label>动作画格<select aria-label="动作画格" value={activeActionFrame.ordinal} onChange={event => {
+                setPreviewActionFrame(Number(event.target.value)); setPreviewCalibration(undefined); setShowOriginalAction(false);
+              }}>{nativeFrames.map(frame => <option key={frame.ordinal} value={frame.ordinal}>第 {frame.ordinal + 1} 格</option>)}</select></label>
+              <label>表情<select aria-label="动作预览表情" value={effectivePreviewExpressionId ?? ''} onChange={event =>
+                setPreviewExpressionId(event.target.value || undefined)}>
+                <option value="">默认</option>{adaptiveExpressions.map(expression => <option key={expression.id} value={expression.id}>{expression.name}</option>)}
+              </select></label>
+              {assemblyCharacter?.mouthPoseSet ? <label>口型<select aria-label="动作预览口型" value={mouthPosePreviewId ?? ''}
+                onChange={event => setMouthPosePreviewId(event.target.value || undefined)}>
+                <option value="">原口型</option>{assemblyCharacter.mouthPoseSet.poses.map(pose =>
+                  <option key={pose.id} value={pose.id}>{pose.name}</option>)}
+              </select></label> : isAdaptiveMouthConfigured ? <button type="button" aria-pressed={previewMouthOpen}
+                onClick={() => setPreviewMouthOpen(!previewMouthOpen)}>试张嘴</button> : null}
+              {visual?.nativeFaceCalibrationTarget ? (() => {
+                const target = visual.nativeFaceCalibrationTarget;
+                const saved = nativeAction.nativeFaceFrameOffsets?.find(row => row.frameOrdinal === target.frameOrdinal &&
+                  row.targetPartId === target.targetPartId && JSON.stringify(row.targetPath) === JSON.stringify(target.targetPath));
+                const value = previewCalibration?.basis === projectSnapshot ? previewCalibration.value : saved ?? { ...target, offsetX: 0, offsetY: 0 };
+                const tweak = (axis: 'offsetX' | 'offsetY', amount: number) => {
+                  setPreviewCalibration({ basis: projectSnapshot, value: { ...value, ...target,
+                    [axis]: Math.max(-2, Math.min(2, Number((value[axis] + amount).toFixed(2)))) } });
+                  setShowOriginalAction(false);
+                };
+                return <>
+                  <div className="native-action-calibration-offsets" aria-label="本画格脸位校准">
+                    <button type="button" aria-label="向左微调" onClick={() => tweak('offsetX', -0.01)}><ArrowLeft size={16} aria-hidden="true" /></button>
+                    <output aria-label="水平偏移">{Math.round(value.offsetX * 100)}%</output>
+                    <button type="button" aria-label="向右微调" onClick={() => tweak('offsetX', 0.01)}><ArrowRight size={16} aria-hidden="true" /></button>
+                    <button type="button" aria-label="向上微调" onClick={() => tweak('offsetY', -0.01)}><ArrowUp size={16} aria-hidden="true" /></button>
+                    <output aria-label="垂直偏移">{Math.round(value.offsetY * 100)}%</output>
+                    <button type="button" aria-label="向下微调" onClick={() => tweak('offsetY', 0.01)}><ArrowDown size={16} aria-hidden="true" /></button>
+                  </div>
+                  <footer>
+                    <button type="button" disabled={!previewCalibration} aria-pressed={showOriginalAction}
+                      onClick={() => setShowOriginalAction(!showOriginalAction)}>调整前</button>
+                    <button type="button" disabled={!previewCalibration} onClick={() => {
+                      setPreviewCalibration(undefined); setShowOriginalAction(false);
+                    }}>取消校准</button>
+                    <button type="button" disabled={!previewCalibration || hasPendingChanges} onClick={() => {
+                      if (!previewCalibration || previewCalibration.basis !== editorProjectStore.getSnapshot() ||
+                        !isSameAdaptiveSession(adaptiveSessionTarget)) return;
+                      runImmediateCharacterMutation(() => characterStore.setNativeFaceFrameOffset(session.characterId, nativeAction.id,
+                        previewCalibration.value, previewCalibration.basis));
+                    }} title="更新此动作该画格的所有使用者，其他动作和画格不变">采纳此格</button>
+                  </footer>
+                </>;
+              })() : <p role="status">当前画格保留原动作，未找到可安全校准的脸位。</p>}
+            </div> : null}
+          </div>
         ) : leftTab === 'parts' ? (
           <>
             <div className="adaptive-parts-list-heading">
@@ -2863,12 +3024,12 @@ function AdaptivePartsAssemblyWorkbench({
                 const isFaceReplacedRow = Boolean(
                   visual?.activeFace && part.partId === activeFaceBinding?.targetPartId,
                 );
-                const graphicRaster = isFaceReplacedRow
-                  ? undefined
-                  : graphicPartRasters.get(part.partId);
                 const visualPart = (visual?.parts ?? []).find(
                   (candidate) => adaptiveCharacterPartIdOf(candidate) === part.partId,
                 );
+                const graphicRaster = !isFaceReplacedRow && visualPart
+                  ? graphicPartRasters.get(visualPart.partId)
+                  : undefined;
                 const fallbackImageId =
                   !isFaceReplacedRow &&
                   visualSource.kind === 'fla-graphic' &&
@@ -3072,13 +3233,26 @@ function AdaptivePartsAssemblyWorkbench({
           </div>
           <div className="adaptive-parts-expression-tab character-float-section-stack" hidden={leftTab !== 'mouth'}>
             {assemblyCharacter ? <MouthPoseSetEditor characterId={assemblyCharacter.id} defaultOpen disabled={hasPendingChanges}
+              active={leftTab === 'mouth'} openingTrialScope={openingTrialScope} openingTrialReady={trialPreviewReady}
               previewPoseId={mouthPosePreviewId}
+              onOpeningTrial={(trial) => {
+                setMouthOpeningTrial(trial);
+                setPreviewMouthOpen(false);
+                setMouthPosePreviewId(undefined);
+                setTalkingPreviewPlaying(false);
+                setTalkingPreviewElapsedMs(0);
+                setHeadMotionPreviewPlaying(false);
+              }}
               onPreviewPose={(id) => {
                 setPreviewMouthOpen(false);
                 setTalkingPreviewPlaying(false);
                 setMouthPosePreviewId(id ?? undefined);
               }} /> : null}
-            {activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (() => {
+            {activeOpeningTrial ? <button type="button" aria-pressed={talkingPreviewPlaying}
+              data-testid="mouth-opening-play" onClick={() => setTalkingPreviewPlaying(playing => !playing)}>
+              {talkingPreviewPlaying ? '停止开闭试演' : '开闭试演（无声）'}
+            </button> : null}
+            {!activeOpeningTrial && activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (() => {
                   const openAdaptiveMouthSwap = (trigger: HTMLElement | null): void => {
                     setExpressionSwapRequest({
                       title: '更换张嘴图',
@@ -3236,7 +3410,7 @@ function AdaptivePartsAssemblyWorkbench({
                     </div>
                   );
                 })() : null}
-            {activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (
+            {!activeOpeningTrial && activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (
               <section aria-label="说话动画" className="character-mouth-talking-section" data-testid="adaptive-mouth-talking-section">
                 <TalkingAnimationPicker
                   key={assemblyCharacter.id}
@@ -3275,7 +3449,7 @@ function AdaptivePartsAssemblyWorkbench({
                 ) : null}
               </section>
             ) : null}
-            {activeHeadMotionPartIds.length > 0 ? (
+            {!activeOpeningTrial && activeHeadMotionPartIds.length > 0 ? (
               <div className="adaptive-mouth-head-nod-summary" data-testid="adaptive-mouth-head-nod-summary">
                 <span>点头强度 · {adaptiveHeadIntensityPercent}%</span>
                 <div className="adaptive-mouth-head-nod-actions">
@@ -3402,6 +3576,7 @@ function AdaptivePartsAssemblyWorkbench({
         role="group"
         tabIndex={-1}
         data-testid="adaptive-parts-assembly-canvas"
+        data-native-action-frame={actionPoseActive ? activeActionFrame?.ordinal : undefined}
       >
         <div
           className="character-assembly-preview-stage"
@@ -3420,13 +3595,14 @@ function AdaptivePartsAssemblyWorkbench({
             .map((part) => {
               const partId = adaptiveCharacterPartIdOf(part);
               const imageTransform = part.imageTransform;
-              if (!partId || !imageTransform) return null;
+              if ((!partId && !actionPoseActive) || !imageTransform) return null;
               const image = part.assetId ? imageState.images.get(part.assetId) : undefined;
               const graphicRaster = part.flaGraphic
-                ? graphicPartRasters.get(partId)
+                ? graphicPartRasters.get(part.partId)
                 : undefined;
               if (part.flaGraphic ? !graphicRaster : !image) return null;
-              const selected = selectedPartIds.has(partId);
+              const controls = Boolean(partId && !actionPoseActive && controlByPart.get(partId) === part);
+              const selected = Boolean(partId && !actionPoseActive && selectedPartIds.has(partId));
               const sourcePart = session.draft.parts.find((candidate) => candidate.partId === partId);
               const partSource = sourcePart
                 ? resolveCharacterPartVisualSource(sourcePart)
@@ -3443,7 +3619,7 @@ function AdaptivePartsAssemblyWorkbench({
               return (
                 <div
                   className={`adaptive-parts-assembly-canvas-part${selected ? ' is-selected' : ''}`}
-                  data-part-id={partId}
+                  data-part-id={partId ?? undefined}
                   data-testid="adaptive-parts-assembly-canvas-part"
                   key={part.partId}
                   style={{
@@ -3454,15 +3630,16 @@ function AdaptivePartsAssemblyWorkbench({
                     transformOrigin: 'top left',
                     width: part.localRect.width,
                   }}
-                  onKeyDown={(event) => {
+                  onKeyDown={controls ? (event) => {
                     if (event.key !== 'Enter') return;
                     event.preventDefault();
-                    selectPart(partId);
-                  }}
-                  role="button"
-                  aria-pressed={selected}
-                  tabIndex={0}
-                  aria-label={`选择并拖动${sourcePart?.displayName ?? sourceName ?? '部件'}`}
+                    if (partId) selectPart(partId);
+                  } : undefined}
+                  role={controls ? 'button' : undefined}
+                  aria-hidden={controls ? undefined : true}
+                  aria-pressed={controls ? selected : undefined}
+                  tabIndex={controls ? 0 : undefined}
+                  aria-label={controls ? `选择并拖动${sourcePart?.displayName ?? sourceName ?? '部件'}` : undefined}
                 >
                   {part.flaGraphic && graphicRaster ? (
                     <img
@@ -3493,13 +3670,12 @@ function AdaptivePartsAssemblyWorkbench({
                 </div>
               );
             })}
-          {canvasParts.map((part) => {
-            const partId = adaptiveCharacterPartIdOf(part);
-            if (!partId || !selectedPartIds.has(partId) || part.visible === false) return null;
+          {[...controlByPart].map(([partId, part]) => {
+            if (!selectedPartIds.has(partId)) return null;
             // The existing Graphic leaf geometry can still draw a list-selected
             // outline when alpha cannot be sampled. Marquee uses painted bounds only.
             const graphicRect = part.flaGraphic && hitSurfaces.get(part.partId)?.alpha.mode === 'list-only'
-              ? graphicPartRasters.get(partId)?.visibleRect
+              ? graphicPartRasters.get(part.partId)?.visibleRect
               : null;
             const rect = partVisibleRects.get(part.partId) ?? (graphicRect && part.flaGraphic
               ? {
@@ -3548,8 +3724,8 @@ function AdaptivePartsAssemblyWorkbench({
           />
         ) : null}
         <div className="adaptive-parts-assembly-canvas-toolbar">
-          {selectedPartIds.size > 0 ? <output>选中 {selectedPartIds.size} 个</output> : null}
-          {selectedPartIds.size > 1 ? (
+          {!actionPoseActive && selectedPartIds.size > 0 ? <output>选中 {selectedPartIds.size} 个</output> : null}
+          {!actionPoseActive && selectedPartIds.size > 1 ? (
             <>
               <button
                 data-testid="adaptive-parts-batch-set-head"
@@ -3608,7 +3784,7 @@ function AdaptivePartsAssemblyWorkbench({
         >
           <span className="floating-panel-grip" aria-hidden="true" />
         </button>
-        <div className="adaptive-parts-properties-body" id={panelId + '-properties'} inert={!inspectorOpen}>
+        <div className="adaptive-parts-properties-body" id={panelId + '-properties'} inert={!inspectorOpen || actionPoseActive}>
           {professionalVisited ? (
             <div className="adaptive-parts-rig-properties" hidden={inspectorContext !== 'rig'}>
               {hasPendingChanges || hasInvalidAdjustmentDraft ? (
@@ -3696,6 +3872,10 @@ function AdaptivePartsAssemblyWorkbench({
                     }
                   }}
                 />
+              ) : null}
+              {adaptivePartsActionsRef ? (
+                <CharacterVoiceProfileEditor characterId={assemblyCharacter.id}
+                  disabled={hasPendingChanges || hasInvalidAdjustmentDraft || isCharacterAssemblyPending(project, session)} />
               ) : null}
               {activeHeadMotionPartIds.length > 0 ? (
                 <section
@@ -3838,6 +4018,20 @@ function AdaptivePartsAssemblyWorkbench({
               </label>
               <label className="adaptive-character-management-flip">
                 <input
+                  checked={activeFaceBinding.keepBase ?? false}
+                  data-testid="adaptive-face-keep-base"
+                  onChange={(event) => updateFacePlacementDraft({ keepBase: event.currentTarget.checked })}
+                  type="checkbox"
+                />
+                <span>保留脸底</span>
+              </label>
+              {activeFaceBinding.keepBase && (
+                <button type="button" className="adaptive-parts-row-menu-button" onClick={fitFace}>
+                  贴合可见脸区
+                </button>
+              )}
+              <label className="adaptive-character-management-flip">
+                <input
                   checked={activeFaceBinding.placement.flipX}
                   data-testid="adaptive-face-flip-x"
                   onChange={(event) => updateFacePlacementDraft({ flipX: event.currentTarget.checked })}
@@ -3845,6 +4039,39 @@ function AdaptivePartsAssemblyWorkbench({
                 />
                 <span>水平翻转</span>
               </label>
+              {alignedExpression && (
+                <>
+                  <div className="adaptive-parts-inspector-heading">
+                    <strong title={alignedExpression.name}>微调 · {alignedExpression.name}</strong>
+                    {expressionPlacement && (
+                      <button type="button" onClick={() => updateExpressionPlacement(null)}>重置</button>
+                    )}
+                  </div>
+                  {(['offsetX', 'offsetY'] as const).map(key => (
+                    <label className="adaptive-parts-face-field" key={key}>
+                      <span>{key === 'offsetX' ? 'X 微调' : 'Y 微调'}</span>
+                      <input
+                        data-testid={key === 'offsetX' ? 'adaptive-expression-offset-x' : 'adaptive-expression-offset-y'}
+                        type="number"
+                        value={expressionPlacement?.[key] ?? 0}
+                        onChange={event => {
+                          const value = Number(event.currentTarget.value);
+                          if (Number.isFinite(value)) updateExpressionPlacement({ [key]: value });
+                        }}
+                      />
+                    </label>
+                  ))}
+                  <label className="adaptive-character-management-flip">
+                    <input
+                      type="checkbox"
+                      data-testid="adaptive-expression-allow-overflow"
+                      checked={expressionPlacement?.allowOverflow ?? false}
+                      onChange={event => updateExpressionPlacement({ allowOverflow: event.currentTarget.checked })}
+                    />
+                    <span>允许超出脸区</span>
+                  </label>
+                </>
+              )}
             </div>
           ) : null}
           {inspectorContext === 'part' && selectedPart && selectedAdjustment ? (

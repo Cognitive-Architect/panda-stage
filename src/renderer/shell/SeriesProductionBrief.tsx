@@ -5,6 +5,10 @@ const metrics = [['timeMs', '时间（毫秒）'], ['cost', '费用（最小货�
   ['visibleQuotaUnits', '可见额度（额度单位）']] as const;
 const amounts = [['limit', '上限'], ['spent', '已花'], ['estimated', '预计新增'], ['reserve', '预留']] as const;
 
+export const seriesAssistantModeLabels = {
+  assist: '辅助（只拟计划）', collaborate: '协作（明确任务后提交）', autonomous: '自主（继续已提交的本地任务）',
+} as const;
+
 export function blankSeriesBrief(): Brief {
   return { source: 'saved-episodes', goal: '', freedom: 'faithful', mustKeep: [],
     deliverables: ['editable-cut', 'preview'], priority: { kind: 'rough-cuts' }, budget: {} };
@@ -18,6 +22,13 @@ export function SeriesProductionBrief({ value, change, episodes, saved }: {
   const priority = value.priority;
   return <>
     <label>制作目标<input maxLength={2000} value={value.goal} onChange={event => change({ ...value, goal: event.target.value })} /></label>
+    {!saved && <label>助手制作模式<select value={value.assistantMode ?? ''} onChange={event => {
+      const mode = event.target.value;
+      change({ ...value, assistantMode: mode === 'assist' || mode === 'collaborate' || mode === 'autonomous' ? mode : undefined });
+    }}>
+      <option value="">未指定（按原提交行为）</option>
+      {Object.entries(seriesAssistantModeLabels).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
+    </select></label>}
     <label>改编范围<select value={value.freedom} onChange={event =>
       change({ ...value, freedom: event.target.value === 'adaptable' ? 'adaptable' : 'faithful' })}>
       <option value="faithful">忠于原文</option><option value="adaptable">必留项以外可调整</option>
@@ -79,7 +90,8 @@ const nextSteps = {
 
 export function SeriesProductionPlanSummary({ plan }: { plan: SeriesProductionPlan }) {
   return <section aria-label="制作计划">
-    <p>{plan.brief.goal} · {plan.brief.freedom === 'faithful' ? '忠于原文' : '必留项以外可调整'}</p>
+    <p>{plan.brief.goal} · {plan.brief.freedom === 'faithful' ? '忠于原文' : '必留项以外可调整'}
+      {plan.brief.assistantMode && ' · ' + seriesAssistantModeLabels[plan.brief.assistantMode]}</p>
     {plan.brief.mustKeep.length > 0 && <p>必留：{plan.brief.mustKeep.join('；')}</p>}
     <p>预算{plan.budgetStatus === 'limited' ? '吃紧' : plan.budgetStatus === 'unknown' ? '未完全确定' : '暂充足'} ·
       {plan.refine === 'defer' ? '保留保存和预览，暂缓精修' : plan.refine === 'priority-first' ? '指定项优先' : '先粗剪，后精修'} ·

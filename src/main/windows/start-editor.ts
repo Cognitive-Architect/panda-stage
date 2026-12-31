@@ -66,6 +66,10 @@ export function launchEditor(readBundle: () => StartMain): void {
   registerAssetScheme();
   void app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
+    if (app.commandLine.hasSwitch('episode-worker')) {
+      readBundle()();
+      return;
+    }
     // Parse the bundle while Chromium starts. Running the services now would
     // block Chromium's remaining page requests against the same ASAR.
     let start!: StartingEditor;

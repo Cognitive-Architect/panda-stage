@@ -1,6 +1,6 @@
 import { activeRiglessAppearance, resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
 import {
-  characterBoneProtectedPartIds, evaluateCharacterBonePose, resolveCharacterBoneTree,
+  characterBoneProtectedPartIds, evaluateCharacterBonePose, isIndependentMouthPart, resolveCharacterBoneTree,
 } from '../character-bone-pose';
 import {
   characterPartInstanceAlignment, characterPartInstanceBase, characterPartInstanceSourceBounds,
@@ -217,7 +217,7 @@ export class CharacterPartInstanceService {
   setAdjustment(project: Project, target: CharacterPartInstanceTarget, next: CharacterPartInstanceAdjustment): Project {
     const { shot, layer, character } = requireTarget(project, target);
     if (layer.locked) throw new Error('角色图层已锁定。');
-    if (characterBoneProtectedPartIds(character).has(target.partId)) {
+    if (characterBoneProtectedPartIds(character).has(target.partId) && !isIndependentMouthPart(character, target.partId)) {
       throw new Error('此部件由角色表情、口型或随头控制。');
     }
     const adjustment = CharacterPartInstanceAdjustmentSchema.parse(next);
@@ -237,7 +237,7 @@ export class CharacterPartInstanceService {
   ): Project {
     const { shot, layer, character, base } = requireTarget(project, target);
     if (layer.locked) throw new Error('角色图层已锁定。');
-    if (characterBoneProtectedPartIds(character).has(target.partId)) {
+    if (characterBoneProtectedPartIds(character).has(target.partId) && !isIndependentMouthPart(character, target.partId)) {
       throw new Error('此部件由角色表情、口型或随头控制。');
     }
     const current = layer.characterPartOverrides?.[target.partId];

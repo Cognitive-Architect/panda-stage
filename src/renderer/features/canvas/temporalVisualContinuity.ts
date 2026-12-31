@@ -222,7 +222,8 @@ function mouthExpressionFallback(
 ): EvaluatedLayer | null {
   const fallbackAssetId = visual?.activeFace?.fallbackAssetId;
   if (
-    (!fallbackAssetId && !visual?.activeFace?.fallbackVisualSource && evaluated.talkingAnimationElapsedMs === undefined) ||
+    (!fallbackAssetId && !visual?.activeFace?.fallbackVisualSource &&
+      evaluated.mouthPose?.target.kind !== 'mouth' && evaluated.talkingAnimationElapsedMs === undefined) ||
     visual?.activeFace?.source !== 'mouth' ||
     (missingAssetIds && !hasMouthHardFailure(visual, missingAssetIds))
   ) {
@@ -230,8 +231,9 @@ function mouthExpressionFallback(
   }
   return {
     ...evaluated,
-    assetId: fallbackAssetId ?? '',
-    mouthPose: undefined,
+    assetId: evaluated.characterAction ? evaluated.assetId : fallbackAssetId ?? '',
+    ...(evaluated.mouthPose?.target.kind === 'mouth' && { mouthFallbackPartId: evaluated.mouthPose.target.partId }),
+    mouthPose: visual.activeFace.compatibleMouthAssetIds?.length ? evaluated.mouthPose : undefined,
     talkingAnimationElapsedMs: undefined,
     mouthOverrideAssetId: null,
     ...(evaluated.mouthOpen === undefined ? {} : { mouthOpen: false }),

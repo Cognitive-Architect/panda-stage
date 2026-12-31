@@ -1,12 +1,13 @@
 import { AudioClipService, DialogueService, integerFrameSpanMs, resolveTimelineFrameTime, type AudioClip, type Dialogue, type Project } from '../../domain';
 import { deleteMouthCueEvent, upsertMouthCueEventAtTime } from '../../domain/services/MouthCueEventService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import { editorProjectStore } from '../stores/EditorProjectStore';
 
 type SoundCommand = Extract<DesktopAutomationRendererRequest['command'], {
   name: 'audio.place' | 'audio.edit' | 'dialogue.create' | 'dialogue.edit' | 'mouth.cue';
 }>;
 const clips = new AudioClipService();
-const dialogues = new DialogueService();
+const dialogues = new DialogueService({ ownsValidatedSnapshot: editorProjectStore.ownsValidatedSnapshot });
 
 type SoundEditResult = { project: Project; label: string; value: Record<string, unknown> };
 
@@ -14,6 +15,9 @@ export function dialogueReceipt(dialogue: Dialogue, audioClips: readonly AudioCl
   const voice = audioClips.find(clip => clip.id === dialogue.audioClipId);
   return {
     dialogueId: dialogue.id, speakerType: dialogue.speakerType ?? 'character', characterId: dialogue.characterId ?? null,
+    voiceProfileId: dialogue.voiceProfileId ?? null,
+    voiceProfileInherits: dialogue.voiceProfileInherits ?? false, voiceContext: dialogue.voiceContext ?? 'speech',
+    speechArrangement: dialogue.speechArrangement ?? null,
     speakerLayerId: dialogue.speakerLayerId ?? null, startMs: dialogue.startMs, endMs: dialogue.endMs,
     audioClipId: dialogue.audioClipId ?? null, voiceSplice: dialogue.voiceSplice ?? null, voice: voice ? audioReceipt(voice) : null,
     preparedAudio: dialogue.preparedAudio ?? null, audioDurationMode: dialogue.audioDurationMode ?? null,
@@ -49,6 +53,14 @@ function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { na
       if (dialogue.preparedAudio) assertAssetAvailable(dialogue.preparedAudio.assetId);
       next = dialogues.arrange(project, { ...target, frameSpanMs: integerFrameSpanMs(), startMs: edit.startMs });
       label = '安排对白';
+      break;
+    case 'speech.arrangement':
+      next = dialogues.setSpeechArrangement(project, shotId, dialogueId, edit.arrangement);
+      label = '选择单句自动演法';
+      break;
+    case 'voice.profile':
+      next = dialogues.update(project, { ...target, voiceProfileId: edit.voiceProfileId, voiceContext: edit.voiceContext });
+      label = '修改单句声音配置';
       break;
     case 'voice.prepare':
       if (edit.source) assertAssetAvailable(edit.source.assetId);
@@ -121,12 +133,13 @@ export function applyDesktopSoundEdit(project: Project, command: SoundCommand,
       shotId, pointTimeMs: command.pointTimeMs, text: command.text,
       ...(command.speaker.kind === 'narrator'
         ? { speakerType: 'narrator' }
-        : { characterId: command.speaker.characterId }),
+        : { characterId: command.speaker.characterId, voiceProfileId: command.speaker.voiceProfileId, voiceContext: command.speaker.voiceContext }),
     });
     const dialogue = next.shots.find(shot => shot.id === shotId)!.dialogues.at(-1)!;
     return { project: next, label: '创建对白', value: {
       shotId, dialogueId: dialogue.id, speakerType: dialogue.speakerType ?? 'character', characterId: dialogue.characterId ?? null,
-      startMs: dialogue.startMs, endMs: dialogue.endMs,
+      startMs: dialogue.startMs, endMs: dialogue.endMs, voiceProfileId: dialogue.voiceProfileId ?? null,
+      voiceProfileInherits: dialogue.voiceProfileInherits ?? false, voiceContext: dialogue.voiceContext ?? 'speech',
     } };
   }
 

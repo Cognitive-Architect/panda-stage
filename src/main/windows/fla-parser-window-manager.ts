@@ -20,6 +20,8 @@ import {
   type FlaWorkerStartRequest,
 } from '../../shared/fla-import-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { FlaParserOperationError } from '../services/fla-parser-operation-error';
+export { FlaParserOperationError } from '../services/fla-parser-operation-error';
 
 export interface FlaParserWindowManagerTiming {
   readyTimeoutMs: number;
@@ -42,16 +44,6 @@ const DEFAULT_TIMING: FlaParserWindowManagerTiming = {
 const DEFAULT_WINDOW_FACTORY: FlaParserWindowFactory = {
   create: (options) => new BrowserWindow(options),
 };
-
-export class FlaParserOperationError extends Error {
-  readonly code: FlaImportErrorCode;
-
-  constructor(code: FlaImportErrorCode, message: string) {
-    super(message);
-    this.name = 'FlaParserOperationError';
-    this.code = code;
-  }
-}
 
 interface ActiveParse {
   sessionId: string;

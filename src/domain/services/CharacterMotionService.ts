@@ -34,7 +34,7 @@ import {
 import type { Project } from '../models/project';
 import { CharacterService } from './CharacterService';
 import { CharacterPartInstanceService } from './CharacterPartInstanceService';
-import { characterBoneProtectedPartIds } from '../character-bone-pose';
+import { characterBoneProtectedPartIds, isIndependentMouthPart } from '../character-bone-pose';
 import { characterPartInstanceBase, NEUTRAL_PART_INSTANCE_ADJUSTMENT } from '../character-part-instance';
 import {
   deleteCharacterActionInstanceKey,
@@ -206,7 +206,9 @@ export function characterPartAppearanceValues(
     ? layer.shotMotion.adaptiveBasis.parts.find(part => part.target.partId === input.partId)?.visible
     : character.parts.find(part => part.partId === input.partId)?.visible;
   if (visible === undefined) throw new Error('当前角色实例已没有此部件。');
-  if (characterBoneProtectedPartIds(character).has(input.partId)) return { visible, opacity: 1 };
+  if (characterBoneProtectedPartIds(character).has(input.partId) && !isIndependentMouthPart(character, input.partId)) {
+    return { visible, opacity: 1 };
+  }
   const override = layer.characterPartOverrides?.[input.partId];
   const appearance = { opacity: override?.opacity ?? 1, visible: override?.visible ?? visible };
   if (!input.autoKey) return appearance;
@@ -399,7 +401,8 @@ export class CharacterMotionService {
   ): Project {
     const { shot, layer, character } = context(project, input);
     if (layer.locked) throw new Error('角色图层已锁定。');
-    if (characterBoneProtectedPartIds(character).has(input.partId)) {
+    if (characterBoneProtectedPartIds(character).has(input.partId) &&
+        (input.autoKey || !isIndependentMouthPart(character, input.partId))) {
       throw new Error('此部件由角色表情、口型或随头控制。');
     }
     const { appearance } = input;

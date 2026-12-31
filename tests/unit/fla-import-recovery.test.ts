@@ -443,6 +443,44 @@ describe('FLA selected bitmap loading', () => {
     });
   });
 
+  it('budgets actual decoded pixels once per selected bitmap and preserves smaller legal selections', async () => {
+    await withSource(makeZip(), async (sourcePath) => {
+      const { inspect, hydrate, service } = makeHarness();
+      const media = Array.from({ length: 9 }, (_, index) => ({
+        ...selectedBitmapMetadata[0]!, id: 'fla-media-budget-' + index,
+        name: index + '/icon.png', sourceReference: index + '/icon.png',
+      }));
+      inspect.mockImplementation(async (request) => ({ ...parserResult(request), media }));
+      // Deliberately tiny encoded payloads do not excuse large decoded RGBA
+      // surfaces. Exercise the formal parser-result boundary without actually
+      // allocating 512 MiB in the test process.
+      hydrate.mockImplementation(async ({ bitmap }) => {
+        const dimension = bitmap.id === media[8]!.id ? 1 : 4096;
+        const item = decodedBitmap(bitmap, 1);
+        return { ...item, width: dimension, height: dimension,
+          payload: { ...item.payload, width: dimension, height: dimension } };
+      });
+      const response = await service.inspectSource(sourcePath, crypto.randomUUID());
+      if (!response.ok) throw new Error(response.error.message);
+      const { sessionId } = response;
+      for (const item of media.slice(0, 7)) {
+        expect(await service.previewRaster(sessionId, item.id)).toMatchObject({ ok: true });
+      }
+      expect(await service.previewRaster(sessionId, media[0]!.id)).toMatchObject({ ok: true });
+      expect(hydrate).toHaveBeenCalledTimes(7);
+      expect(await service.previewRaster(sessionId, media[7]!.id)).toMatchObject({
+        ok: false, error: { code: 'MEDIA_LIMIT_EXCEEDED' },
+      });
+      expect(await service.previewRaster(sessionId, media[8]!.id)).toMatchObject({ ok: true });
+      expect(await service.previewRaster(sessionId, media[0]!.id)).toMatchObject({ ok: true });
+      expect(hydrate).toHaveBeenCalledTimes(9);
+      service.cancel({ sessionId });
+      const reopened = await service.inspectSource(sourcePath, crypto.randomUUID());
+      if (!reopened.ok) throw new Error(reopened.error.message);
+      expect(await service.previewRaster(reopened.sessionId, media[7]!.id)).toMatchObject({ ok: true });
+    });
+  });
+
   it('cancels the active item, drops queued items and ignores a late result on source replacement', async () => {
     await withSource(makeZip(), async (sourcePath) => {
       const { inspect, hydrate, cancel, service } = makeHarness();

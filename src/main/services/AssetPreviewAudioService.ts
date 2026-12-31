@@ -175,7 +175,10 @@ export class AssetPreviewAudioService {
     const asset = project?.assets.find(candidate => candidate.id === request.assetId);
     if (asset?.kind !== 'audio' || asset.sha256 !== request.sha256) return null;
     const key = JSON.stringify([request.projectRoot, request.assetId, request.sha256]);
-    let pending = this.silenceBySource.get(key);
+    // Explicit edge trimming rechecks source bytes instead of trusting a
+    // previously cached silence analysis.
+    let pending = purpose === 'trim' ? this.readDialogueSilence(request, asset.durationMs).catch(() => null)
+      : this.silenceBySource.get(key);
     if (!pending) {
       pending = this.readDialogueSilence(request, asset.durationMs).catch(() => null);
       this.silenceBySource.set(key, pending);
@@ -186,6 +189,18 @@ export class AssetPreviewAudioService {
     }
     const raw = await pending;
     if (!raw) return null;
+    if (purpose === 'trim') {
+      // Read after the final awaited analysis/temp-file cleanup just as the
+      // recognition path does. The catalog hash alone cannot witness a
+      // recording being replaced externally during the decoder invocation.
+      if (!(await this.read(request)).ok) return null;
+      const current = this.borrowValidatedProject
+        ? this.borrowValidatedProject(request.projectRoot)
+        : this.getCurrentProjectSnapshot?.(request.projectRoot)?.project ?? null;
+      const currentAsset = current?.assets.find(row => row.id === request.assetId);
+      if (currentAsset?.kind !== 'audio' || currentAsset.sha256 !== asset.sha256 ||
+          currentAsset.relativePath !== asset.relativePath || currentAsset.durationMs !== asset.durationMs) return null;
+    }
     // Mouth animation bridges clicks and brief gaps. For a door hit, that
     // click may be the entire cue. Never merge it into the adjacent silence.
     const joined: DialogueSilenceIntervals = [];
@@ -261,7 +276,7 @@ export class AssetPreviewAudioService {
         if (directPcm) {
           if (directPcm.byteLength <= 0 || directPcm.byteLength > maximumBytes + 2) return null;
           signal.throwIfAborted();
-          return await analyzeMouthPosePcm(directPcm, request.durationMs, signal);
+          return await analyzeMouthPosePcm(directPcm, request.durationMs, signal, request.mode);
         }
       }
       directory = await mkdtemp(path.join(tmpdir(), 'panda-mouth-pose-'));
@@ -273,7 +288,7 @@ export class AssetPreviewAudioService {
       if (info.size <= 0 || info.size > maximumBytes + 2) return null;
       const pcm = await readFile(output);
       signal.throwIfAborted();
-      return await analyzeMouthPosePcm(pcm, request.durationMs, signal);
+      return await analyzeMouthPosePcm(pcm, request.durationMs, signal, request.mode);
     } catch {
       return null;
     } finally {
@@ -376,17 +391,30 @@ export class AssetPreviewAudioService {
       const sourcePath = await this.resolveAssetPath(request.projectRoot, asset.relativePath);
       if (!sourcePath) throw new Error('audio source is outside project assets');
       const before = await stat(sourcePath, { bigint: true });
-      if (!before.isFile() || before.size <= 0n || before.size > BigInt(ASSET_PREVIEW_AUDIO_MAX_BYTES)) {
+      if (!before.isFile() || before.size <= 0n) {
         throw new Error('audio source size is outside preview limits');
       }
       if (request.expectedByteLength !== undefined && before.size !== BigInt(request.expectedByteLength)) {
         throw new Error('audio source size changed after preview preflight');
+      }
+      const exceedsCapacity = before.size > BigInt(ASSET_PREVIEW_AUDIO_MAX_BYTES);
+      if (exceedsCapacity) {
+        // The existing bounded format inspection detects malformed headers.
+        // It does not verify every sample or hash an oversized recording.
+        const inspected = await this.inspectionService.inspect(sourcePath, asset.mimeType);
+        if (inspected.kind !== 'audio' || inspected.mimeType !== asset.mimeType) {
+          throw new Error('source media metadata does not match the project');
+        }
       }
       const after = await stat(sourcePath, { bigint: true });
       const beforeFingerprint = this.fileFingerprint(before);
       const afterFingerprint = this.fileFingerprint(after);
       if (!beforeFingerprint || beforeFingerprint !== afterFingerprint) {
         throw new Error('audio source changed while its size was measured');
+      }
+      if (exceedsCapacity) {
+        return this.failure('ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED', request.assetId,
+          'The audio source exceeds the 64 MiB audition capacity; the complete source has not been verified.');
       }
       return {
         ok: true,

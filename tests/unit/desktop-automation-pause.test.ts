@@ -154,6 +154,15 @@ it('acknowledges each idle write immediately and coalesces only presentation unt
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.text).toBe('Line 11');
     vi.advanceTimersByTime(100);
     expect(displayed).toEqual([2, 3, 4, 12, 14]);
+    const layer = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(item => item.id === IDS.layerAsset)!;
+    for (const [expectedRevision, visible] of [[14, !layer.visible], [15, layer.visible]] as const) {
+      send({ name: 'layer.edit', session, expectedRevision, shotId: IDS.shot, layerId: layer.id,
+        edit: { kind: 'visibility', scope: 'base', visible } });
+      expect(respond.mock.lastCall?.[0].result).toMatchObject({ ok: true, data: { revision: expectedRevision + 1 } });
+    }
+    expect(displayed.at(-1)).toBe(14);
+    send({ name: 'query', target: { kind: 'project' } });
+    expect(displayed.slice(-2)).toEqual([14, 16]);
   } finally {
     off();
     offView();

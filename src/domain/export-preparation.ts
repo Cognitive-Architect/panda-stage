@@ -1,3 +1,4 @@
+import { isAutomaticSpeechDisabled, speechPerformanceMotion, type SpeechPerformance, type SpeechArrangement } from './models/speechPerformance';
 import type { ExportAudioGroup } from './selectors/editorialMix';
 import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -16,7 +17,7 @@ import { selectFlaGraphicSubtreeVisual } from './fla-graphic-subtree';
 import { evaluatePreparedShotAtTime } from './evaluate-shot-at-time';
 import { prepareShotCached } from './prepared-shot';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
-import { listCharacterActionVisualAssetIds, MOUTH_FLAP_PERIOD_MS, MOUTH_OPEN_MS, projectShotMouth } from './selectors/temporalRender';
+import { listCharacterActionVisualAssetIds, projectShotMouth } from './selectors/temporalRender';
 import { resolveDialogueSpeakerLayer } from './selectors/dialogue-speaker';
 import { resolveDialogueVoice } from './selectors/dialogue-voice';
 import { resolveLayerVisualParts } from './selectors/visualParts';
@@ -160,9 +161,12 @@ function referenceLabelsForShot(
 
 function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
   const times = new Set<number>([0]);
-  const attachmentLayerIds = new Set(shot.timelineEvents.flatMap((event) =>
-    event.type === 'character-part-attachment' ? [event.layerId] : []));
   for (const event of shot.timelineEvents) {
+    // Baked actions can replace the body and reveal the ordinary parts at the end.
+    if (event.type === 'character-action') {
+      times.add(event.startMs);
+      if (event.endMs < shot.durationMs) times.add(event.endMs);
+    }
     if (
       event.type === 'expression' ||
       event.type === 'character-skin' ||
@@ -186,13 +190,6 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
       }
     }
   }
-  // A baked Character action can hide the Parts at a switch point; as its
-  // half-open interval ends, sample what the formal renderer actually reveals.
-  for (const event of shot.timelineEvents) {
-    if (event.type === 'character-action' && attachmentLayerIds.has(event.layerId) && event.endMs < shot.durationMs) {
-      times.add(event.endMs);
-    }
-  }
   for (const layer of shot.layers) {
     const resolvedLink = resolveLayerAnimationTimeLink(shot, layer);
     if (resolvedLink.status !== 'active' || resolvedLink.outOfShotBounds) continue;
@@ -213,7 +210,10 @@ function characterVisibleDuringMouthOpen(
   shot: Project['shots'][number],
   audioClip: { startMs: number; endMs: number },
   speakerLayerId: string,
+  performance?: SpeechPerformance,
+  arrangement?: SpeechArrangement,
 ): boolean {
+  const { periodMs, openMs } = speechPerformanceMotion(performance, arrangement);
   const activeEndMs = Math.min(audioClip.endMs, shot.durationMs);
   if (audioClip.startMs >= activeEndMs) return false;
   const stateChangeTimes = [
@@ -240,10 +240,10 @@ function characterVisibleDuringMouthOpen(
     if (!visible) continue;
 
     const phase =
-      (segmentStartMs - audioClip.startMs) % MOUTH_FLAP_PERIOD_MS;
-    if (phase < MOUTH_OPEN_MS) return true;
+      (segmentStartMs - audioClip.startMs) % periodMs;
+    if (phase < openMs) return true;
     const nextOpenStartMs =
-      segmentStartMs + (MOUTH_FLAP_PERIOD_MS - phase);
+      segmentStartMs + (periodMs - phase);
     if (nextOpenStartMs < segmentEndMs) return true;
   }
   return false;
@@ -304,6 +304,25 @@ function addShotVisualAssets(
         evaluatedLayer,
         timeMs,
       );
+      const pose = evaluatedLayer.mouthPose;
+      let optionalMouthIds: Set<string> | undefined;
+      if (pose?.target.kind === 'mouth' && visual.activeFace?.source === 'mouth') {
+        // A missing Graphic dependency restores the whole mouth. Keep any shared
+        // artwork that the original mouth or the rest of the actor still uses.
+        const mouthIds = new Set(visual.activeFace.mouthResourceAssetIds ?? [visual.activeFace.assetId]);
+        const alternatives = new Set(visual.activeFace.compatibleMouthAssetIds);
+        for (const id of alternatives) {
+          const asset = project.assets.find(candidate => candidate.id === id);
+          if (asset?.kind === 'image') addUsage(entries, asset, fallbackUsage, true);
+        }
+        const partId = `${evaluatedLayer.id}:${pose.target.partId}`;
+        const restored = resolveLayerVisualParts(project, shot, evaluatedLayer, timeMs,
+          id => mouthIds.has(id) || alternatives.has(id), { collectCandidates: false });
+        if (restored.parts.some(part => part.partId === partId && part.visible)) {
+          for (const resource of restored.resources.required) mouthIds.delete(resource.assetId);
+          optionalMouthIds = mouthIds;
+        }
+      }
       for (const resource of [
         ...visual.resources.required,
         ...visual.resources.fallback,
@@ -320,7 +339,7 @@ function addShotVisualAssets(
         const face = visual.activeFace;
         addUsage(
           entries, asset, labels.length > 0 ? labels : fallbackUsage,
-          Boolean(
+          optionalMouthIds?.has(asset.id) || Boolean(
             face?.originalPartsFallback &&
             face.currentExpressionAssetId === asset.id &&
             (face.source === 'expression' || face.assetId !== asset.id),
@@ -333,7 +352,7 @@ function addShotVisualAssets(
   for (const { dialogue, voice } of voices) {
     const mouthTiming = voice ??
       (!dialogue.audioClipId && dialogue.audioDurationMode ? dialogue : undefined);
-    if (!mouthTiming || dialogue.autoSpeechDisabled) continue;
+    if (!mouthTiming || isAutomaticSpeechDisabled(dialogue)) continue;
     const speaker = resolveDialogueSpeakerLayer(shot, dialogue);
     if (!speaker || (outputLayerId && speaker.id !== outputLayerId)) continue;
     const character = resolveLayerCharacter(project, speaker);
@@ -355,6 +374,8 @@ function addShotVisualAssets(
       shot,
       mouthTiming,
       speaker.id,
+      dialogue.speechPerformance,
+      dialogue.speechArrangement,
     );
     if (!visibleDuringMouthOpen) continue;
     if (character.mouthOpenVisualSource) {

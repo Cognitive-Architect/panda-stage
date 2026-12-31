@@ -62,3 +62,41 @@ it.each(['saved-active-cut', 'saved-default-cut'] as const)(
     vi.unstubAllGlobals();
   }
 });
+
+it('shows counts and only links unverified Agent units to their known saved source shots', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const batchId = crypto.randomUUID(), episodeId = crypto.randomUUID(), projectId = crypto.randomUUID();
+  const shotId = crypto.randomUUID(), otherShot = crypto.randomUUID(), operationId = crypto.randomUUID();
+  const cut = { projectRoot: 'saved.pandastage', projectId, savedAt: 'saved-time',
+    kind: 'editable-rough-cut' as const, shotIds: [shotId] };
+  const info = { episodeId, name: '测试集', state: 'partial' as const };
+  const result: SeriesBatchReceipt = {
+    batchId, templateVersionId: crypto.randomUUID(), episodes: [{ ...info, operationId, productionOrder: 1, storyStart: 0, storyEnd: 1 }],
+    review: { localProviderCalls: 0, untrackedSpend: 'unknown',
+      episodes: [{ ...info, cut, coverage: 'tracked', recovery: 'not-pending', gaps: [] }],
+      restart: [{ episodeId, operationId, status: 'unknown', eligible: ['failed'],
+        units: [{ id: 'complete', state: 'verified', shotIds: [shotId] }, { id: 'unknown', state: 'unknown', shotIds: [otherShot] },
+          { id: 'failed', state: 'failed', shotIds: [shotId, shotId, otherShot] }] }],
+    },
+  };
+  const invoke = vi.fn<Parameters<typeof SeriesRoughCutReviewPanel>[0]['invoke']>().mockResolvedValue(result);
+  const onOpen = vi.fn();
+  try {
+    await act(async () => root.render(createElement(SeriesRoughCutReviewPanel, {
+      batchId, episodes: result.episodes, busy: false, invoke, onOpen, onContinue: vi.fn(),
+    })));
+    await act(async () => [...host.querySelectorAll('button')].find(row => row.textContent === '核对最新已保存粗剪')!.click());
+    expect(host.textContent).toContain('已核对 1/3 项');
+    const links = [...host.querySelectorAll('button')].filter(row => row.textContent?.startsWith('查看关联镜头'));
+    expect(links).toHaveLength(1);
+    await act(async () => links[0]!.click());
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(cut.projectRoot, { projectId, shotId });
+    expect(invoke).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove(); vi.unstubAllGlobals();
+  }
+});

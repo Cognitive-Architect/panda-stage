@@ -100,6 +100,12 @@ export class LayerStore {
     return this.commitCreatedLayer((project, shotId) => this.service.createFromAsset(project, shotId, input), 'Create layer', false);
   }
 
+  createExplicitImage(assetId: string, position: Point): Layer {
+    this.editorStore.assertAssetNotDeleting(assetId);
+    return this.commitCreatedLayer((project, shotId) => this.service.createExplicitImage(project, shotId, assetId, position),
+      '放入普通图片', false);
+  }
+
   createAdaptiveCharacter(characterId: string, position: Point): Layer {
     return this.commitCreatedLayer(
       (project, shotId) => this.service.createFromAdaptiveCharacter(project, shotId, characterId, position),

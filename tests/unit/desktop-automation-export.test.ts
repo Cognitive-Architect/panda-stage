@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
 import { createDesktopExportJobs } from '../../src/main/ipc/desktop-automation-export';
+import { createDesktopExportRecovery } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import type { ExportService } from '../../src/main/services/ExportService';
 import { DesktopExportCommandSchema, DesktopVideoResultReadCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -33,10 +34,11 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
     return { jobId: randomUUID(), status: 'running' as const };
   });
   const getActiveJobId = vi.fn<() => string | null>(() => null);
+  const getJob = vi.fn<ExportService['getJob']>(() => null);
   const setDrawingMode = vi.fn(() => true);
   const getSnapshot = vi.fn(snapshot);
   const jobs = createDesktopExportJobs(preparation,
-    { getActiveJobId, setDrawingMode, estimateReuse, getJob: () => null, cancelJob: () => false, getCompletedOutputPath: () => null }, start, getSnapshot);
+    { getActiveJobId, setDrawingMode, estimateReuse, getJob, cancelJob: () => false, getCompletedOutputPath: () => null }, start, getSnapshot);
   const session = { sessionId: randomUUID(), projectId: project.id, instanceId: 4 };
   const parameters = { session, expectedRevision: 3 };
   const request = (raw: unknown) => {
@@ -45,11 +47,66 @@ async function harness(estimateReuse?: ExportService['estimateReuse']) {
     return jobs.request(command, root);
   };
   const status = (jobId: string) => request({ name: 'job.status', jobId });
-  return { root, project, request, status, parameters, session, preparation, start, getSnapshot, getActiveJobId, setDrawingMode, jobs,
+  return { root, project, request, status, parameters, session, preparation, start, getSnapshot, getActiveJobId, setDrawingMode, jobs, getJob,
     changeRevision: () => { revision += 1; } };
 }
 
 describe('CLI over formal export preparation (native renderer start observed at its seam)', () => {
+  it('recovers a published movie from its original job after restart, never by output name alone', async () => {
+    const h = await harness();
+    const jobId = randomUUID(), nativeJobId = randomUUID(), outputPath = path.join(h.root, 'movie.mp4');
+    const command = { name: 'export.prepare' as const, ...h.parameters, jobId, outputPath,
+      target: { format: 'mp4' as const, scope: { kind: 'project' as const } } };
+    h.start.mockImplementationOnce(async () => {
+      await writeFile(outputPath, 'published');
+      const stat = await lstat(outputPath, { bigint: true });
+      h.getJob.mockReturnValue({ jobId: nativeJobId, status: 'completed', phase: 'finished',
+        completedFrames: 24, totalFrames: 24, durationMs: 1000, outputDirectory: null, outputPath, error: null,
+        publishedFileIdentity: [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') });
+      return { jobId: nativeJobId, status: 'running' };
+    });
+    const store = createDesktopExportRecovery(h.root);
+    expect(await h.jobs.requestTracked(command, h.root, store)).toMatchObject({ ok: true, data: { jobId } });
+    expect(await store.lookup(jobId)).toMatchObject({ data: { status: 'unknown', jobId } });
+    h.request({ name: 'export.start', session: h.session, jobId });
+    await h.jobs.whenExportSettled(jobId);
+    const reopened = createDesktopExportRecovery(h.root);
+    expect(await reopened.lookup(jobId)).toMatchObject({ ok: true, data: { status: 'completed', outputPath, nativeJobId } });
+    const next = await harness();
+    expect(await next.jobs.requestTracked(command, h.root, reopened)).toMatchObject({ data: { status: 'completed' } });
+    expect(await next.jobs.requestTracked({ ...command, outputPath: outputPath + '2' }, h.root, reopened))
+      .toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+    await writeFile(outputPath, 'replaced!');
+    expect(await reopened.lookup(jobId)).toMatchObject({ data: { status: 'unknown', jobId, nativeJobId } });
+    expect(await reopened.lookup(jobId)).not.toHaveProperty('data.outputPath');
+    expect(h.start).toHaveBeenCalledOnce();
+    expect(next.start).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges early start and dispatches once across ready, running and completed requests', async () => {
+    const h = await harness();
+    const jobId = randomUUID();
+    h.request({ name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'early.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } });
+    const start = { name: 'export.start', jobId, session: h.session };
+    expect(h.request({ ...start, session: { ...h.session, sessionId: randomUUID() } })).toMatchObject({ ok: false });
+    expect(h.status(jobId)).toMatchObject({ data: { startRequested: false } });
+    for (let i = 0; i < 2; i++) {
+      expect(h.request(start)).toMatchObject({ ok: true, data: { jobId, phase: 'preparing', startRequested: true } });
+    }
+    expect(h.start).not.toHaveBeenCalled();
+    await h.jobs.whenPrepared(jobId);
+    expect(h.start).toHaveBeenCalledOnce();
+    expect(h.request(start)).toMatchObject({ data: { phase: 'starting' } });
+    await h.jobs.whenExportSettled(jobId);
+    const native = await h.start.mock.results[0]!.value;
+    expect(h.request(start)).toMatchObject({ data: { nativeJobId: native.jobId } });
+    h.getJob.mockReturnValue({ jobId: native.jobId, status: 'completed', phase: 'finished',
+      completedFrames: 240, totalFrames: 240, durationMs: 10000, outputDirectory: null, error: null });
+    expect(h.request(start)).toMatchObject({ data: { status: 'completed', nativeJobId: native.jobId } });
+    expect(h.start).toHaveBeenCalledOnce();
+  });
+
   it('checks once without starting, then launches the prepared snapshot', async () => {
     const reuse = { status: 'estimated', route: 'track', totalFrames: 240, encodedReuseFrames: 240,
       encoderInputFrames: 0, ranges: [] } as const;
@@ -71,6 +128,26 @@ describe('CLI over formal export preparation (native renderer start observed at 
     await vi.waitFor(() => expect(h.request(speed)).toMatchObject({ ok: true, data: { accepted: true } }));
     expect(h.setDrawingMode).toHaveBeenCalledWith(native.jobId, 'quiet');
     expect(h.request({ ...speed, session: { ...h.session, instanceId: 8 } })).toMatchObject({ ok: false });
+  });
+
+  it('keeps the ready snapshot recoverable when another export starts during preparation', async () => {
+    const h = await harness();
+    const jobId = randomUUID();
+    const start = { name: 'export.start', jobId, session: h.session };
+    h.request({ name: 'export.prepare', ...h.parameters, jobId, outputPath: path.join(h.root, 'busy.mp4'),
+      target: { format: 'mp4', scope: { kind: 'project' } } });
+    h.request(start);
+    h.getActiveJobId.mockReturnValue(randomUUID());
+    await h.jobs.whenPrepared(jobId);
+    expect(h.status(jobId)).toMatchObject({ data: { phase: 'prepared', startRequested: false, snapshotAvailable: true,
+      error: expect.stringContaining('active'), recovery: expect.stringContaining('export.start') } });
+    expect(h.request(start)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
+    expect(h.start).not.toHaveBeenCalled();
+    h.getActiveJobId.mockReturnValue(null);
+    h.request(start);
+    await h.jobs.whenExportSettled(jobId);
+    expect(h.start).toHaveBeenCalledOnce();
+    expect(h.status(jobId)).not.toHaveProperty('data.recovery');
   });
 
   it('cancels a pending launch during an immediate frame request and releases the snapshot', async () => {
@@ -154,8 +231,12 @@ describe('CLI over formal export preparation (native renderer start observed at 
       target: { format: 'mp4', scope: { kind: 'project' } } };
     h.request({ ...prepare, estimateReuse: true });
     await vi.waitFor(() => expect(estimate).toHaveBeenCalledTimes(1));
-    h.request({ name: 'job.cancel', jobId });
-    await vi.waitFor(() => expect(h.status(jobId)).toMatchObject({ ok: true, data: { status: 'cancelled' } }));
+    const start = { name: 'export.start', jobId, session: h.session };
+    expect(h.request(start)).toMatchObject({ data: { startRequested: true } });
+    expect(h.request({ name: 'job.cancel', jobId })).toMatchObject({ data: { accepted: true, startRequested: false } });
+    expect(h.request(start)).toMatchObject({ data: { startRequested: false } });
+    await h.jobs.whenPrepared(jobId);
+    expect(h.status(jobId)).toMatchObject({ ok: true, data: { status: 'cancelled', cancelling: false } });
     expect(h.start).not.toHaveBeenCalled();
     const next = randomUUID();
     h.request({ ...prepare, jobId: next });
@@ -224,8 +305,12 @@ describe('CLI over formal export preparation (native renderer start observed at 
     const prepare = { name: 'export.prepare', ...h.parameters, jobId: randomUUID(), outputPath,
       target: { format: 'mp4', scope: { kind: 'project' } } };
     h.request(prepare);
+    const early = { name: 'export.start', jobId: prepare.jobId, session: h.session };
+    expect(h.request(early)).toMatchObject({ data: { startRequested: true } });
     await vi.waitFor(() => expect(h.status(prepare.jobId)).toMatchObject({ ok: true,
-      data: { status: 'failed', issues: [{ code: 'OUTPUT_TARGET_EXISTS' }] } }));
+      data: { status: 'failed', startRequested: false, issues: [{ code: 'OUTPUT_TARGET_EXISTS' }] } }));
+    expect(h.request(early)).toMatchObject({ data: { status: 'failed', recovery: expect.stringContaining('export.prepare') } });
+    expect(h.start).not.toHaveBeenCalled();
     expect(await readFile(outputPath, 'utf8')).toBe('keep me');
     const anotherPath = path.join(h.root, 'gui.mp4');
     const gui = await h.preparation.selectOutput({ projectRoot: h.root, projectId: h.project.id,

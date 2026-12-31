@@ -94,7 +94,7 @@ const SceneImportIntent = z.strictObject({
 type SceneImportIntent = z.infer<typeof SceneImportIntent>;
 const SavedComparison = SceneComparisonSchema.extend({ mediaIds: z.array(z.uuid()) });
 const Journal = z.strictObject({ sceneComparisons: z.array(SavedComparison).optional(), batchId: z.uuid(), fingerprint: z.string(), parentDirectory: z.string(),
-  ...TemplatePin.shape, seriesIdentity: z.strictObject({ seriesId: z.uuid(), templateId: z.uuid() }).optional(), episodes: z.array(Receipt).min(1).max(12), urgentEpisodeId: z.uuid().optional(), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional(), sceneImports: z.array(SceneImportIntent).max(12).optional() });
+  ...TemplatePin.shape, seriesIdentity: z.strictObject({ seriesId: z.uuid(), templateId: z.uuid() }).optional(), episodes: z.array(Receipt).min(1).max(12), urgentEpisodeId: z.uuid().optional(), paused: z.literal(true).optional(), planning: SeriesProductionPlanSchema.optional(), quota: SeriesQuotaJournalSchema.optional(), sceneImports: z.array(SceneImportIntent).max(12).optional() });
 type Journal = z.infer<typeof Journal>;
 type Receipt = z.infer<typeof Receipt>;
 type PriorityChange = { execute: (journal: Journal) => Promise<SeriesBatchReceipt>;
@@ -118,8 +118,8 @@ const episodeOrder = ({ episodes, urgentEpisodeId }: Journal) => urgentEpisodeId
   ? [...episodes].sort((a, b) => Number(b.episode.episodeId === urgentEpisodeId) - Number(a.episode.episodeId === urgentEpisodeId))
   : episodes;
 const publicReceipt = (journal: Journal) => {
-  const { batchId, templateVersionId, planning, quota, urgentEpisodeId } = journal;
-  return { batchId, templateVersionId, planning, ...(urgentEpisodeId && { urgentEpisodeId }),
+  const { batchId, templateVersionId, planning, quota, urgentEpisodeId, paused } = journal;
+  return { batchId, templateVersionId, planning, ...(paused && { paused }), ...(urgentEpisodeId && { urgentEpisodeId }),
     ...(journal.sceneComparisons?.length ? { sceneComparisons: journal.sceneComparisons.map(proof => SceneComparisonSchema.strip().parse(proof)) } : {}),
     ...(journal.sceneImports?.length ? { pendingTemplateSceneImports: journal.sceneImports.map(({ operationId, episodeId, destination, kind }) => ({ operationId, episodeId, destination, kind })) } : {}),
     ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodeOrder(journal).map(row => ({
@@ -639,6 +639,13 @@ export class SeriesProductionService {
       });
       return { batchId: id, templateVersionId: spec.versionId, episodes: [], preset };
     }
+    if (action.kind === 'pause') {
+      const waiting = this.priorityChanges.get(action.batchId.toLowerCase());
+      if (waiting) return new Promise<SeriesBatchReceipt>((resolve, reject) => waiting.push({
+        execute: journal => this.pauseBatch(journal), resolve, reject,
+      }));
+      return this.lockBatch(action.batchId, async () => this.pauseBatch(await this.require(action.batchId)));
+    }
     if (action.kind === 'urgent-episode') {
       const waiting = this.priorityChanges.get(action.batchId.toLowerCase());
       if (waiting) return new Promise<SeriesBatchReceipt>((resolve, reject) => waiting.push({ execute: journal => this.setUrgentEpisode(journal, action.episodeId), resolve, reject }));
@@ -682,6 +689,9 @@ export class SeriesProductionService {
     });
     if (action.kind === 'submit' || action.kind === 'plan') {
       const request = SeriesBatchSubmissionSchema.parse(action.value);
+      // A planning-only choice is not authority to admit a worker or write a journal.
+      if (action.kind === 'submit' && request.brief?.assistantMode === 'assist')
+        throw new Error('辅助模式只拟计划，不执行制作。请使用 plan；明确选择执行模式后再提交。');
       if (!path.isAbsolute(request.parentDirectory) || !path.isAbsolute(request.templateRoot))
         throw new Error('请给出模板和分集存放目录的绝对路径。');
       if (request.brief?.source === 'saved-episodes') throw new Error('此计划应从已保存的原批次读取。');
@@ -718,7 +728,10 @@ export class SeriesProductionService {
         const existing = await this.read(request.batchId), fingerprint = digest(request);
         if (existing) {
           if (existing.fingerprint !== fingerprint) throw new Error('该批次 ID 对应的是另一份输入。');
-          return { receipt: publicReceipt(existing), admitted: true };
+          // Replaying an accepted request only retrieves its persisted receipt.
+          // A reconnect must not turn an unfinished or unconfirmed operation
+          // into a new worker admission; continuing requires explicit recover.
+          return { receipt: publicReceipt(existing), admitted: false };
         }
         const template = await this.projects.readSeriesTemplate(request.templateRoot);
         const templateVersionId = template.seriesTemplate!.spec.versionId;
@@ -861,6 +874,7 @@ export class SeriesProductionService {
           return { receipt: { ...receipt, episodes: receipt.episodes.map(item => item.episodeId === value.episodeId
             ? { ...episodeReceiptIdentity(row), templateVersionId: templatePin(journal, row).templateVersionId, operationId: previous.id, ...result } : item) }, admitted: false };
         }
+        if (journal.paused) throw new Error('批次已暂停，请先明确恢复原批次。');
         if (needsSaveProof(row)) throw new Error('上次保存结果待核对，请先恢复待运行分集。');
         // Admission and the worker read the same lock. A queued admission must
         // never replace an accepted operation before the worker gets its turn.
@@ -919,7 +933,9 @@ export class SeriesProductionService {
         row.state = 'pending';
         row.retryMissingPinnedAsset = true;
       }
-      if (retryable.length) await this.write(journal);
+      const wasPaused = journal.paused;
+      journal.paused = undefined;
+      if (retryable.length || wasPaused) await this.write(journal);
       return { receipt: publicReceipt(journal), admitted: true };
     });
     const journal = await this.require(action.batchId);
@@ -1692,7 +1708,7 @@ export class SeriesProductionService {
         } } : {}),
         priorOperationIds: row.pastOperations.map(item => item.id), state: row.state, next,
         ...(brief ? { brief: { source: brief.source, goal: brief.goal, mustKeep: brief.mustKeep, freedom: brief.freedom,
-          deadline: brief.deadline, deliverables: brief.deliverables } } : {}),
+          deadline: brief.deadline, deliverables: brief.deliverables, ...(brief.assistantMode && { assistantMode: brief.assistantMode }) } } : {}),
         plan: journal.planning?.episodes.find(item => item.episodeId === action.episodeId), bindings: template.resolved,
         saved: { updatedAt: project.updatedAt, previousReceiptAt: row.projectUpdatedAt, state: savedState,
           sourceId: source ? source.id : undefined, shotIds },
@@ -1713,6 +1729,15 @@ export class SeriesProductionService {
     const result = await this.read(batchId);
     if (!result) throw new Error('找不到系列批次。');
     return result;
+  }
+
+  private async pauseBatch(journal: Journal): Promise<SeriesBatchReceipt> {
+    if (!journal.paused && journal.episodes.some(row =>
+      row.state === 'pending' || row.state === 'running' || row.state === 'uncertain')) {
+      await this.write({ ...journal, paused: true });
+      journal.paused = true;
+    }
+    return publicReceipt(journal);
   }
 
   private async setUrgentEpisode(journal: Journal, episodeId: string | null): Promise<SeriesBatchReceipt> {
@@ -1747,6 +1772,7 @@ export class SeriesProductionService {
               try { change.resolve(await change.execute(journal)); }
               catch (cause) { change.reject(cause); }
             }
+            if (journal.paused) break;
             const row = episodeOrder(journal).find(item => !attempted.has(item.episode.episodeId) &&
               (item.state === 'pending' || item.state === 'running' || item.state === 'uncertain'));
             if (!row) break;
@@ -1757,7 +1783,7 @@ export class SeriesProductionService {
           }
         } finally {
           this.priorityChanges.delete(key);
-          for (const change of changes) change.reject(new Error('批次未能结算临时优先，请查询后重试。'));
+          for (const change of changes) change.reject(new Error('批次未能结算控制请求，请查询后重试。'));
         }
       });
       void job.finally(() => {

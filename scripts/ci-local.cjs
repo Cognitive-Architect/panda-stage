@@ -2,13 +2,17 @@ const { createHash } = require('node:crypto');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
+const { totalmem } = require('node:os');
+const { rendererTypeHeapEnv } = require('./ci-matrix.cjs');
 const root = path.resolve(__dirname, '..');
 
-function pnpm(args) {
+function pnpm(args, extraEnv) {
   const manager = process.env.npm_execpath;
   if (!manager) throw Error('Invoke through the pnpm ci:* commands');
   const jsEntry = /\.(?:c|m)?js$/i.test(manager);
-  const result = spawnSync(jsEntry ? process.execPath : manager, jsEntry ? [manager, ...args] : args, { cwd: root, stdio: 'inherit' });
+  const result = spawnSync(jsEntry ? process.execPath : manager, jsEntry ? [manager, ...args] : args, {
+    cwd: root, stdio: 'inherit', env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+  });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     const error = Error(`pnpm ${args.join(' ')} failed (${result.status ?? result.signal ?? 'signal'})`);
@@ -108,11 +112,12 @@ function observedCheck(label, execute, loan = undefined) {
 
 function check(task) {
   if (!['renderer-types', 'electron-types', 'lint'].includes(task)) throw Error(`Unknown local check: ${task}`);
-  observedCheck(task, () => withCalculationCache(task, file => {
+  withCalculationCache(task, file => {
     if (task === 'lint') pnpm(['exec', 'eslint', '.', ...(file ? ['--cache', '--cache-strategy', 'content', '--cache-location', file] : [])]);
     else pnpm(['exec', 'tsc', ...(task === 'electron-types' ? ['-p', 'tsconfig.electron.json'] : []), '--noEmit',
-      ...(file ? ['--incremental', '--tsBuildInfoFile', file] : [])]);
-  }));
+      ...(file ? ['--incremental', '--tsBuildInfoFile', file] : [])],
+      task === 'renderer-types' ? rendererTypeHeapEnv(process.env, totalmem()) : undefined);
+  });
 }
 
 function cleanCandidate() {
@@ -307,8 +312,13 @@ function verifyBatch(names) {
 
 function main() {
   const [action, ...args] = process.argv.slice(2);
-  if (action === 'types') { check('renderer-types'); check('electron-types'); }
-  else if (action === 'lint') check('lint');
+  if (action === 'types' || action === 'typecheck') {
+    for (const task of ['renderer-types', 'electron-types']) {
+      // A normal build needs compiler diagnostics, without Git candidate tracking.
+      if (action === 'typecheck') check(task);
+      else observedCheck(task, () => check(task));
+    }
+  } else if (action === 'lint') observedCheck('lint', () => check('lint'));
   else if (action === 'verify') withVerifierSlot(() => verifyBatch(args));
   else throw Error(`Unknown local CI action: ${action}`);
 }

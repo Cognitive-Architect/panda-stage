@@ -24,6 +24,13 @@ import { validatePresetApplication } from '../validators';
 import { scanAssetReferences } from '../validators/referenceScanner';
 import type { PlannedPerformanceRow, ScriptPerformanceBlockSummary, ScriptPerformancePlan } from './scriptPerformancePlanner';
 
+/** Rebuild a scratch script against the current reusable definitions. Existing
+ * formal Shot identity is reconciled only by the source-update owner. */
+export function genesisScriptUpdateCandidateBase(project: Project): Project {
+  return { ...project, shots: [], editorialSequences: undefined, activeEditorialSequenceId: undefined,
+    shotFinals: undefined, shotTakes: undefined, shotSplitReceipts: undefined, genesisScriptSources: undefined };
+}
+
 export interface GenesisScriptUpdateRequest {
   readonly sourceId: string;
   /** Explicit incoming block index -> formal Shot ID; null explicitly creates a new Shot. */
@@ -609,6 +616,28 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
   const duplicateDialogues = duplicates(request.dialogues);
   const duplicatePerformances = duplicates(request.performances);
   const deferredShrinks = new Map<string, { durationMs: number; rowIndex: number }>();
+  // Remember only the exact, selected no-op mappings of an adopted sheet. A
+  // preview or an entirely unchanged submission must not create a revision,
+  // and a scoped rework must not claim the rest of the sheet as accepted.
+  const confirmedUnchanged: (() => void)[] = [];
+
+  // An adopted revision is an identity contract, not a positional hint. A
+  // partial remap must not duplicate a receipt or steal an already confirmed
+  // identity from an unselected sibling. New revisions still require explicit
+  // mapping as before.
+  function conflictsWithReceipt<T extends { confirmationReceipt?: string; creationReceipt?: string }>(
+    entries: readonly T[], id: (entry: T) => string, target: string | null, receipt: string,
+  ): boolean {
+    return entries.some(entry => [entry.confirmationReceipt, entry.creationReceipt].some(existing => {
+      if (!existing) return false;
+      if (existing === receipt) return id(entry) !== target;
+      if (id(entry) !== target) return false;
+      try {
+        const parts: unknown = JSON.parse(existing);
+        return Array.isArray(parts) && parts[0] === revision;
+      } catch { return false; }
+    }));
+  }
 
   for (const block of fresh.blocks) {
     if (!block.scene.included) continue;
@@ -632,6 +661,11 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       rows.push({ key, kind: 'shot', label, status: 'ambiguous', shotId: null, targetId: null,
         candidates: possible.map(item => ({ id: item.shotId, label: shotAt(next, item.shotId)!.name })),
         details: ['明确选择已生成的镜头、生成新镜头或跳过。'] });
+      continue;
+    }
+    if (conflictsWithReceipt(nextSource.shots, item => item.shotId, found, receipt)) {
+      rows.push({ key, kind: 'shot', label, status: 'conflict', shotId: found, targetId: found,
+        details: ['此剧本版本已确认不同镜头对应，保留原归属。'] });
       continue;
     }
     if (found === null) {
@@ -777,6 +811,11 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'ambiguous', shotId: found, targetId: null,
           candidates: baselineOptions.map(item => ({ id: item.dialogueId, label: shotAt(next, found)!.dialogues.find(line => line.id === item.dialogueId)!.text })),
           details: ['请明确对应哪条已有对白，或选择新增。'] });
+        continue;
+      }
+      if (conflictsWithReceipt(shotSource.dialogues, item => item.dialogueId, lineId, receiptKey)) {
+        rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'conflict', shotId: found, targetId: lineId,
+          details: ['此剧本版本已确认不同对白对应，保留原归属。'] });
         continue;
       }
       const currentShot = shotAt(next, found)!;
@@ -951,8 +990,12 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         const updatedShot = shotAt(next, found)!;
         baseline.snapshot = dialogueSnapshot(updatedShot, updatedShot.dialogues.find(entry => entry.id === lineId)!);
       }
+      const lineStatus = applied ? 'update' : issues.length ? 'conflict'
+        : statuses.some(status => status === 'update' || status === 'retained') ? 'retained' : 'noop';
+      if (request.revisionKey && !scope && allowed && guard && lineStatus === 'noop')
+        confirmedUnchanged.push(() => { baseline.confirmationReceipt = receiptKey; });
       rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, shotId: found, targetId: lineId,
-        status: applied ? 'update' : issues.length ? 'conflict' : statuses.some(status => status === 'update' || status === 'retained') ? 'retained' : 'noop',
+        status: lineStatus,
         timing: timing(shotAt(next, found)!.dialogues.find(line => line.id === lineId)!),
         ...(confirmedAudioAssetId && !issues.length ? { confirmedAudioAssetId } : {}),
         ...(issues.length ? { details: issues } : {}) });
@@ -1022,6 +1065,10 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
         continue;
       }
       if (oldId === undefined) { addRow('ambiguous', ['请明确对应哪项已生成表演，或选择新增。']); continue; }
+      if (conflictsWithReceipt(shotSource.performances, item => item.id, oldId, receiptKey)) {
+        addRow('conflict', ['此剧本版本已确认不同表演对应，保留原归属。']);
+        continue;
+      }
       if (oldId && (!baseRow || claimedPerformances.has(oldId) || duplicatePerformances.has(oldId))) {
         addRow('conflict', ['表演不属于此剧本镜头，或已被另一指令认领。']);
         continue;
@@ -1051,7 +1098,11 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
       const sameIntent = stableTarget && baseRow?.intent === performanceIntent(fresh, row, lineId) &&
         (baseRow.recipeSignature === undefined || baseRow.recipeSignature === recipeSignature(fresh, row));
       if (sameIntent) {
-        if (row.cameraPreset !== 'follow') { addRow('noop'); continue; }
+        if (row.cameraPreset !== 'follow') {
+          if (request.revisionKey && !scope && baseRow && cleanPerformance(shotAt(project, found)!, baseRow))
+            confirmedUnchanged.push(() => { baseRow.confirmationReceipt = receiptKey; });
+          addRow('noop'); continue;
+        }
         if (isAbsolute || scope || !cleanPerformance(shotAt(project, found)!, baseRow)) {
           addRow('retained', ['已保留现有跟拍机位。若演员走位有变，请核对手调关键帧和跟拍范围。']);
           continue;
@@ -1081,6 +1132,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
           const changed = applyScriptCamera(next, current, original, { ...row, layerId: mappedTarget ?? null }, baseRow, row.startMs! + delta,
             edge, lineId, directive?.cameraAmplitude);
           if (sameIntent && snapshot(current.camera) === snapshot(shotAt(changed.project, found)?.camera)) {
+            if (request.revisionKey && !scope && baseRow && cleanPerformance(original, baseRow))
+              confirmedUnchanged.push(() => { baseRow.confirmationReceipt = receiptKey; });
             addRow('noop'); continue;
           }
           next = changed.project;
@@ -1258,6 +1311,8 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     }
     if (cleanShot) shotSource.snapshot = snapshot(shotAt(next, found)!);
     if (request.revisionKey && changedShotIds.has(found)) shotSource.confirmationReceipt = receipt;
+    else if (request.revisionKey && applyShot && cleanShot && rows.some(row => row.key === key && row.status === 'noop' && !row.details?.length))
+      confirmedUnchanged.push(() => { shotSource.confirmationReceipt = receipt; });
   }
 
   for (const baseline of [...nextSource.shots]) {
@@ -1309,6 +1364,7 @@ export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerforman
     }
   }
   if (scope && next === project) return result(project);
+  if (changedShotIds.size) for (const confirm of confirmedUnchanged) confirm();
   const changedProvenance = snapshot(source) !== snapshot(nextSource);
   if (changedProvenance || next !== project) {
     next = ProjectSchema.parse({ ...next, updatedAt: new Date().toISOString(),

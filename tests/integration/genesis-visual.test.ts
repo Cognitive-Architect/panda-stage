@@ -1268,6 +1268,63 @@ async function trialWorkspace() {
   return { ...w, piece, input, planTrial, asset };
 }
 
+it('lists and explicitly reuses version-pinned project stock in the original supplement trial', async () => {
+  const w = await trialWorkspace();
+  const { visual, root, editor, capture, sync, shotId, piece, asset } = w;
+  const id = randomUUID(), relativePath = 'assets/'+id+'.png';
+  const data = new Uint8ClampedArray(asset.width * asset.height * 4);
+  for (let i=4;i<data.length;i+=4) data.set([90,120,140,255],i);
+  const bytes = encodeRgbaToPngBuffer({width:asset.width,height:asset.height,data});
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(path.join(root,relativePath),bytes);
+  let project = {...capture().project,assets:[...capture().project.assets,{
+    kind:'image' as const, id, name:'库存手型', relativePath, sha256, width:asset.width,height:asset.height,
+    mimeType:'image/png' as const, usage:'character' as const,keywords:[]}]};
+  project = recordPartSourceEvidence(project,id,sha256,{use:'project-use',decision:'allowed',basis:'自制库存'});
+  project = recordPartSourceEvidence(project,id,sha256,{use:'adaptation',decision:'allowed',basis:'自制库存'});
+  project = recordPartSourceEvidence(project,id,sha256,{use:'external-distribution',decision:'restricted',basis:'仅限本作'});
+  editor.updateProject(project,'登记库存'); await sync();
+  const before = capture();
+  const reviewed = await visual.plan({...before,edit:{kind:'supplement-review',shotId,brief:piece.brief}});
+  if (!reviewed.ok || !reviewed.supplementReview) throw Error('missing review');
+  expect(reviewed.supplementReview).toMatchObject({called:false, stock:expect.arrayContaining([expect.objectContaining({assetId:id,sha256,
+    name:'库存手型',use:'allowed',adaptation:'allowed'})])});
+  const stockPiece: SupplementPiece = {...piece, reviewId:reviewed.supplementReview.reviewId, input:{kind:'stock',assetId:id,sha256}};
+  const plan = () => visual.plan({...capture(),edit:{kind:'supplement-try',shotId,pieces:[stockPiece]}});
+  expect(await visual.plan({...before,edit:{kind:'supplement-try',shotId,pieces:[{...stockPiece,useConfirmed:false}]}})).toMatchObject({ok:false});
+  expect(await visual.plan({...before,edit:{kind:'supplement-try',shotId,pieces:[{...stockPiece,input:{kind:'stock',assetId:id,sha256:'0'.repeat(64)}}]}})).toMatchObject({ok:false});
+  const attempted = await plan();
+  if (!attempted.ok) throw Error(attempted.message);
+  expect(attempted.supplementCandidates?.[0]).toMatchObject({origin:'stock',stockSource:{assetId:id,sha256}});
+  expect(capture()).toEqual(before);
+  const commitRequest={...before,token:attempted.token};
+  await writeFile(path.join(root,relativePath),Buffer.from('changed'));
+  expect(await visual.commit(commitRequest)).toMatchObject({ok:false});
+  expect(capture()).toEqual(before);
+  await writeFile(path.join(root,relativePath),bytes);
+  const trial = await plan();
+  if (!trial.ok) throw Error(trial.message);
+  expect(await w.controller.startVisual({...before,token:trial.token},sync,next=>visual.commit(next))).toMatchObject({ok:true});
+  const reopened = (await w.projects.open(root)).project;
+  const receipt = reopened.supplementPlacements?.at(-1);
+  expect(receipt?.sources[0]?.candidate).toMatchObject({origin:'stock',stockSource:{assetId:id,sha256}});
+  expect(readImageSourceEvidence(reopened,receipt!.slots[0]!.assetId,'external-distribution').status).toBe('restricted');
+  expect(await readFile(path.join(root,relativePath))).toEqual(bytes);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project).toEqual(before.project);
+  await sync();
+  editor.updateProject(recordPartSourceEvidence(capture().project,id,sha256,
+    {use:'adaptation',decision:'restricted',basis:'撤回库存改编许可'}),'撤回许可');
+  await sync();
+  const revoked=capture(), rereview=await visual.plan({...revoked,edit:{kind:'supplement-review',shotId,brief:piece.brief}});
+  if (!rereview.ok || !rereview.supplementReview) throw Error('missing review');
+  expect(rereview.supplementReview.stock).toContainEqual(expect.objectContaining({assetId:id,adaptation:'restricted'}));
+  const next={...stockPiece,reviewId:rereview.supplementReview.reviewId};
+  for (const input of [next.input,{kind:'candidate' as const,id:trial.supplementCandidates![0]!.id,adapt:true}])
+    expect(await visual.plan({...revoked,edit:{kind:'supplement-try',shotId,pieces:[{...next,input}]}})).toMatchObject({ok:false});
+  expect(capture()).toEqual(revoked);
+}, 20000);
+
 it.each([3,5,6])('reviews, fits and withdraws the onstage replacement hand at F%i without disturbing its switches', async first => {
   const w = await trialWorkspace();
   const { visual, controller, editor, root, sync, capture, projects, shotId, planTrial, piece, input } = w;
@@ -1460,7 +1517,7 @@ it('keeps the original slot and files on failed adoption and requires a new revi
   expect(await visual.shelf({...capture(),shotId,action:{kind:'list'}})).toMatchObject({ok:true,candidates:[candidate]});
 },20000);
 
-it.each([false,true])('assembles hand, fingers and cuff per phase and withdraws one region then the rest (occurrence hand %s)', async replace => {
+it.each([[false,false],[true,false],[false,true],[true,true]])('assembles hand, fingers and cuff per phase and withdraws one region then the rest (occurrence hand %s, stock cuff %s)', async (replace,stockCuff) => {
   const w = await localSkinTrialFixture();
   const { actor, body, shotId, editor, sync, visual, capture, root, projects, controller } = w;
   const { skinRecolorParts } = await import('../../src/domain/services/CharacterSkinRecolorService');
@@ -1495,6 +1552,25 @@ it.each([false,true])('assembles hand, fingers and cuff per phase and withdraws 
     await make(hand,0,14,3,6,75), await make(hand,14,hand.asset.width-14,3,6,131),
     await make(cuff,0,cuff.asset.width,3,9,175), await make(hand,0,hand.asset.width,7,9,213),
   ];
+  let stockId: string | undefined, stockSha: string | undefined;
+  if (stockCuff) {
+    stockId=randomUUID();
+    const stockPath='assets/'+stockId+'.png', stockInput=pieces[2]!.input;
+    if (stockInput.kind!=='import') throw Error('expected import');
+    const stockBytes=Buffer.from(stockInput.png,'base64');
+    stockSha=createHash('sha256').update(stockBytes).digest('hex');
+    await writeFile(path.join(root,stockPath),stockBytes);
+    base={...base,assets:[...base.assets,{...cuff.asset,id:stockId,relativePath:stockPath,sha256:stockSha,name:'库存袖口'}]};
+    for (const use of ['project-use','adaptation','external-distribution'] as const)
+      base=recordPartSourceEvidence(base,stockId,stockSha,{use,decision:'allowed',basis:'自制库存'});
+    editor.updateProject(base,'登记库存袖口'); await sync();
+    for (const row of pieces) {
+      const checked=await visual.plan({...capture(),edit:{kind:'supplement-review',shotId,brief:row.brief}});
+      if (!checked.ok || !checked.supplementReview) throw Error('missing review');
+      row.reviewId=checked.supplementReview.reviewId;
+    }
+    pieces[2]!.input={kind:'stock',assetId:stockId,sha256:stockSha};
+  }
   const plan = async (items: SupplementPiece[]) => {
     const result = await visual.plan({...capture(),edit:{kind:'supplement-try',shotId,pieces:items}});
     if(!result.ok) throw Error(result.message);
@@ -1527,7 +1603,9 @@ it.each([false,true])('assembles hand, fingers and cuff per phase and withdraws 
   expect(cuffSlots[0]!.assetId).toBe(cuffSlots[1]!.assetId);
   expect(opened.assets).toHaveLength(base.assets.length+3);
   const moved={...opened,shots:opened.shots.map(s=>({...s,layers:s.layers.map(l=>l.id===body.layer.id?{...l,x:619}:l)}))};
-  editor.updateProject(moved,'另调站位'); await sync();
+  if (stockId && stockSha) expect(readImageSourceEvidence(opened,cuffSlots[0]!.assetId,'external-distribution').status).toBe('unknown');
+  editor.updateProject(stockId && stockSha ? recordPartSourceEvidence(moved,stockId,stockSha,
+    {use:'external-distribution',decision:'restricted',basis:'撤回外发许可'}) : moved,'另调站位'); await sync();
   const request=async (placementId:string, sourceIndex?:number) => {
     const reply=await visual.plan({...capture(),edit:{kind:'supplement-withdraw',shotId,placementId,sourceIndex}});
     if(!reply.ok)throw Error(reply.message);
@@ -1539,6 +1617,7 @@ it.each([false,true])('assembles hand, fingers and cuff per phase and withdraws 
   expect(reduced.slots[0]!.sha256).not.toBe(first.sha256);
   expect(handSlots(partial)[1]!.assetId).toBe(handSlots(opened)[1]!.assetId);
   expect(reduced.slots.find(slot => slot.partId === cuff.part.partId)?.assetId).toBe(cuffSlots[0]!.assetId);
+  if (stockCuff) expect(readImageSourceEvidence(partial,cuffSlots[0]!.assetId,'external-distribution').status).toBe('restricted');
   expect(partial.assets).toHaveLength(opened.assets.length + 1);
   const restored=await request(reduced.id);
   expect(restored.shots[0]!.layers.find(row=>row.id===body.layer.id)?.x).toBe(619);

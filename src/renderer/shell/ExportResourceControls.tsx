@@ -80,7 +80,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   const active = idle && idle.phase !== 'inactive' && idle.phase !== 'cancelled';
   const working = active && ['preparing', 'rendering', 'waiting', 'paused'].includes(idle.phase);
   const paused = idle?.phase === 'paused';
-  const scope = idle?.scope?.kind;
+  const scope = (idle?.preparingScope ?? idle?.scope)?.kind;
   const setting = cache?.policy.profile;
   const low = cache && (!cache.writable || idle?.result?.reason === 'low-space');
   const total = cache ? cache.encodedBytes + cache.frameBytes + cache.pixelBytes : 0;
@@ -93,6 +93,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
       <IconButton variant="secondary" title="停止后台准备" aria-label="停止后台准备" icon={<Square size={14} />}
         disabled={pending} onClick={() => run({ kind: 'cancel' })} />
     </div>}
+    {!!idle?.waitingRecordingShots && <small>{idle.waitingRecordingShots} 个待配音镜头暂缓{idle.preparingScope && '；本次准备一个连续可用段'}</small>}
     {idle?.phase === 'rendering' && !!idle.totalFrames &&
       <progress aria-label="预渲染进度" value={idle.completedFrames} max={idle.totalFrames} />}
     {active && idle.timing && <small>

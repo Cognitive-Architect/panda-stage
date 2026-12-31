@@ -209,6 +209,24 @@ function roleMatcher(role: Role, context?: CastContext) {
   };
 }
 
+// The deep catalog already resolves direct symbol references. A composite
+// with known references is useful structural evidence for a tied name, not
+// proof that it is a complete actor, a usable render or a recognized face.
+// Zero references is likewise not proof of a bitmap-only symbol (raw shapes
+// and unsupported/partial definitions may have no known symbol children).
+function structuralHint(row?: SymbolRow) {
+  if (!row || !('dependencyCount' in row)) return undefined;
+  return { basis: 'catalog-symbol-graph' as const, placement: row.location,
+    directSymbolReferences: row.dependencyCount, directSymbolParents: row.parentCount,
+    samples: row.dependencies, ...(row.stageOwner !== undefined && { stageOwner: row.stageOwner }) };
+}
+function structuralPriority(hint?: ReturnType<typeof structuralHint>) {
+  // Rank positive, resolved references only. Do not penalize unknown graphs
+  // as invalid, and do not turn the number of children into a quality score.
+  if (!hint?.directSymbolReferences) return 0;
+  return hint.placement === 'stage' ? 2 : 1;
+}
+
 function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['detail']) {
   const lock = role.lock?.replace(/^#/u, '').toUpperCase();
   const locked = lock && hits.find(hit => hit.code === lock);
@@ -224,7 +242,8 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     (role.purpose === 'continue' ? contextScore(b) - contextScore(a) || styleScore(b) - styleScore(a) : 0) ||
     (role.purpose === 'variant' ? authorDifference(b) - authorDifference(a) || Number(a.code === lock) - Number(b.code === lock) : Number(b.code === lock) - Number(a.code === lock)) ||
     b.preferred.length - a.preferred.length || b.beats.length - a.beats.length ||
-    a.missing.length - b.missing.length);
+    a.missing.length - b.missing.length ||
+    structuralPriority(structuralHint(b.row)) - structuralPriority(structuralHint(a.row)));
   const chosen = new Set<Hit>();
   if (locked && role.purpose !== 'variant' && role.purpose !== 'continue') chosen.add(locked);
   const segments = role.performanceBeats?.map(step => performanceSegment(step, ranked));
@@ -265,7 +284,7 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
     const { row, code, preferred, matched, missing, any } = hit;
     const { root, relativePath, archiveEntry, sourceVersion } = hit.source;
     const libraryItemName = row.libraryItemName;
-    return { code, libraryItemName, preferred, missing, ...(hit.contextHint ? { storyNameHint: hit.contextHint } : {}), ...(hit.styleHint ? { styleNameHint: hit.styleHint } : {}), ...(detail === 'full' ? { matched, any, symbol: row } : {}),
+    return { code, libraryItemName, preferred, missing, ...('dependencyCount' in row && { structuralHint: structuralHint(row) }), ...(hit.contextHint ? { storyNameHint: hit.contextHint } : {}), ...(hit.styleHint ? { styleNameHint: hit.styleHint } : {}), ...(detail === 'full' ? { matched, any, symbol: row } : {}),
       ...(detail === 'summary' ? {} : { nextCommand: { name: 'library.inspect', params: {
         root, relativePath, archiveEntry, expectedSource: sourceVersion, libraryItemName,
       } } }),
@@ -286,6 +305,7 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
   };
   return {
     label: hits[0]!.label, status, basis: hits[0]!.recordedAssignment ? 'recorded-assignment-unverified' : 'source-and-name', continuity: 'unverified', ...(role.purpose ? { rankingPurpose: role.purpose, rankingBasis: byPurpose[role.purpose] } : {}),
+    ...('dependencyCount' in lead.row && { structuralHint: structuralHint(lead.row) }),
     fit, review: { basis: 'name-hints', missingLook, orientationIssues, elapsedMs: null, cost: null },
     ...(locked && detail === 'full' ? { profile: actorProfile(peers, locked, role.profileOffset, role.purpose) } : {}),
     root, relativePath, archiveEntry, choices, beats, missingBeats, matchingItems: sameItem.length,
@@ -300,7 +320,8 @@ function rankGroup(peers: Named[], hits: Hit[], role: Role, detail: Casting['det
 
 type CastGroup = NonNullable<ReturnType<typeof rankGroup>>;
 function orderBy(preference: Casting['preference']) {
-  return (a: CastGroup, b: CastGroup) => compareCastFit(a.fit, b.fit, preference) || b.score - a.score;
+  return (a: CastGroup, b: CastGroup) => compareCastFit(a.fit, b.fit, preference) || b.score - a.score ||
+    structuralPriority(b.structuralHint) - structuralPriority(a.structuralHint);
 }
 
 // Compare *one cast*, never a Cartesian product. References into the returned

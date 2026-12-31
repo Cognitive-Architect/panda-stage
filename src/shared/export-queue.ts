@@ -78,6 +78,8 @@ export const QueueItemSchema = z.strictObject({
   stats: z.strictObject({ elapsedMs: z.number(), renderedFrames: z.number(), encoderInputFrames: z.number(),
     encodedReuseFrames: z.number(), route: z.string(),
     visualReuseFrames: z.number().int().nonnegative().optional(),
+    shotDrawCounts: z.array(z.strictObject({ shotId: z.string(), shotName: z.string().optional(),
+      paintedFrames: z.number().int().nonnegative() })).max(64).optional(),
     rasterDecisions: RasterDecisionsSchema.optional(), checkpointFrames: z.number().int().nonnegative().optional(),
     encodedSegmentsReused: z.number().int().nonnegative().optional(), segmentRedrawReasons: SegmentRedrawReasonsSchema.optional(),
     segmentEvidence: ExportSegmentEvidenceSchema.optional(), segmentRecoveryRanges: SegmentRecoveryRangesSchema.optional(), repeatedSegmentFrames: z.number().int().nonnegative().optional(),

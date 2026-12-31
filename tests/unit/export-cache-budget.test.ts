@@ -59,6 +59,20 @@ it('lets a short cut borrow only spare space and gives it back before evicting a
   expect(cache.previousEdition).toBeUndefined();
 });
 
+it('does not evict retained pixels for a single-use drawing with the same byte size', () => {
+  const cache = new ExportVisualCache(8);
+  const first = new Uint8Array(8).fill(1);
+  const second = new Uint8Array(8).fill(2);
+  cache.retain('a', first);
+  cache.retain('local:once:b', second);
+  expect(cache.get('a')).toBe(first);
+  expect(cache.get('local:once:b')).toBeUndefined();
+  expect(cache.has('local:once:b')).toBe(false);
+  cache.retain('c', second);
+  expect(cache.get('a')).toBeUndefined();
+  expect(cache.get('c')).toBe(second);
+});
+
 it('rejects corrupted session bytes without replacing any existing delivery', async () => {
   const { dir, source, retain } = await fixture();
   const slot = await retain('track');

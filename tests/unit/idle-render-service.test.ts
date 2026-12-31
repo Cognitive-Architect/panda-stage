@@ -633,3 +633,70 @@ it.each(['cancel', 'foreground', 'switch'] as const)('stops low-disk cleanup adm
   expect(nextCleanup).not.toHaveBeenCalled();
   service.stop();
 });
+
+it('prepares a contiguous stable scope while an on-stage line is waiting for recording, and resumes the project after a deliberate speech disable', async () => {
+  vi.useFakeTimers();
+  let project = buildProject();
+  const waiting = project.shots[0]!;
+  waiting.dialogues = [{ id: crypto.randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+    subtitleStyleId: IDS.subtitle, speakerLayerId: IDS.layerChar, startMs: 100, endMs: 400, text: '等待录音' }];
+  const stable = { ...structuredClone(waiting), id: crypto.randomUUID(), name: '稳定镜头',
+    dialogues: waiting.dialogues.map(line => ({ ...line, id: crypto.randomUUID(), voiceContext: 'thought' as const })) };
+  project.shots.push(stable);
+  let revision = 1;
+  const here = { ...target, projectId: project.id, revision };
+  const render = vi.fn(async () => ready);
+  const service = new IdleRenderService(render, () => true, () => ({
+    project, revision, openInstanceId: here.instanceId, dirty: true,
+  }));
+  try {
+    service.command(here, { ...schedule, hints: { followEditor: true, focus: { shotId: waiting.id, timeMs: 0 } } });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(render.mock.calls).toHaveLength(1);
+    expect(render).toHaveBeenLastCalledWith(expect.objectContaining({ plan: expect.objectContaining({
+      scope: { kind: 'range', startMs: 3000, endMs: 6000 },
+    }) }), expect.any(AbortSignal), expect.any(Function));
+    const first = service.command(here, { kind: 'status' });
+    expect(ExportResourceResponseSchema.parse({ kind: 'idle', data: first })).toMatchObject({ data: {
+      scope: { kind: 'project' }, preparingScope: { kind: 'range', startMs: 3000, endMs: 6000 },
+      waitingRecordingShots: 1, phase: 'partial', completedFrames: 90, result: { reason: 'awaiting-recording' },
+    } });
+    expect(project.shots[0]!.dialogues[0]).not.toHaveProperty('audioClipId');
+
+    project = structuredClone(project);
+    project.shots[0]!.dialogues[0]!.autoSpeechDisabled = true;
+    service.changed(here.root, here.projectId, here.instanceId, ++revision);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(render).toHaveBeenLastCalledWith(expect.objectContaining({ revision, plan: expect.objectContaining({
+      scope: { kind: 'project' },
+    }) }), expect.any(AbortSignal), expect.any(Function));
+    const resumed = service.command({ ...here, revision }, { kind: 'status' });
+    expect(resumed).toMatchObject({ phase: 'ready' });
+    expect(resumed).not.toHaveProperty('preparingScope');
+    expect(resumed).not.toHaveProperty('waitingRecordingShots');
+  } finally { service.stop(); }
+});
+
+it('does not dispatch an automatic project preparation when all native shots wait for recording, but keeps explicit shot preparation available', async () => {
+  vi.useFakeTimers();
+  const project = buildProject();
+  project.shots[0]!.dialogues = [{ id: crypto.randomUUID(), characterId: IDS.character, voiceProfileId: IDS.voiceProfile,
+    subtitleStyleId: IDS.subtitle, speakerLayerId: IDS.layerChar, startMs: 100, endMs: 400, text: '等待录音' }];
+  const here = { ...target, projectId: project.id };
+  const render = vi.fn(async () => ready);
+  const service = new IdleRenderService(render, () => true, () => ({
+    project, revision: here.revision, openInstanceId: here.instanceId, dirty: true,
+  }));
+  try {
+    service.command(here, schedule);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(render).not.toHaveBeenCalled();
+    expect(service.command(here, { kind: 'status' })).toMatchObject({
+      phase: 'skipped', waitingRecordingShots: 1, result: { reason: 'awaiting-recording' },
+    });
+    service.command(here, { ...schedule, scope: { kind: 'shot', shotId: IDS.shot } });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(service.command(here, { kind: 'status' })).toMatchObject({ phase: 'ready', scope: { kind: 'shot', shotId: IDS.shot } });
+  } finally { service.stop(); }
+});

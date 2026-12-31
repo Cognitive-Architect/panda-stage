@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { rememberDesktopProductionMediaReceipt, readDesktopProductionMediaReceipt } from '../../src/renderer/shell/desktopAutomationMediaReceipt';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -68,32 +68,96 @@ it('imports real local assets once by authenticated CLI, returns item outcomes a
     const session = { sessionId: info.data.sessionId, projectId: document.project.id, instanceId: store.getProjectInstanceId() };
     const image = path.resolve('tests/fixtures/assets/熊猫 图片.png');
     const sound = path.resolve('tests/fixtures/assets/熊猫 声音.wav');
+    const other = path.join(directory, 'private-source', path.basename(image));
+    await mkdir(path.dirname(other));
+    await copyFile('tests/fixtures/assets/另一张 图片.png', other);
     const rejected = path.resolve('tests/fixtures/assets/不支持 素材.txt');
     const run = (paths: string[], expectedRevision: number) =>
       exec(process.execPath, [cli, '--session-file', file, 'asset.import', JSON.stringify({ session, expectedRevision, paths })]);
     // Partial success keeps known-good files and exits nonzero for machine callers.
-    const result = await run([image, sound, image, rejected], 0).then(
+    const result = await run([image, sound, image, rejected, other, path.join(directory, 'missing.png')], 0).then(
       () => { throw new Error('Mixed import should use a nonzero exit code'); },
       (error: { code: number; stdout: string }) => { expect(error.code).toBe(1); return JSON.parse(error.stdout); },
     );
     expect(result).toMatchObject({ ok: true, data: { changed: true, editorSynced: true, revision: 1, allSucceeded: false, results: [
-      { status: 'imported', assetId: expect.any(String) }, { status: 'imported', assetId: expect.any(String) },
-      { status: 'duplicate', assetId: expect.any(String) }, { status: 'rejected', assetId: null },
+      { inputIndex: 0, sourceId: expect.any(String), status: 'imported', reused: false, assetKind: 'image', assetId: expect.any(String), editorSynced: true },
+      { inputIndex: 1, status: 'imported', reused: false, assetKind: 'audio', assetId: expect.any(String), editorSynced: true },
+      { inputIndex: 2, status: 'duplicate', reused: true, assetKind: 'image', assetId: expect.any(String), duplicateOfAssetId: expect.any(String), editorSynced: true },
+      { inputIndex: 3, status: 'rejected', assetId: null, assetKind: null, editorSynced: null },
+      { inputIndex: 4, status: 'imported', assetKind: 'image', assetId: expect.any(String), editorSynced: true },
+      { inputIndex: 5, status: 'rejected', assetId: null, assetKind: null, editorSynced: null },
     ] } });
     expect(result.data.results[2].assetId).toBe(result.data.results[0].assetId);
+    expect(result.data.results[2].duplicateOfAssetId).toBe(result.data.results[0].assetId);
+    expect(result.data.results[2].sourceId).toBe(result.data.results[0].sourceId);
+    expect(result.data.results[4].sourceName).toBe(result.data.results[0].sourceName);
+    expect(result.data.results[4].sourceId).not.toBe(result.data.results[0].sourceId);
+    expect(result.data.results[4].assetId).not.toBe(result.data.results[0].assetId);
+    expect(JSON.stringify(result)).not.toContain(directory);
     expect(importAssets).toHaveBeenCalledTimes(1);
     expect(claimedGrant).toBe(true);
-    expect(store.getSnapshot()?.project.assets.map(asset => asset.kind)).toEqual(['image', 'audio']);
+    expect(store.getSnapshot()?.project.assets.map(asset => asset.kind)).toEqual(['image', 'audio', 'image']);
     expect((await projectService.open(document.projectRoot)).project.assets).toEqual(store.getSnapshot()?.project.assets);
     await expect(run([image], 0)).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
     expect(importAssets).toHaveBeenCalledTimes(1);
     const duplicate = JSON.parse((await run([image], 1)).stdout);
-    expect(duplicate).toMatchObject({ ok: true, data: { changed: false, revision: 1, allSucceeded: true } });
+    expect(duplicate).toMatchObject({ ok: true, data: { changed: false, revision: 1, allSucceeded: true,
+      results: [{ inputIndex: 0, status: 'duplicate', reused: true, assetId: result.data.results[0].assetId,
+        duplicateOfAssetId: result.data.results[0].assetId, assetKind: 'image', editorSynced: true }] } });
+    const frames = [sound, other].map((source, index) => ({ id: 'repeat-' + index, timings: true,
+      command: { name: 'asset.import', session, expectedRevision: 1, paths: [source] } }));
+    const lines = await new Promise<string>((resolve, reject) => {
+      const child = execFile(process.execPath, [cli, '--session-file', file, 'stream'], (error, stdout) => error ? reject(error) : resolve(stdout));
+      child.stdin!.end(frames.map(frame => JSON.stringify(frame)).join('\n') + '\n');
+    });
+    const receipts = lines.trim().split('\n').map(line => JSON.parse(line));
+    expect(receipts).toMatchObject([
+      { id: 'repeat-0', result: { ok: true, data: { changed: false, results: [
+        { inputIndex: 0, assetKind: 'audio', assetId: result.data.results[1].assetId, status: 'duplicate', editorSynced: true },
+      ] } } },
+      { id: 'repeat-1', timing: { reusedConnection: true }, result: { ok: true, data: { changed: false, results: [
+        { inputIndex: 0, assetKind: 'image', assetId: result.data.results[4].assetId, status: 'duplicate', editorSynced: true },
+      ] } } },
+    ]);
+    expect((await projectService.open(document.projectRoot)).project.assets).toHaveLength(3);
   } finally {
     close();
     store.clear();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+it('reports the saved identity but not editor synchronization after an editor switch', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-import-editor-switch-'));
+  const projectService = new ProjectService();
+  try {
+    const first = await projectService.createAt(directory, 'First', { name: 'First' });
+    const second = await projectService.createAt(directory, 'Second', { name: 'Second' });
+    store.open(first.projectRoot, first.project);
+    const readSnapshot = () => ({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId() });
+    const importer = createDesktopAutomationAssetImporter(
+      new AssetImportService({ projectService, getCurrentProjectSnapshot: readSnapshot }), readSnapshot);
+    const sessionId = randomUUID();
+    const instanceId = store.getProjectInstanceId();
+    if (instanceId === null) throw new Error('The opened Project has no editor instance.');
+    const command = { name: 'asset.import' as const,
+      session: { sessionId, projectId: first.project.id, instanceId },
+      expectedRevision: 0, paths: [path.resolve('tests/fixtures/assets/熊猫 图片.png')] };
+    const request = { requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000, appVersion: '0.1.0', command };
+    const result = await executeDesktopAssetImport(request, command, {
+      importAssets: async () => {
+        const saved = await importer(first.projectRoot, command);
+        store.open(second.projectRoot, second.project);
+        return saved;
+      },
+    }, async () => undefined, () => true);
+    const asset = (await projectService.openReadOnly(first.projectRoot)).project.assets[0]!;
+    expect(result).toMatchObject({ ok: true, data: { changed: true, savedRevision: 1, revision: null,
+      editorSynced: false, allSucceeded: false, results: [
+        { inputIndex: 0, assetId: asset.id, assetKind: 'image', status: 'imported', editorSynced: false },
+      ] } });
+    expect(store.getSnapshot()!.project).toEqual(second.project);
+  } finally { store.clear(); await rm(directory, { recursive: true, force: true }); }
 });
 
 it('settles the original recorded media import after the strict editor acknowledgement was lost', async () => {

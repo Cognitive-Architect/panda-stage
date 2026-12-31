@@ -17,6 +17,7 @@ import {
   CharacterStructureMappingSchema,
 } from './characterSkin';
 import { z } from 'zod';
+import { SpeechPerformanceSchema } from './speechPerformance';
 import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
   CHARACTER_PART_MAX_SCALE,
@@ -493,6 +494,14 @@ const AdaptivePartsFaceBindingV24Schema = z
   .object({
     targetPartId: IdSchema,
     replacePartIds: z.array(IdSchema).max(64).default([]),
+    /** Overlay transparent features on the original blank face. Older bindings replace it. */
+    keepBase: z.boolean().optional(),
+    /** Local to this face binding. Untuned expressions retain legacy placement. */
+    expressionPlacements: z.record(IdSchema, z.strictObject({
+      offsetX: FiniteNumberSchema,
+      offsetY: FiniteNumberSchema,
+      allowOverflow: z.boolean(),
+    })).optional(),
     anchorRect: AdaptivePartsFaceAnchorRectV24Schema,
     placement: FacePlacementV22Schema.default({
       offsetX: 0,
@@ -709,12 +718,25 @@ const BorrowedCharacterActionSchema = z.strictObject({
   gaitRhythms: z.array(GaitRhythmSchema).min(1).max(MAX_BORROWED_GAIT_RHYTHMS).optional(),
 });
 
+/** Manual calibration for one selected native Graphic exposure, in unit face coordinates. */
+export const NativeFaceFrameOffsetSchema = z.strictObject({
+  frameOrdinal: z.number().int().nonnegative(),
+  targetPartId: IdSchema,
+  targetPath: z.array(z.string().min(1).max(512)).min(1).max(64),
+  offsetX: z.number().finite().min(-2).max(2),
+  offsetY: z.number().finite().min(-2).max(2),
+});
+export type NativeFaceFrameOffset = z.infer<typeof NativeFaceFrameOffsetSchema>;
+
 export const BakedCharacterActionSchema = z.object({
   id: IdSchema,
   name: NameSchema,
   animationId: IdSchema,
   placement: CharacterActionPlacementSchema,
   borrowedAction: BorrowedCharacterActionSchema.optional(),
+  nativeFaceFrameOffsets: z.array(NativeFaceFrameOffsetSchema).max(256)
+    .refine(rows => new Set(rows.map(row => JSON.stringify([row.frameOrdinal, row.targetPartId, row.targetPath]))).size === rows.length,
+      'Native face calibration must use distinct exposure and binding identities.').optional(),
 }).strict();
 
 const ArmPointSchema = z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict();
@@ -1235,7 +1257,7 @@ const ExpressionTalkingShape = {
 const CurrentCharacterActionsShape = {
   actions: z.array(CharacterActionV37Schema).max(64).optional(),
 };
-const CurrentCharacterFields = { appearanceStatus: z.literal('placeholder').optional(), ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
+const CurrentCharacterFields = { defaultSpeechPerformance: SpeechPerformanceSchema.optional(), appearanceStatus: z.literal('placeholder').optional(), ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
 const AdaptivePartsCharacterV35Schema = AdaptivePartsCharacterV26Schema.safeExtend(CurrentCharacterFields);
 function bodyPoseLibrary<Schema extends typeof CharacterBodyPoseV39Schema>(schema: Schema) {
   return z.array(schema).max(64).refine((poses) =>
@@ -1540,7 +1562,25 @@ export const AdaptivePartsCharacterSchema = AdaptivePartsCharacterCurrentSchema;
 export const CharacterFaceGraphicSourceSchema = CharacterFaceGraphicSourceV22Schema;
 export const CharacterExpressionSchema = CharacterExpressionV22Schema;
 export const CharacterSchema = CharacterCurrentSchema;
-export const VoiceProfileSchema = VoiceProfileV22Schema;
+/**
+ * Legacy rate is a multiplier and pitch is normalized, never Hertz.
+ * New source metadata is declarative; it does not imply availability or authorization.
+ */
+export const VoiceProfileSchema = VoiceProfileV22Schema.extend({
+  source: z.strictObject({
+    kind: z.enum(['edge', 'system', 'external', 'recording']),
+    voiceId: NameSchema,
+    version: NameSchema.optional(),
+  }).optional(),
+  pitchHz: z.number().finite().min(-500).max(500).optional(),
+  volume: z.number().finite().min(0).max(2).optional(),
+  thoughtDefault: z.literal(true).optional(),
+  // An old recording without its own proof cannot identify pre-edit settings.
+  settingsEdited: z.literal(true).optional(),
+}).refine(profile => profile.pitchHz === undefined || profile.pitch === 0, {
+  path: ['pitchHz'], message: 'An explicit Hertz adjustment and legacy normalized pitch cannot both be active.',
+});
+
 
 export type AdaptivePartsFaceAnchorRect = z.infer<typeof AdaptivePartsFaceAnchorRectSchema>;
 export type AdaptivePartsFaceBinding = z.infer<typeof AdaptivePartsFaceBindingSchema>;
@@ -1665,6 +1705,12 @@ export function cloneAdaptivePartsFaceBinding(
   return {
     targetPartId: binding.targetPartId,
     replacePartIds: [...binding.replacePartIds],
+    ...(binding.keepBase ? { keepBase: true } : {}),
+    ...(binding.expressionPlacements ? {
+      expressionPlacements: Object.fromEntries(
+        Object.entries(binding.expressionPlacements).map(([id, entry]) => [id, { ...entry }]),
+      ),
+    } : {}),
     anchorRect: { ...binding.anchorRect },
     placement: { ...binding.placement },
   };

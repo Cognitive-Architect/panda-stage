@@ -8,6 +8,7 @@ import {
   FacePlacementSchema,
   resolveCharacterPartVisualSource,
   type AdaptivePartsFaceAnchorRect,
+  type AdaptivePartsFaceBinding,
   type CharacterPart,
   type CharacterPartImageMapping,
   type CharacterPartVisualSource,
@@ -594,6 +595,7 @@ export function composeAdaptiveFaceReplacementMatrix(input: {
   readonly targetBaseTransform: CharacterPartTransform;
   readonly anchorRect: AdaptivePartsFaceAnchorRect;
   readonly placement: FacePlacement;
+  readonly expressionPlacement?: NonNullable<AdaptivePartsFaceBinding['expressionPlacements']>[string];
   readonly resolvedWidth: number;
   readonly resolvedHeight: number;
 }): CharacterPartTransform {
@@ -606,15 +608,31 @@ export function composeAdaptiveFaceReplacementMatrix(input: {
   const anchorCenterX = input.anchorRect.x + input.anchorRect.width / 2;
   const anchorCenterY = input.anchorRect.y + input.anchorRect.height / 2;
   const angle = (safePlacement.rotationDeg * Math.PI) / 180;
-  const sx = safeFitScale * safePlacement.scale * (safePlacement.flipX ? -1 : 1);
-  const sy = safeFitScale * safePlacement.scale;
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const local = input.expressionPlacement;
+  const offsetX = safePlacement.offsetX + (local?.offsetX ?? 0);
+  const offsetY = safePlacement.offsetY + (local?.offsetY ?? 0);
+  const scale = safeFitScale * safePlacement.scale;
+  // Contain the rotated drawing and its nudge together around the frozen
+  // anchor. Preserve the original transform when there is no local edit.
+  let fit = 1;
+  if (local && !local.allowOverflow) {
+    const width = Math.abs(cos) * input.resolvedWidth + Math.abs(sin) * input.resolvedHeight;
+    const height = Math.abs(sin) * input.resolvedWidth + Math.abs(cos) * input.resolvedHeight;
+    fit = Math.min(1,
+      input.anchorRect.width / (width * scale + 2 * Math.abs(offsetX)),
+      input.anchorRect.height / (height * scale + 2 * Math.abs(offsetY)),
+    );
+  }
+  const sy = scale * fit;
+  const sx = safePlacement.flipX ? -sy : sy;
   const faceInTargetSpace: CharacterPartTransform = {
-    a: Math.cos(angle) * sx,
-    b: Math.sin(angle) * sx,
-    c: -Math.sin(angle) * sy,
-    d: Math.cos(angle) * sy,
-    tx: anchorCenterX + safePlacement.offsetX,
-    ty: anchorCenterY + safePlacement.offsetY,
+    a: cos * sx,
+    b: sin * sx,
+    c: -sin * sy,
+    d: cos * sy,
+    tx: anchorCenterX + offsetX * fit,
+    ty: anchorCenterY + offsetY * fit,
   };
   return multiply(input.targetBaseTransform, faceInTargetSpace);
 }

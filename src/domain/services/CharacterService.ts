@@ -1,3 +1,8 @@
+import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
+import { nativeActionFaceFromVisual } from '../selectors/nativeActionFace';
+import { sameNodePath } from '../fla-graphic-subtree';
+import { SpeechPerformanceSchema, type SpeechPerformance } from '../models/speechPerformance';
+import { contextualVoiceProfileId, preserveRecordingVoiceProfile, voiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import {
   AdaptivePartsCharacterSchema,
   AdaptivePartsFaceBindingSchema,
@@ -5,6 +10,8 @@ import {
   BodyPlacementSchema,
   CharacterActionPlacementSchema,
   BakedCharacterActionSchema,
+  NativeFaceFrameOffsetSchema,
+  type NativeFaceFrameOffset,
   CharacterHeadSchema,
   CharacterPartSchema,
   DEFAULT_BODY_PLACEMENT,
@@ -13,6 +20,8 @@ import {
   MouthPoseSetSchema,
   TalkingAnimationPlaybackSchema,
   ProjectSchema,
+  VoiceProfileSchema,
+  type VoiceProfile,
   TalkingHeadMotionIntensityPercentSchema,
   cloneAdaptivePartsFaceBinding,
   cloneAdaptivePartsHeadMotionBinding,
@@ -56,9 +65,10 @@ import {
   resolveLayerAttachmentLocalMatrix,
 } from '../layer-attachment';
 import { NameSchema } from '../models/common';
-import { evaluateShotAtTime, hasFlaGraphicTemporalPlayback } from '../evaluate-shot-at-time';
+import { evaluateShotAtTime, hasFlaGraphicTemporalPlayback, resolveAnimationPlaybackFrameState } from '../evaluate-shot-at-time';
 import { isTalkingAnimationPlaybackInRange } from '../selectors/animationSourceTimeline';
 import { resolveCharacterFaceSource } from '../selectors/characterFaceSource';
+import { adaptiveCharacterSourceAnchor } from '../selectors/visualParts';
 import {
   scanCharacterReferences,
   scanCharacterActionReferences,
@@ -108,6 +118,8 @@ export class CharacterServiceError extends Error {
   }
 }
 
+export type VoiceProfileDraft = Omit<VoiceProfile, 'id' | 'characterId' | 'thoughtDefault' | 'settingsEdited'>;
+
 export interface CharacterExpressionDraft {
   name: string;
   assetId?: string;
@@ -146,6 +158,7 @@ export interface CreateCompositeCharacterInput
 
 export interface CreateAdaptivePartsCharacterInput {
   name: string;
+  graphicActions?: readonly Pick<CharacterActionDraft, 'name' | 'animationId'>[];
   sourceRootTransform?: CharacterPartTransform;
   parts: readonly CharacterPart[];
   defaultScale?: number;
@@ -415,6 +428,83 @@ export class CharacterService {
     this.now = options.now ?? (() => new Date());
   }
 
+  createVoiceProfile(project: Project, characterId: string, draft: VoiceProfileDraft): Project {
+    this.character(project, characterId);
+    const profile = VoiceProfileSchema.parse({ ...draft, id: this.createId(), characterId });
+    return this.finish(project, { ...project, voiceProfiles: [...project.voiceProfiles, profile] });
+  }
+
+  updateVoiceProfile(project: Project, characterId: string, profileId: string, draft: VoiceProfileDraft): Project {
+    const previous = this.voiceProfile(project, characterId, profileId);
+    const profile = VoiceProfileSchema.parse({ ...draft, id: profileId, characterId,
+      thoughtDefault: previous.thoughtDefault, settingsEdited: previous.settingsEdited });
+    if (voiceProfileHash(previous) === voiceProfileHash(profile)) return project;
+    // Future configuration changes are not evidence about recordings already bound
+    // to this ID. Newly bound recordings carry their own declared profile hash.
+    profile.settingsEdited = true;
+    return this.finish(project, { ...project, voiceProfiles: project.voiceProfiles.map(row => row.id === profileId ? profile : row) });
+  }
+
+  setDefaultSpeechPerformance(project: Project, characterId: string, performance: SpeechPerformance | null): Project {
+    const character = this.character(project, characterId);
+    const value = performance === null ? undefined : SpeechPerformanceSchema.parse(performance);
+    if (character.defaultSpeechPerformance === value) return project;
+    const updated = { ...character };
+    if (value === undefined) delete updated.defaultSpeechPerformance;
+    else updated.defaultSpeechPerformance = value;
+    return this.finish(project, { ...project, characters: project.characters.map(row => row.id === characterId ? updated : row) });
+  }
+
+  setDefaultVoiceProfile(project: Project, characterId: string, profileId: string): Project {
+    const character = this.character(project, characterId);
+    this.voiceProfile(project, characterId, profileId);
+    if (character.defaultVoiceProfileId === profileId) return project;
+    return this.rebindInheritedVoices(project, {
+      ...project,
+      characters: project.characters.map(row => row.id === characterId ? { ...row, defaultVoiceProfileId: profileId } : row),
+    }, characterId);
+  }
+
+  setThoughtVoiceProfile(project: Project, characterId: string, profileId: string | null): Project {
+    this.character(project, characterId);
+    if (profileId !== null) this.voiceProfile(project, characterId, profileId);
+    const voiceProfiles = project.voiceProfiles.map(row => {
+      if (row.characterId !== characterId || Boolean(row.thoughtDefault) === (row.id === profileId)) return row;
+      const result = { ...row };
+      if (row.id === profileId) result.thoughtDefault = true;
+      else delete result.thoughtDefault;
+      return result;
+    });
+    if (voiceProfiles.every((row, index) => row === project.voiceProfiles[index])) return project;
+    return this.rebindInheritedVoices(project, { ...project, voiceProfiles }, characterId);
+  }
+
+  private voiceProfile(project: Project, characterId: string, profileId: string): VoiceProfile {
+    this.character(project, characterId);
+    const profile = project.voiceProfiles.find(row => row.id === profileId && row.characterId === characterId);
+    if (!profile) throw new Error('请选择当前角色的声音配置。');
+    return profile;
+  }
+
+  private rebindInheritedVoices(project: Project, next: Project, characterId: string): Project {
+    const character = this.character(next, characterId);
+    // Only active authored lines follow today's configuration. Historical
+    // take/template snapshots keep their original references.
+    const finalized = new Set(project.shotFinals?.map(row => row.shotId));
+    const shots = next.shots.map(shot => {
+      // The prospective default must not directly edit a finalized shot.
+      if (finalized.has(shot.id)) return shot;
+      const dialogues = shot.dialogues.map(row => {
+        if (row.characterId !== characterId || !row.voiceProfileInherits) return row;
+        const voiceProfileId = contextualVoiceProfileId(next, character, row.voiceContext === 'thought');
+        return row.voiceProfileId === voiceProfileId ? row : { ...row, voiceProfileId,
+          recordedVoiceProfileHash: preserveRecordingVoiceProfile(project, row) };
+      });
+      return dialogues.every((row, index) => row === shot.dialogues[index]) ? shot : { ...shot, dialogues };
+    });
+    return this.finish(project, { ...next, shots });
+  }
+
   create(project: Project, input: CreateCharacterInput): Project {
     const name = input.name.trim();
     if (
@@ -537,6 +627,26 @@ export class CharacterService {
       sourceRootTransform: input.sourceRootTransform,
       parts: input.parts,
     });
+    if (input.graphicActions?.length) {
+      const base = character.parts[0]?.visualSource;
+      const baseCanvas = base?.kind === 'fla-graphic'
+        ? project.animations.find(row => row.id === base.animationId)?.source.canvas : undefined;
+      if (!baseCanvas) throw new Error('找不到装配底稿的原始元件。');
+      const center = adaptiveCharacterSourceAnchor(project, character);
+      // The assembly pivots around visible bounds. Native actions pivot around
+      // the canvas center. Align the canvases at their bottom center so that a
+      // shorter seated pose does not float above the standing pose's baseline.
+      character.actions = input.graphicActions.map(({ name, animationId }) => {
+        const animation = project.animations.find(row => row.id === animationId);
+        if (!animation || !isFlaGraphicDefinition(animation)) throw new Error('找不到动作的原始元件。');
+        const placement = {
+          offsetX: baseCanvas.width / 2 - center.x,
+          offsetY: baseCanvas.height - animation.source.canvas.height / 2 - center.y,
+          scale: 1,
+        };
+        return { id: this.createId(), name, animationId, placement };
+      });
+    }
     return this.finish(project, {
       ...project,
       characters: [...project.characters, character],
@@ -619,6 +729,11 @@ export class CharacterService {
       ...character,
       sourceRootTransform: definition.sourceRootTransform,
       parts: [...definition.parts],
+      ...(character.actions ? { actions: character.actions.map(action => {
+        if ('kind' in action || !action.nativeFaceFrameOffsets?.some(row => !nextPartIds.has(row.targetPartId))) return action;
+        const offsets = action.nativeFaceFrameOffsets.filter(row => nextPartIds.has(row.targetPartId));
+        return { ...action, nativeFaceFrameOffsets: offsets.length ? offsets : undefined };
+      }) } : {}),
       ...(prunedVectorSkins.changed
         ? { vectorSkins: prunedVectorSkins.skins.length > 0 ? prunedVectorSkins.skins : undefined }
         : {}),
@@ -983,6 +1098,7 @@ export class CharacterService {
     input: {
       readonly targetPartId: string;
       readonly replacePartIds?: readonly string[];
+      readonly keepBase?: boolean;
       readonly placement?: Partial<FacePlacement>;
       /** Measured on the original bitmap, never on the substituted expression. */
       readonly visibleBoundsByAssetId?: ReadonlyMap<string, CharacterPartSourceBounds>;
@@ -1009,8 +1125,9 @@ export class CharacterService {
     );
     // A new measurement must never rebase an already calibrated face.
     const current = character.faceBinding;
-    const sameParts = current?.targetPartId === input.targetPartId &&
-      current.replacePartIds.length === replacePartIds.length && current.replacePartIds.every(id => replacePartIds.includes(id));
+    const sameTarget = current?.targetPartId === input.targetPartId;
+    const sameParts = sameTarget && current.replacePartIds.length === replacePartIds.length &&
+      current.replacePartIds.every(id => replacePartIds.includes(id));
     const anchorRect = sameParts ? current.anchorRect : computeAdaptiveFaceAnchorRect({
       visibleBoundsByAssetId: input.visibleBoundsByAssetId,
       sourceRootTransform: character.sourceRootTransform,
@@ -1035,8 +1152,11 @@ export class CharacterService {
       ...(sameParts ? current.placement : {}),
       ...(input.placement ?? {}),
     });
+    const keepBase = input.keepBase ?? (sameTarget && current.keepBase);
     const faceBinding = AdaptivePartsFaceBindingSchema.parse({
       targetPartId: input.targetPartId,
+      ...(keepBase ? { keepBase: true } : {}),
+      ...(sameTarget && current.expressionPlacements ? { expressionPlacements: current.expressionPlacements } : {}),
       replacePartIds,
       anchorRect,
       placement,
@@ -1349,6 +1469,8 @@ export class CharacterService {
       id: existing?.id ?? this.createId(),
       name: parsedName.data,
       animationId: draft.animationId,
+      ...(existing?.animationId === draft.animationId && existing.nativeFaceFrameOffsets
+        ? { nativeFaceFrameOffsets: existing.nativeFaceFrameOffsets } : {}),
       placement: CharacterActionPlacementSchema.parse(
         draft.placement ?? existing?.placement ?? { offsetX: 0, offsetY: 0, scale: 1 },
       ),
@@ -1357,6 +1479,40 @@ export class CharacterService {
       ? actions.map((candidate) => candidate.id === action.id ? action : candidate)
       : [...actions, action];
     return this.replaceCharacter(project, { ...character, actions: nextActions });
+  }
+
+  /** Save a manual local correction without rebasing the shared face or other exposures. */
+  setNativeFaceFrameOffset(
+    project: Project, characterId: string, actionId: string, input: NativeFaceFrameOffset,
+  ): Project {
+    const character = this.adaptivePartsCharacter(project, characterId);
+    const action = character.actions?.find(candidate => candidate.id === actionId);
+    const row = NativeFaceFrameOffsetSchema.parse(input);
+    if (!action || 'kind' in action || character.faceBinding?.targetPartId !== row.targetPartId) {
+      throw new Error('动作或脸部校准目标已变化，请重新预览。');
+    }
+    const animation = project.animations.find(candidate => candidate.id === action.animationId);
+    if (!animation || !isFlaGraphicDefinition(animation) ||
+      !animation.structure?.frames.some(frame => frame.ordinal === row.frameOrdinal)) {
+      throw new Error('所选原生动作画格已不可用。');
+    }
+    const index = animation.frames.findIndex(frame => frame.ordinal === row.frameOrdinal);
+    const sample = index >= 0 ? resolveAnimationPlaybackFrameState(animation, 0, index,
+      { mode: 'single-frame', endBehavior: 'hold' }, 0) : null;
+    const visual = sample && evaluateFlaGraphicVisual({ definition: animation, frameOrdinal: row.frameOrdinal,
+      mode: 'instance', internalTimeMs: sample.internalTimeMs });
+    const face = visual && nativeActionFaceFromVisual(visual, project.assets, undefined, row.targetPath);
+    if (!face || !sameNodePath(face.path, row.targetPath)) throw new Error('原生脸部定位已变化，请重新预览。');
+    const previous = action.nativeFaceFrameOffsets ?? [];
+    const offsets = previous.filter(item => item.frameOrdinal !== row.frameOrdinal || item.targetPartId !== row.targetPartId ||
+      !sameNodePath(item.targetPath, row.targetPath));
+    if (row.offsetX !== 0 || row.offsetY !== 0) offsets.push(row);
+    const sorted = offsets.sort((a, b) => a.frameOrdinal - b.frameOrdinal || a.targetPartId.localeCompare(b.targetPartId) ||
+      JSON.stringify(a.targetPath).localeCompare(JSON.stringify(b.targetPath)));
+    if (JSON.stringify(previous) === JSON.stringify(sorted)) return project;
+    const next = { ...action, nativeFaceFrameOffsets: sorted.length ? sorted : undefined };
+    const parsed = BakedCharacterActionSchema.parse(next);
+    return this.replaceCharacter(project, { ...character, actions: character.actions!.map(item => item.id === action.id ? parsed : item) });
   }
 
   removeAction(
@@ -1515,10 +1671,15 @@ export class CharacterService {
       if (Object.keys(sources).length) next.expressionTalkingSources = sources;
       else delete next.expressionTalkingSources;
     }
-    if (character.mode === 'adaptive-parts' && nextExpressions.length === 0) {
-      const nextAdaptive = { ...character, expressionTalkingSources: next.expressionTalkingSources };
-      delete nextAdaptive.expressions;
-      return this.replaceCharacter(project, nextAdaptive);
+    if (next.mode === 'adaptive-parts' && next.faceBinding?.expressionPlacements?.[expressionId]) {
+      next.faceBinding = cloneAdaptivePartsFaceBinding(next.faceBinding);
+      const placements = next.faceBinding.expressionPlacements!;
+      delete placements[expressionId];
+      if (!Object.keys(placements).length) delete next.faceBinding.expressionPlacements;
+    }
+    if (next.mode === 'adaptive-parts' && nextExpressions.length === 0) {
+      delete next.expressions;
+      return this.replaceCharacter(project, next);
     }
     return this.replaceCharacter(project, {
       ...next,

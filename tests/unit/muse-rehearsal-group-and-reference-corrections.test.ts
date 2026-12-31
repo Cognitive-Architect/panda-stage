@@ -95,6 +95,37 @@ it('drops old merge picks when a new heel-rehearsal group replaces their candida
   ]]);
 });
 
+it('offers exact conflict-selection on a single ordinary returned candidate', async () => {
+  mount();
+  const project = buildProject();
+  const session = { projectId: project.id, sessionId: crypto.randomUUID(), instanceId: 1 };
+  const firstPath = [{ field: 'name' }];
+  const candidate = { id: 'single', label: '返回候选', version: 1, changed: 1,
+    details: [{ path: firstPath, beforePresent: true, currentPresent: true, afterPresent: true, targetPresent: true,
+      before: '旧名', current: '手改', after: '候选' }] };
+  const rehearsal = vi.fn(async ({ name, action }: { name: string; action?: { kind: string; setId?: string } }) => {
+    if (name === 'query') return { ok: true, data: { session } };
+    if (action?.kind === 'list-drafts') return { ok: true, data: { summaries: [], total: 0 } };
+    return { ok: true, data: { setId: 'returned', candidates: [candidate], currentRevision: 7 } };
+  });
+  vi.stubGlobal('pandaStage', { desktopAutomation: { rehearsal } });
+  await act(async () => root.render(createElement(RehearsalWorkbench, {
+    receiptChecks: createDirectorReceiptChecks(session.instanceId), projectId: project.id, characters: project.characters,
+    assets: project.assets, shots: project.shots, shot: project.shots[0]!, revision: 7, visible: true, onClose: vi.fn(),
+  })));
+  await click('试演原速和延迟');
+  expect(button('比较并合版')).toBeDefined();
+  await click('比较并合版');
+  const picks = container.querySelector('[aria-label="合版选择"]')!;
+  expect(picks.textContent).toContain('手改');
+  await act(async () => picks.querySelector<HTMLInputElement>('input')!.click());
+  await click('只合无冲突项');
+  expect(rehearsal.mock.calls.filter(([command]) => command.action?.kind === 'combine')).toEqual([[
+    expect.objectContaining({ action: expect.objectContaining({ setId: 'returned', expectedRevision: 7,
+      picks: [{ candidateId: 'single', paths: [firstPath] }], conflictPolicy: 'skip-conflicts' }) }),
+  ]]);
+});
+
 it('allows a same-frame shoe detail at capacity, rejects a new frame honestly, and removes a prior correction to add it', async () => {
   mount();
   const project = buildProject();

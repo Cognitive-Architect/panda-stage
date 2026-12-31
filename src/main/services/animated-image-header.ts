@@ -8,7 +8,7 @@ const hints = new Map<string, AnimatedImageKind | null>();
 
 /** Read the container headers only. Skip colour profiles and other metadata by their declared sizes. */
 export async function animatedImageKind(file: string, extension: string, version: string): Promise<AnimatedImageKind | null> {
-  if (extension !== 'png' && extension !== 'apng' && extension !== 'webp') return null;
+  if (!['png', 'apng', 'webp', 'jpg', 'jpeg'].includes(extension)) return null;
   const key = file + '\0' + version;
   const existing = hints.get(key);
   if (existing !== undefined) return existing;
@@ -25,12 +25,13 @@ export async function animatedImageKind(file: string, extension: string, version
       return (await input.read(bytes, 0, bytes.length, offset)).bytesRead === 16 ? bytes : undefined;
     };
     const check = async (): Promise<AnimatedImageKind | null> => {
-      const webp = extension === 'webp';
+      const webp = extension === 'webp' || (extension !== 'apng' &&
+        bytesRead >= 12 && header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP');
       if (webp) {
         if (bytesRead < 30 || header.toString('ascii', 0, 4) !== 'RIFF' ||
           header.toString('ascii', 8, 16) !== 'WEBPVP8X' || header.readUInt32LE(16) !== 10 ||
           !(header[20]! & 2)) return null;
-      } else if (bytesRead < 33 || !header.subarray(0, 8).equals(pngSignature) ||
+      } else if (!['png', 'apng'].includes(extension) || bytesRead < 33 || !header.subarray(0, 8).equals(pngSignature) ||
           header.readUInt32BE(8) !== 13 || header.toString('ascii', 12, 16) !== 'IHDR') return null;
       let offset = webp ? 30 : 33;
       // Stop at the first pixel chunk. Never search compressed data for strings.

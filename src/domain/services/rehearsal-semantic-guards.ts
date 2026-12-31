@@ -1,6 +1,8 @@
 import type { Layer } from '../models/layer';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
+import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
+import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
 import { layerPoseMatrix } from '../layer-parent-space';
 import type { RehearsalSelector } from './RehearsalChanges';
@@ -59,6 +61,20 @@ export function rehearsalSemanticContext(project: Project, path: readonly Rehear
   const collection = field(path[2]);
   const memberId = id(path[3]);
   const property = field(path[4]);
+  if (collection === 'dialogues' && property === 'speechArrangement') {
+    const line = shot.dialogues.find(row => row.id === memberId);
+    const speaker = line && resolveDialogueSpeakerLayer(shot, line);
+    // An automatic arrangement is tied to the exact speaking instance and
+    // its eligibility, not just the stored enum. A later manual performance,
+    // switch-off, lock or speaker rebind must invalidate the whole rehearsal.
+    // Ordinary text, timing and authored cues are not overwritten by the
+    // arrangement operation and remain independently rebasable.
+    return JSON.stringify({ speechArrangement: line ? {
+      characterId: line.characterId, speakerLayerId: line.speakerLayerId,
+      resolvedSpeaker: speaker ? { id: speaker.id, locked: speaker.locked } : null,
+      explicitPerformance: line.speechPerformance, automaticDisabled: isAutomaticSpeechDisabled(line),
+    } : null, finalized: Boolean(project.shotFinals?.some(row => row.shotId === shot.id)) });
+  }
   const layer = collection === 'layers' && shot.layers.find(row => row.id === memberId);
   const usesCoordinates = layer && property !== undefined && spatial.has(property);
   const affectsLayerAnchors = layer && property === 'shotMotion';

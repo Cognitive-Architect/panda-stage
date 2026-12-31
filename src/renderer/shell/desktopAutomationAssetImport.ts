@@ -1,7 +1,23 @@
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { applyAssetImportResponse } from '../features/assets/applyAssetImportResponse';
+import type { AssetImportResponse } from '../../shared/asset-import-api';
 import { editorProjectStore, type EditorProjectOperationLease, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
+
+function safeImportFailureMessage(error: Extract<AssetImportResponse, { ok: false }>['error']): string {
+  if (error.code === 'ASSET_IMPORT_STALE_REVISION') return '工程会话或版本已变化，请重新读取。';
+  if (error.code === 'ASSET_IMPORT_ROLLBACK_FAILED') return '导入清理或保存结果待核对；请先查看当前工程。';
+  // Main's operation-level errors may wrap a useful name/rejection reason in
+  // an absolute path. Preserve that reason when it is safe to report, without
+  // exporting source or temporary paths to stream logs.
+  let reason = error.message;
+  for (const prefix of ['Asset import failed at ', 'Asset import failed for ']) {
+    const wrapper = prefix + error.projectRoot + ': ';
+    if (reason.startsWith(wrapper)) reason = reason.slice(wrapper.length);
+  }
+  if (reason && !/[\\/]/u.test(reason)) return reason;
+  return `素材导入失败（${error.code}），请查看当前工程状态后重试。`;
+}
 
 export async function executeDesktopAssetImport(
   request: DesktopAutomationRendererRequest,
@@ -46,7 +62,7 @@ export async function executeDesktopAssetImport(
     const response = await bridge.importAssets({ requestId: request.requestId, projectRoot: before.projectRoot });
     if (!response.ok) return { ok: false,
       code: response.error.code === 'ASSET_IMPORT_STALE_REVISION' ? 'REVISION_CONFLICT' : 'COMMAND_FAILED',
-      message: response.error.message, ...(response.error.code === 'ASSET_IMPORT_ROLLBACK_FAILED' ? { outcomeUnknown: true } : {}) };
+      message: safeImportFailureMessage(response.error), ...(response.error.code === 'ASSET_IMPORT_ROLLBACK_FAILED' ? { outcomeUnknown: true } : {}) };
 
     if (response.status === 'cancelled') return fail('COMMAND_FAILED', 'The import was cancelled.');
     let editorSynced = editorProjectStore.getProjectInstanceId() === instanceId;
@@ -60,11 +76,20 @@ export async function executeDesktopAssetImport(
       } catch { editorSynced = false; }
     }
     const after = editorSynced ? editorProjectStore.getSnapshot() : null;
-    const results = response.results.map(result => ({
-      sourceName: result.sourceName, status: result.status, assetId: result.asset?.id ?? result.duplicateOfAssetId,
-      assetKind: after?.project.assets.find(asset => asset.id === (result.asset?.id ?? result.duplicateOfAssetId))?.kind,
-      code: result.code, message: result.message,
-    }));
+    const results = response.results.map(result => {
+      const assetId = result.asset?.id ?? result.duplicateOfAssetId;
+      // Saved identity comes from the formal receipt, even if a later editor
+      // transition prevented applying that receipt to the open session.
+      const savedAsset = assetId && response.project.assets.find(asset => asset.id === assetId);
+      const asset = savedAsset || null;
+      return { inputIndex: result.inputIndex, sourceId: result.sourceId,
+        sourceName: result.sourceName, status: result.status, assetId: asset?.id ?? null,
+        assetKind: asset?.kind ?? null, reused: result.status === 'duplicate' && !!asset,
+        duplicateOfAssetId: asset && result.status === 'duplicate' ? asset.id : null,
+        editorSynced: asset ? !!after?.project.assets.some(row => row.id === asset.id && JSON.stringify(row) === JSON.stringify(asset)) : null,
+        code: result.code, message: result.message };
+    });
+    if (editorSynced && results.some(result => result.assetId && result.editorSynced !== true)) editorSynced = false;
     const animation = !still && sequence && response.projectChanged ? response.project.animations.at(-1) : undefined;
     const audioTarget = withAudio ? sequence?.placement?.shotId : command.videoAudio?.placement?.shotId;
     const previousAudio = before.project.shots.find(shot => shot.id === audioTarget)?.audioClips;
@@ -79,8 +104,8 @@ export async function executeDesktopAssetImport(
       ...(animation ? { animationId: animation.id, durationMs: animation.durationMs, frameCount: animation.frames.length } : {}),
       ...(layer ? { layerId: layer.id } : {}),
       ...(clip ? { audioClipId: clip.id, durationMs: clip.endMs - clip.startMs } : {}),
-      revision: after?.revision ?? null, dirty: after?.dirty ?? null, editorSynced,
-      allSucceeded: editorSynced && results.every(({ status }) => status === 'imported' || status === 'duplicate'), results } };
+      revision: editorSynced ? after?.revision ?? null : null, dirty: editorSynced ? after?.dirty ?? null : null, editorSynced,
+      allSucceeded: editorSynced && results.every(({ status, assetId }) => !!assetId && (status === 'imported' || status === 'duplicate')), results } };
   } catch {
     return { ok: false, code: 'COMMAND_FAILED', outcomeUnknown: true,
       message: 'Asset import result could not be confirmed. Check the Project before retrying.' };

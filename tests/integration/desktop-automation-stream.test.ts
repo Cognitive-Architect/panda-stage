@@ -71,8 +71,15 @@ it('reads a fragmented UTF-8 command, then a complete command on the same connec
       await new Promise(resolve => setTimeout(resolve, 15));
       socket.write(packet.subarray(-1));
       expect(await readJsonLine(lines)).toMatchObject({ id, result: { ok: true } });
-      socket.write(frame(nextId, { name: 'session.info' }));
-      expect(await readJsonLine(lines)).toMatchObject({ id: nextId, result: { ok: true } });
+      socket.write(frame(nextId, { name: 'session.info', wireRequestId: id }));
+      const receipt = await readJsonLine(lines);
+      expect(receipt).toMatchObject({ id: nextId, result: { ok: true, data: {
+        wireReceipt: { command: 'library.search', state: 'replied', ok: true },
+      } } });
+      expect(JSON.stringify(receipt)).not.toContain('中文');
+      expect(JSON.stringify(receipt)).not.toContain('panda-stream-fragments');
+      socket.write(frame(randomUUID(), { name: 'session.info', wireRequestId: randomUUID() }));
+      expect(await readJsonLine(lines)).toMatchObject({ result: { ok: true, data: { wireReceipt: { state: 'unknown' } } } });
     } finally {
       socket.destroy();
     }
@@ -1064,6 +1071,53 @@ it('resumes harmless reads on the same live descriptor after an idle connection 
   }
 });
 
+it('recovers a lost job read once and retains the original identities on an interrupted write', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-interrupted-'));
+  const file = path.join(dir, 'descriptor.json');
+  const seen: string[] = [];
+  const jobId = randomUUID(), operationId = randomUUID(), generation = randomUUID();
+  const server = createServer(socket => {
+    let input = '';
+    socket.setEncoding('utf8');
+    socket.on('error', () => undefined);
+    socket.on('data', chunk => {
+      input += chunk;
+      if (!input.endsWith('\n')) return;
+      const { stream, command } = JSON.parse(input);
+      input = '';
+      seen.push(command.name);
+      if (seen.length !== 2) { socket.destroy(); return; }
+      socket.write(JSON.stringify({ id: stream.id, result: { ok: true, data: { jobId, status: 'running' } } }) + '\n');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw Error('Missing test port');
+  await writeFile(file, JSON.stringify({ protocol: 1, port: address.port, credential: 'a'.repeat(64) }));
+  const client = startClient(file);
+  try {
+    expect(await client.send({ name: 'job.status', jobId }, false, true)).toMatchObject({
+      result: { ok: true, data: { jobId, status: 'running' } },
+      timing: { command: 'job.status', retry: { wireRequestId: expect.any(String) } },
+    });
+    const lost = await client.send({ name: 'export.prepare', jobId, outputPath: 'private-file' }, false, true);
+    expect(lost).toMatchObject({ result: { ok: false, outcomeUnknown: true, jobId, wireRequestId: expect.any(String) },
+      timing: { command: 'export.prepare', elapsedMs: expect.any(Number), transport: 'disconnected' } });
+    expect(JSON.stringify(lost)).not.toContain('private-file');
+    expect((await client.send({ name: 'production.submit', operationId, generation })).result)
+      .toMatchObject({ outcomeUnknown: true, operationId, generation });
+    expect(seen).toEqual(['job.status', 'job.status', 'export.prepare', 'production.submit']);
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    const offline = await client.send({ name: 'export.start', jobId }, false, true);
+    expect(offline.result).toMatchObject({ ok: false, code: 'UNAVAILABLE', message: expect.stringContaining('not sent') });
+    expect(offline.result).not.toHaveProperty('outcomeUnknown');
+  } finally {
+    client.stop();
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
 it('does not present a mismatched wire receipt as the current stream result', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-wrong-id-'));
   const file = path.join(dir, 'descriptor.json');
@@ -1133,6 +1187,34 @@ it('delivers the authorized observation as soon as its files settle, even across
   }
 });
 
+it('watches a paused queue job through rendering and publication without starting a second export', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-queue-watch-'));
+  const jobId = randomUUID();
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const lookup = vi.fn().mockResolvedValueOnce({ jobId, state: 'paused' })
+    .mockResolvedValueOnce({ jobId, state: 'queued' })
+    .mockResolvedValueOnce({ jobId, state: 'running', phase: 'rendering', completedFrames: 3, totalFrames: 5 })
+    .mockResolvedValue({ jobId, state: 'completed', outputPath: 'finished.mp4' });
+  const worker = { lookup, command: vi.fn(), submit: vi.fn(), submitMany: vi.fn(), derive: vi.fn() };
+  const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: dir,
+    cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: '1.2.3', getWindow: () => null,
+    exportQueue: { worker, snapshot: () => null } });
+  const client = startClient(path.join(dir, (await readdir(dir))[0]!));
+  try {
+    const { id } = await client.send({ name: 'watch', status: { name: 'job.status', jobId }, intervalMs: 250, timeoutMs: 5000 });
+    for (const phase of ['paused', 'queued', 'rendering']) {
+      expect(await client.event()).toMatchObject({ id, state: 'progress', result: { data: { jobType: 'queue', phase } } });
+    }
+    expect(await client.event()).toMatchObject({ id, state: 'settled', result: { data: { status: 'completed', outputPath: 'finished.mp4' } } });
+    expect(worker.command).not.toHaveBeenCalled();
+    expect(worker.submit).not.toHaveBeenCalled();
+  } finally {
+    client.stop();
+    close();
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
 it('sends correlated changes from formal receipt reads without blocking foreground commands or replaying any write', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-watch-'));
   const jobId = randomUUID(), failedId = randomUUID(), ongoingId = randomUUID(), projectId = randomUUID();
@@ -1147,7 +1229,7 @@ it('sends correlated changes from formal receipt reads without blocking foregrou
   };
   const wire = await openWire(dir, () => { throw new Error('The watcher must only query Main.'); }, {
     request: formalRequest, inspect, cache: async () => { throw new Error('Unexpected cache request'); },
-    has: () => false, whenCopySettled: () => undefined,
+    has: id => id === jobId || id === failedId || id === ongoingId, whenCopySettled: () => undefined,
     whenPrepared: () => undefined, whenExportSettled: async () => {},
   });
   const client = startClient(wire.file);

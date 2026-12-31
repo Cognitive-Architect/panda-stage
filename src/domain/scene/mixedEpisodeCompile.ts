@@ -1,0 +1,358 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { areJsonValuesEqual } from '../../shared/json-value-equality';
+import { stableReceiptJson } from './stable-receipt-json';
+import type { EpisodeCompileMixedSheet } from '../../shared/episode-compile-sheet';
+import type { Asset } from '../models/asset';
+import type { Project } from '../models/project';
+import { recordingPermission } from '../models/eventSound';
+import { readImageSourceEvidence } from '../services/PartSourceEvidenceService';
+import { isNarratorDialogue } from '../models/dialogue';
+import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
+import { assertShotEditable } from '../models/shotFinal';
+import { planScriptPerformance } from './scriptPerformancePlanner';
+import { parseScriptSceneInput } from './scriptPerformanceInput';
+import { applyGenesisScriptUpdate, captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
+
+type SheetRow = EpisodeCompileMixedSheet['shots'][number];
+
+function projectUsePermission(project: Project, asset: Asset) {
+  return asset.kind === 'image' ? readImageSourceEvidence(project, asset.id, 'project-use').status
+    : asset.kind === 'audio' ? recordingPermission(project, asset) : 'unknown';
+}
+
+function explicitImagePermission(project: Project, assetId: string) {
+  const asset = project.assets.find(item => item.kind === 'image' && item.id === assetId);
+  return asset ? projectUsePermission(project, asset) : 'unknown';
+}
+function referenceStatus(project: Project, ref: NonNullable<SheetRow['references']>[number]) {
+  switch (ref.kind) {
+    case 'character': return project.characters.some(row => row.id === ref.id) ? 'resolved' : 'missing';
+    case 'assembly': {
+      const actor = project.characters.find(row => row.id === ref.characterId);
+      // A skin is not a separately identified actor assembly.
+      return actor ? 'unsupported' : 'missing';
+    }
+    case 'asset': {
+      const asset = project.assets.find(row => row.id === ref.id);
+      if (!asset) return 'missing';
+      if (asset.sha256 !== ref.sha256) return 'version-conflict';
+      const decision = projectUsePermission(project, asset);
+      return decision === 'allowed' ? 'resolved' : decision === 'restricted' ? 'restricted' : 'authorization-required';
+    }
+    case 'appearance': return project.shots.find(row => row.id === ref.shotId)?.layers.some(row => row.id === ref.id)
+      ? 'resolved' : 'missing';
+    case 'dialogue': return project.shots.find(row => row.id === ref.shotId)?.dialogues.some(row => row.id === ref.id)
+      ? 'resolved' : 'missing';
+    case 'occurrence': return project.editorialSequences?.find(row => row.id === ref.sequenceId)?.occurrences
+      .some(row => row.id === ref.id && row.shotId === ref.shotId) ? 'resolved' : 'missing';
+  }
+}
+
+/** The local apply lane has no file/materialization authority. Admit only edits
+ * to existing generated shot names and unrecorded dialogue text. Verify the
+ * actual native candidate rather than promising support for scratch slots. */
+function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
+  plan: ReturnType<typeof planGenesisScriptUpdate> | undefined) {
+  if (!plan || !sheet.update || sheet.update.scope || sheet.update.sourceRevision ||
+      sheet.update.removals?.length || sheet.shots.some(row => !row.targetShotId) ||
+      Object.values(sheet.update.dialogues ?? {}).some(id => id === null) ||
+      Object.values(sheet.update.performances ?? {}).some(id => id === null) ||
+      plan.createdShotIds.length) return undefined;
+  const candidate = applyGenesisScriptUpdate(project, plan);
+  const { shots: before, genesisScriptSources: oldSources, updatedAt: oldTime, ...original } = project;
+  const { shots: after, genesisScriptSources: nextSources, updatedAt: nextTime, ...edited } = candidate;
+  // Only the selected provenance owner may differ; timestamps are bookkeeping.
+  void oldTime; void nextTime;
+  if (!areJsonValuesEqual(original, edited) ||
+      !areJsonValuesEqual(oldSources?.filter(source => source.id !== plan.sourceId),
+        nextSources?.filter(source => source.id !== plan.sourceId)) ||
+      before.length !== after.length) return undefined;
+  const targets = new Set(sheet.shots.map(row => row.targetShotId));
+  const changedShotIds: string[] = [];
+  for (const [index, shot] of before.entries()) {
+    const next = after[index]!;
+    if (areJsonValuesEqual(shot, next)) continue;
+    if (!targets.has(shot.id) || shot.id !== next.id ||
+        project.shotTakes?.some(set => set.shotId === shot.id) ||
+        next.dialogues.length !== shot.dialogues.length) return undefined;
+    const expectedDialogues = shot.dialogues.map((line, index) => {
+      const proposed = next.dialogues[index]!;
+      // Recorded lines and locked speakers require the focused retake path.
+      const speaker = resolveDialogueSpeakerLayer(shot, line);
+      const editable = !line.audioClipId && !line.preparedAudio && !line.voiceSplice && !shot.sharedSceneLink &&
+        (isNarratorDialogue(line) || !!speaker && !speaker.locked);
+      return editable ? { ...line, text: proposed.text } : line;
+    });
+    if (!areJsonValuesEqual({ ...shot, name: next.name, dialogues: expectedDialogues }, next)) return undefined;
+    changedShotIds.push(shot.id);
+  }
+  return { project: changedShotIds.length ? candidate : project, changedShotIds };
+}
+
+export function mixedEpisodeUpdateOperationId(project: Project, sheet: EpisodeCompileMixedSheet): string {
+  // Match only the exact canonical input including expected source version.
+  // The existing source operation ID is the durable receipt, not a replayable
+  // request. A changed input cannot claim completion under that identity.
+  const hex = bytesToHex(sha256(stableReceiptJson(['flashcut-editor-update-v2', project.id, sheet])));
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Compose the same in-memory native scene/source planner without committing its candidate.
+ * Planned new identities are provisional: do not report random scratch IDs as formal IDs. */
+export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet,
+  creationAudio?: Readonly<Record<number, string | null>>) {
+  const problems: { shotKey?: string; message: string }[] = [];
+  const rows = sheet.shots.map(row => {
+    const parsed = parseScriptSceneInput(row.script);
+    const valid = parsed.blocks.length === 1 && parsed.ok;
+    if (!valid) problems.push({ shotKey: row.key, message: parsed.issues.map(issue => issue.message).join('；') ||
+      '每条制作单镜头必须只包含一个明确的剧本镜头。' });
+    if (row.targetShotId) {
+      try {
+        if (!project.shots.some(shot => shot.id === row.targetShotId)) throw Error('目标镜头不存在。');
+        assertShotEditable(project, row.targetShotId);
+      } catch (error) {
+        problems.push({ shotKey: row.key, message: error instanceof Error ? error.message : '目标镜头不可用。' });
+      }
+    }
+    const references = (row.references ?? []).map(ref => ({ ...ref, status: row.targetShotId && 'shotId' in ref &&
+      row.targetShotId !== ref.shotId ? 'target-conflict' : referenceStatus(project, ref) }));
+    const requirements = (row.requirements ?? []).map(requirement => ({ ...requirement, status: 'unsupported' as const,
+      message: '这项额外导演要求尚无制作单的正式编译接线；已保留原文，供导演确认。' }));
+    return { key: row.key, fidelity: row.fidelity, targetShotId: row.targetShotId ?? null, references, requirements };
+  });
+  const update = sheet.update;
+  const source = project.genesisScriptSources?.find(row => row.id === update?.sourceId);
+  if (sheet.operation === 'update') {
+    if (!source || (source.lastOperationId ?? null) !== sheet.expectedSourceOperationId)
+      problems.push({ message: '保存的剧本来源或来源操作版本不匹配。' });
+    const targets = sheet.shots.flatMap(row => row.targetShotId ? [row.targetShotId] : []);
+    if (new Set(targets).size !== targets.length)
+      problems.push({ message: '同一镜头只能指定一个更新行；重复剪辑位置使用独立 occurrence 引用。' });
+    if (update?.blocks)
+      problems.push({ message: '镜头映射须通过制作单逐镜 targetShotId，不可重复传入 blocks。' });
+  }
+  let draftRowNumber = 0;
+  const plan = !problems.length ? planScriptPerformance(update ? genesisScriptUpdateCandidateBase(project) : project,
+    sheet.shots.map(row => row.script).join('\n---\n'), {
+    bindSpeakerInstances: true, createDraftRowId: () => 'mixed-row-' + ++draftRowNumber,
+    speechPace: source?.speechPace,
+    direction: genesisUsesDirectorBaseline(project, source) ? undefined : source?.direction,
+    inheritDirectorPreferences: !update,
+    overrides: { scene: Object.fromEntries(sheet.shots.flatMap((row, index) => row.scene ? [[index + 1, row.scene]] : [])),
+      ...(creationAudio && !update ? { pendingUnvoiced: sheet.productionMode === 'draft',
+        audioByDraftRowId: Object.fromEntries(Object.entries(creationAudio).map(([ordinal, audioAssetId]) =>
+          ['mixed-row-' + ordinal, { audioAssetId }])) } : {}) },
+  }) : undefined;
+  // The underlying script adapter uses block positions only inside this submitted
+  // input. Existing identity is always supplied explicitly; never infer it from order or name.
+  const mapped = plan?.blocks.length === sheet.shots.length ? plan : undefined;
+  if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
+  let updatePlan: ReturnType<typeof planGenesisScriptUpdate> | undefined;
+  if (mapped && update && !problems.length) {
+    const missing = mapped.dialogues.filter(row => !Object.hasOwn(update.dialogues ?? {}, String(row.ordinal)) &&
+      !Object.hasOwn(update.dialogues ?? {}, row.draftRowId));
+    const unmappedPerformances = mapped.performances.filter(row => !Object.hasOwn(update.performances ?? {}, row.directiveId));
+    for (const line of missing) problems.push({ shotKey: rows[line.blockIndex - 1]?.key, message: '对白缺少明确更新身份：' + line.ordinal });
+    for (const action of unmappedPerformances) problems.push({ shotKey: rows[action.blockIndex - 1]?.key, message: '表演缺少明确更新身份：' + action.directiveId });
+    const dialogueKeys = new Set(mapped.dialogues.flatMap(row => [String(row.ordinal), row.draftRowId]));
+    const performanceKeys = new Set(mapped.performances.map(row => row.directiveId));
+    for (const key of Object.keys(update.dialogues ?? {})) if (!dialogueKeys.has(key))
+      problems.push({ message: '找不到对白映射项：' + key });
+    for (const key of Object.keys(update.performances ?? {})) if (!performanceKeys.has(key))
+      problems.push({ message: '找不到表演映射项：' + key });
+    for (const row of mapped.dialogues) {
+      if (Object.hasOwn(update.dialogues ?? {}, row.draftRowId) && Object.hasOwn(update.dialogues ?? {}, String(row.ordinal)) &&
+          update.dialogues?.[row.draftRowId] !== update.dialogues?.[String(row.ordinal)])
+        problems.push({ shotKey: rows[row.blockIndex - 1]?.key, message: '对白映射冲突：' + row.draftRowId });
+    }
+    if (!problems.length) {
+      try {
+        updatePlan = planGenesisScriptUpdate(project, mapped, {
+          ...update, blocks: Object.fromEntries(sheet.shots.map((row, i) => [String(i + 1), row.targetShotId ?? null])),
+          revisionKey: JSON.stringify([sheet.source, mapped.rawInput]),
+        });
+      } catch (error) {
+        problems.push({ message: error instanceof Error ? error.message : '来源更新计划失败。' });
+      }
+    }
+  }
+  const summarizeMatch = (match: { queryName: string | null; status: string; selectedRef: unknown }) =>
+    ({ requested: match.queryName, status: match.status, selected: match.selectedRef });
+  const nativeShotRow = (index: number) => updatePlan?.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+  const finalProject = update ? updatePlan?.project : mapped?.candidateProject;
+  const shots = rows.map((row, index) => {
+    const block = mapped?.blocks[index];
+    const nativeRow = nativeShotRow(index);
+    // The scratch planner can't transfer occurrence identity to an existing
+    // Shot. On update, only the source planner's final candidate is evidence.
+    const finalShot = finalProject?.shots.find(shot => shot.id === (update ? nativeRow?.shotId : block?.scene.createdShotId));
+    const originalShot = project.shots.find(shot => shot.id === finalShot?.id);
+    // Verify direct material in the actual final native candidate, including
+    // name-inferred placements and retained layers/recordings after an update.
+    // These are authored references, not claims of pixel visibility or rights
+    // for nested Graphic/Character dependencies.
+    const materialAuthorization = finalProject && finalShot ? [
+      ...finalShot.layers.flatMap(layer => {
+        const source = layer.source;
+        if (source.kind !== 'asset') return [];
+        const asset = finalProject.assets.find(item => item.kind === 'image' && item.id === source.assetId);
+        return asset ? [{ role: layer.id === finalShot.backgroundLayerId ? 'background' : 'direct-image',
+          assetId: asset.id, version: asset.sha256 ?? null, authorization: projectUsePermission(finalProject, asset) }] : [];
+      }),
+      ...finalShot.audioClips.flatMap(clip => {
+        const asset = finalProject.assets.find(item => item.kind === 'audio' && item.id === clip.assetId);
+        return asset ? [{ role: 'audio', assetId: asset.id, version: asset.sha256 ?? null,
+          authorization: projectUsePermission(finalProject, asset) }] : [];
+      }),
+    ] : [];
+    const finalLayer = (id: string | null) => finalShot?.layers.find(layer => layer.id === id);
+    const nativeConfirmed = !update || nativeRow?.status === 'add' || nativeRow?.status === 'update' || nativeRow?.status === 'noop';
+    const scene = sheet.shots[index]?.scene;
+    const sameCandidateShot = !!finalShot && finalShot.id === block?.scene.createdShotId;
+    const binding = (verified: boolean | undefined | null) => nativeConfirmed && finalShot && verified
+      ? 'candidate-bound' as const : 'unverified' as const;
+    // Native scene overrides are themselves explicit requirements. The optional
+    // references metadata cannot suppress or substitute proof of their slots.
+    const castBindings = Object.entries(scene?.cast ?? {}).map(([slot, requested]) => {
+      const item = block?.scene.cast.find(item => String(item.index) === slot);
+      const layer = finalLayer(item?.layerId ?? null);
+      const matched = item?.match.selectedRef;
+      const verified = item?.match.manualOverride && (requested === 'skip'
+        ? sameCandidateShot && item.match.status === 'skipped' && !item.layerId
+        : matched?.characterId === requested.characterId &&
+          (requested.expressionId === undefined || matched.expressionId === requested.expressionId) &&
+          layer?.source.kind === 'character' && layer.source.characterId === requested.characterId &&
+          (requested.expressionId === undefined || layer.source.expressionId === requested.expressionId));
+      return { kind: 'cast' as const, slot, requested, binding: binding(verified) };
+    });
+    const propBindings = Object.entries(scene?.props ?? {}).map(([slot, requested]) => {
+      const item = block?.scene.props.find(item => String(item.index) === slot);
+      const layer = finalLayer(item?.layerId ?? null);
+      const matched = item?.match.selectedRef;
+      const verified = item?.match.manualOverride && (requested === 'skip'
+        ? sameCandidateShot && item.match.status === 'skipped' && !item.layerId
+        : requested.kind === 'image'
+          ? matched?.kind === 'image' && matched.assetId === requested.assetId &&
+            layer?.source.kind === 'asset' && layer.source.assetId === requested.assetId
+          : matched?.kind === 'animation' && matched.animationId === requested.animationId &&
+            layer?.source.kind === 'animation' && layer.source.animationId === requested.animationId);
+      return { kind: 'prop' as const, slot, requested, binding: binding(verified),
+        ...(requested !== 'skip' && requested.kind === 'image'
+          ? { authorization: explicitImagePermission(project, requested.assetId) } : {}) };
+    });
+    const background = block?.scene.background;
+    const finalBackground = finalLayer(finalShot?.backgroundLayerId ?? null);
+    const backgroundRequested = scene?.background;
+    const backgroundBindings = backgroundRequested === undefined ? [] : [{
+      kind: 'background' as const, requested: backgroundRequested,
+      ...(backgroundRequested !== 'skip' && backgroundRequested.kind === 'image'
+        ? { authorization: explicitImagePermission(project, backgroundRequested.assetId) } : {}),
+      // Background has an authoritative role independent of a generated layer
+      // ID. Cast and props above need the exact final slot layer instead.
+      binding: binding(background?.manualOverride && (backgroundRequested === 'skip' || backgroundRequested.kind === 'empty'
+        ? background.selectedRef.kind === 'empty' && !finalShot?.backgroundLayerId
+        : backgroundRequested.kind === 'image'
+          ? background.selectedRef.kind === 'image' && background.selectedRef.assetId === backgroundRequested.assetId &&
+            finalBackground?.source.kind === 'asset' && finalBackground.source.assetId === backgroundRequested.assetId
+          : background.selectedRef.kind === 'graphic' && background.selectedRef.animationId === backgroundRequested.animationId &&
+            finalBackground?.source.kind === 'animation' && finalBackground.source.animationId === backgroundRequested.animationId)),
+    }];
+    const positionBindings = ([
+      ['cast-position', scene?.castPositions, block?.scene.cast],
+      ['prop-position', scene?.propPositions, block?.scene.props],
+    ] as const).flatMap(([kind, positions, items]) => Object.entries(positions ?? {}).map(([slot, requested]) => {
+      const item = items?.find(item => String(item.index) === slot);
+      const layer = finalLayer(item?.layerId ?? null);
+      return { kind, slot, requested, binding: binding(layer?.x === requested.x && layer.y === requested.y) };
+    }));
+    const sceneBindings = [...backgroundBindings, ...castBindings, ...propBindings, ...positionBindings,
+      ...(scene?.shotName !== undefined ? [{ kind: 'shot-name', requested: scene.shotName,
+        binding: binding(finalShot?.name === scene.shotName) }] : []),
+      ...(scene?.durationMs !== undefined ? [{ kind: 'duration', requested: scene.durationMs,
+        binding: binding(finalShot?.durationMs === scene.durationMs) }] : []),
+      ...(scene?.templateId !== undefined ? [{ kind: 'template', requested: scene.templateId,
+        binding: binding(sameCandidateShot && block?.scene.templateId === scene.templateId) }] : []),
+      // Layout preset text can produce fallback placements. Until an exact
+      // persisted stance witness exists, receipt must not claim it adopted.
+      ...(scene?.stance !== undefined ? [{ kind: 'stance', requested: scene.stance, binding: 'unverified' as const }] : []),
+    ];
+    const references = row.references.map(ref => {
+      const actorPlaced = ref.kind === 'character' && castBindings.some(item => item.binding === 'candidate-bound' &&
+        item.requested !== 'skip' && item.requested.characterId === ref.id);
+      const assetPlaced = ref.kind === 'asset' && [...backgroundBindings, ...propBindings].some(item =>
+        item.binding === 'candidate-bound' && item.requested !== 'skip' &&
+        item.requested.kind === 'image' && item.requested.assetId === ref.id);
+      const dialogueMapped = ref.kind === 'dialogue' && row.targetShotId === ref.shotId && updatePlan?.rows.some(item =>
+        item.kind === 'dialogue' && item.targetId === ref.id && item.shotId === ref.shotId &&
+        (item.status === 'add' || item.status === 'update' || item.status === 'noop')) &&
+        finalShot?.dialogues.some(item => item.id === ref.id);
+      return { ...ref, binding: ref.status === 'resolved' && nativeConfirmed && (actorPlaced || assetPlaced || dialogueMapped)
+        ? 'candidate-bound' : 'unverified' };
+    });
+    const proposed = !block ? 'unavailable' : !block.scene.included ? 'skipped'
+      : update ? nativeRow?.status === 'add' ? 'add-candidate' : nativeRow?.status === 'update' ? 'update-candidate'
+        : nativeRow?.status === 'noop' ? 'no-change' : nativeRow?.status === 'retained' ? 'retained' : 'unavailable'
+      : block.scene.applicable && finalShot ? 'add-candidate' : 'unavailable';
+    return { ...row, references, sceneBindings, materialAuthorization, proposed,
+      ...(nativeRow ? { nativeUpdateStatus: nativeRow.status, nativeUpdateDetails: nativeRow.details ?? [] } : {}),
+      ...(block ? { title: finalShot?.name ?? block.scene.shotName, durationMs: finalShot?.durationMs ?? block.finalDurationMs,
+        missingOrConflicts: block.scene.issues,
+        mapping: { basis: update ? 'scratch-proposal' : 'creation-candidate',
+          ...(originalShot && finalShot ? { formalTarget: { shotId: originalShot.id,
+            layers: finalShot.layers.map(layer => ({
+              ...(originalShot.layers.some(original => original.id === layer.id) ? { layerId: layer.id } : {}),
+              source: layer.source,
+            })) } } : {}),
+          background: summarizeMatch(block.scene.background),
+          cast: block.scene.cast.map(item => summarizeMatch(item.match)), props: block.scene.props.map(item => summarizeMatch(item.match)) },
+        dialogues: block.dialogues.map(line => ({ ordinal: line.ordinal, draftRowId: line.draftRowId, text: line.text, speakerName: line.speakerName,
+          characterId: line.characterId, status: line.status, startMs: line.startMs, endMs: line.endMs, issue: line.issueMessage })),
+        performances: block.performances.map(action => ({ directiveId: action.directiveId, requested: action.raw,
+          status: action.status, startMs: action.startMs, endMs: action.endMs, issue: action.issueMessage })) } : {}) };
+  });
+  const updateRows = updatePlan?.rows.map(({ key, kind, label, status, shotId, targetId, details, candidates }) => ({
+    key, kind, label, status, shotId: project.shots.some(shot => shot.id === shotId) ? shotId : null,
+    targetId: status === 'add' ? null : targetId, details, candidates,
+  }));
+  const hasRestriction = (row: typeof shots[number]) =>
+    row.materialAuthorization.some(item => item.authorization === 'restricted') ||
+    row.sceneBindings.some(item => 'authorization' in item && item.authorization === 'restricted') ||
+    row.references.some(ref => ref.status === 'restricted');
+  const unresolved = shots.some(row => !['add-candidate', 'update-candidate', 'no-change'].includes(row.proposed) ||
+    hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
+    row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
+    row.requirements.some(requirement => requirement.required)) ||
+    !!updatePlan?.rows.some(row => row.status === 'retained' || row.status === 'remove-candidate');
+  const complete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
+    (!update || !!updatePlan && !updatePlan.hasIssues) && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
+  const localUpdate = !problems.length && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
+    !shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
+      row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
+      row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
+  const previewIndex = sheet.shots.findIndex(row => row.key === sheet.previewShotKey);
+  const previewBlocked = previewIndex >= 0 && !!shots[previewIndex] && hasRestriction(shots[previewIndex]!);
+  const previewProject = finalProject;
+  const previewId = update ? nativeShotRow(previewIndex)?.shotId : mapped?.blocks[previewIndex]?.scene.createdShotId;
+  return {
+    receipt: { status: 'planned', version: 2, source: sheet.source, operation: sheet.operation,
+      productionMode: sheet.productionMode, executionSupported: !!localUpdate, complete, strictReady: sheet.productionMode === 'strict' && complete,
+      shots, problems, ...(updateRows ? { updateRows } : {}),
+      ...(previewBlocked ? { previewBlockedReason: 'restricted-material' } : {}),
+      authorization: sheet.authorizationRefs.map(reference => ({ reference, status: 'unverified' })),
+      deliveryChecks: sheet.deliveryChecks.map(check => ({ check, status: 'not-run' })),
+      impact: { projectId: project.id, requestedShots: rows.length, existingTargets: rows.filter(row => row.targetShotId).length,
+        candidateNewShots: update ? updatePlan?.createdShotIds.length ?? 0 : mapped?.createdShotIds.length ?? 0, writtenShots: 0, externalOrders: 0, planRequests: 1, humanIdLookups: 'not-measured' } },
+    ...(localUpdate && { localUpdate }),
+    ...(creationAudio && !update && mapped && mapped.candidateProject && !problems.length ? { creation: {
+      project: captureGenesisScriptSource(mapped, undefined, JSON.stringify(sheet.source)),
+      shots: mapped.blocks.map((block, index) => ({ key: sheet.shots[index]!.key, shotId: block.scene.createdShotId })),
+      dialogues: mapped.dialogues.map(line => ({ ordinal: line.ordinal, shotId: line.shotId, dialogueId: line.dialogueId,
+        audioClipId: line.audioClipId, audioAssetId: finalProject?.shots.find(shot => shot.id === line.shotId)?.audioClips
+          .find(clip => clip.id === line.audioClipId)?.assetId ?? null, status: line.status })),
+    } } : {}),
+    preview: !previewBlocked && previewIndex >= 0 && previewProject && previewId && previewProject.shots.some(row => row.id === previewId)
+      ? { project: previewProject, shotId: previewId } : undefined,
+  };
+}
