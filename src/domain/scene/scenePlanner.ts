@@ -445,9 +445,10 @@ export function planAutoScenes(
 ): AutoScenePlan {
   const nativeServices = !options.shotService && !options.layerService;
   if (nativeServices && !isValidatedBatchSnapshot(project)) {
-    return withValidatedProjectBatch(project, (validatedRoot) =>
-      planAutoScenes(validatedRoot, draftBlocks, overrides, options),
-    );
+    const plan = withValidatedProjectBatch(project, validatedRoot =>
+      planAutoScenes(validatedRoot, draftBlocks, overrides, options));
+    // Apply checks the caller's snapshot identity to retain the preview's IDs.
+    return { ...plan, baseProject: project };
   }
   let candidate = project;
   // The native ShotService validates each append before the private layer edits.

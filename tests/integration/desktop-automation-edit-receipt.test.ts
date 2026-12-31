@@ -10,7 +10,7 @@ import { expect, it, vi } from 'vitest';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { executeDesktopAutomationEdit, readDesktopAutomationEditReceipt } from '../../src/renderer/shell/desktopAutomationEditReceipt';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS, DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS, DesktopAutomationCommandSchema, DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import { buildProjectWithAnimation, IDS } from '../unit/domain/testProject';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
@@ -65,8 +65,9 @@ it('recovers a missing renderer ACK from the real atomic edit, without replaying
         { name: 'character.parts.create', title: '新分件', parts }, temporal] };
     // Reject at the socket before dispatch, with a useful location but no payload echo.
     const batch = { name: 'batch', session, expectedRevision: revision };
-    expect(await send({ ...batch, operations: Array(33).fill(submit.operations[0]) }))
-      .toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringContaining('32') });
+    expect(DesktopAutomationCommandSchema.safeParse({ ...batch, operations: Array(128).fill(submit.operations[0]) }).success).toBe(true);
+    expect(await send({ ...batch, operations: Array(129).fill(submit.operations[0]) }))
+      .toMatchObject({ code: 'INVALID_REQUEST', message: expect.stringContaining('128') });
     const unsupported = await send({ ...batch, operations: [submit.operations[0],
       { name: 'mouth.cue', shotId: IDS.shot, layerId: IDS.layerChar,
         edit: { kind: 'set', timeMs: 125, state: 'open' } }] });

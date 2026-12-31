@@ -561,12 +561,13 @@ export function planScriptPerformance(
   rawInput: string,
   options: PlanScriptPerformanceOptions = {},
 ): ScriptPerformancePlan {
-  return withValidatedProjectBatch(project, (validatedBase) => {
+  const plan = withValidatedProjectBatch(project, (validatedBase) => {
     const slot = validatedBase.seriesTemplate?.spec.slots.find(row => row.kind === 'director');
     const inheritedDirection: ScriptDirection | undefined = options.inheritDirectorPreferences !== false && hasActiveDirectorPreferences(validatedBase) ?
       { styleId: (slot && validatedBase.seriesTemplate?.resolved?.[slot.id]) ?? slot?.defaultId ?? 'restrained', preferences: { baseStyle: 'inherit' } } : undefined;
     return planScriptPerformanceStyle(validatedBase, rawInput, { ...options, direction: options.direction ?? inheritedDirection });
   });
+  return { ...plan, baseProject: project };
 }
 
 function planScriptPerformanceStyle(
