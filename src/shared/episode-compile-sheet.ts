@@ -17,7 +17,7 @@ const requirement = z.strictObject({ key, kind: z.enum(['background', 'compositi
 detail: note, required: z.boolean() });
 const distinct = (rows: readonly { key: string }[]) => new Set(rows.map(row => row.key)).size === rows.length;
 
-/** V2 is a planning envelope over the existing Genesis script input; no external order or write command. */
+/** V2 uses the existing Genesis script input for planning and guarded local source updates; no external order. */
 export const EpisodeCompileMixedSheetSchema = z.strictObject({
   version: z.literal(2),
   source: z.strictObject({ key, version: note }),

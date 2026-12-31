@@ -1,10 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
-import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
+import { ShotService } from '../../src/domain/services/ShotService';
+import { DialogueService } from '../../src/domain/services/DialogueService';
+import { ProjectSchema } from '../../src/domain/models/project';
 import { buildProject, IDS } from './domain/testProject';
 
 const sessionId = crypto.randomUUID();
@@ -24,7 +27,8 @@ function setup(project = buildProject()) {
   const preview = vi.fn(() => true);
   const run = (input: unknown = sheet, mode = 'plan') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
     requestId: crypto.randomUUID(), sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
-    command: { name: 'episode.compile', mode, session: state.data.session, expectedRevision: before.revision, sheet: input },
+    command: DesktopAutomationSocketCommandSchema.parse({ name: 'episode.compile', mode, session: state.data.session,
+      expectedRevision: store.getSnapshot()!.revision, sheet: input }),
   }), preview);
   return { before, sheet, run, preview };
 }
@@ -33,6 +37,7 @@ afterEach(() => store.clear());
 it('plans a mixed sheet through native scene planning with stable source keys and explicit unsupported strict requirements', () => {
   const { before, run } = setup();
   const first = run();
+  if (!first.ok) throw Error(first.message);
   expect(first).toMatchObject({ ok: true, data: { changed: false, status: 'planned', complete: false,
     shots: [{ key: 'opening', fidelity: 'script-cast' }, { key: 'closeup', fidelity: 'director',
       references: [{ key: 'cast', status: 'resolved' }], requirements: [{ key: 'subtitle', status: 'unsupported' }] }] } });
@@ -40,7 +45,7 @@ it('plans a mixed sheet through native scene planning with stable source keys an
   expect(store.getSnapshot()).toBe(before);
 });
 
-it('rejects v2 apply, duplicate row identities and unknown fields before editing', () => {
+it('rejects v2 create apply, duplicate row identities and unknown fields before editing', () => {
   const { before, sheet, run } = setup();
   expect(() => run(sheet, 'apply')).toThrow();
   expect(() => run({ ...sheet, shots: [sheet.shots[0], sheet.shots[0]] })).toThrow();
@@ -266,4 +271,134 @@ it('uses current recording permission on the actual automatically matched dialog
       materialAuthorization: [{ role: 'audio', assetId: audio.id, authorization: 'restricted' }] }] } });
   expect(preview).not.toHaveBeenCalled();
   expect(store.getSnapshot()).toBe(before);
+});
+
+
+it('applies only the unambiguous existing generated edit, preserves a conflicting manual title, and replays after native reopen', async () => {
+  const { ProjectService } = await import('../../src/main/services/ProjectService');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const directory = await mkdtemp(join(tmpdir(), 'panda-episode-update-'));
+  try {
+    const service = new ProjectService();
+    const root = join(directory, 'episode.pandastage');
+    const initial = await service.create(root, { name: '剧本更新测试' });
+    const original = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), id: initial.project.id, shots: [] },
+      '镜头：甲\n时长：2000ms\n---\n镜头：乙\n时长：2000ms'))!;
+    const [a, b] = original.shots;
+    const source = original.genesisScriptSources![0]!;
+    const current = new ShotService().rename(original, b!.id, '导演手改乙');
+    const { before, run, sheet } = setup(current);
+    const request = { ...sheet, operation: 'update', expectedSourceOperationId: null, productionMode: 'draft',
+      update: { sourceId: source.id }, deliveryChecks: [], shots: [
+        { key: 'first', fidelity: 'script-cast', targetShotId: a!.id, script: '镜头：甲更新\n时长：2000ms' },
+        { key: 'second', fidelity: 'script-cast', targetShotId: b!.id, script: '镜头：乙更新\n时长：2000ms' },
+      ] };
+    const planned = run(request);
+    expect(planned).toMatchObject({ ok: true, data: { changed: false, executionSupported: true,
+      updateRows: expect.arrayContaining([expect.objectContaining({ shotId: a!.id, status: 'update' }),
+        expect.objectContaining({ shotId: b!.id, status: 'conflict' })]) } });
+    expect(store.getSnapshot()).toBe(before);
+    // The second baseline is omitted, not authorized for removal: strict
+    // cannot present that outstanding removal candidate as complete.
+    const omitted = { ...request, productionMode: 'strict', shots: [request.shots[0]] };
+    expect(run(omitted)).toMatchObject({ ok: true, data: { complete: false, strictReady: false,
+      updateRows: expect.arrayContaining([expect.objectContaining({ shotId: b!.id, status: 'remove-candidate' })]) } });
+    expect(run(omitted, 'apply')).toMatchObject({ ok: false });
+    expect(store.getSnapshot()).toBe(before);
+    expect(run({ ...request, productionMode: 'strict' }, 'apply')).toMatchObject({ ok: false });
+    expect(store.getSnapshot()).toBe(before);
+    const applied = run(request, 'apply');
+    expect(applied).toMatchObject({ ok: true, data: { changed: true, status: 'applied', sourceOperationId: expect.any(String),
+      impact: { writtenShots: 1 } } });
+    const after = store.getSnapshot()!;
+    expect(after.project.shots).toEqual([{ ...a!, name: '甲更新' }, current.shots[1]]);
+    expect(after.project.genesisScriptSources![0]!.shots.find(row => row.shotId === b!.id)!.scriptName).toBe('乙');
+    expect(run(request, 'apply')).toMatchObject({ ok: true, data: { changed: false, status: 'reused',
+      originalCompletion: 'unknown', currentPlan: { complete: false, updateRows: expect.arrayContaining([
+        expect.objectContaining({ shotId: b!.id, status: 'conflict' }),
+      ]) } } });
+    expect(store.getSnapshot()).toBe(after);
+    expect(run({ ...request, shots: [{ ...request.shots[0], script: '镜头：错误过期\n时长：2000ms' }, request.shots[1]] }, 'apply'))
+      .toMatchObject({ ok: false });
+    expect(store.getSnapshot()).toBe(after);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(before.project);
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()!.project.shots).toEqual(after.project.shots);
+    await service.save(root, after.project);
+    const reopened = (await service.open(root)).project;
+    expect(reopened.id).toBe(after.project.id);
+    const reopenedSetup = setup(reopened);
+    const reopenedBefore = store.getSnapshot()!;
+    expect(reopenedSetup.run(request, 'apply')).toMatchObject({ ok: true, data: { changed: false, status: 'reused',
+      originalCompletion: 'unknown', currentPlan: { complete: false, updateRows: expect.arrayContaining([
+        expect.objectContaining({ shotId: b!.id, status: 'conflict' }),
+      ]) } } });
+    expect(store.getSnapshot()).toBe(reopenedBefore);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+
+it('updates only existing unrecorded mapped dialogue text on the source and reports both editorial appearances', () => {
+  const raw = '镜头：原镜\n时长：3000ms\n对白：\n旁白：原句。';
+  const base = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] }, raw))!;
+  const shot = base.shots[0]!;
+  const line = shot.dialogues[0]!;
+  const source = base.genesisScriptSources![0]!;
+  const sequenceId = crypto.randomUUID();
+  const occurrences = [crypto.randomUUID(), crypto.randomUUID()].map(id => ({ id, shotId: shot.id, sourceInMs: 0, sourceOutMs: 2000 }));
+  const current = { ...base, editorialSequences: [{ id: sequenceId, name: '同镜两次', occurrences }] };
+  const { before, run, sheet } = setup(current);
+  const update = { ...sheet, operation: 'update', expectedSourceOperationId: null, productionMode: 'draft',
+    update: { sourceId: source.id, dialogues: { 1: line.id } }, deliveryChecks: [], shots: [
+      { key: 'opening', fidelity: 'script-cast', targetShotId: shot.id, script: raw.replace('原句。', '改句。') },
+    ] };
+  expect(run(update)).toMatchObject({ ok: true, data: { executionSupported: true, changed: false } });
+  expect(run(update, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', impact: { writtenShots: 1,
+    affectedOccurrences: occurrences.map(row => ({ sequenceId, occurrenceId: row.id, shotId: shot.id })) } } });
+  const after = store.getSnapshot()!;
+  expect(after.project.shots[0]).toEqual({ ...shot, dialogues: [{ ...line, text: '改句。' }] });
+  expect(after.project.editorialSequences).toEqual(before.project.editorialSequences);
+  expect(after.project.assets).toEqual(before.project.assets);
+  expect(run(update, 'apply')).toMatchObject({ ok: true, data: { changed: false, status: 'reused' } });
+  expect(store.getSnapshot()).toBe(after);
+  const refreshed = { ...update, expectedSourceOperationId: after.project.genesisScriptSources![0]!.lastOperationId };
+  expect(run(refreshed, 'apply')).toMatchObject({ ok: true, data: { changed: false } });
+  expect(store.getSnapshot()).toBe(after);
+});
+
+it('strictly applies a complete existing title update without changing whole-project assets or timing', () => {
+  const original = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    '镜头：原镜\n时长：2000ms'))!;
+  const { run, sheet, before } = setup(original);
+  const request = { ...sheet, operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: original.genesisScriptSources![0]!.id }, deliveryChecks: [], shots: [{
+      key: 'opening', fidelity: 'script-cast', targetShotId: original.shots[0]!.id, script: '镜头：新镜\n时长：2000ms',
+    }] };
+  expect(run(request)).toMatchObject({ ok: true, data: { executionSupported: true, strictReady: true } });
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { changed: true, status: 'applied' } });
+  expect(store.getSnapshot()!.project.shots).toEqual([{ ...before.project.shots[0]!, name: '新镜' }]);
+  expect(store.getSnapshot()!.project.assets).toEqual(before.project.assets);
+});
+
+it('does not apply a changed recorded line through the local metadata-only lane', () => {
+  const raw = '镜头：原镜\n时长：3000ms\n对白：\n旁白：原句。';
+  const base = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] }, raw))!;
+  const shot = base.shots[0]!;
+  const line = shot.dialogues[0]!;
+  const asset = { id: crypto.randomUUID(), kind: 'audio', name: '原录音', mimeType: 'audio/wav',
+    relativePath: 'assets/original.wav', durationMs: 800, sha256: 'f'.repeat(64) };
+  const original = new DialogueService().bindAudio(ProjectSchema.parse({ ...base, assets: [...base.assets, asset] }),
+    { shotId: shot.id, dialogueId: line.id, assetId: asset.id });
+  const { run, sheet, before } = setup(original);
+  const request = { ...sheet, operation: 'update', expectedSourceOperationId: null, productionMode: 'draft',
+    update: { sourceId: original.genesisScriptSources![0]!.id, dialogues: { 1: line.id } }, deliveryChecks: [], shots: [{
+      key: 'opening', fidelity: 'script-cast', targetShotId: shot.id, script: raw.replace('原句。', '不能保留旧声的新句。'),
+    }] };
+  expect(run(request)).toMatchObject({ ok: true, data: { executionSupported: false, changed: false } });
+  expect(run(request, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+  expect(before.project.shots[0]!.dialogues[0]!.audioClipId).toBeTruthy();
 });

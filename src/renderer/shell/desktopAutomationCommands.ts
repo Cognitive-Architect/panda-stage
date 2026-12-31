@@ -37,7 +37,7 @@ import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnSe
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import { retakeEpisode } from './desktopAutomationRetake';
-import { planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
+import { mixedEpisodeUpdateOperationId, planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
 import { compileEpisodeScene } from './desktopAutomationEpisode';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
 import { forkVerticalCut, planVerticalInsert, removeVerticalInsert, verticalCutDigest, verticalCutPreview } from '../../domain/services/VerticalCutService';
@@ -225,7 +225,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
-    scriptSources: project.genesisScriptSources?.map(source => ({ id: source.id, name: source.name,
+    scriptSources: project.genesisScriptSources?.map(source => ({ id: source.id, name: source.name, lastOperationId: source.lastOperationId ?? null,
       shots: source.shots.map(shot => ({ id: shot.shotId, name: shot.name,
         dialogues: shot.dialogues.map(line => ({ id: line.dialogueId, text: line.text })),
         performances: shot.performances.map(row => ({ id: row.id, dialogueId: row.dialogueId, layerId: row.layerId })),
@@ -598,12 +598,49 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     }
     if (command.name === 'episode.compile') {
       if (command.sheet.version === 2) {
-        if (command.mode !== 'plan' || command.shotId !== undefined)
-          return fail('INVALID_REQUEST', '整集制作单只支持计划模式。');
-        const plan = planMixedEpisodeSheet(current.project, command.sheet);
+        const sheet = command.sheet;
+        if (command.shotId !== undefined || command.mode === 'apply' && sheet.operation !== 'update')
+          return fail('INVALID_REQUEST', '新建整集在编辑器只支持计划模式。');
+        const source = current.project.genesisScriptSources?.find(row => row.id === sheet.update?.sourceId);
+        const sourceOperationId = mixedEpisodeUpdateOperationId(current.project, sheet);
+        if (command.mode === 'apply' && source?.lastOperationId === sourceOperationId) {
+          // Only the last accepted operation identity is durable. Recompute
+          // outstanding rows read-only against the current source version;
+          // never claim the previous draft was complete or still matches.
+          let currentPlan: ReturnType<typeof planMixedEpisodeSheet>['receipt'] | undefined;
+          try {
+            currentPlan = planMixedEpisodeSheet(current.project, { ...sheet, expectedSourceOperationId: sourceOperationId }).receipt;
+          } catch { /* Prior admission is still known; current gaps are not. */ }
+          if (Date.now() >= request.deadlineMs) currentPlan = undefined;
+          return outcome(current.revision, { status: 'reused', sourceId: source.id, sourceOperationId,
+            replayed: true, writtenShots: 0, originalCompletion: 'unknown',
+            ...(currentPlan ? { currentPlan } : { currentPlanStatus: 'unavailable' }),
+            message: '已认回最后一次采纳凭据，原单完整度未留存；当前差额如上，不重新写入。' });
+        }
+        if (command.mode === 'apply' && (!source || (source.lastOperationId ?? null) !== sheet.expectedSourceOperationId))
+          return fail('REVISION_CONFLICT', '保存的剧本来源或来源操作版本不匹配。');
+        const plan = planMixedEpisodeSheet(current.project, sheet);
         if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '制作单已超时，未写入镜头。');
-        const previewed = !!(plan.preview && previewDraft(plan.preview.project, plan.preview.shotId));
-        return outcome(current.revision, { ...plan.receipt, previewed });
+        if (command.mode === 'plan') {
+          const previewed = !!(plan.preview && previewDraft(plan.preview.project, plan.preview.shotId));
+          return outcome(current.revision, { ...plan.receipt, previewed });
+        }
+        if (!plan.localUpdate || sheet.productionMode === 'strict' && !plan.receipt.complete)
+          return fail('INVALID_REQUEST', '本次更新含尚未支持的素材、录音、时序或未解决要求，请先核对计划。');
+        const { project, changedShotIds } = plan.localUpdate;
+        if (!changedShotIds.length) return outcome(current.revision, { ...plan.receipt,
+          status: plan.receipt.complete ? 'reused' : 'retained', sourceId: source!.id,
+          sourceOperationId: source!.lastOperationId ?? null });
+        editorProjectStore.editProject(() => ({ ...project, genesisScriptSources: project.genesisScriptSources?.map(row =>
+          row.id === source!.id ? { ...row, lastOperationId: sourceOperationId } : row) }), {
+          label: '采纳整集制作单修改', guard: { snapshot: current, projectInstanceId: command.session.instanceId,
+            onStale: () => Error('工程已变更，请重新预览剧本差异。') },
+        });
+        return outcome(current.revision, { ...plan.receipt, status: 'applied', sourceId: source!.id, sourceOperationId,
+          impact: { ...plan.receipt.impact, writtenShots: changedShotIds.length,
+            affectedOccurrences: (current.project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
+              .filter(occurrence => changedShotIds.includes(occurrence.shotId))
+              .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId }))) }, changedShotIds });
       }
       if (!command.shotId) return fail('INVALID_REQUEST', '旧制作单要求镜头编号。');
       const result = compileEpisodeScene(current.project, { ...command, shotId: command.shotId, sheet: command.sheet }, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);

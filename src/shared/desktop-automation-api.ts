@@ -1258,8 +1258,8 @@ const EpisodeCompileEditorCommand = z.strictObject({ name: z.literal('episode.co
         values: transformKeyframeValues })).max(100).optional(),
     }), EpisodeCompileMixedSheetSchema]),
   }).superRefine((command, ctx) => {
-    if (command.sheet.version === 2 && (command.mode !== 'plan' || command.shotId !== undefined))
-      ctx.addIssue({ code: 'custom', path: ['mode'], message: 'Version 2 requires plan mode and per-shot targets.' });
+    if (command.sheet.version === 2 && (command.shotId !== undefined || command.mode === 'apply' && command.sheet.operation !== 'update'))
+      ctx.addIssue({ code: 'custom', path: ['mode'], message: 'Version 2 requires per-shot targets; only existing-source updates may apply.' });
     if (command.sheet.version === 1 && !command.shotId)
       ctx.addIssue({ code: 'custom', path: ['shotId'], message: 'Version 1 requires a Shot ID.' });
   });

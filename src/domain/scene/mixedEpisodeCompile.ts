@@ -1,12 +1,18 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { areJsonValuesEqual } from '../../shared/json-value-equality';
+import { stableReceiptJson } from './stable-receipt-json';
 import type { EpisodeCompileMixedSheet } from '../../shared/episode-compile-sheet';
 import type { Asset } from '../models/asset';
 import type { Project } from '../models/project';
 import { recordingPermission } from '../models/eventSound';
 import { readImageSourceEvidence } from '../services/PartSourceEvidenceService';
+import { isNarratorDialogue } from '../models/dialogue';
+import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { assertShotEditable } from '../models/shotFinal';
 import { planScriptPerformance } from './scriptPerformancePlanner';
 import { parseScriptSceneInput } from './scriptPerformanceInput';
-import { captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
+import { applyGenesisScriptUpdate, captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
 
 type SheetRow = EpisodeCompileMixedSheet['shots'][number];
 
@@ -41,6 +47,55 @@ function referenceStatus(project: Project, ref: NonNullable<SheetRow['references
     case 'occurrence': return project.editorialSequences?.find(row => row.id === ref.sequenceId)?.occurrences
       .some(row => row.id === ref.id && row.shotId === ref.shotId) ? 'resolved' : 'missing';
   }
+}
+
+/** The local apply lane has no file/materialization authority. Admit only edits
+ * to existing generated shot names and unrecorded dialogue text. Verify the
+ * actual native candidate rather than promising support for scratch slots. */
+function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
+  plan: ReturnType<typeof planGenesisScriptUpdate> | undefined) {
+  if (!plan || !sheet.update || sheet.update.scope || sheet.update.sourceRevision ||
+      sheet.update.removals?.length || sheet.shots.some(row => !row.targetShotId) ||
+      Object.values(sheet.update.dialogues ?? {}).some(id => id === null) ||
+      Object.values(sheet.update.performances ?? {}).some(id => id === null) ||
+      plan.createdShotIds.length) return undefined;
+  const candidate = applyGenesisScriptUpdate(project, plan);
+  const { shots: before, genesisScriptSources: oldSources, updatedAt: oldTime, ...original } = project;
+  const { shots: after, genesisScriptSources: nextSources, updatedAt: nextTime, ...edited } = candidate;
+  // Only the selected provenance owner may differ; timestamps are bookkeeping.
+  void oldTime; void nextTime;
+  if (!areJsonValuesEqual(original, edited) ||
+      !areJsonValuesEqual(oldSources?.filter(source => source.id !== plan.sourceId),
+        nextSources?.filter(source => source.id !== plan.sourceId)) ||
+      before.length !== after.length) return undefined;
+  const targets = new Set(sheet.shots.map(row => row.targetShotId));
+  const changedShotIds: string[] = [];
+  for (const [index, shot] of before.entries()) {
+    const next = after[index]!;
+    if (areJsonValuesEqual(shot, next)) continue;
+    if (!targets.has(shot.id) || shot.id !== next.id ||
+        project.shotTakes?.some(set => set.shotId === shot.id) ||
+        next.dialogues.length !== shot.dialogues.length) return undefined;
+    const expectedDialogues = shot.dialogues.map((line, index) => {
+      const proposed = next.dialogues[index]!;
+      // Recorded lines and locked speakers require the focused retake path.
+      const speaker = resolveDialogueSpeakerLayer(shot, line);
+      const editable = !line.audioClipId && !line.preparedAudio && !line.voiceSplice && !shot.sharedSceneLink &&
+        (isNarratorDialogue(line) || !!speaker && !speaker.locked);
+      return editable ? { ...line, text: proposed.text } : line;
+    });
+    if (!areJsonValuesEqual({ ...shot, name: next.name, dialogues: expectedDialogues }, next)) return undefined;
+    changedShotIds.push(shot.id);
+  }
+  return { project: changedShotIds.length ? candidate : project, changedShotIds };
+}
+
+export function mixedEpisodeUpdateOperationId(project: Project, sheet: EpisodeCompileMixedSheet): string {
+  // Match only the exact canonical input including expected source version.
+  // The existing source operation ID is the durable receipt, not a replayable
+  // request. A changed input cannot claim completion under that identity.
+  const hex = bytesToHex(sha256(stableReceiptJson(['flashcut-editor-update-v2', project.id, sheet])));
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 /** Compose the same in-memory native scene/source planner without committing its candidate.
@@ -269,22 +324,27 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
     row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
     row.requirements.some(requirement => requirement.required)) ||
-    !!updatePlan?.rows.some(row => row.status === 'retained');
+    !!updatePlan?.rows.some(row => row.status === 'retained' || row.status === 'remove-candidate');
   const complete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
     (!update || !!updatePlan && !updatePlan.hasIssues) && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
+  const localUpdate = !problems.length && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
+    !shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
+      row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
+      row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
   const previewIndex = sheet.shots.findIndex(row => row.key === sheet.previewShotKey);
   const previewBlocked = previewIndex >= 0 && !!shots[previewIndex] && hasRestriction(shots[previewIndex]!);
   const previewProject = finalProject;
   const previewId = update ? nativeShotRow(previewIndex)?.shotId : mapped?.blocks[previewIndex]?.scene.createdShotId;
   return {
     receipt: { status: 'planned', version: 2, source: sheet.source, operation: sheet.operation,
-      productionMode: sheet.productionMode, executionSupported: false, complete, strictReady: sheet.productionMode === 'strict' && complete,
+      productionMode: sheet.productionMode, executionSupported: !!localUpdate, complete, strictReady: sheet.productionMode === 'strict' && complete,
       shots, problems, ...(updateRows ? { updateRows } : {}),
       ...(previewBlocked ? { previewBlockedReason: 'restricted-material' } : {}),
       authorization: sheet.authorizationRefs.map(reference => ({ reference, status: 'unverified' })),
       deliveryChecks: sheet.deliveryChecks.map(check => ({ check, status: 'not-run' })),
       impact: { projectId: project.id, requestedShots: rows.length, existingTargets: rows.filter(row => row.targetShotId).length,
         candidateNewShots: update ? updatePlan?.createdShotIds.length ?? 0 : mapped?.createdShotIds.length ?? 0, writtenShots: 0, externalOrders: 0, planRequests: 1, humanIdLookups: 'not-measured' } },
+    ...(localUpdate && { localUpdate }),
     ...(creationAudio && !update && mapped && mapped.candidateProject && !problems.length ? { creation: {
       project: captureGenesisScriptSource(mapped, undefined, JSON.stringify(sheet.source)),
       shots: mapped.blocks.map((block, index) => ({ key: sheet.shots[index]!.key, shotId: block.scene.createdShotId })),
