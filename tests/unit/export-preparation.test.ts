@@ -20,6 +20,8 @@ import {
   realpath,
   rename,
   rm,
+  symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -931,6 +933,17 @@ it('freezes actual image and recording bytes before source replacement and ident
       frozen.mediaManifest.find(entry => entry.assetId === assetId)!.contentRelativePath);
     await writeFile(privateFile(bg.id), replacement);
     await writeFile(privateFile(soundId), changedAudio);
+    // A junction at the media directory must not redirect a repair.
+    const media = path.dirname(privateFile(bg.id)), moved = path.join(fixture.root, 'moved-media');
+    await rename(media, moved);
+    await symlink(moved, media, 'junction');
+    try {
+      await expect(store().acquire(frozen.snapshotId, jobId)).rejects.toThrow('FROZEN_MEDIA_UNAVAILABLE');
+      expect(await readFile(path.join(moved, path.basename(privateFile(bg.id))))).toEqual(Buffer.from(replacement));
+    } finally {
+      await unlink(media);
+      await rename(moved, media);
+    }
     const repaired = await store().acquire(frozen.snapshotId, jobId);
     expect(Buffer.from(await readFrozenMediaBytes(repaired.media.find(m => m.assetId === bg.id)!))).toEqual(Buffer.from(png));
     expect(Buffer.from(await readFrozenMediaBytes(repaired.media.find(m => m.assetId === soundId)!))).toEqual(wav);

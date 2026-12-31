@@ -9,6 +9,7 @@ import {
   type ExportPreparationMediaManifestEntry,
 } from '../../shared/export-preparation-types';
 import { pinOwnedDirectory } from './owned-directory';
+import { canonicalPortableProjectRoot } from './portable-project-seal';
 import { resolveProjectAssetPath } from './project-asset-path';
 import { selectedSourceVersion } from './selected-source-version';
 
@@ -86,8 +87,11 @@ export async function readFrozenAssetFile(target: string, mimeType: string, expe
 /** A fresh copy replaces only the job's damaged leaf. Never write through a link
  * or rebind a deferred audio/video read to the editable project. */
 export async function restoreFrozenAssetFile(directory: string, projectRoot: string, entry: ExportPreparationMediaManifestEntry) {
-  const target = frozenAssetPath(directory, entry.contentHandleId, entry.mimeType);
-  const folder = path.dirname(target);
+  // TEMP can contain a Windows 8.3 ancestor. Resolve only verified directory
+  // aliases, then pin and write through that same canonical path.
+  const requested = frozenAssetPath(directory, entry.contentHandleId, entry.mimeType);
+  const folder = await canonicalPortableProjectRoot(path.dirname(requested));
+  const target = path.join(folder, path.basename(requested));
   const assertCurrent = pinOwnedDirectory(folder);
   const targetVersion = () => {
     const info = lstatSync(target, { bigint: true, throwIfNoEntry: false });
