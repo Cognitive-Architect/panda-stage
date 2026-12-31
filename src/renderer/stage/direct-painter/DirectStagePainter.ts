@@ -25,6 +25,7 @@ import { CachedSubtitlePainter, textBaselineOffset } from './subtitleDirectCanva
 export interface DirectPaintFrameOptions {
   readonly camera?: CameraView | null;
   readonly solidClear?: boolean;
+  readonly cacheBackground?: boolean;
   readonly backgroundColor?: string;
   readonly pixelRatio?: number;
   readonly showStageLabel?: boolean;
@@ -334,6 +335,7 @@ class WebGL2PinWarpAccelerator {
  */
 export class DirectStagePainter {
   private mediaGeneration = 0;
+  private background?: { image: CanvasImageSource; key: string; surface?: OffscreenCanvas };
   private readonly imagesByAssetId = new Map<string,
     | { image: ImageBitmap; owned: true; url?: string }
     | { image: CanvasImageSource; owned: false; url?: undefined }
@@ -373,6 +375,7 @@ export class DirectStagePainter {
   private releaseAsset(assetId: string): void {
     const asset = this.imagesByAssetId.get(assetId);
     if (!asset) return;
+    if (this.background?.image === asset.image) this.background = undefined;
     this.imagesByAssetId.delete(assetId);
     this.imageSourceMap.delete(assetId);
     this.webglPinWarp.releaseTexture(asset.image);
@@ -506,7 +509,7 @@ export class DirectStagePainter {
       : null;
     for (const layer of model.layers) {
       const hiddenPartIds = occlusionSplit?.hiddenPartIdsByCharacterId.get(layer.id);
-      this.paintLayer(ctx, layer, model, options.camera ?? null, hiddenPartIds);
+      this.paintLayer(ctx, layer, model, options.camera ?? null, hiddenPartIds, undefined, options.cacheBackground);
       const frontOverlays = occlusionSplit?.frontOverlaysAfterPropId.get(layer.id);
       if (frontOverlays && layerById) {
         for (const overlay of frontOverlays) {
@@ -558,6 +561,34 @@ export class DirectStagePainter {
     }
   }
 
+  // The output clip stays on the destination. Cache only the projected
+  // image, never a composite containing actors, captions or other layers.
+  private paintBackground(ctx: DirectCanvas2D, image: CanvasImageSource, width: number, height: number): boolean {
+    const { a, b, c, d, e, f } = ctx.getTransform();
+    const { width: w, height: h } = ctx.canvas;
+    const key = [w, h, width, height, a, b, c, d, e, f].join(',');
+    const prior = this.background;
+    if (!prior || prior.image !== image || prior.key !== key) {
+      this.background = { image, key };
+      return false;
+    }
+    // A moving camera pays no extra rasterization. Only the second
+    // identical projection creates a single output-sized backing store.
+    if (!prior.surface) {
+      try {
+        const surface = new OffscreenCanvas(w, h);
+        const local = surface.getContext('2d');
+        if (!local) return false;
+        local.setTransform(a, b, c, d, e, f);
+        local.drawImage(image, 0, 0, width, height);
+        prior.surface = surface;
+      } catch { return false; }
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(prior.surface, 0, 0);
+    return true;
+  }
+
   private paintLayer(
     ctx: DirectCanvas2D,
     layer: StageRenderLayer,
@@ -565,6 +596,7 @@ export class DirectStagePainter {
     camera: CameraView | null,
     hiddenPartIds?: ReadonlySet<string>,
     cacheLayerIdOverride?: string,
+    cacheBackground = false,
   ): void {
     const render = layer.render;
     if (!render.visible || render.opacity <= 0) return;
@@ -591,7 +623,10 @@ export class DirectStagePainter {
       if (img) {
         applyKonvaTransform(ctx, render);
         ctx.globalAlpha *= render.opacity;
-        ctx.drawImage(img, 0, 0, render.width, render.height);
+        if (!(cacheBackground && render.isBackground && ctx.globalAlpha === 1 &&
+            this.paintBackground(ctx, img, render.width, render.height))) {
+          ctx.drawImage(img, 0, 0, render.width, render.height);
+        }
       }
       ctx.restore();
       return;
@@ -941,6 +976,7 @@ export class DirectStagePainter {
   }
 
   clearCaches(retainEffects = false): void {
+    this.background = undefined;
     if (!retainEffects) {
       this.effectsPool.clear();
       this.prevPartKeysByLayerId.clear();

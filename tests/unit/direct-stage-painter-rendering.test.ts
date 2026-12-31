@@ -33,6 +33,35 @@ function bitmap() {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('uses the same projected backdrop only at exactly the same camera transform', () => {
+  const { model, assetId } = singleImageModel();
+  const layer = model.layers[0]!;
+  const frame = { ...model, layers: [{ ...layer, render: { ...layer.render, isBackground: true } }] };
+  const painter = new DirectStagePainter();
+  const image = bitmap() as unknown as ImageBitmap;
+  painter.setAssetBitmap(assetId, image);
+  const { ctx, canvas, drawImage } = frameTarget();
+  const local = frameTarget();
+  let x = 0;
+  Object.assign(ctx, { canvas, getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: x, f: 0 }) });
+  vi.stubGlobal('OffscreenCanvas', class {
+    constructor(readonly width: number, readonly height: number) {}
+    getContext() { return local.ctx; }
+  });
+  const paint = () => painter.paintFrame(canvas, frame, { cacheBackground: true });
+  paint(); paint(); paint();
+  expect(local.drawImage).toHaveBeenCalledTimes(1);
+  expect(drawImage.mock.lastCall?.[0]).not.toBe(image);
+  x += 0.0001;
+  paint();
+  expect(drawImage.mock.lastCall?.[0]).toBe(image);
+  const replacement = bitmap() as unknown as ImageBitmap;
+  painter.setAssetBitmap(assetId, replacement);
+  paint();
+  expect(drawImage.mock.lastCall?.[0]).toBe(replacement);
+  painter.dispose();
+});
+
 it('encodes a lone PNG and shares a repeated frame only within a multi-frame chunk', async () => {
   const scope = {
     postMessage: noop as (value: unknown) => void,

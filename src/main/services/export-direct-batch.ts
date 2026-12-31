@@ -33,7 +33,7 @@ import {
   SEGMENT_CACHE_BYTES,
 } from './export-cache-budget';
 import { EncodedExportCheckpoint, stageTrack, stampDeliveryTime } from './export-encoded-checkpoint';
-import { frozenVisualInputs, pictureSettings, shotVisualCommon } from './export-visual-inputs';
+import { frozenVisualInputs, pictureSettings, shotVisualInputs } from './export-visual-inputs';
 import { inspectIndependentMp4Bytes } from './mp4-inspector';
 import { buildFaststartMp4, concatIndependentMp4Files } from './mp4-muxer';
 
@@ -60,6 +60,7 @@ export interface DirectBatchSegmentPlan {
   readonly cacheable: boolean;
   readonly priority: boolean;
   readonly spec: ExportVideoBatchSegmentSpec;
+  readonly imageIds?: readonly string[];
 }
 
 export interface DirectBatchRunResult {
@@ -178,6 +179,7 @@ export async function planDirectBatchSegments(
   let index = 0;
   let currentShotId: string | undefined;
   let currentCommon = '';
+  let scoped: ReturnType<typeof shotVisualInputs>;
   let keyFor: ((times: number[]) => string) | undefined;
   let shotGroups: ProjectFrameScheduleEntry[][] = [];
 
@@ -221,6 +223,7 @@ export async function planDirectBatchSegments(
         cacheKey,
         cacheable: cacheableAll,
         priority: cacheableAll && approved.has(currentShotId),
+        ...(scoped && { imageIds: scoped.imageIds }),
         spec: {
           segmentIndex,
           frames: group.map((f) => ({
@@ -245,17 +248,11 @@ export async function planDirectBatchSegments(
       const sourceShot = sources.get(frame.shotId) ?? originals.get(frame.shotId);
       const originalShot = originals.get(frame.shotId);
       if (!sourceShot || !originalShot) return undefined;
-      let scopedCommon: string | undefined;
-      if (cacheableAll) {
-        try {
-          scopedCommon = shotVisualCommon(candidate, visual, originalShot);
-        } catch {
-          scopedCommon = undefined;
-        }
-      }
+      try { scoped = cacheableAll ? shotVisualInputs(candidate, visual, originalShot) : undefined; }
+      catch { scoped = undefined; }
       currentCommon = hash([
         'direct-webcodecs-common-v2',
-        scopedCommon ?? visual.common,
+        scoped?.common ?? visual.common,
         route,
         encoderIdentity,
         settings,
@@ -530,6 +527,9 @@ export async function runDirectWebCodecsBatch(options: {
 
   // Also link any same-job repeated segments whose master was restored from cache.
   const missingSpecs: ExportVideoBatchSegmentSpec[] = [];
+  // Continuations share one frozen media set. Use the union of every
+  // missing segment, including late batches, or keep all if any scope is unknown.
+  let neededImages: Set<string> | undefined = new Set();
   const sameJobPendingLinks: Array<{ plan: DirectBatchSegmentPlan; repeatOf: number }> = [];
   for (const item of slotAssignments) {
     if (restoredSet.has(item.plan.segmentIndex)) continue;
@@ -557,6 +557,8 @@ export async function runDirectWebCodecsBatch(options: {
       }
     }
     missingSpecs.push(item.plan.spec);
+    if (!item.plan.imageIds) neededImages = undefined;
+    else if (neededImages) for (const id of item.plan.imageIds) neededImages.add(id);
   }
   if (idle && options.idleOrder && options.idleOrder !== layout) {
     const rank = new Map(options.idleOrder.map((row, index) => [row.segmentIndex, index]));
@@ -588,6 +590,8 @@ export async function runDirectWebCodecsBatch(options: {
 
   // 2. Encode only missing segments. The idle plan still seals bounded batches.
   if (missingSpecs.length > 0) {
+    const selected = neededImages;
+    const batchMedia = selected && completedFrames > 0 ? media?.filter(row => selected.has(row.assetId)) : media;
     let previousRequestId: string | undefined;
     let balancedLimit = 4;
     for (let batchStart = 0; batchStart < missingSpecs.length;) {
@@ -617,7 +621,7 @@ export async function runDirectWebCodecsBatch(options: {
           ...(solidClear ? { solidClear: true } : {}),
           bitrateKbps,
           ...(cap !== undefined ? { maxWorkers: cap } : {}),
-          media,
+          media: batchMedia,
           segments: sliceSpecs,
         },
         signal,

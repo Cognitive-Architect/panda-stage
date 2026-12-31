@@ -244,10 +244,16 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       const outputPath = path.join(root, 'repaired.mp4');
       await mkdir(dir3);
       const repaired = await runDirectWebCodecsBatch({
-        jobId: '00000000-0000-4000-8000-000000000012', input: fakeInput, layout,
+        jobId: '00000000-0000-4000-8000-000000000012', input: fakeInput,
+        layout: layout.map((row, i) => ({ ...row, imageIds: i ? ['saved'] : ['face', 'mouth'] })),
         directory: dir3, outputPath, cacheRoot, cacheOwner: 'test-owner', bitrateKbps: 1500,
-        solidClear: true, media: [], renderSettings: fakeInput.candidate.renderSettings,
-        encodeDirectVideoBatch: mockEncode, fs: { cleanupFinalOutputStaging: async () => undefined },
+        solidClear: true, renderSettings: fakeInput.candidate.renderSettings,
+        media: ['face', 'mouth', 'saved'].map(assetId => ({ assetId, mimeType: 'image/png', bytes: new Uint8Array([1]) })),
+        encodeDirectVideoBatch: req => {
+          expect(req.media?.map(row => row.assetId)).toEqual(['face', 'mouth']);
+          return mockEncode(req);
+        },
+        fs: { cleanupFinalOutputStaging: async () => undefined },
         signal: new AbortController().signal, verifyRoute: () => true,
       });
       expect(repaired).toMatchObject({

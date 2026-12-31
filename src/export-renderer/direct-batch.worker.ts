@@ -342,7 +342,9 @@ async function runVideoEncoderPass(
     remainingRuns.set(run.signature, (remainingRuns.get(run.signature) ?? 0) + 1);
   }
   const retained = new Map<string, VideoFrame>();
-  const maxRetained = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
+  const slots = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
+  const cacheBackground = slots >= 4;
+  const maxRetained = slots - (cacheBackground ? 1 : 0);
   try {
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
@@ -356,6 +358,7 @@ async function runVideoEncoderPass(
         await ensureFontsLoaded(run.captions);
         const paintT0 = performance.now();
         painter.paintFrame(canvas, run.model, {
+          cacheBackground,
           camera: run.camera,
           directOutput: currentViewport,
           solidClear: currentSolidClear,

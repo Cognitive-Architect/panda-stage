@@ -65,11 +65,11 @@ function visualCatalog(project: Project) {
 
 /** Per-shot visual dependencies for independent segments so an unrelated shot's
  * image, dialogue, or silence map in another scope cannot invalidate this shot. */
-export function shotVisualCommon(
+export function shotVisualInputs(
   candidate: FrozenExportInput['candidate'],
   visual: Extract<ReturnType<typeof visualManifest>, { common: string }>,
   shot: Shot,
-): string | undefined {
+) {
   const { project } = candidate;
   if (editorialSequence(project)) return undefined;
   // Collect skin image assets explicitly for characters used in this shot so
@@ -133,12 +133,17 @@ export function shotVisualCommon(
   const shotAssets = sortedIds.map(id => assetsById.get(id)).filter(Boolean);
   const shotImages = sortedIds.map(id => [id, visual.images.get(id)!] as const);
   const hasDialogue = shot.dialogues.length > 0;
-  return digest([
+  const common = digest([
     'shot-visual-inputs-v1', visualCatalog(project), candidate.cameraMode,
     hasDialogue ? visual.fontSession : null,
     shotAssets,
     shotImages,
   ]);
+  return { common, imageIds: sortedIds };
+}
+
+export function shotVisualCommon(...args: Parameters<typeof shotVisualInputs>) {
+  return shotVisualInputs(...args)?.common;
 }
 
 /** Metadata alone suffices for an estimate. Formal restoration always goes
