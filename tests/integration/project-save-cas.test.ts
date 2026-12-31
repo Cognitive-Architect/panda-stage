@@ -3,12 +3,13 @@ import {
   readFile,
   readdir,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, migrateProject, type Project } from '../../src/domain';
+import { ProjectSchema, ShotService, migrateProject, type Project } from '../../src/domain';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import {
   ProjectFileSystemService,
@@ -110,6 +111,64 @@ afterEach(async () => {
 });
 
 describe('generic project save Main-side CAS', () => {
+  it('excludes a second writer using the same physical project until the replacement finishes', async () => {
+    const root = await createRoot();
+    const other = new ProjectService();
+    const { project } = await other.create(root, { name: 'Writers' });
+    const alias = path.join(path.dirname(root), 'alias.pandastage');
+    await symlink(root, alias, 'junction');
+    const saving = new ProjectService({
+      fileSystem: new ProjectFileSystemService({
+        beforeAtomicReplace: async () => {
+          await expect(other.save(alias, revision(project, 2))).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+        },
+      }),
+    });
+    await saving.save(root, revision(project, 1));
+    expect((await other.open(alias)).project.name).toBe('Revision 1');
+    await other.save(alias, revision(project, 3));
+    expect((await saving.open(root)).project.name).toBe('Revision 3');
+  });
+
+  it('preserves a same-id external change made after the transaction read and before replacement', async () => {
+    const root = await createRoot();
+    const { project } = await new ProjectService().create(root, { name: 'Late change' });
+    const external = JSON.stringify(revision(project, 2));
+    const saved = vi.fn();
+    const service = new ProjectService({
+      fileSystem: new ProjectFileSystemService({
+        beforeAtomicReplace: async ({ targetPath }) => writeFile(targetPath, external),
+      }),
+      onProjectSaved: saved,
+    });
+    await expect(service.transact(root, tx => tx.save(revision(project, 1))))
+      .rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+    expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(external);
+    expect((await readdir(root)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it('does not acknowledge a pinned transaction after its live editor alias moves to a different copy', async () => {
+    const root = await createRoot();
+    const other = await createRoot();
+    const { project } = await new ProjectService().create(root, { name: 'Shared' });
+    await new ProjectService({ createId: () => project.id }).create(other, { name: 'Different copy' });
+    const alias = path.join(path.dirname(root), 'editor.pandastage');
+    await symlink(root, alias, 'junction');
+    const service = new ProjectService({
+      fileSystem: new ProjectFileSystemService({
+        beforeAtomicReplace: async () => {
+          await rm(alias, { force: true });
+          await symlink(other, alias, 'junction');
+        },
+      }),
+    });
+    await expect(service.transact(root, tx => tx.save(revision(project, 1)), alias))
+      .rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+    expect((await service.open(root)).project.name).toBe('Shared');
+    expect((await service.open(alias)).project.name).toBe('Different copy');
+  });
+
   it('rejects revision 5 at the atomic replace boundary after Main and Renderer advance to revision 6', async () => {
     const root = await createRoot();
     const bootstrap = new ProjectService({
@@ -265,6 +324,74 @@ describe('generic project save Main-side CAS', () => {
 
 
 describe('formal tracked Project save', () => {
+  it('keeps a second editor’s saved version and the first dirty draft across a directory alias', async () => {
+    const root = await createRoot();
+    const alias = path.join(path.dirname(root), 'alias.pandastage');
+    const other = new ProjectService();
+    const { project } = await other.create(root, { name: 'Shared project' });
+    await symlink(root, alias, 'junction');
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const initial = { projectRoot: alias, openInstanceId: 1, revision: 0, project, dirty: false };
+    autosave.track(initial);
+    const draft = new ShotService().create(project, { name: 'Local shot', durationMs: 1000 });
+    const token = autosave.update({ ...initial, project: draft, revision: 1, dirty: true });
+    await autosave.tick(alias);
+    const recovered = await readdir(path.join(root, 'recovery'));
+    expect(recovered).toHaveLength(1);
+    const saved = vi.fn();
+    const service = new ProjectService({
+      borrowTrackedProjectForSave: request => autosave.borrowTrackedProjectForSave(request),
+      getCurrentProjectSnapshot: file => autosave.borrowValidatedSnapshot(file),
+      borrowSavedProject: file => autosave.borrowSavedProject(file),
+      onProjectSaved: saved,
+    });
+    // Same identity and timestamp. The other process has committed different content.
+    const external = { ...project, name: 'Externally saved' };
+    await other.save(root, external);
+    const before = await readFile(path.join(root, 'project.json'));
+    await expect(service.saveTracked({ projectRoot: alias, projectId: project.id, openInstanceId: 1,
+      revision: 1, updateToken: token })).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+    await expect(service.save(alias, draft, 1)).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+    await expect(service.transact(root, tx => tx.save(draft, 1), alias))
+      .rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+    const copy = await service.saveAsCopy({ projectRoot: alias, project: draft, revision: 1, openInstanceId: 1,
+      parentDirectory: path.dirname(root), projectName: 'Local version' }, () => undefined);
+    expect((await other.open(copy.projectRoot)).project.shots).toEqual(draft.shots);
+    expect(await readFile(path.join(root, 'project.json'))).toEqual(before);
+    expect(await readdir(path.join(root, 'recovery'))).toEqual(recovered);
+    expect(autosave.getProjectSnapshot(alias)).toMatchObject({ dirty: true, project: draft });
+    expect(saved).not.toHaveBeenCalled();
+    await autosave.stopAll();
+  });
+
+  it('advances only the saved baseline when a newer edit precedes acknowledgement, then permits another save and rollback', async () => {
+    const root = await createRoot();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const service = new ProjectService({
+      getCurrentProjectSnapshot: file => autosave.borrowValidatedSnapshot(file),
+      borrowSavedProject: file => autosave.borrowSavedProject(file),
+      onProjectSaved: (file, saved, number) => {
+        if (number === 1) autosave.update({ projectRoot: file, project: revision(saved, 2), revision: 2, dirty: true });
+        autosave.markFormalSaved(file, saved, number!);
+      },
+    });
+    const { project } = await service.create(root, { name: 'Late acknowledgement' });
+    autosave.track({ projectRoot: root, project, revision: 0, dirty: false });
+    const first = revision(project, 1);
+    autosave.update({ projectRoot: root, project: first, revision: 1, dirty: true });
+    await service.save(root, first, 1);
+    expect(autosave.getProjectSnapshot(root)).toMatchObject({ dirty: true, revision: 2 });
+    expect(autosave.borrowSavedProject(root)).toEqual(first);
+    await service.save(root, revision(project, 2), 2);
+    expect(autosave.getProjectSnapshot(root)).toMatchObject({ dirty: false, revision: 2 });
+    await service.transact(root, async tx => {
+      await tx.save(revision(project, 3), 3);
+      await tx.save(tx.existingDocument.project, 2);
+    });
+    expect((await service.open(root)).project).toEqual(revision(project, 2));
+    await autosave.stopAll();
+  });
+
   it('borrows the exact Main snapshot, reuses untouched serialization, and rejects a new same-revision authority before replace', async () => {
     const root = await createRoot();
     const bootstrap = new ProjectService();
@@ -301,6 +428,7 @@ describe('formal tracked Project save', () => {
     const service = new ProjectService({
       coordinator,
       getCurrentProjectSnapshot: projectRoot => autosave.getProjectSnapshot(projectRoot),
+      borrowSavedProject: file => autosave.borrowSavedProject(file),
       borrowTrackedProjectForSave: request => {
         const borrowed = autosave.borrowTrackedProjectForSave(request);
         if (borrowed && !immutableUntouchedShot) immutableUntouchedShot = borrowed.shots[1];

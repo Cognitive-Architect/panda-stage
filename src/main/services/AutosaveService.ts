@@ -628,8 +628,13 @@ export class AutosaveService {
 
   /** The last authoritative disk baseline, never the unsaved edit buffer. */
   getSavedProjectForRoot(rawProjectRoot: string): Project | null {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
-    return session ? structuredClone(session.savedProject) : null;
+    const saved = this.borrowSavedProject(rawProjectRoot);
+    return saved && structuredClone(saved);
+  }
+
+  /** Main-only immutable baseline. Recovery writes do not advance it. */
+  borrowSavedProject(rawProjectRoot: string): Project | null {
+    return this.sessions.get(path.resolve(rawProjectRoot))?.savedProject ?? null;
   }
 
   /** Adopt a transaction's verified on-disk result when its save callback

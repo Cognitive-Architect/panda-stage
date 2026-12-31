@@ -621,6 +621,7 @@ async function initialize(): Promise<void> {
     canRestorePortableDependency: () => autosaveService?.trackedProjectCount() === 0,
     borrowTrackedProjectForSave: (request) =>
       autosaveService?.borrowTrackedProjectForSave(request) ?? null,
+    borrowSavedProject: root => autosaveService?.borrowSavedProject(root) ?? null,
     onProjectOpened: async (projectRoot, project) => {
       await flaAssetCommitService?.recoverProjectArtifacts(projectRoot, project);
       await flaCharacterCreateService?.recoverProjectArtifacts(projectRoot, project);

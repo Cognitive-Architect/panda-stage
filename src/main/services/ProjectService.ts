@@ -9,6 +9,7 @@ import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
 import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
+import { areJsonValuesEqual } from '../../shared/json-value-equality';
 import {
   PROJECT_FPS,
   PROJECT_HEIGHT,
@@ -48,6 +49,7 @@ import type { RecoveryProtectedCopyRequest } from '../../shared/recovery-api';
 import type { DesktopProjectHandoffWorkbenchRequest } from '../../shared/desktop-automation-api';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
+import { claimLocalProfileLease } from './local-profile-lease';
 
 /** A copy may have reached its exact destination. It must be inspected, not replayed. */
 export class ProtectedCopyOutcomeUnknownError extends Error {}
@@ -83,6 +85,8 @@ function portableCreativeKnowledge(sealed: Project, current: Project): PortableC
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
+type SaveBase = { project: Project; version: string | undefined };
+
 export interface ProjectServiceOptions {
   fileSystem?: ProjectFileSystemService;
   castNewSeriesEpisode?: (document: ProjectDocument, template: Project, recognizedDefault: boolean) => Promise<ProjectDocument>;
@@ -105,6 +109,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
   ) => ProjectRevisionSnapshot | null;
   borrowTrackedProjectForSave?: (request: ProjectTrackedSaveRequest) => Project | null;
+  borrowSavedProject?: (projectRoot: string) => Project | null;
   canRestorePortableDependency?: () => boolean;
 }
 
@@ -163,6 +168,7 @@ export class ProjectService {
     | null;
 
   private readonly borrowTrackedProjectForSave: ProjectServiceOptions['borrowTrackedProjectForSave'];
+  private readonly borrowSavedProject: ProjectServiceOptions['borrowSavedProject'];
   private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
   private lastTrackedWrite?: { root: string; version: string; project: WeakRef<Project> };
@@ -181,6 +187,7 @@ export class ProjectService {
     this.getCurrentProjectSnapshot =
       options.getCurrentProjectSnapshot ?? null;
     this.borrowTrackedProjectForSave = options.borrowTrackedProjectForSave;
+    this.borrowSavedProject = options.borrowSavedProject;
     this.canRestorePortableDependency = options.canRestorePortableDependency;
   }
 
@@ -774,10 +781,11 @@ export class ProjectService {
         );
       };
       if (!project) throw stale();
+      const version = await this.fileSystem.projectFileVersion(projectRoot);
       const last = this.lastTrackedWrite;
       const previous = last?.root === projectRoot ? last.project.deref() : undefined;
       let existingDocument: ProjectDocument;
-      if (previous && last && last.version === await this.fileSystem.projectFileVersion(projectRoot)) {
+      if (previous && last && last.version === version) {
         existingDocument = this.document(projectRoot, previous);
         await this.onProjectOpened?.(projectRoot, previous);
       } else {
@@ -785,7 +793,7 @@ export class ProjectService {
       }
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
-        projectRoot, project, request.revision, 'explicit-save', existingDocument.project,
+        projectRoot, project, request.revision, 'explicit-save', { project: existingDocument.project, version },
         () => {
           if (this.borrowTrackedProjectForSave?.(proof) !== project) throw stale();
         },
@@ -813,7 +821,9 @@ export class ProjectService {
     // spellings that resolve to the same key must never acquire it twice.
     const roots = [...new Set([projectRoot, ...(editorRoot ? [this.pathService.resolve(editorRoot)] : [])])].sort();
     const run = async () => {
+      const version = await this.fileSystem.projectFileVersion(projectRoot);
       const existingDocument = await this.open(projectRoot);
+      const base = { project: existingDocument.project, version };
       return operation({
         projectRoot,
         existingDocument,
@@ -822,7 +832,7 @@ export class ProjectService {
             projectRoot,
             project,
             revision,
-            existingDocument,
+            base,
             commitGuard,
             false,
             editorRoot,
@@ -840,13 +850,15 @@ export class ProjectService {
     projectRoot: string,
     rawProject: Project,
     revision?: number,
-    knownExistingDocument?: ProjectDocument,
+    knownBase?: SaveBase,
     commitGuard?: () => void,
     enforceAuthoritativeSnapshot = false,
     editorRoot?: string,
   ): Promise<ProjectDocument> {
-    const existingDocument =
-      knownExistingDocument ?? (await this.open(projectRoot));
+    const base = knownBase ?? {
+      version: await this.fileSystem.projectFileVersion(projectRoot),
+      project: (await this.open(projectRoot)).project,
+    };
     let project: Project;
     try {
       project = ProjectSchema.parse(rawProject);
@@ -854,7 +866,7 @@ export class ProjectService {
       throw this.mapError('save', projectRoot, error);
     }
 
-    this.assertSaveIdentity(projectRoot, existingDocument, project);
+    this.assertSaveIdentity(projectRoot, base, project);
     const authoritativeGuard =
       enforceAuthoritativeSnapshot &&
       revision !== undefined &&
@@ -877,11 +889,11 @@ export class ProjectService {
 
     return this.commitValidatedProject(
       projectRoot, project, revision,
-      enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction', existingDocument.project, combinedCommitGuard, false, editorRoot,
+      enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction', base, combinedCommitGuard, false, editorRoot,
     );
   }
 
-  private assertSaveIdentity(projectRoot: string, existingDocument: ProjectDocument, project: Project): void {
+  private assertSaveIdentity(projectRoot: string, existingDocument: Pick<ProjectDocument, 'project'>, project: Project): void {
     if (existingDocument.project.id !== project.id) {
       throw new ProjectServiceError(
         'PROJECT_ID_MISMATCH',
@@ -896,21 +908,41 @@ export class ProjectService {
     project: Project,
     revision: number | undefined,
     source: ProjectSaveSource,
-    previous: Project,
+    base: SaveBase,
     commitGuard?: () => void,
     tracked = false,
     editorRoot?: string,
   ): Promise<ProjectDocument> {
     try {
       this.assertNoCompositionProjection(projectRoot, project);
-      await this.fileSystem.writeProjectFileAtomically(
-        projectRoot,
-        tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project),
-        commitGuard,
-        tracked ? version => {
-          this.lastTrackedWrite = { root: projectRoot, version, project: new WeakRef(project) };
-        } : undefined,
-      );
+      const { project: previous, version } = base;
+      const liveRoot = editorRoot ?? projectRoot;
+      const baseline = this.borrowSavedProject?.(liveRoot);
+      if (baseline && !areJsonValuesEqual(previous, baseline)) throw this.diskChanged(projectRoot);
+      const serialized = tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project);
+      // Pin I/O to the physical directory. All local instances and aliases share
+      // the short replacement lease, including writers without an editor.
+      const physicalRoot = await realpath(projectRoot);
+      const release = await claimLocalProfileLease('project-save', this.pathService.comparisonKey(physicalRoot)).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE')
+          throw new ProjectServiceError('PROJECT_SAVE_STALE_REVISION', projectRoot, '其他窗口正在保存这个工程。请稍后重试。');
+        throw error;
+      });
+      try {
+        await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, () => {
+          commitGuard?.();
+          if (!version || !this.fileSystem.matchesProjectVersion(physicalRoot, version) ||
+            (!this.pathService.same(liveRoot, physicalRoot) && !this.fileSystem.matchesProjectVersion(liveRoot, version)))
+            throw this.diskChanged(projectRoot);
+        }, installed => {
+          // A transaction may restore its original document after a downstream failure.
+          base.version = installed;
+          base.project = project;
+          if (tracked) this.lastTrackedWrite = { root: projectRoot, version: installed, project: new WeakRef(project) };
+        });
+      } finally {
+        await release();
+      }
       let savedPerformanceIssues: void | SavedPerformanceIssue[] = undefined;
       try {
         savedPerformanceIssues = await this.onProjectSaved?.(projectRoot, project, revision, { source, previous, ...(editorRoot ? { editorRoot } : {}) });
@@ -935,6 +967,11 @@ export class ProjectService {
     if (project.shots.some(shot => shot.projectedCompositionId)) {
       throw new ProjectServiceError('INVALID_PROJECT', projectRoot, '临时合成投影视图不能保存为项目镜头。');
     }
+  }
+
+  private diskChanged(root: string): ProjectServiceError {
+    return new ProjectServiceError('PROJECT_SAVE_STALE_REVISION', root,
+      '磁盘上的工程已经变化，当前修改已保留。请先另存副本，再打开最新版本核对。');
   }
 
   private assertAuthoritativeSaveSnapshot(
