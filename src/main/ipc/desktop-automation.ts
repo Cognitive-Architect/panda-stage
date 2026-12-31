@@ -62,7 +62,7 @@ import { performance } from 'node:perf_hooks';
 import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceAdoptionMediaSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
-  DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, EpisodeCompileSocketCommand, DesktopAutomationRendererResponseSchema,
+  DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, EpisodeCompileSocketCommand, EpisodeEditorUploadInput, DesktopAutomationRendererResponseSchema,
   DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
@@ -198,7 +198,7 @@ function sameDeliveryDestination(actual: string, requested: string): boolean {
   catch { return false; }
 }
 type ProductionUnitDetail = Record<string, string | number | boolean | string[] | null>;
-type StagedProductionSession = ProductionReceipt['session'] | { sessionId: string; purpose: 'episode.compile.create' };
+type StagedProductionSession = Extract<z.infer<typeof DesktopAutomationSocketCommandSchema>, { name: 'production.stage' }>['session'];
 type StagedProduction = {
   session: StagedProductionSession;
   digest: string;
@@ -1910,6 +1910,9 @@ export async function startDesktopAutomation(options: {
   }
 
   function sameUploadSession(a: StagedProductionSession, b: StagedProductionSession) {
+    if ('expectedRevision' in a || 'expectedRevision' in b)
+      return 'expectedRevision' in a && 'expectedRevision' in b && sameProductionSession(a, b) &&
+        a.expectedRevision === b.expectedRevision && a.purpose === b.purpose;
     if ('purpose' in a || 'purpose' in b)
       return 'purpose' in a && 'purpose' in b && a.purpose === b.purpose && a.sessionId === b.sessionId;
     return sameProductionSession(a, b);
@@ -1952,6 +1955,19 @@ export async function startDesktopAutomation(options: {
       return failure('INVALID_REQUEST', 'The staged bytes do not contain a valid script.');
     }
     return { ok: true, input: decoded.data };
+  }
+
+  function readEditorUpload(ticket: Extract<z.infer<typeof EpisodeCompileSocketCommand>, { mode: 'staged' }>) {
+    const { session, operationId, digest } = ticket;
+    const key = productionKey(operationId);
+    const decoded = readStagedInput(key, session, digest, EpisodeEditorUploadInput);
+    if (!decoded.ok) return { ...ticket, error: decoded };
+    stagedProduction.delete(key);
+    const edit = decoded.input;
+    if (edit.sheet.version !== 2 || session.purpose !== 'episode.compile.' + edit.mode ||
+        !sameProductionSession(session, edit.session) || session.expectedRevision !== edit.expectedRevision)
+      return { ...ticket, error: failure('INVALID_REQUEST', 'The staged sheet does not match its editor session, revision or purpose.') };
+    return edit;
   }
 
   function readEpisodeCompileInput(command: Extract<z.infer<typeof DesktopAutomationSocketCommandSchema>, { name: 'episode.compile'; mode: 'create' }>) {
@@ -2121,8 +2137,9 @@ export async function startDesktopAutomation(options: {
       return dispatchAuthenticated(command, received, stream);
     }
 
-    async function dispatchAuthenticated(command: z.infer<typeof DesktopAutomationSocketCommandSchema>,
+    async function dispatchAuthenticated(input: z.infer<typeof DesktopAutomationSocketCommandSchema>,
       received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>) {
+      const command = input.name === 'episode.compile' && input.mode === 'staged' ? readEditorUpload(input) : input;
       const authenticated = stream?.timings ? performance.now() : undefined;
       let wireReceipt: WireReceipt | undefined;
       if (stream && command.name !== 'session.info') {
@@ -2229,6 +2246,10 @@ export async function startDesktopAutomation(options: {
           socket.resume();
         });
       };
+      if (command.name === 'episode.compile' && command.mode === 'staged') {
+        reply(command.error);
+        return;
+      }
       // Direct inspection has no library-relative resolver. Check the lexical
       // permission before asking Windows for metadata, and never resolve a
       // cloud-only leaf with realpathSync/native before explicit retrieval.

@@ -230,6 +230,75 @@ it.each(['file', 'stdin'] as const)('rejects malformed UTF-8 production paramete
   }
 }, 15_000);
 
+it('plans and applies a large editor sheet through file and stream without a second edit on reconnect', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-editor-sheet-'));
+  const original = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] }, '镜头：开场\n时长：2000ms'))!;
+  editorProjectStore.open(path.join(dir, 'episode.pandastage'), original);
+  const wire = await openRecoveryWire(dir, original.id);
+  try {
+    const source = original.genesisScriptSources![0]!;
+    const sheet = { version: 2, source: { key: 'ep', version: '2' }, operation: 'update',
+      productionMode: 'draft', expectedSourceOperationId: null, update: { sourceId: source.id },
+      authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'first', fidelity: 'script-cast',
+        targetShotId: original.shots[0]!.id, script: '镜头：清晨\n时长：2000ms',
+        requirements: Array.from({ length: 15 }, (_, i) => ({
+          key: 'note' + i, kind: 'camera', required: false, detail: '镜头说明'.repeat(400),
+        })) }] };
+    const args = [path.resolve('scripts/panda-live.cjs'), '--session-file', wire.descriptor];
+    const run = async (mode: 'plan' | 'apply', input: 'file' | 'stream') => {
+      const params = { session: wire.session(), expectedRevision: editorProjectStore.getSnapshot()!.revision, mode, sheet };
+      expect(Buffer.byteLength(JSON.stringify(params))).toBeGreaterThan(64 * 1024);
+      if (input === 'file') {
+        const file = path.join(dir, 'params.json');
+        await writeFile(file, JSON.stringify(params));
+        return JSON.parse((await promisify(execFile)(process.execPath, [...args, 'episode.compile', '--params-file', file])).stdout);
+      }
+      const client = spawn(process.execPath, [...args, 'stream']);
+      const lines = createInterface({ input: client.stdout })[Symbol.asyncIterator]();
+      client.stdin.end(JSON.stringify({ id: mode, command: { ...params, name: 'episode.compile' } }) + '\n');
+      const answer = JSON.parse((await lines.next()).value);
+      expect(answer.id).toBe(mode);
+      return answer.result;
+    };
+    for (const input of ['file', 'stream'] as const) {
+      expect(await run('plan', input)).toMatchObject({ ok: true, data: { status: 'planned', changed: false, executionSupported: true } });
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+    }
+    // A preview upload must never authorize an edit, even when its contents
+    // are a valid update and the caller controls both the bytes and the digest.
+    const session = wire.session();
+    const scope = { ...session, purpose: 'episode.compile.plan', expectedRevision: 0 };
+    const small = { ...sheet, shots: sheet.shots.map(shot => ({ ...shot, requirements: [] })) };
+    const upload = async (mode: 'plan' | 'apply') => {
+      const bytes = Buffer.from(JSON.stringify({ name: 'episode.compile', mode, session, expectedRevision: 0, sheet: small }));
+      const ticket = { session: scope, operationId: randomUUID(), digest: createHash('sha256').update(bytes).digest('hex') };
+      await wire.run('production.stage', { ...ticket, index: 0, count: 1, chunk: bytes.toString('base64') });
+      return { ...ticket, mode: 'staged' };
+    };
+    const reject = (ticket: object) => expect(wire.run('episode.compile', ticket))
+      .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
+    await reject(await upload('apply'));
+    const preview = await upload('plan');
+    for (const alternate of [{ purpose: 'episode.compile.apply' }, { expectedRevision: 1 },
+      { instanceId: 9999 }, { projectId: randomUUID() }]) {
+      await reject({ ...preview, session: { ...scope, ...alternate } });
+    }
+    expect(await wire.run('episode.compile', preview)).toMatchObject({ data: { status: 'planned', changed: false } });
+    await reject(preview);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+    const stale = await upload('plan');
+    expect(await run('apply', 'stream')).toMatchObject({ ok: true, data: { status: 'applied', impact: { writtenShots: 1 } } });
+    await expect(wire.run('episode.compile', stale)).rejects.toMatchObject({ stdout: expect.stringContaining('REVISION_CONFLICT') });
+    expect(await run('apply', 'file')).toMatchObject({ ok: true, data: { status: 'reused', changed: false } });
+    expect(editorProjectStore.getSnapshot()).toMatchObject({ revision: 1,
+      project: { shots: [{ id: original.shots[0]!.id, name: '清晨' }] } });
+  } finally {
+    wire.close();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
 it('rejects invalid staged productions before editor admission, with no partial project or durable checkpoint', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-staged-guards-'));
   const projects = new ProjectService();

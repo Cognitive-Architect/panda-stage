@@ -622,7 +622,13 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         const plan = planMixedEpisodeSheet(current.project, sheet);
         if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '制作单已超时，未写入镜头。');
         if (command.mode === 'plan') {
-          const previewed = !!(plan.preview && previewDraft(plan.preview.project, plan.preview.shotId));
+          const draft = plan.preview;
+          const shot = draft?.project.shots.find(item => item.id === draft.shotId);
+          // The player can switch to the whole project. Only the requested
+          // candidate has passed the planner's preview permission check.
+          const previewed = !!(draft && shot && previewDraft(
+            { ...draft.project, shots: [shot], activeEditorialSequenceId: undefined }, shot.id, 'shot',
+            { width: draft.project.width, height: draft.project.height, fit: 'contain', readOnlySource: current.project }));
           return outcome(current.revision, { ...plan.receipt, previewed });
         }
         if (!plan.localUpdate || sheet.productionMode === 'strict' && !plan.receipt.complete)

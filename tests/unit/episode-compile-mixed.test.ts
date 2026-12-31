@@ -3,6 +3,7 @@ import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutoma
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
+import * as mixedEpisode from '../../src/domain/scene/mixedEpisodeCompile';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScriptUpdate';
 import { ShotService } from '../../src/domain/services/ShotService';
@@ -24,7 +25,7 @@ function setup(project = buildProject()) {
       { key: 'closeup', fidelity: 'director', script: { version: 1, shots: [{ name: '近景', durationMs: 1500 }] },
         requirements: [{ key: 'subtitle', kind: 'subtitle', detail: '保留手调字幕', required: true }],
         references: [{ key: 'cast', kind: 'character', id: IDS.character }] }] };
-  const preview = vi.fn<(project: typeof before.project) => boolean>(() => true);
+  const preview = vi.fn<Parameters<typeof executeDesktopAutomation>[1]>(() => true);
   const run = (input: unknown = sheet, mode = 'plan') => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
     requestId: crypto.randomUUID(), sessionId, appVersion: '0.1.0', deadlineMs: Date.now() + 5000,
     command: DesktopAutomationSocketCommandSchema.parse({ name: 'episode.compile', mode, session: state.data.session,
@@ -44,14 +45,18 @@ it('plans fifty staged shots with dialogue without rechecking the whole catalog 
   }));
   // Count full parses rather than depending on the speed of the test machine.
   const parse = vi.spyOn(ProjectSchema, 'parse');
+  const planner = vi.spyOn(mixedEpisode, 'planMixedEpisodeSheet');
   try {
     const result = run({ ...sheet, shots, deliveryChecks: [], previewShotKey: 'row49' });
     expect(result).toMatchObject({ ok: true, data: { status: 'planned', changed: false, previewed: true,
       strictReady: true, impact: { candidateNewShots: 50, writtenShots: 0, externalOrders: 0 } } });
     expect(store.getSnapshot()).toBe(before);
-    const candidate = preview.mock.calls[0]![0];
+    const planned = planner.mock.results[0];
+    if (planned?.type !== 'return' || !planned.value.preview) throw Error('Missing planned candidate');
+    const candidate = planned.value.preview.project;
     const added = candidate.shots.slice(before.project.shots.length);
     expect(added).toHaveLength(50);
+    expect(preview.mock.calls[0]![0].shots.map(shot => shot.id)).toEqual([added[49]!.id]);
     for (const shot of added) {
       expect(shot.layers.find(layer => layer.id === shot.backgroundLayerId)?.source).toMatchObject({ assetId: IDS.assetBg });
       expect(shot.layers.find(layer => layer.x === 400)?.source).toMatchObject({ characterId: IDS.character });
@@ -59,7 +64,7 @@ it('plans fifty staged shots with dialogue without rechecking the whole catalog 
     }
     // At most one full check per Shot creation and dialogue batch, plus the two final candidates.
     expect(parse.mock.calls.length).toBeLessThanOrEqual(2 * shots.length + 2);
-  } finally { parse.mockRestore(); }
+  } finally { planner.mockRestore(); parse.mockRestore(); }
 });
 
 it('plans a mixed sheet through native scene planning with stable source keys and explicit unsupported strict requirements', () => {
@@ -70,6 +75,27 @@ it('plans a mixed sheet through native scene planning with stable source keys an
     shots: [{ key: 'opening', fidelity: 'script-cast' }, { key: 'closeup', fidelity: 'director',
       references: [{ key: 'cast', status: 'resolved' }], requirements: [{ key: 'subtitle', status: 'unsupported' }] }] } });
   expect(run()).toEqual(first);
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('opens only the named candidate in a single-shot preview bound to the unchanged editor source', () => {
+  const saved = buildProject(), sequenceId = crypto.randomUUID();
+  const { before, sheet, run, preview } = setup({ ...saved, activeEditorialSequenceId: sequenceId,
+    editorialSequences: [{ id: sequenceId, name: '正式顺序', occurrences: [
+      { id: crypto.randomUUID(), shotId: saved.shots[0]!.id, sourceInMs: 0, sourceOutMs: 1000 },
+    ] }] });
+  const request = { ...sheet, previewShotKey: 'closeup' };
+  expect(run(request)).toMatchObject({ ok: true, data: { previewed: true, changed: false } });
+  const [candidate, shotId, range, geometry] = preview.mock.calls[0]!;
+  expect(range).toBe('shot');
+  expect(geometry?.readOnlySource).toBe(before.project);
+  expect(before.project.shots.some(shot => shot.id === shotId)).toBe(false);
+  expect(candidate.shots).toHaveLength(1);
+  expect(candidate.activeEditorialSequenceId).toBeUndefined();
+  expect(before.project.activeEditorialSequenceId).toBe(sequenceId);
+  expect(candidate.shots.find(shot => shot.id === shotId)?.name).toBe('近景');
+  preview.mockReturnValueOnce(false);
+  expect(run(request)).toMatchObject({ ok: true, data: { previewed: false, changed: false } });
   expect(store.getSnapshot()).toBe(before);
 });
 
@@ -99,6 +125,9 @@ it('reuses exact saved source and shot identity, refuses stale source, and does 
   expect(run({ ...update, expectedSourceOperationId: crypto.randomUUID() })).toMatchObject({
     ok: true, data: { complete: false, problems: [expect.objectContaining({ message: expect.stringMatching(/版本/) })] },
   });
+  expect(preview).toHaveBeenCalledOnce();
+  expect(preview.mock.calls[0]![1]).toBe(shot.id);
+  expect(preview.mock.calls[0]![3]?.readOnlySource).toBe(before.project);
   expect(store.getSnapshot()).toBe(before);
 });
 
@@ -281,6 +310,12 @@ it('blocks strict readiness for each explicitly restricted current image even wi
         materialAuthorization: [{ role, assetId, authorization: 'restricted' }] }] } });
   }
   expect(preview).not.toHaveBeenCalled();
+  const neighbor = run({ ...sheet, previewShotKey: 'allowed', shots: [
+    { key: 'restricted', fidelity: 'structured', script: '镜头：受限背景测试\n时长：2000ms\n背景：受限原画' },
+    { key: 'allowed', fidelity: 'script-cast', script: '镜头：可看\n时长：2000ms' },
+  ] });
+  expect(neighbor).toMatchObject({ ok: true, data: { previewed: true, complete: false } });
+  expect(preview.mock.calls[0]![0].shots.map(shot => shot.name)).toEqual(['可看']);
   expect(store.getSnapshot()).toBe(before);
 });
 

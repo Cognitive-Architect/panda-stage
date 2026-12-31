@@ -365,8 +365,9 @@ const streamHelp = {
   framing: 'One UTF-8 JSON request per line: {id,command,timings?,useBoundProject?,parallelRead?}. Read replies by id; EOF closes the client.',
   limits: { lineBytes: LOCAL_SHORT_REQUEST_LIMIT, productionSubmitLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
     episodeCompileCreateLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
+    episodeCompileEditorLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
     productionStagedScriptBytes: LOCAL_PRODUCTION_REQUEST_LIMIT, productionChunkBytes: 24 * 1024,
-    note: 'Only production.submit or episode.compile create submit may exceed the ordinary line limit; the client chunks the script or creation action, never media bytes. The authenticated wire limit remains 64 KiB.' },
+    note: 'Only production.submit, episode.compile create submit or V2 plan/apply may exceed the ordinary line limit. The client chunks the script, creation action or editor sheet, never media bytes. The authenticated wire limit remains 64 KiB.' },
   parallelReads: { option: 'parallelRead:true', limit: MAX_PARALLEL_STREAM_READS, commands: [...parallelStreamReads],
     ordering: 'Explicit unbound reads may return out of order by request ID. All other requests wait for prior reads and preserve input order.' },
   commands: {
@@ -498,8 +499,8 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
 
         const request = parsed.command;
-        if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT && request.name !== 'production.submit' && !isEpisodeCreateSubmission(request)) {
-          throw new Error('Only production.submit or episode.compile create submit may exceed the short stream line limit.');
+        if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT && request.name !== 'production.submit' && !isEpisodeSubmission(request)) {
+          throw new Error('Only production.submit or episode.compile create submit or V2 plan/apply may exceed the short stream line limit.');
         }
         const isBind = request.name === 'bind';
         let answer;
@@ -595,7 +596,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             // Validate and stage the local envelope before beginning transport,
             // so a locally rejected command is never reported as an unknown write.
             const prepared = command.name === 'production.submit' ? prepareProductionSubmission(command)
-              : isEpisodeCreateSubmission(command) ? prepareEpisodeCompilation(command) : null;
+              : isEpisodeSubmission(command) ? prepareEpisodeCompilation(command) : null;
             try {
               answer = prepared ? await submitProductionWith((name, value) =>
                 transport.send({ ...value, name }, parsed.timings === true), prepared)
@@ -702,8 +703,9 @@ function command(descriptor, name, params, timeout) {
   return call(port, { protocol, credential, command: { ...params, name } }, timeout);
 }
 
-function isEpisodeCreateSubmission(command) {
-  return command.name === 'episode.compile' && command.mode === 'create' && command.action?.kind === 'submit';
+function isEpisodeSubmission(command) {
+  return command.name === 'episode.compile' && ((command.mode === 'create' && command.action?.kind === 'submit') ||
+    ((command.mode === 'plan' || command.mode === 'apply') && command.sheet?.version === 2));
 }
 
 function prepareEpisodeCompilation(input) {
@@ -712,9 +714,14 @@ function prepareEpisodeCompilation(input) {
   const size = Buffer.byteLength(JSON.stringify(params));
   if (size > LOCAL_PRODUCTION_REQUEST_LIMIT) throw new Error('Command parameters are too large.');
   if (size <= 60 * 1024) return { params, name: 'episode.compile' };
-  const bytes = Buffer.from(JSON.stringify(params.action), 'utf8');
+  const editor = params.mode !== 'create';
+  // Bind the entire edit, including its original revision. The upload ID is
+  // transport-only; the native sheet keeps its own source and replay identity.
+  const bytes = Buffer.from(JSON.stringify(editor ? params : params.action), 'utf8');
   const digest = createHash('sha256').update(bytes).digest('hex');
-  const staged = { ...params, action: { kind: 'submit-staged', digest } };
+  const staged = editor ? { mode: 'staged', operationId: randomUUID(), digest,
+    session: { ...params.session, purpose: 'episode.compile.' + params.mode, expectedRevision: params.expectedRevision } }
+    : { ...params, action: { kind: 'submit-staged', digest } };
   if (Buffer.byteLength(JSON.stringify(staged)) > 60 * 1024) throw new Error('Episode compilation options are too large.');
   return { params: staged, bytes, digest, name: 'episode.compile' };
 }
@@ -740,7 +747,7 @@ function prepareProductionSubmission(input) {
 async function submitProductionWith(send, { params, bytes, digest, name = 'production.submit' }) {
   if (!bytes) return send(name, params);
   const episode = name === 'episode.compile';
-  const session = episode ? { sessionId: params.sessionId, purpose: 'episode.compile.create' } : params.session;
+  const session = episode && params.mode === 'create' ? { sessionId: params.sessionId, purpose: 'episode.compile.create' } : params.session;
   const chunkSize = 24 * 1024;
   const count = Math.ceil(bytes.length / chunkSize);
   const started = performance.now();
@@ -1806,10 +1813,10 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
   if (name === 'library.place') return placeLibrarySymbol(descriptor, params);
-  const episodeCreate = isEpisodeCreateSubmission({ ...params, name });
-  if (name === 'episode.compile' && !episodeCreate && Buffer.byteLength(JSON.stringify(params)) > LOCAL_SHORT_REQUEST_LIMIT)
-    throw new Error('Only episode.compile create submit may exceed the ordinary request limit.');
-  const result = name === 'production.submit' || episodeCreate ? await submitProduction(descriptor, params, name) : await command(descriptor, name, params);
+  const episodeInput = isEpisodeSubmission({ ...params, name });
+  if (name === 'episode.compile' && !episodeInput && Buffer.byteLength(JSON.stringify(params)) > LOCAL_SHORT_REQUEST_LIMIT)
+    throw new Error('Only episode.compile create submit or V2 plan/apply may exceed the ordinary request limit.');
+  const result = name === 'production.submit' || episodeInput ? await submitProduction(descriptor, params, name) : await command(descriptor, name, params);
   const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
   if (fullCapabilities && result.ok) {
     result.data.cliFlaBatch = flaBatch;
