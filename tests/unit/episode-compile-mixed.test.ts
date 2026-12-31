@@ -161,6 +161,33 @@ it('reports exact asset-version and repeated editorial occurrence identities wit
   expect(store.getSnapshot()).toBe(before);
 });
 
+it('binds a local assembly only to its exact character definition in the final candidate', () => {
+  const base = buildProjectWithAnimation();
+  const skin = { id: crypto.randomUUID(), name: '备用', expressionImages: { [IDS.expressionNormal]: IDS.assetChar2 } };
+  const project = ProjectSchema.parse({ ...base, characters: [{ ...base.characters[0], skins: [skin] }] });
+  const version = project.assets.find(asset => asset.id === IDS.assetChar)!.sha256!;
+  const { sheet, run, before } = setup(recordPartSourceEvidence(project, IDS.assetChar, version,
+    { use: 'external-distribution', decision: 'restricted', basis: '限内部使用' }));
+  const assembly = { kind: 'assembly', key: 'actor', id: IDS.character, characterId: IDS.character };
+  const row = { key: 'scene', fidelity: 'structured', script: '镜头：开场\n时长：2000ms\n出场：熊猫',
+    scene: { cast: { 0: { characterId: IDS.character } } }, references: [assembly] };
+  const request = { ...sheet, deliveryChecks: [], shots: [row] };
+  expect(run(request)).toMatchObject({ ok: true, data: { strictReady: true, changed: false, shots: [{
+    references: [{ ...assembly, status: 'resolved', binding: 'candidate-bound' }],
+    materialAuthorization: [{ role: 'nested-image', authorization: 'unknown' }],
+  }] } });
+  expect(run({ ...request, shots: [{ ...row, references: [
+    { ...assembly, id: skin.id }, { ...assembly, key: 'foreign', id: crypto.randomUUID() },
+    { ...assembly, key: 'missing', characterId: crypto.randomUUID() },
+  ] }] })).toMatchObject({ ok: true, data: { strictReady: false, shots: [{ references: [
+    { status: 'unsupported', binding: 'unverified' }, { status: 'unsupported', binding: 'unverified' },
+    { status: 'missing', binding: 'unverified' },
+  ] }] } });
+  expect(run({ ...request, shots: [{ ...sheet.shots[0], references: [assembly] }] })).toMatchObject({
+    ok: true, data: { strictReady: false, shots: [{ references: [{ status: 'resolved', binding: 'unverified' }] }] } });
+  expect(store.getSnapshot()).toBe(before);
+});
+
 it('plans an explicitly pinned actor and a typed camera beat through the native planner', () => {
   const { run, sheet, before, preview } = setup();
   const request = { ...sheet, deliveryChecks: [], previewShotKey: 'closeup', shots: [{

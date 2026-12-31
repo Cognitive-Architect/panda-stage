@@ -51,8 +51,10 @@ function referenceStatus(project: Project, ref: NonNullable<SheetRow['references
     case 'character': return project.characters.some(row => row.id === ref.id) ? 'resolved' : 'missing';
     case 'assembly': {
       const actor = project.characters.find(row => row.id === ref.characterId);
-      // A skin is not a separately identified actor assembly.
-      return actor ? 'unsupported' : 'missing';
+      // series.continuity identity-list identifies the local assembly by
+      // its Character definition. Skins and series identities have other IDs.
+      if (!actor) return 'missing';
+      return actor.id === ref.id ? 'resolved' : 'unsupported';
     }
     case 'asset': {
       const asset = project.assets.find(row => row.id === ref.id);
@@ -300,6 +302,8 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     const references = row.references.map(ref => {
       const actorPlaced = ref.kind === 'character' && castBindings.some(item => item.binding === 'candidate-bound' &&
         item.requested !== 'skip' && item.requested.characterId === ref.id);
+      const assemblyPlaced = ref.kind === 'assembly' && finalShot?.layers.some(layer =>
+        layer.source.kind === 'character' && layer.source.characterId === ref.characterId);
       const assetPlaced = ref.kind === 'asset' && [...backgroundBindings, ...propBindings].some(item =>
         item.binding === 'candidate-bound' && item.requested !== 'skip' &&
         item.requested.kind === 'image' && item.requested.assetId === ref.id);
@@ -307,7 +311,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
         item.kind === 'dialogue' && item.targetId === ref.id && item.shotId === ref.shotId &&
         (item.status === 'add' || item.status === 'update' || item.status === 'noop')) &&
         finalShot?.dialogues.some(item => item.id === ref.id);
-      return { ...ref, binding: ref.status === 'resolved' && nativeConfirmed && (actorPlaced || assetPlaced || dialogueMapped)
+      return { ...ref, binding: ref.status === 'resolved' && nativeConfirmed && (actorPlaced || assemblyPlaced || assetPlaced || dialogueMapped)
         ? 'candidate-bound' : 'unverified' };
     });
     const proposed = !block ? 'unavailable' : !block.scene.included ? 'skipped'
