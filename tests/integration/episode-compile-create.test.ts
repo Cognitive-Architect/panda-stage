@@ -27,7 +27,7 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
   const source = path.join(root, 'sources'), output = path.join(root, 'output');
   await mkdir(source); await mkdir(output);
   const background = path.join(source, '背景.png'), voice = path.join(source, '旁白.wav');
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR/0AAAAASUVORK5CYII=', 'base64');
+  const png = await readFile('demo-project/assets/bamboo-background.png');
   const wave = Buffer.alloc(44 + 8000);
   wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8); wave.writeUInt32LE(16, 16);
   wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22); wave.writeUInt32LE(8000, 24);
@@ -442,7 +442,7 @@ async function withCompileRecoveryFixture(check: (fixture: {
   const source = path.join(root, 'sources'), output = path.join(root, 'output');
   await mkdir(source); await mkdir(output);
   const background = path.join(source, '背景.png'), voice = path.join(source, '旁白.wav');
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR/0AAAAASUVORK5CYII=', 'base64');
+  const png = await readFile('demo-project/assets/bamboo-background.png');
   const wave = Buffer.alloc(44 + 8000);
   wave.write('RIFF'); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8); wave.writeUInt32LE(16, 16);
   wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22); wave.writeUInt32LE(8000, 24);
@@ -783,11 +783,11 @@ it('does not allow a legacy submit to claim a previously admitted compile identi
   });
 });
 
-it('rejects a header-only required background in strict mode and identifies the editable draft gap', async () => {
+it.each([24, 33, -12])('rejects a truncated required PNG (end %i) and identifies the editable draft gap', async end => {
   await withCompileRecoveryFixture(async ({ output, action, submit, settle, restart, status }) => {
     const background = action.media.bg!;
     const originalImage = await readFile(background);
-    await writeFile(background, originalImage.subarray(0, 24));
+    await writeFile(background, originalImage.subarray(0, end));
     const strict = randomUUID();
     await submit(strict, action);
     expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: {
@@ -812,10 +812,10 @@ it('rejects a header-only required background in strict mode and identifies the 
   });
 });
 
-it('isolates the empty authorized spare image without changing the valid background or recording binding', async () => {
+it.each([0, 33])('isolates a %i-byte authorized spare without changing the valid background or recording binding', async size => {
   await withCompileRecoveryFixture(async ({ source, wave, action, submit, settle, restart, status }) => {
     const empty = path.join(source, '空备用.png');
-    await writeFile(empty, '');
+    await writeFile(empty, (await readFile(action.media.bg!)).subarray(0, size));
     const id = randomUUID();
     await submit(id, { ...action, media: { empty, ...action.media },
       sheet: { ...action.sheet, productionMode: 'draft' } });
