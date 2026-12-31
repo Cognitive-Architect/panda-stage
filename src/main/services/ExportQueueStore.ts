@@ -258,7 +258,7 @@ export class ExportQueueStore {
     const candidate = await this.candidate(id, jobId);
     await assertFrozenOutputUnchanged(candidate);
     const folder = this.snapshot(id);
-    const media = await readVerifiedExportMedia(candidate, { readAsset: async (_snapshotId, handle, mime) => {
+    const media = await readVerifiedExportMedia(candidate, { getOwnedPath: () => folder, readAsset: async (_snapshotId, handle, mime) => {
       await directory(this.root);
       await directory(folder);
       await directory(path.join(folder, 'media'));

@@ -20,6 +20,8 @@ import {
   realpath,
   rename,
   rm,
+  symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -925,6 +927,26 @@ it('freezes actual image and recording bytes before source replacement and ident
   try {
     for (const asset of project.assets) await writeFile(path.join(fixture.projectRoot, asset.relativePath), asset.kind === 'audio' ? wav : png);
     const frozen = await store().freeze(fixture.projectRoot, fixture.getCurrent(), request, new AbortController().signal);
+    // A reopened job can repair damaged private files while exact originals
+    // are still available. The repaired copy must survive later source edits.
+    const privateFile = (assetId: string) => path.join(folder, frozen.snapshotId,
+      frozen.mediaManifest.find(entry => entry.assetId === assetId)!.contentRelativePath);
+    await writeFile(privateFile(bg.id), replacement);
+    await writeFile(privateFile(soundId), changedAudio);
+    // A junction at the media directory must not redirect a repair.
+    const media = path.dirname(privateFile(bg.id)), moved = path.join(fixture.root, 'moved-media');
+    await rename(media, moved);
+    await symlink(moved, media, 'junction');
+    try {
+      await expect(store().acquire(frozen.snapshotId, jobId)).rejects.toThrow('FROZEN_MEDIA_UNAVAILABLE');
+      expect(await readFile(path.join(moved, path.basename(privateFile(bg.id))))).toEqual(Buffer.from(replacement));
+    } finally {
+      await unlink(media);
+      await rename(moved, media);
+    }
+    const repaired = await store().acquire(frozen.snapshotId, jobId);
+    expect(Buffer.from(await readFrozenMediaBytes(repaired.media.find(m => m.assetId === bg.id)!))).toEqual(Buffer.from(png));
+    expect(Buffer.from(await readFrozenMediaBytes(repaired.media.find(m => m.assetId === soundId)!))).toEqual(wav);
     // Same-length in-place overwrite and replacement at exactly the old paths.
     await writeFile(path.join(fixture.projectRoot, bg.relativePath), replacement);
     const from = path.join(fixture.projectRoot, 'assets', 'voice-next.wav');
@@ -936,6 +958,9 @@ it('freezes actual image and recording bytes before source replacement and ident
     expect(recovered.candidate.renderSettings).toEqual(frozen.renderSettings);
     expect(Buffer.from(await readFrozenMediaBytes(recovered.media.find(m => m.assetId === IDS.assetBg)!))).toEqual(Buffer.from(png));
     expect(Buffer.from(await readFrozenMediaBytes(recovered.media.find(m => m.assetId === soundId)!))).toEqual(wav);
+    await writeFile(privateFile(bg.id), replacement);
+    await expect(store().acquire(frozen.snapshotId, jobId)).rejects.toThrow('FROZEN_MEDIA_CHANGED');
+    expect(await readFile(path.join(fixture.projectRoot, bg.relativePath))).toEqual(Buffer.from(replacement));
     await store().release(frozen.snapshotId, jobId);
     await writeFile(path.join(fixture.projectRoot, bg.relativePath), png);
     await writeFile(path.join(fixture.projectRoot, 'assets', 'voice.wav'), wav);
@@ -954,6 +979,30 @@ it('freezes actual image and recording bytes before source replacement and ident
   } finally {
     await fixture.service.dispose();
   }
+});
+
+it('restores a missing single-export image without overwriting an unrelated hard link', async () => {
+  const fixture = await harness();
+  try {
+    const selection = await selectOutput(fixture);
+    const result = await fixture.service.prepare(requestFor(fixture, selection.selectionId));
+    if (result.status !== 'PREPARATION_READY') throw new Error(result.status);
+    const { snapshotId, mediaManifest } = result.candidate;
+    const bg = mediaManifest.find(item => item.assetId === IDS.assetBg)!;
+    const original = fixture.media.get(bg.assetId)!;
+    const frozen = path.join(fixture.fileStore.rootDirectory, snapshotId, bg.contentRelativePath);
+    await writeFile(path.join(fixture.projectRoot, bg.sourceRelativePath), original);
+    await rm(frozen);
+    const input = await fixture.service.acquireCandidateForExport(snapshotId);
+    expect(Buffer.from(await readFrozenMediaBytes(input.media.find(item => item.assetId === bg.assetId)!))).toEqual(original);
+    fixture.service.releaseCandidateExport(snapshotId);
+    const foreign = path.join(fixture.root, 'unrelated.png');
+    await writeFile(foreign, 'keep this file');
+    await rm(frozen);
+    await link(foreign, frozen);
+    await expect(fixture.service.acquireCandidateForExport(snapshotId)).rejects.toThrow('FROZEN_MEDIA_CHANGED');
+    expect(await readFile(foreign, 'utf8')).toBe('keep this file');
+  } finally { await fixture.service.dispose(); }
 });
 
 it('keeps bounded observation staging isolated and falls back to the owned disk store', async () => {
