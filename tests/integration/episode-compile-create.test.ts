@@ -718,3 +718,67 @@ it('retains the original parent pin through durable reservation and never redire
     } finally { probe.mockRestore(); await rm(alias, { force: true }); }
   });
 });
+
+function unavailableLegacySubmission(source: string, output: string) {
+  // The missing source parent makes the RED path stop before local speech.
+  const unavailable = path.join(source, 'unavailable', 'unused.fla');
+  return { kind: 'submit', parentDirectory: output, sheet: { version: 1, name: '其他工程', voice: '测试',
+    faceLibraryPath: unavailable, cast: [{ role: 'actor', name: '角色', sourcePath: unavailable, poses: { idle: 'idle' } }],
+    media: { bg: path.join(source, '背景.png') }, shots: [{ id: 'first', title: '镜头', text: '台词', speaker: 'actor',
+      voice: { rate: 0, pitch: 0 }, pauseMs: 0, background: 'bg', actors: [], camera: [{ at: 0, zoom: 1, x: 0, y: 0 }] }] } };
+}
+
+it('holds the common production admission before the durable compile identity lookup', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, call }) => {
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    const id = randomUUID();
+    const { stat: actualStat } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    let entered = false, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const probe = vi.spyOn(fsPromises, 'stat').mockImplementation(async (...args) => {
+      if (String(args[0]).endsWith(path.join('episode-compile', id + '.json'))) {
+        entered = true;
+        await gate;
+      }
+      return actualStat(...args);
+    });
+    const pending = submit(id, action);
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      const competing = await call('episode.produce', { operationId: id, action: unavailableLegacySubmission(source, legacyOutput) });
+      if (competing.status === 'running') {
+        // RED: the stale compile capture can miss an already-settled legacy
+        // operation, even when it checks for running jobs after the read.
+        await vi.waitFor(async () => expect(await call('episode.produce', { operationId: id, action: { kind: 'status' } }))
+          .toMatchObject({ status: 'failed' }));
+      }
+      release();
+      const admitted = await pending;
+      expect(competing).toMatchObject({ status: 'busy' });
+      expect(admitted).toMatchObject({ status: 'running' });
+      expect(await settle(id)).toMatchObject({ status: 'completed' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+      expect(await readdir(legacyOutput)).toEqual([]);
+    } finally { release(); await pending.catch(() => undefined); probe.mockRestore(); }
+  });
+});
+
+it('does not allow a legacy submit to claim a previously admitted compile identity after restart', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, settle, status, restart, call }) => {
+    const id = randomUUID();
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    expect(await submit(id, action)).toMatchObject({ status: 'running' });
+    const original = await settle(id);
+    expect(original).toMatchObject({ status: 'completed' });
+    await restart();
+    const competing = await call('episode.produce', { operationId: id, action: unavailableLegacySubmission(source, legacyOutput) });
+    expect(competing).toMatchObject({ status: 'conflict' });
+    expect(JSON.stringify(competing)).not.toContain(original.projectRoot);
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId, projectRoot: original.projectRoot });
+    expect(await submit(id, action)).toMatchObject({ status: 'completed', projectId: original.projectId });
+    expect(await readdir(legacyOutput)).toEqual([]);
+    expect(await readdir(output)).toEqual(['第一次.pandastage']);
+  });
+});

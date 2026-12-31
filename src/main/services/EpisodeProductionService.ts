@@ -379,6 +379,23 @@ export class EpisodeProductionService {
     return this.runJob(request, access);
   }
 
+  async runLegacy(request: EpisodeProductionRequest, access: Access, recovery: EpisodeCompileRecoveryStore) {
+    if (request.action.kind !== 'submit') return this.run(request, access);
+    if (this.compileAdmissionPending) return { status: 'busy' };
+    // The legacy and compile commands share one operation-ID owner. A
+    // completed compile may have survived a process restart, unlike the
+    // legacy live-job map. Do not let a legacy submit claim its identity.
+    return this.compileAdmission.runExclusive('episode.compile', async () => {
+      try {
+        if (await recovery.read(request.operationId))
+          return { status: 'conflict', message: '此编号已用于另一份制作单。' };
+      } catch {
+        return { status: 'failed', message: '原制作单身份无法核对，请勿重复提交。' };
+      }
+      return this.run(request, access);
+    });
+  }
+
   async runCompile(request: EpisodeCompileCreateRequest, access: Access, recovery: EpisodeCompileRecoveryStore) {
     return this.compileAdmission.runExclusive('episode.compile', async () => {
       const { operationId, action } = request;
@@ -388,7 +405,10 @@ export class EpisodeProductionService {
       // known rollback. A completed query or resubmit checks the durable result.
       if (job && job.progress.status !== 'completed') return this.runJob(request, access);
       const hash = action.kind === 'submit' ? createHash('sha256').update(JSON.stringify(action)).digest('hex') : undefined;
-      let exclusiveAdmission = false;
+      // Hold before the awaited lookup, not merely before publication. A
+      // same-ID legacy job could enter and even settle behind a stale capture.
+      const exclusiveAdmission = action.kind === 'submit';
+      if (exclusiveAdmission) this.compileAdmissionPending = true;
       let undispatched: Progress | undefined;
       try {
         const checkpoint = await recovery.read(operationId);
@@ -406,7 +426,6 @@ export class EpisodeProductionService {
         }
         if (job || action.kind !== 'submit' || hash === undefined) return { status: 'unknown', operationId };
         if ([...this.jobs.values()].some(item => item.progress.status === 'running')) return { status: 'busy' };
-        exclusiveAdmission = this.compileAdmissionPending = true;
         const { destination, assertOriginal } = originalDestination(action, access);
         assertOriginal();
         const record = { version: 1 as const, operationId, hash, destination };
