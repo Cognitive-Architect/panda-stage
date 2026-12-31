@@ -690,8 +690,14 @@ it('falls back to allowed siblings when the same directory contains a restricted
     await shelf.setAgentAccess(restricted, { level: 3 });
     await rename(restricted, path.join(source, 'old'));
     await writeFile(restricted, wave);
-    expect(shelf.canOperateLexical(source, 4, undefined, true)).toBe(false);
-    expect(shelf.canOperateLexical(restricted, 4)).toBe(false);
+    // setAgentAccess stores the physical directory. On Windows, TEMP may
+    // still use its 8.3 alias. Check both spellings without opening the leaf
+    // during the lexical checks, and submit the original input unchanged.
+    const directory = await fsPromises.realpath(source);
+    expect(shelf.canOperateLexical(directory, 4, undefined, true)).toBe(false);
+    expect(shelf.canOperateLexical(path.join(directory, 'private.wav'), 4)).toBe(false);
+    expect(shelf.canOperate(source, 4, undefined, true)).toBe(false);
+    expect(shelf.canOperate(restricted, 4)).toBe(false);
     const allowed = randomUUID();
     await submit(allowed, action);
     expect(await settle(allowed)).toMatchObject({ status: 'completed' });
