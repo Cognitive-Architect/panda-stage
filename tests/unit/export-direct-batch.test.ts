@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { freemem, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,6 +15,11 @@ import {
 import { inspectIndependentMp4Bytes, parseMp4VideoFile } from '../../src/main/services/mp4-inspector';
 import { resolveDirectBatchBitrateKbps, selectH264LevelHex } from '../../src/shared/export-types';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+
+vi.mock('node:os', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  return { ...actual, freemem: vi.fn(actual.freemem) };
+});
 
 const execFileAsync = promisify(execFile);
 const FFMPEG = process.platform === 'win32'
@@ -602,6 +607,29 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       expect(offeredAfter).toEqual([0, 24]);
       expect(done).toBe(120);
       expect(await readFile(path.join(root, 'live.mp4'))).toEqual(await readFile(path.join(root, 'fg.mp4')));
+
+      // Simulate pressure without allocating memory or needing a long episode.
+      const limits: Array<number | undefined> = [];
+      const memory = vi.mocked(freemem).mockReturnValueOnce(5 * 1024 ** 3)
+        .mockReturnValueOnce(3 * 1024 ** 3).mockReturnValue(6 * 1024 ** 3);
+      try {
+        const underPressure = await runDirectWebCodecsBatch({
+          jobId: '00000000-0000-4000-8000-000000000034', input: fakeInput, directory: fgDir,
+          layout: Array.from({ length: 33 }, (_, i) => ({
+            ...layout[0]!, segmentIndex: i, from: i * 24, name: 'pressure-' + i + '.mp4',
+            cacheable: false, spec: { ...layout[0]!.spec, segmentIndex: i },
+          })),
+          outputPath: path.join(root, 'pressure.mp4'), bitrateKbps: 1500, solidClear: true, media: [],
+          renderSettings: fakeInput.candidate.renderSettings, drawingMode: () => 'balanced',
+          encodeDirectVideoBatch: req => { limits.push(req.maxWorkers); return mockEncode(req); },
+          fs: { cleanupFinalOutputStaging: async () => undefined },
+          signal: new AbortController().signal, verifyRoute: () => true,
+        });
+        expect(underPressure.status).toBe('completed');
+        expect(limits).toEqual([4, 2, 2]);
+      } finally {
+        memory.mockRestore();
+      }
 
     } finally {
       await rm(root, { recursive: true, force: true });
