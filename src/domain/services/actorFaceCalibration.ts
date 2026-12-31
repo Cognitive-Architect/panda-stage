@@ -23,6 +23,12 @@ export interface FittedActorFaceCalibration {
 // Reference expression canvas dimensions (122x108 face unit, 132x82 eye/brow box, 72x38 mouth box).
 const REF_FACE_WIDTH = 122;
 const REF_FACE_HEIGHT = 108;
+const EYE_PADDING = 5;
+const EYE_WIDTH = REF_FACE_WIDTH + 2 * EYE_PADDING;
+
+export function faceCenterFromAnchor(rect: FittedActorFaceCalibration['anchorRect']) {
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.width * (REF_FACE_HEIGHT / 2 + EYE_PADDING) / EYE_WIDTH };
+}
 
 function faceBoundsFromMatrix(
   matrix: AffineMatrix2D,
@@ -71,9 +77,9 @@ function buildPlacementFromCenterScale(
     ty: y0 + 74 * safeScale,
   };
   const anchorRect = {
-    x: x0 - 5 * safeScale,
-    y: y0 - 5 * safeScale,
-    width: 132 * safeScale,
+    x: x0 - EYE_PADDING * safeScale,
+    y: y0 - EYE_PADDING * safeScale,
+    width: EYE_WIDTH * safeScale,
     height: 82 * safeScale,
   };
   return {

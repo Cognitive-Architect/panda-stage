@@ -3,6 +3,7 @@ import { collectRetainedResourceIds, isStrictPrefixPath, sameNodePath } from '..
 import { blendsWithBackdrop, evaluateFlaGraphicVisual, evaluateFlaGraphicNodeCompositePlan, type EvaluatedFlaGraphicNode as Node,
   type EvaluatedFlaGraphicLayer as Row, type EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
 import type { AdaptivePartsCharacter, BakedCharacterAction, NativeFaceFrameOffset, Project } from '../models';
+import { faceCenterFromAnchor } from '../services/actorFaceCalibration';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { nativeActionFaceFromVisual } from './nativeActionFace';
 import { nativeFaceRegion } from './nativeFaceRegion';
@@ -158,9 +159,7 @@ export function projectNativeActionFace(
       const initial = profile.installedPose ? correction(profile.installedPose) : undefined;
       const pose = correction(bakedAction.name);
       const ratio = (pose?.scaleMultiplier ?? 1) / (initial?.scaleMultiplier ?? 1);
-      const rect = binding.anchorRect;
-      const cx = rect.x + rect.width / 2;
-      const cy = rect.y + rect.width * 54 / 132;
+      const { x: cx, y: cy } = faceCenterFromAnchor(binding.anchorRect);
       const tx = (pose?.offsetX ?? 0) - (initial?.offsetX ?? 0) + (1 - ratio) * cx;
       const ty = (pose?.offsetY ?? 0) - (initial?.offsetY ?? 0) + (1 - ratio) * cy;
       delta = multiply(delta, { a: ratio, b: 0, c: 0, d: ratio, tx, ty });
