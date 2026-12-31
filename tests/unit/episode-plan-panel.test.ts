@@ -121,6 +121,38 @@ it('shows the preserved manual title even when a different change to the same sh
   } finally { await dispose(); }
 });
 
+it('distinguishes source reordering from moving one of several cuts and shows stale positions', async () => {
+  const project = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    '镜头：上场\n时长：2000ms\n---\n镜头：退场\n时长：2000ms'))!;
+  const [a, b] = project.shots;
+  const sequence = { id: crypto.randomUUID(), name: '正片', occurrences: [a!, b!, a!].map(shot => ({
+    id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 })) };
+  const order = sequence.occurrences.map(row => row.id);
+  const request = { ...sheet, operation: 'update', expectedSourceOperationId: null, authorizationRefs: [], deliveryChecks: [],
+    update: { sourceId: project.genesisScriptSources![0]!.id }, shotOrder: ['b', 'a'],
+    shots: [{ key: 'a', fidelity: 'script-cast', targetShotId: a!.id, script: '镜头：上场\n时长：2000ms',
+      references: [{ key: 'again', kind: 'occurrence', sequenceId: sequence.id, id: order[2], shotId: a!.id }] },
+    { key: 'b', fidelity: 'script-cast', targetShotId: b!.id, script: '镜头：退场\n时长：2000ms' }],
+    moveOccurrence: { shotKey: 'a', referenceKey: 'again', expectedOrder: order, beforeOccurrenceId: order[1] } };
+  editor.open(location, { ...project, editorialSequences: [sequence] });
+  const before = editor.getSnapshot();
+  expect(plan(request)).toMatchObject({ ok: true, data: { order: { status: 'move' },
+    occurrenceMove: { status: 'move', fromIndex: 2, toIndex: 1 } } });
+  const { panel, dispose } = await dock();
+  try {
+    await act(async () => panel()!.querySelector('summary')!.click());
+    expect(panel()!.textContent).toContain('原镜调序 · 退场、上场');
+    expect(panel()!.textContent).toContain('正片 · 第 3 处移到第 2 处');
+    expect(panel()!.textContent).not.toContain(sequence.id);
+    await act(async () => {
+      plan({ ...request, moveOccurrence: { ...request.moveOccurrence, expectedOrder: [...order].reverse() } });
+    });
+    expect(panel()!.textContent).toContain('剪辑顺序已变化');
+    expect(panel()!.textContent).not.toContain('移到第 2 处');
+    expect(editor.getSnapshot()).toBe(before);
+  } finally { await dispose(); }
+});
+
 it('surfaces the blocked preview without exposing asset paths or internal IDs', async () => {
   const base = buildProjectWithAnimation();
   const image = base.assets.find(asset => asset.id === IDS.assetChar)!;

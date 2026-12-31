@@ -87,11 +87,23 @@ export function EpisodePlanPanel({ snapshot }: { snapshot: EditorProjectSnapshot
 function PlanDetails({ plan, project }: { plan: EpisodePlanReceipt; project: Project }) {
   const [open, setOpen] = useState(false);
   const changes = plan.updateRows ?? [];
+  const { order, occurrenceMove: cut } = plan;
+  const shotName = (key: string) => {
+    const title = plan.shots.find(row => row.key === key)?.title;
+    return title && !plan.shots.some(row => row.title === title && row.key !== key) ? title : key;
+  };
   return <details className="episode-plan" aria-label="制作单计划" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>制作单计划 · {plan.impact.requestedShots} 镜 · {plan.complete ? '必需项齐全' : '待核对'}</summary>
     {open && <div className="episode-plan-body" role="region" aria-label="逐镜计划" tabIndex={0}>
       <div>{plan.source.key} · {plan.source.version} · {plan.operation === 'create' ? '新建' : '更新'} · {plan.productionMode === 'strict' ? '严格' : '草稿'}</div>
       <div>拟新增 {plan.impact.candidateNewShots} 镜 · 涉及原镜 {plan.impact.existingTargets} 个</div>
+      {order?.status === 'move' && <div>原镜调序 · {order.keys.map(shotName).join('、')}</div>}
+      {order?.status === 'conflict' && <div className="episode-plan-note">{order.message}</div>}
+      {order?.status === 'unavailable' && <div className="episode-plan-note">原镜调序待核对</div>}
+      {cut?.status === 'move' && <div>
+        {project.editorialSequences?.find(sequence => sequence.id === cut.sequenceId)?.name ?? '剪辑'} · 第 {cut.fromIndex + 1} 处移到第 {cut.toIndex + 1} 处
+      </div>}
+      {cut?.status === 'conflict' && <div className="episode-plan-note">{cut.message}</div>}
       {plan.problems.map((problem, index) => <div className="episode-plan-note" key={index}>
         {problem.shotKey && `${problem.shotKey} · `}{problem.message}</div>)}
       {plan.previewBlockedReason && <div className="episode-plan-note">素材受限，未打开预览</div>}
