@@ -2483,9 +2483,9 @@ export type DesktopProjectHandoffWorkbenchRequest = z.infer<typeof DesktopProjec
 
 // The CLI stages only the original parameters, so the implicit command name
 // does not consume part of the 256 KiB parameter-file budget.
-export const EpisodeEditorUploadInput = EpisodeCompileEditorCommand.safeExtend({
-  name: EpisodeCompileEditorCommand.shape.name.default('episode.compile'),
-});
+export const EpisodeEditorUploadInput = z.preprocess(input =>
+  input && typeof input === 'object' && !Array.isArray(input) && !('name' in input)
+    ? { ...input, name: 'episode.compile' } : input, EpisodeCompileEditorCommand);
 const EpisodeEditorUploadSession = SessionSchema.extend({
   purpose: z.enum(['episode.compile.plan', 'episode.compile.apply']), expectedRevision: TimeMsSchema,
 });
