@@ -111,7 +111,7 @@ export class IdleRenderService {
     private readonly samplePressure?: () => Promise<PressureSample>,
     private readonly reclaimPressure?: (target: Identity, canContinue: () => boolean) => Promise<{ expiredCandidates: number; cacheBytes?: number } | undefined>,
     private readonly visualReuse?: { readonly invalidated: boolean },
-    adaptive?: IdleAdaptiveOptions) {
+    private readonly adaptive?: IdleAdaptiveOptions) {
     const MiB = 1024 * 1024;
     this.lowMemoryBytes = adaptive?.lowMemoryBytes ?? 512 * MiB;
     this.recoverMemoryBytes = adaptive?.recoverMemoryBytes ?? Math.max(768 * MiB, this.lowMemoryBytes);
@@ -300,7 +300,12 @@ export class IdleRenderService {
       this.arm();
     }
     const task = this.task;
-    if (!task || !same(task, target)) return { phase: 'inactive' as const, enabled: this.userEnabled };
+    if (!task || !same(task, target)) {
+      // Only the adaptive controller offers an idle switch. Legacy observers
+      // use the exact inactive receipt when an instance expires or changes.
+      return { phase: 'inactive' as const,
+        ...((this.adaptive || action.kind === 'set-enabled' || !this.userEnabled) && { enabled: this.userEnabled }) };
+    }
     if (action.kind === 'cancel') {
       this.cancelTask();
       return { phase: 'cancelled' as const, enabled: this.userEnabled };

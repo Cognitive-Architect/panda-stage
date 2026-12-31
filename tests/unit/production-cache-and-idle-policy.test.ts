@@ -278,6 +278,10 @@ describe('#2710 machine-wide 5GB production cache, reopen/cross-episode reuse, a
       },
     );
 
+    expect(service.command(target, { kind: 'status' })).toEqual({ phase: 'inactive', enabled: true });
+    expect(service.command(target, { kind: 'set-enabled', enabled: false })).toEqual({ phase: 'inactive', enabled: false });
+    expect(service.command(target, { kind: 'set-enabled', enabled: true })).toEqual({ phase: 'inactive', enabled: true });
+
     // 1. At 3.5 GiB (< 4 GiB start gate), background pre-render waits in recovering state
     service.command(target, schedule);
     await vi.advanceTimersByTimeAsync(400);
