@@ -12,6 +12,8 @@ const placement = z.strictObject({
 });
 const shot = z.strictObject({
   id: key, title: key, text: z.string().trim().min(1).max(8000), speaker: key, thought: z.boolean().optional(),
+  spokenText: z.string().trim().min(1).max(8000).optional(),
+  slotBudgetMs: z.int().positive().optional(), autoSpeedupDisabled: z.boolean().optional(), isPunchline: z.boolean().optional(),
   voice: profile, pauseMs: z.int().nonnegative(), background: key, actors: z.array(placement),
   image: key.optional(), prop: key.optional(), soundIn: key.optional(), soundOut: key.optional(),
   silence: z.boolean().optional(), camera: z.array(z.strictObject({

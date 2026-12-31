@@ -19,6 +19,28 @@ import {
 
 const tempDirs: string[] = [];
 
+it('retains unknown tasks across restart and never re-submits a line without a lookup capability', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-unknown-'));
+  tempDirs.push(dir);
+  let calls = 0;
+  const service = () => new IncrementalTtsService({ cacheDir: dir, providers: [{
+    providerId: 'sample', version: '1', isAvailable: () => true,
+    async synthesize() { calls++; throw Object.assign(new Error('timeout'), { unknownTaskId: 'task-A' }); },
+  }] });
+  const req = { lineId: '1', roleKey: 'hero', spokenText: '你好', voiceId: 'test',
+    provider: 'sample', authorizationScope: 'local' };
+  const opts = { authorizedProviders: ['sample'] };
+  const first = await service().synthesizeBatch([req, { ...req, lineId: '2' }], opts);
+  expect(first.unknownCount).toBe(2);
+  expect(calls).toBe(1);
+  const retry = await service().synthesizeBatch([req], opts);
+  expect(retry.results[0]).toMatchObject({ status: 'unknown', taskId: 'task-A' });
+  const changed = { ...req, spokenText: '新的一句' };
+  const duplicated = await service().synthesizeBatch([changed, { ...changed, lineId: '3', previousTaskId: 'task-B' }], opts);
+  expect(duplicated.results.map(item => item.status === 'unknown' && item.taskId)).toEqual(['task-B', 'task-B']);
+  expect(calls).toBe(1);
+});
+
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;

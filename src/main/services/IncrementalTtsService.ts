@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
@@ -8,6 +8,10 @@ import {
   type IncrementalVoiceKeyInput,
 } from '../../domain/services/incrementalVoicePolicy';
 import { probeMp3Bytes } from './mp3-header';
+import { cacheDirectory } from './cache-owned-directory';
+import type { ProductionCacheManager } from './ProductionCacheManager';
+import type { EpisodeSheet } from '../../shared/episode-production';
+import { release } from 'node:os';
 
 export interface TtsSynthesisRequest extends IncrementalVoiceKeyInput {
   readonly lineId: string;
@@ -125,8 +129,24 @@ interface PendingUnknownTask {
   readonly createdAtMs: number;
 }
 
+type KeyExecutionOutcome =
+  | { readonly kind: 'ok'; readonly origin: 'reused' | 'synthesized' | 'reconciled'; readonly entry: CachedVoiceEntry }
+  | { readonly kind: 'unknown'; readonly taskId: string; readonly message: string }
+  | {
+      readonly kind: 'failed';
+      readonly code: 'UNAUTHORIZED_PROVIDER' | 'PROVIDER_UNAVAILABLE' | 'SYNTHESIS_FAILED' | 'INVALID_AUDIO';
+      readonly message: string;
+    };
+
+const VALID_CACHE_KEY = /^[0-9a-f]{64}$/u;
+
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function isStrictlyInside(candidate: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(candidate));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
 async function defaultProbeAudio(
@@ -153,16 +173,72 @@ function isPositiveFinite(n: unknown): n is number {
 
 /**
  * Incremental content-addressed TTS synthesis & preprocessing service (#2709):
- * - Reuses verified cached recordings by (text, voice, style, params, provider, authorizationScope).
- * - Deduplicates identical concurrent requests (1 external call, N waiters).
- * - Strictly enforces provider authorization and availability (never silently switches providers).
- * - Reconciles unknown-outcome external tasks before issuing duplicate synthesis calls.
+ * - Enforces provider authorization BEFORE any cache lookup or external synthesis.
+ * - Reuses verified cached recordings by (text, voice, style, params, provider, authorizationScope)
+ *   with strict cache-directory containment and SHA-256 verification.
+ * - Synchronously coalesces identical concurrent requests (1 external call, N waiters with parity).
+ * - Never fires duplicate external synthesis when a prior task's outcome is unknown.
  * - Runs bounded concurrent synthesis & in-process MP3 probing with per-line failure isolation.
  */
 export class IncrementalTtsService {
+  /** Keep the batch-only local adapter in a single process; cache only its scoped WAV results. */
+  static async renderWindowsBatch(sheet: EpisodeSheet, directory: string, cache: ProductionCacheManager | undefined,
+    scope: string, assertAccess: () => void,
+    render: (lines: Array<{ text: string; rate: number; pitch: number }>) => Promise<void>) {
+    const version = 'sapi-zh-v1-' + release();
+    const ordinals = new Map<string, number>();
+    const lines: Array<{ text: string; rate: number; pitch: number }> = [];
+    const requestOrdinals = sheet.shots.map(row => {
+      const text = row.spokenText ?? row.text;
+      const key = buildIncrementalVoiceCacheKey({ roleKey: row.speaker, spokenText: text,
+        voiceId: sheet.voice, provider: 'windows-sapi', providerVersion: version, authorizationScope: scope,
+        format: 'wav', ...row.voice, ...(row.thought && { voiceContext: 'thought' as const }) });
+      let ordinal = ordinals.get(key);
+      if (ordinal === undefined) {
+        ordinal = lines.length;
+        ordinals.set(key, ordinal);
+        lines.push({ text, ...row.voice });
+      }
+      return ordinal;
+    });
+    const files: string[] = [];
+    const missing: number[] = [];
+    const descriptor = (key: string) => ({ key: 'sapi:' + key, category: 'tts-audio' as const,
+      dependencyHash: key, authorizationScope: scope, pipelineVersion: version, deliverySpecHash: 'zh-CN/wav',
+      projectId: sheet.name, extension: 'wav' });
+    for (const [key, index] of ordinals) {
+      assertAccess();
+      const cached = await cache?.get(descriptor(key)).catch(() => undefined);
+      if (cached?.hit && cached.bytes.toString('ascii', 0, 4) === 'RIFF') {
+        assertAccess();
+        files[index] = path.join(directory, 'reused-' + index + '.wav');
+        await writeFile(files[index]!, cached.bytes, { flag: 'wx' });
+      } else {
+        files[index] = path.join(directory, missing.length + '.wav');
+        missing.push(index);
+      }
+    }
+    assertAccess();
+    if (missing.length) await render(missing.map(i => lines[i]!));
+    if (cache) {
+      for (const [key, index] of ordinals) {
+        if (!missing.includes(index)) continue;
+        assertAccess();
+        const file = files[index]!;
+        const info = await lstat(file);
+        if (!info.isFile() || info.size > 32 * 1024 * 1024) continue;
+        const audio = await readFile(file);
+        if (audio.toString('ascii', 0, 4) === 'RIFF' && audio.toString('ascii', 8, 12) === 'WAVE') {
+          await cache.put(descriptor(key), audio).catch(() => undefined);
+        }
+      }
+    }
+    return { requestOrdinals, requestCount: missing.length, recordings: requestOrdinals.map(i => files[i]!) };
+  }
+
   private readonly cacheDir: string;
   private readonly providers = new Map<string, TtsProviderAdapter>();
-  private readonly inFlight = new Map<string, Promise<CachedVoiceEntry>>();
+  private readonly inFlight = new Map<string, Promise<KeyExecutionOutcome>>();
   private readonly unknownTasks = new Map<string, PendingUnknownTask>();
   private readonly probeAudio: TtsAudioProbeFn;
   private readonly defaultConcurrency: number;
@@ -186,6 +262,9 @@ export class IncrementalTtsService {
   }
 
   private entryPaths(cacheKey: string, format: string): { audioPath: string; metaPath: string } {
+    if (!VALID_CACHE_KEY.test(cacheKey)) {
+      throw new Error('Invalid incremental TTS cache key.');
+    }
     const safeFormat = format.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp3';
     const prefix = cacheKey.slice(0, 2);
     const dir = path.join(this.cacheDir, prefix);
@@ -200,26 +279,50 @@ export class IncrementalTtsService {
     expectedAuthorizationScope: string,
     expectedProvider: string,
   ): Promise<CachedVoiceEntry | null> {
+    if (!VALID_CACHE_KEY.test(cacheKey)) {
+      return null;
+    }
     const prefix = cacheKey.slice(0, 2);
     const metaPath = path.join(this.cacheDir, prefix, `${cacheKey}.meta.json`);
+    if (!isStrictlyInside(metaPath, this.cacheDir)) {
+      return null;
+    }
     try {
+      if (!await cacheDirectory(this.cacheDir, path.dirname(metaPath))) return null;
+      const metaStat = await lstat(metaPath);
+      if (!metaStat.isFile() || metaStat.isSymbolicLink() || metaStat.size > 8192) {
+        return null;
+      }
       const rawMeta = await readFile(metaPath, 'utf8');
       const parsed = JSON.parse(rawMeta) as Partial<CachedVoiceEntry>;
       if (
         parsed.cacheKey !== cacheKey ||
         parsed.authorizationScope !== expectedAuthorizationScope.trim() ||
         parsed.provider !== expectedProvider.trim().toLowerCase() ||
-        typeof parsed.audioPath !== 'string' ||
+        typeof parsed.format !== 'string' ||
         typeof parsed.sha256 !== 'string' ||
+        !VALID_CACHE_KEY.test(parsed.sha256) ||
         !isPositiveFinite(parsed.durationMs)
       ) {
         return null;
       }
-      const bytes = await readFile(parsed.audioPath);
+      // Never trust arbitrary absolute audioPath from disk metadata; derive strictly inside cacheDir.
+      const expectedPaths = this.entryPaths(cacheKey, parsed.format);
+      if (!isStrictlyInside(expectedPaths.audioPath, this.cacheDir)) {
+        return null;
+      }
+      const audioStat = await lstat(expectedPaths.audioPath);
+      if (!audioStat.isFile() || audioStat.isSymbolicLink()) {
+        return null;
+      }
+      const bytes = await readFile(expectedPaths.audioPath);
       if (sha256Hex(bytes) !== parsed.sha256) {
         return null;
       }
-      return parsed as CachedVoiceEntry;
+      return {
+        ...(parsed as CachedVoiceEntry),
+        audioPath: expectedPaths.audioPath,
+      };
     } catch {
       return null;
     }
@@ -253,7 +356,7 @@ export class IncrementalTtsService {
     }
 
     const { audioPath, metaPath } = this.entryPaths(cacheKey, format);
-    await mkdir(path.dirname(audioPath), { recursive: true });
+    if (!await cacheDirectory(this.cacheDir, path.dirname(audioPath), true)) throw Error('Invalid voice cache directory');
     const sha256 = sha256Hex(result.audioBytes);
     const entry: CachedVoiceEntry = {
       cacheKey,
@@ -287,19 +390,53 @@ export class IncrementalTtsService {
   /**
    * Mark a cacheKey as having an external task with unknown outcome (for crash / timeout recovery).
    */
-  recordUnknownTask(cacheKey: string, provider: string, taskId: string): void {
-    this.unknownTasks.set(cacheKey, {
-      taskId,
-      provider: provider.trim().toLowerCase(),
-      createdAtMs: Date.now(),
+  async recordUnknownTask(cacheKey: string, provider: string, taskId: string): Promise<void> {
+    const file = this.pendingPath(cacheKey);
+    const marker = { taskId, provider: provider.trim().toLowerCase(), createdAtMs: Date.now() };
+    this.unknownTasks.set(cacheKey, marker);
+    if (!await cacheDirectory(this.cacheDir, path.dirname(file), true)) throw Error('Invalid voice receipt directory');
+    const tmp = file + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(tmp, JSON.stringify(marker), { flag: 'wx' });
+      await rename(tmp, file);
+    } finally {
+      await rm(tmp, { force: true }).catch(() => undefined);
+    }
+  }
+
+  private pendingPath(key: string) {
+    return this.entryPaths(key, 'mp3').metaPath + '.pending';
+  }
+
+  private async priorTask(key: string, provider: string): Promise<string | undefined> {
+    const known = this.unknownTasks.get(key);
+    if (known) return known.taskId;
+    const file = this.pendingPath(key);
+    if (!await cacheDirectory(this.cacheDir, path.dirname(file), true)) throw Error('Invalid voice receipt directory');
+    const info = await lstat(file).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
     });
+    if (!info) return;
+    if (!info.isFile() || info.size > 8192) throw Error('Invalid voice receipt');
+    const receipt: Partial<PendingUnknownTask> = JSON.parse(await readFile(file, 'utf8'));
+    if (receipt.provider !== provider || typeof receipt.taskId !== 'string' || !receipt.taskId) {
+      throw Error('Invalid voice receipt');
+    }
+    return receipt.taskId;
+  }
+
+  private async clearTask(key: string) {
+    const file = this.pendingPath(key);
+    if (!await cacheDirectory(this.cacheDir, path.dirname(file))) throw Error('Invalid voice receipt directory');
+    await rm(file, { force: true });
+    this.unknownTasks.delete(key);
   }
 
   /**
    * Synthesize & preprocess a batch of dialogue lines concurrently:
-   * - Reuses verified cache entries (0 external calls).
-   * - Merges duplicate spoken lines within the same batch.
-   * - Checks unknown prior tasks before issuing a new external call.
+   * - Enforces authorization BEFORE reading cache or calling external providers.
+   * - Synchronously coalesces identical concurrent synthesis requests (0 dedup races).
+   * - Never fires duplicate synthesis when a prior external task has unknown outcome.
    * - Isolates failures per line so retries only synthesize missing/failed lines.
    */
   async synthesizeBatch(
@@ -328,10 +465,10 @@ export class IncrementalTtsService {
     let failedCount = 0;
     let externalCallCount = 0;
 
-    // Cache availability check per provider once per batch.
-    const providerAvailability = new Map<string, boolean>();
+    // Cache availability check per provider once per batch (deduped across workers).
+    const providerAvailability = new Map<string, Promise<boolean>>();
 
-    const checkProvider = async (
+    const resolveAuthorizedProvider = async (
       providerId: string,
     ): Promise<
       | { readonly ok: true; readonly adapter: TtsProviderAdapter }
@@ -357,11 +494,12 @@ export class IncrementalTtsService {
           message: `语音服务 "${providerId}" 未注册或不可用，禁止静默切换服务。`,
         };
       }
-      let available = providerAvailability.get(normalized);
-      if (available === undefined) {
-        available = Boolean(await adapter.isAvailable());
-        providerAvailability.set(normalized, available);
+      let availPromise = providerAvailability.get(normalized);
+      if (!availPromise) {
+        availPromise = Promise.resolve(adapter.isAvailable()).then(Boolean);
+        providerAvailability.set(normalized, availPromise);
       }
+      const available = await availPromise;
       if (!available) {
         return {
           ok: false,
@@ -372,9 +510,18 @@ export class IncrementalTtsService {
       return { ok: true, adapter };
     };
 
-    // Tracks keys newly triggered inside this batch so duplicate lines report 'deduplicated'.
-    const batchOwnerIndex = new Map<string, number>();
-
+    // A duplicate appearing later in this batch can own the only recovery token.
+    const previousTasks = new Map<string, string>();
+    for (const req of requests) {
+      if (!req.previousTaskId) continue;
+      const provider = req.provider.trim().toLowerCase();
+      if (!authorized.has(provider)) continue;
+      try {
+        const key = buildIncrementalVoiceCacheKey({ ...req,
+          providerVersion: req.providerVersion ?? this.providers.get(provider)?.version ?? 'default' });
+        previousTasks.set(key, req.previousTaskId);
+      } catch { /* The per-line worker reports invalid inputs. */ }
+    }
     let cursor = 0;
     const worker = async (): Promise<void> => {
       while (cursor < requests.length) {
@@ -406,159 +553,40 @@ export class IncrementalTtsService {
           continue;
         }
 
-        // 1. Persistent cache check (strictly scoped by authorizationScope + provider).
-        const cached = await this.getCachedEntry(
-          cacheKey,
-          req.authorizationScope,
-          normalizedProvider,
-        );
-        if (cached) {
-          reusedCount += 1;
-          results[index] = {
-            lineId: req.lineId,
-            status: 'reused',
-            cacheKey,
-            entry: cached,
-          };
-          continue;
-        }
-
-        // 2. Strict authorization & provider availability check (never silently switch provider).
-        const gate = await checkProvider(normalizedProvider);
-        if (!gate.ok) {
+        // Strict authorization check BEFORE any cache lookup or in-flight join!
+        if (!authorized.has(normalizedProvider)) {
           failedCount += 1;
           results[index] = {
             lineId: req.lineId,
             status: 'failed',
             cacheKey,
-            code: gate.code,
-            message: gate.message,
+            code: 'UNAUTHORIZED_PROVIDER',
+            message: `语音服务 "${req.provider}" 未获当前授权，禁止静默切换服务。`,
           };
           continue;
         }
 
-        // 3. Reconcile any prior unknown-outcome external task before firing a fresh call.
-        const priorTaskId = req.previousTaskId ?? this.unknownTasks.get(cacheKey)?.taskId;
-        if (priorTaskId && gate.adapter.reconcileTask) {
-          try {
-            const reconciliation = await gate.adapter.reconcileTask(priorTaskId, options.signal);
-            if (reconciliation.state === 'completed') {
-              const entry = await this.persistEntry(
-                cacheKey,
-                req,
-                gate.adapter,
-                reconciliation.result,
-              );
-              this.unknownTasks.delete(cacheKey);
-              reconciledCount += 1;
-              results[index] = {
-                lineId: req.lineId,
-                status: 'reconciled',
-                cacheKey,
-                entry,
-              };
-              continue;
-            }
-            if (reconciliation.state === 'pending') {
-              unknownCount += 1;
-              results[index] = {
-                lineId: req.lineId,
-                status: 'unknown',
-                cacheKey,
-                taskId: priorTaskId,
-                message: `原合成任务 ${priorTaskId} 仍在进行中，未重复提交。`,
-              };
-              continue;
-            }
-            // Confirmed failed -> clear unknown marker and proceed to synthesize.
-            this.unknownTasks.delete(cacheKey);
-          } catch (error) {
-            unknownCount += 1;
-            results[index] = {
-              lineId: req.lineId,
-              status: 'unknown',
-              cacheKey,
-              taskId: priorTaskId,
-              message: error instanceof Error ? error.message : String(error),
-            };
-            continue;
-          }
-        }
-
-        // 4. Deduplicate identical concurrent synthesis requests.
+        // Synchronously join or register the per-key in-flight execution BEFORE any await!
         const existingPromise = this.inFlight.get(cacheKey);
         if (existingPromise) {
-          try {
-            const entry = await existingPromise;
-            deduplicatedCount += 1;
-            results[index] = {
-              lineId: req.lineId,
-              status: 'deduplicated',
-              cacheKey,
-              entry,
-            };
-          } catch (error) {
-            failedCount += 1;
-            results[index] = {
-              lineId: req.lineId,
-              status: 'failed',
-              cacheKey,
-              code: 'SYNTHESIS_FAILED',
-              message: error instanceof Error ? error.message : String(error),
-            };
-          }
-          continue;
-        }
-
-        // 5. Launch new external synthesis & register in-flight promise synchronously.
-        const format = (req.format ?? 'mp3').trim().toLowerCase();
-        batchOwnerIndex.set(cacheKey, index);
-        externalCallCount += 1;
-
-        const synthPromise = (async (): Promise<CachedVoiceEntry> => {
-          const synthResult = await gate.adapter.synthesize(
-            {
-              spokenText,
-              voiceId: req.voiceId,
-              ...(req.style !== undefined ? { style: req.style } : {}),
-              ...(req.rate !== undefined ? { rate: req.rate } : {}),
-              ...(req.pitch !== undefined ? { pitch: req.pitch } : {}),
-              format,
-              authorizationScope: req.authorizationScope.trim(),
-              cacheKey,
-              ...(req.voiceContext !== undefined ? { voiceContext: req.voiceContext } : {}),
-            },
-            options.signal,
-          );
-          return this.persistEntry(cacheKey, req, gate.adapter, synthResult);
-        })();
-
-        this.inFlight.set(cacheKey, synthPromise);
-        try {
-          const entry = await synthPromise;
-          synthesizedCount += 1;
-          results[index] = {
-            lineId: req.lineId,
-            status: 'synthesized',
-            cacheKey,
-            entry,
-          };
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          // If the provider attached an external taskId on an ambiguous error, retain it for reconciliation.
-          const unknownTaskId =
-            error && typeof error === 'object' && 'unknownTaskId' in error
-              ? String((error as { unknownTaskId?: unknown }).unknownTaskId ?? '')
-              : '';
-          if (unknownTaskId) {
-            this.recordUnknownTask(cacheKey, normalizedProvider, unknownTaskId);
+          const outcome = await existingPromise;
+          options.signal?.throwIfAborted();
+          if (outcome.kind === 'ok') {
+            if (outcome.origin === 'reused') {
+              reusedCount += 1;
+              results[index] = { lineId: req.lineId, status: 'reused', cacheKey, entry: outcome.entry };
+            } else {
+              deduplicatedCount += 1;
+              results[index] = { lineId: req.lineId, status: 'deduplicated', cacheKey, entry: outcome.entry };
+            }
+          } else if (outcome.kind === 'unknown') {
             unknownCount += 1;
             results[index] = {
               lineId: req.lineId,
               status: 'unknown',
               cacheKey,
-              taskId: unknownTaskId,
-              message,
+              taskId: outcome.taskId,
+              message: outcome.message,
             };
           } else {
             failedCount += 1;
@@ -566,12 +594,163 @@ export class IncrementalTtsService {
               lineId: req.lineId,
               status: 'failed',
               cacheKey,
+              code: outcome.code,
+              message: outcome.message,
+            };
+          }
+          continue;
+        }
+
+        // Leader execution for this cacheKey (registered synchronously before awaiting anything).
+        const leaderPromise: Promise<KeyExecutionOutcome> = (async (): Promise<KeyExecutionOutcome> => {
+          // 1. Verified persistent cache check (strictly scoped by authorizationScope + provider).
+          const cached = await this.getCachedEntry(
+            cacheKey,
+            req.authorizationScope,
+            normalizedProvider,
+          );
+          options.signal?.throwIfAborted();
+          if (cached) {
+            return { kind: 'ok', origin: 'reused', entry: cached };
+          }
+
+          // 2. Provider availability gate.
+          const gate = await resolveAuthorizedProvider(normalizedProvider);
+          options.signal?.throwIfAborted();
+          if (!gate.ok) {
+            return { kind: 'failed', code: gate.code, message: gate.message };
+          }
+
+          // 3. Reconcile any prior unknown-outcome external task BEFORE firing a fresh synthesis call.
+          const priorTaskId = (await this.priorTask(cacheKey, normalizedProvider)) ?? previousTasks.get(cacheKey);
+          options.signal?.throwIfAborted();
+          if (priorTaskId) {
+            if (previousTasks.has(cacheKey)) await this.recordUnknownTask(cacheKey, normalizedProvider, priorTaskId);
+            if (!gate.adapter.reconcileTask) {
+              // Never duplicate an unknown external call when reconciliation is unsupported!
+
+              return {
+                kind: 'unknown',
+                taskId: priorTaskId,
+                message: `原合成任务 ${priorTaskId} 状态未知且当前服务不支持查询核对，未重复提交。`,
+              };
+            }
+            try {
+              const reconciliation = await gate.adapter.reconcileTask(priorTaskId, options.signal);
+              options.signal?.throwIfAborted();
+              if (reconciliation.state === 'completed') {
+                const entry = await this.persistEntry(
+                  cacheKey,
+                  req,
+                  gate.adapter,
+                  reconciliation.result,
+                );
+                await this.clearTask(cacheKey);
+                return { kind: 'ok', origin: 'reconciled', entry };
+              }
+              if (reconciliation.state === 'pending') {
+                return {
+                  kind: 'unknown',
+                  taskId: priorTaskId,
+                  message: `原合成任务 ${priorTaskId} 仍在进行中，未重复提交。`,
+                };
+              }
+              // Confirmed failed -> clear unknown marker and proceed to synthesize.
+              await this.clearTask(cacheKey);
+            } catch (error) {
+              if (options.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
+              return {
+                kind: 'unknown',
+                taskId: priorTaskId,
+                message: error instanceof Error ? error.message : String(error),
+              };
+            }
+          }
+
+          // 4. Execute external synthesis and persist verified cache entry.
+          const format = (req.format ?? 'mp3').trim().toLowerCase();
+          externalCallCount += 1;
+          try {
+            const synthResult = await gate.adapter.synthesize(
+              {
+                spokenText,
+                voiceId: req.voiceId,
+                ...(req.style !== undefined ? { style: req.style } : {}),
+                ...(req.rate !== undefined ? { rate: req.rate } : {}),
+                ...(req.pitch !== undefined ? { pitch: req.pitch } : {}),
+                format,
+                authorizationScope: req.authorizationScope.trim(),
+                cacheKey,
+                ...(req.voiceContext !== undefined ? { voiceContext: req.voiceContext } : {}),
+              },
+              options.signal,
+            );
+            if (synthResult.externalTaskId) {
+              await this.recordUnknownTask(cacheKey, normalizedProvider, synthResult.externalTaskId);
+            }
+            options.signal?.throwIfAborted();
+            const entry = await this.persistEntry(cacheKey, req, gate.adapter, synthResult);
+            if (synthResult.externalTaskId) await this.clearTask(cacheKey);
+            return { kind: 'ok', origin: 'synthesized', entry };
+          } catch (error) {
+
+            const message = error instanceof Error ? error.message : String(error);
+            const unknownTaskId =
+              error && typeof error === 'object' && 'unknownTaskId' in error
+                ? String((error as { unknownTaskId?: unknown }).unknownTaskId ?? '')
+                : '';
+            if (unknownTaskId) {
+              await this.recordUnknownTask(cacheKey, normalizedProvider, unknownTaskId);
+              if (options.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
+              return { kind: 'unknown', taskId: unknownTaskId, message };
+            }
+            if (options.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
+            return {
+              kind: 'failed',
               code: message.includes('playable audio duration') ? 'INVALID_AUDIO' : 'SYNTHESIS_FAILED',
               message,
             };
           }
+        })().catch((error: unknown): KeyExecutionOutcome => {
+          if (options.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
+          return { kind: 'failed', code: 'SYNTHESIS_FAILED', message: '配音回执不可用，未重复提交。' };
+        });
+        this.inFlight.set(cacheKey, leaderPromise);
+        try {
+          const outcome = await leaderPromise;
+          options.signal?.throwIfAborted();
+          if (outcome.kind === 'ok') {
+            if (outcome.origin === 'reused') {
+              reusedCount += 1;
+              results[index] = { lineId: req.lineId, status: 'reused', cacheKey, entry: outcome.entry };
+            } else if (outcome.origin === 'reconciled') {
+              reconciledCount += 1;
+              results[index] = { lineId: req.lineId, status: 'reconciled', cacheKey, entry: outcome.entry };
+            } else {
+              synthesizedCount += 1;
+              results[index] = { lineId: req.lineId, status: 'synthesized', cacheKey, entry: outcome.entry };
+            }
+          } else if (outcome.kind === 'unknown') {
+            unknownCount += 1;
+            results[index] = {
+              lineId: req.lineId,
+              status: 'unknown',
+              cacheKey,
+              taskId: outcome.taskId,
+              message: outcome.message,
+            };
+          } else {
+            failedCount += 1;
+            results[index] = {
+              lineId: req.lineId,
+              status: 'failed',
+              cacheKey,
+              code: outcome.code,
+              message: outcome.message,
+            };
+          }
         } finally {
-          if (this.inFlight.get(cacheKey) === synthPromise) {
+          if (this.inFlight.get(cacheKey) === leaderPromise) {
             this.inFlight.delete(cacheKey);
           }
         }
@@ -580,9 +759,6 @@ export class IncrementalTtsService {
 
     const workerCount = Math.min(concurrency, Math.max(1, requests.length));
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
-
-    // Ensure owner tracking didn't go unused (reserved for diagnostics).
-    void batchOwnerIndex;
 
     return {
       results,
@@ -600,7 +776,10 @@ export class IncrementalTtsService {
 
   /** Helper for cache disk accounting (#2710 integration). */
   async getCachedFileSizeBytes(entry: CachedVoiceEntry): Promise<number> {
-    const info = await stat(entry.audioPath).catch(() => null);
+    if (!VALID_CACHE_KEY.test(entry.cacheKey)) return 0;
+    const { audioPath } = this.entryPaths(entry.cacheKey, entry.format);
+    if (entry.audioPath !== audioPath || !await cacheDirectory(this.cacheDir, path.dirname(audioPath))) return 0;
+    const info = await lstat(audioPath).catch(() => null);
     return info?.isFile() ? info.size : 0;
   }
 }

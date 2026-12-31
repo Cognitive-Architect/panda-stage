@@ -103,59 +103,34 @@ export function probeMp3Bytes(bytes: Uint8Array): Mp3ProbeInfo | undefined {
   }
   if (!first || first.end > streamEnd) return undefined;
 
-  // Check Xing / Info VBR header inside the first frame.
+  // Check Xing / Info VBR header inside the first frame (accounting for optional 2-byte CRC when protection bit === 0).
+  const crcBytes = (bytes[offset + 1]! & 1) === 0 ? 2 : 0;
   const xingSideInfo = first.mpeg1
     ? (first.channels === 1 ? 17 : 32)
     : (first.channels === 1 ? 9 : 17);
-  const xingOffset = offset + 4 + xingSideInfo;
-  if (xingOffset + 12 <= first.end) {
-    const tag = Buffer.from(bytes.subarray(xingOffset, xingOffset + 4)).toString('ascii');
-    if (tag === 'Xing' || tag === 'Info') {
-      const flags = readUint32BE(bytes, xingOffset + 4);
-      if ((flags & 0x01) !== 0) {
-        const totalFrames = readUint32BE(bytes, xingOffset + 8);
-        if (totalFrames > 0) {
-          const durationSeconds = (totalFrames * first.samplesPerFrame) / first.sampleRate;
-          return {
-            codecName: 'mp3',
-            sampleRate: first.sampleRate,
-            channels: first.channels,
-            durationSeconds,
-            bitrateKbps: first.bitrate,
-            frameCount: totalFrames,
-            isVbr: tag === 'Xing',
-          };
-        }
-      }
-    }
-  }
-
-  // Check Fraunhofer VBRI header at offset + 4 + 32.
-  const vbriOffset = offset + 36;
-  if (vbriOffset + 18 <= first.end) {
-    const tag = Buffer.from(bytes.subarray(vbriOffset, vbriOffset + 4)).toString('ascii');
-    if (tag === 'VBRI') {
-      const totalFrames = readUint32BE(bytes, vbriOffset + 14);
-      if (totalFrames > 0) {
-        const durationSeconds = (totalFrames * first.samplesPerFrame) / first.sampleRate;
-        return {
-          codecName: 'mp3',
-          sampleRate: first.sampleRate,
-          channels: first.channels,
-          durationSeconds,
-          bitrateKbps: first.bitrate,
-          frameCount: totalFrames,
-          isVbr: true,
-        };
-      }
-    }
+  const xingOffset = offset + 4 + crcBytes + xingSideInfo;
+  let declaredFrames: number | undefined;
+  let declaredVbr = false;
+  const vbriOffset = offset + 36 + crcBytes;
+  const tagAt = (pos: number) => Buffer.from(bytes.subarray(pos, pos + 4)).toString('ascii');
+  if (xingOffset + 12 <= first.end && ['Xing', 'Info'].includes(tagAt(xingOffset))) {
+    const flags = readUint32BE(bytes, xingOffset + 4);
+    if (flags & 1) declaredFrames = readUint32BE(bytes, xingOffset + 8);
+    const lengthOffset = xingOffset + ((flags & 1) ? 12 : 8);
+    if ((flags & 2) && (lengthOffset + 4 > first.end ||
+        readUint32BE(bytes, lengthOffset) > streamEnd - offset)) return undefined;
+    declaredVbr = tagAt(xingOffset) === 'Xing';
+  } else if (vbriOffset + 18 <= first.end && tagAt(vbriOffset) === 'VBRI') {
+    if (readUint32BE(bytes, vbriOffset + 10) > streamEnd - offset) return undefined;
+    declaredFrames = readUint32BE(bytes, vbriOffset + 14);
+    declaredVbr = true;
   }
 
   // Exact frame walk: guarantees accurate duration for CBR & headerless VBR MP3s (e.g., Edge TTS).
   let frameCount = 1;
   let totalSamples = first.samplesPerFrame;
   let end = first.end;
-  let isVbr = false;
+  let isVbr = declaredVbr;
   const MAX_WALK_FRAMES = 100_000;
   while (end < streamEnd && frameCount < MAX_WALK_FRAMES) {
     const frame = readLayer3Frame(bytes, end);
@@ -172,6 +147,12 @@ export function probeMp3Bytes(bytes: Uint8Array): Mp3ProbeInfo | undefined {
     end = frame.end;
   }
   if (frameCount >= MAX_WALK_FRAMES && end < streamEnd) return undefined;
+  // Encoders may include the metadata frame in the count or exclude it.
+  if (declaredFrames !== undefined) {
+    if (!declaredFrames || declaredFrames > frameCount || declaredFrames < frameCount - 1) return undefined;
+    frameCount = declaredFrames;
+    totalSamples = frameCount * first.samplesPerFrame;
+  }
 
   return {
     codecName: 'mp3',
