@@ -487,102 +487,115 @@ export async function runDirectWebCodecsBatch(options: {
   // 1. Verify staged bytes and decoder configuration before claiming a hit.
   const candidateRestores = slotAssignments.filter((item) => item.hit && item.slot >= 0 && privateCache);
   const batchSize = segmentReadBatchSize();
-  while (candidateRestores.length) {
-    signal.throwIfAborted();
-    await Promise.all(candidateRestores.splice(0, batchSize).map(async (item) => {
-      const folder = path.join(privateCache!, String(item.slot));
-      if (!(await existingCacheFolder(folder))) return;
-      const segPath = path.join(directory, item.plan.name);
-      const checkpoint = new EncodedExportCheckpoint(
-        folder,
-        item.plan.cacheKey,
-        SEGMENT_CACHE_BYTES,
-        cacheOwner,
-        item.plan.priority,
-      );
-      let size = 0;
-      const restored = await checkpoint.restore(segPath, signal, false, bytes => {
-        size = bytes.byteLength;
-        const sig = inspectIndependentMp4Bytes(bytes, {
-          fps,
-          width,
-          height,
-          frameCount: item.plan.count,
-          keyFrames: [0],
-        });
-        if (!signature) signature = sig;
-        if (sig !== signature) throw new Error('Segment decoder mismatch.');
-      });
-      if (!restored) return;
-      try {
-        if (!idle && checkpoint.verifiedDigest) options.verifiedSlot?.({
-          shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
-          frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
-        }, 'read');
-        reused(item.plan, 'retained', size);
-        restoredSet.add(item.plan.segmentIndex);
-        writtenSegmentPaths.add(segPath);
-        encodedSegmentsReused++;
-        encodedFramesReused += item.plan.count;
-        completedFrames += item.plan.count;
-        if (idle && !signal.aborted && verifyRoute()) {
-          onRetainedIdleSegment?.({
-            shotId: item.plan.shotId,
-            fromFrame: item.plan.from,
-            endFrameExclusive: item.plan.from + item.plan.count,
-            source: 'restored',
-          });
-        }
-      } catch {
-        await unlink(segPath).catch(() => undefined);
-      }
-    }));
-  }
-  signal.throwIfAborted();
-
-  // Also link any same-job repeated segments whose master was restored from cache.
   const missingSpecs: ExportVideoBatchSegmentSpec[] = [];
   // Continuations share one frozen media set. Use the union of every
   // missing segment, including late batches, or keep all if any scope is unknown.
   let neededImages: Set<string> | undefined = new Set();
   const sameJobPendingLinks: Array<{ plan: DirectBatchSegmentPlan; repeatOf: number }> = [];
-  for (const item of slotAssignments) {
-    if (restoredSet.has(item.plan.segmentIndex)) continue;
-    if (item.repeatOf !== undefined) {
-      if (restoredSet.has(item.repeatOf)) {
+  const enqueue = (plan: DirectBatchSegmentPlan) => {
+    missingSpecs.push(plan.spec);
+    if (!plan.imageIds) neededImages = undefined;
+    else if (neededImages) for (const id of plan.imageIds) neededImages.add(id);
+  };
+
+  // During a quick edit, start the known misses without waiting for unrelated
+  // cache reads. Verification can add repairs, never remove a queued segment.
+  const overlap = !idle && candidateRestores.length > 0 && slotAssignments.some(item => !item.hit) &&
+    options.drawingMode?.() === 'balanced' && freemem() > 4 * 1024 ** 3;
+  const restore = async () => {
+    while (candidateRestores.length) {
+      signal.throwIfAborted();
+      await Promise.all(candidateRestores.splice(0, batchSize).map(async (item) => {
+        const folder = path.join(privateCache!, String(item.slot));
+        if (!(await existingCacheFolder(folder))) return;
+        const segPath = path.join(directory, item.plan.name);
+        const checkpoint = new EncodedExportCheckpoint(
+          folder,
+          item.plan.cacheKey,
+          SEGMENT_CACHE_BYTES,
+          cacheOwner,
+          item.plan.priority,
+        );
+        let size = 0;
+        const restored = await checkpoint.restore(segPath, signal, false, bytes => {
+          size = bytes.byteLength;
+          const sig = inspectIndependentMp4Bytes(bytes, {
+            fps,
+            width,
+            height,
+            frameCount: item.plan.count,
+            keyFrames: [0],
+          });
+          if (!signature) signature = sig;
+          if (sig !== signature) throw new Error('Segment decoder mismatch.');
+        });
+        if (!restored) return;
         try {
-          const linkedPath = path.join(directory, item.plan.name);
-          await link(
-            path.join(directory, layout[item.repeatOf]!.name),
-            linkedPath,
-          );
-          writtenSegmentPaths.add(linkedPath);
-          reused(item.plan, 'same-job', rows[item.repeatOf]!.bytes);
+          if (!idle && checkpoint.verifiedDigest) options.verifiedSlot?.({
+            shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
+            frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
+          }, 'read');
+          reused(item.plan, 'retained', size);
           restoredSet.add(item.plan.segmentIndex);
+          writtenSegmentPaths.add(segPath);
           encodedSegmentsReused++;
           encodedFramesReused += item.plan.count;
           completedFrames += item.plan.count;
-          continue;
+          if (idle && !signal.aborted && verifyRoute()) {
+            onRetainedIdleSegment?.({
+              shotId: item.plan.shotId,
+              fromFrame: item.plan.from,
+              endFrameExclusive: item.plan.from + item.plan.count,
+              source: 'restored',
+            });
+          }
         } catch {
-          /* fall through to encode */
+          await unlink(segPath).catch(() => undefined);
         }
-      } else {
-        sameJobPendingLinks.push({ plan: item.plan, repeatOf: item.repeatOf });
-        continue;
-      }
+      }));
     }
-    missingSpecs.push(item.plan.spec);
-    if (!item.plan.imageIds) neededImages = undefined;
-    else if (neededImages) for (const id of item.plan.imageIds) neededImages.add(id);
-  }
+    signal.throwIfAborted();
+
+    // Link repeats whose master was verified. A failed link still gets drawn.
+    for (const item of slotAssignments) {
+      if ((overlap && !item.hit) || restoredSet.has(item.plan.segmentIndex)) continue;
+      if (item.repeatOf !== undefined) {
+        if (restoredSet.has(item.repeatOf)) {
+          try {
+            const linkedPath = path.join(directory, item.plan.name);
+            await link(
+              path.join(directory, layout[item.repeatOf]!.name),
+              linkedPath,
+            );
+            writtenSegmentPaths.add(linkedPath);
+            reused(item.plan, 'same-job', rows[item.repeatOf]!.bytes);
+            restoredSet.add(item.plan.segmentIndex);
+            encodedSegmentsReused++;
+            encodedFramesReused += item.plan.count;
+            completedFrames += item.plan.count;
+            continue;
+          } catch {
+            /* fall through to encode */
+          }
+        } else {
+          sameJobPendingLinks.push({ plan: item.plan, repeatOf: item.repeatOf });
+          continue;
+        }
+      }
+      enqueue(item.plan);
+    }
+    if (completedFrames > 0) onProgress?.(completedFrames);
+  };
+  if (overlap) {
+    for (const item of slotAssignments) if (!item.hit) enqueue(item.plan);
+  } else await restore();
   if (idle && options.idleOrder && options.idleOrder !== layout) {
     const rank = new Map(options.idleOrder.map((row, index) => [row.segmentIndex, index]));
     // Keep timeline indices, file names and mux order intact.
     missingSpecs.sort((a, b) => rank.get(a.segmentIndex)! - rank.get(b.segmentIndex)!);
   }
-  if (completedFrames > 0) onProgress?.(completedFrames);
-
-  const restoredAt = performance.now();
+  let verifiedAt = performance.now();
+  let restoreOverlapMs = 0;
   let paintedFrames = 0;
   let discardedPaintedFrames = 0;
   let discardedPaintMs = 0;
@@ -605,11 +618,14 @@ export async function runDirectWebCodecsBatch(options: {
 
   // 2. Encode only missing segments. The idle plan still seals bounded batches.
   if (missingSpecs.length > 0) {
-    const selected = neededImages;
-    const batchMedia = selected && completedFrames > 0 ? media?.filter(row => selected.has(row.assetId)) : media;
+    const selectMedia = () => {
+      const selected = neededImages;
+      return selected && (overlap || completedFrames > 0) ? media?.filter(row => selected.has(row.assetId)) : media;
+    };
+    let batchMedia = selectMedia();
     let previousRequestId: string | undefined;
     let balancedLimit = 4;
-    for (let batchStart = 0; batchStart < missingSpecs.length;) {
+    const encodeNext = async (batchStart: number, end: number) => {
       signal.throwIfAborted();
       const yieldPromise = beforeBatch?.();
       if (yieldPromise) await yieldPromise;
@@ -622,9 +638,8 @@ export async function runDirectWebCodecsBatch(options: {
       // releasing those copies doesn't immediately trigger another reload.
       if (mode === 'balanced' && freemem() < 4 * 1024 ** 3) balancedLimit = 2;
       const cap = mode === 'quiet' ? 1 : mode === 'playback' ? 2 : mode === 'balanced' ? balancedLimit : maxWorkers;
-      const stride = idle ? Math.min(2, maxWorkers ?? 2) : mode === 'quiet' ? 1 : mode === 'playback' ? 4 : mode ? Math.max(16, (cap ?? 4) * 4) : missingSpecs.length;
-      const sliceSpecs = missingSpecs.slice(batchStart, batchStart + stride);
-      batchStart += sliceSpecs.length;
+      const stride = idle ? Math.min(2, maxWorkers ?? 2) : mode === 'quiet' ? 1 : mode === 'playback' ? 4 : mode ? Math.max(16, (cap ?? 4) * 4) : end;
+      const sliceSpecs = missingSpecs.slice(batchStart, Math.min(end, batchStart + stride));
       const sendBatch = (continuationId?: string) => encodeDirectVideoBatch(
         {
           jobId,
@@ -641,10 +656,29 @@ export async function runDirectWebCodecsBatch(options: {
         },
         signal,
       );
+      const sentAt = performance.now();
       let batchResult = await sendBatch(previousRequestId);
       if (!batchResult.ok && previousRequestId && batchResult.fallbackReason === 'continuation-expired') {
         batchResult = await sendBatch(undefined);
       }
+      return { batchResult, sliceSpecs, sentAt, receivedAt: performance.now() };
+    };
+
+    for (let batchStart = 0; batchStart < missingSpecs.length;) {
+      const queued = missingSpecs.length;
+      const encoding = encodeNext(batchStart, queued);
+      if (overlap && batchStart === 0) {
+        // Drain both on error or cancellation before staging can be removed.
+        const [, checked] = await Promise.allSettled([encoding, restore().then(() => {
+          verifiedAt = performance.now();
+        })]);
+        if (checked.status === 'rejected') throw checked.reason;
+      }
+      const { batchResult, sliceSpecs, sentAt, receivedAt } = await encoding;
+      if (overlap && batchStart === 0) {
+        restoreOverlapMs = Math.max(0, Math.min(verifiedAt, receivedAt) - sentAt);
+      }
+      batchStart += sliceSpecs.length;
       signal.throwIfAborted();
       if (!verifyRoute()) {
         await cleanupWrittenSegments();
@@ -659,7 +693,11 @@ export async function runDirectWebCodecsBatch(options: {
       }
 
       // Only this invocation shares one frozen input, including its exact media.
-      previousRequestId = batchResult.requestId;
+      // A failed checkpoint can require assets outside the original retake.
+      if (missingSpecs.length !== queued) {
+        previousRequestId = undefined;
+        batchMedia = selectMedia();
+      } else previousRequestId = batchResult.requestId;
       workerCount = Math.max(workerCount, batchResult.workerCount);
       hardwareAccelerated = batchResult.hardwareAccelerated;
       codec = batchResult.codec;
@@ -865,8 +903,11 @@ export async function runDirectWebCodecsBatch(options: {
     renderedByShot, segmentEvidence, segmentRecoveryRanges, segmentRedrawReasons,
     ...(fallbackSegments.length > 0 ? { fallbackSegments } : {}),
     intervals: {
-      directRestoreMs: Math.round(restoredAt - started),
-      directEncodeAndRetainMs: Math.round(encodedAt - restoredAt),
+      // Read and encode times both include their intersection. The caller's
+      // elapsed time includes it once, even when the first batch finishes first.
+      directRestoreMs: Math.round(verifiedAt - started),
+      ...(overlap && { directRestoreOverlapMs: Math.round(restoreOverlapMs) }),
+      directEncodeAndRetainMs: Math.round(encodedAt - verifiedAt + restoreOverlapMs),
       directJoinMs: Math.round(joinedAt - encodedAt),
       directCheckMs: Math.round(performance.now() - joinedAt),
       // These sums measure parallel worker work, not additive wall-clock phases.

@@ -240,6 +240,42 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       }
       expect(damaged).toBe(true);
       expect(Buffer.compare(await readFile(single), deliveredBytes)).toBe(0);
+      // An equal-duration edit can encode immediately while the previous
+      // picture is verified. A damaged hit needs its own assets on retry.
+      const edits = path.join(root, 'edits');
+      await mkdir(edits);
+      const order: string[] = [];
+      const memory = vi.mocked(freemem).mockReturnValue(6 * 1024 ** 3);
+      try {
+        const retake = await runDirectWebCodecsBatch({
+          jobId: '00000000-0000-4000-8000-000000000014', input: fakeInput, directory: edits,
+          outputPath: path.join(root, 'retake.mp4'), cacheRoot, cachePlan: { slotLimit: 8, writes: 0 },
+          layout: [
+            { ...layout[0]!, imageIds: ['face'] }, { ...layout[1]!, imageIds: ['saved'] },
+            { ...layout[0]!, from: 48, segmentIndex: 2, name: 'edited.mp4', cacheKey: 'edited',
+              spec: { ...layout[0]!.spec, segmentIndex: 2 }, imageIds: ['mouth'] },
+          ],
+          bitrateKbps: 1500, solidClear: true, renderSettings: fakeInput.candidate.renderSettings,
+          media: ['face', 'mouth', 'saved'].map(assetId => ({ assetId, mimeType: 'image/png', bytes: new Uint8Array([1]) })),
+          drawingMode: () => 'balanced',
+          verifiedSlot: () => { order.push('verified'); },
+          encodeDirectVideoBatch: req => {
+            order.push('encode ' + req.segments.map(s => s.segmentIndex).join());
+            expect(req.previousRequestId).toBeUndefined();
+            expect(req.media?.map(m => m.assetId)).toContain(req.segments[0]!.segmentIndex === 2 ? 'mouth' : 'face');
+            expect(req.media?.map(m => m.assetId)).not.toContain('saved');
+            return mockEncode(req);
+          },
+          fs: { cleanupFinalOutputStaging: async () => undefined },
+          signal: new AbortController().signal, verifyRoute: () => true,
+        });
+        expect(order).toEqual(['encode 2', 'verified', 'encode 0']);
+        expect(retake).toMatchObject({
+          status: 'completed', encodedFramesReused: 24, paintedFrames: 6, closedStarts: [0, 24, 48],
+          segmentEvidence: { segments: [{ outcome: 'encoded' }, { outcome: 'retained' }, { outcome: 'encoded' }] },
+        });
+      } finally { memory.mockRestore(); }
+
       const dir3 = path.join(root, 'job3');
       const outputPath = path.join(root, 'repaired.mp4');
       await mkdir(dir3);
