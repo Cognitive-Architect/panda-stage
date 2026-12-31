@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
@@ -123,10 +123,52 @@ it('uses exact local speech requests once and maps their native recordings to ea
     // Fresh owner / reconnect, same receipt and original operation: no new
     // local speech dispatch. It is an existing project, not an online recovery.
     await connection.stop(); connection = await start();
+    const crossKind = await connection.run('episode.compile', { mode: 'create', operationId, sessionId: connection.sessionId,
+      action: { kind: 'submit', name: '另一份工程', parentDirectory: output, media: {}, recordings: {},
+        sheet: { version: 2, source: { key: 'legacy-cross-kind', version: '1' }, operation: 'create',
+          productionMode: 'draft', authorizationRefs: [], deliveryChecks: [],
+          shots: [{ key: 'first', fidelity: 'script-cast', script: '镜头：另一份\n时长：1800ms' }] } } });
+    expect(crossKind).toMatchObject({ data: { status: 'conflict' } });
     await submit();
     await vi.waitFor(async () => expect((await status()).data).toMatchObject({ status: 'completed', phase: '复用' }), { timeout: 6000 });
     expect(payloads).toHaveLength(1);
     expect(await readdir(output)).toEqual(['配音复用.pandastage']);
+    // The already-published original may be manually moved while the
+    // service is stopped. A new process cannot infer safe retry from absence.
+    await connection.stop(); connection = undefined;
+    const moved = path.join(output, '保留原工程');
+    await rename(root, moved);
+    connection = await start();
+    expect(await submit()).toMatchObject({ data: { status: 'unknown' } });
+    expect(payloads).toHaveLength(1);
+    expect(await readdir(output)).toEqual(['保留原工程']);
+    // Lost acknowledgement after the real native publish cannot be
+    // mistaken for a failure which occurred before the publication call.
+    const uncertainId = randomUUID();
+    const uncertainOutput = path.join(output, '发布后保留.pandastage');
+    const uncertainAction = { kind: 'submit', parentDirectory: output, sheet: { ...sheet, name: '发布回执中断', shots: [sheet.shots[0]!] } };
+    const submitUncertain = () => connection!.run('episode.produce', { operationId: uncertainId, sessionId: connection!.sessionId,
+      action: uncertainAction });
+    const statusUncertain = () => connection!.run('episode.produce', { operationId: uncertainId, sessionId: connection!.sessionId,
+      action: { kind: 'status' } });
+    const realPublish = ProjectService.prototype.publishEpisode;
+    const publish = vi.spyOn(ProjectService.prototype, 'publishEpisode').mockImplementationOnce(async function (this: ProjectService, ...args) {
+      const saved = await realPublish.apply(this, args);
+      await rename(saved.projectRoot, uncertainOutput);
+      throw Object.assign(Error('simulated lost delivery acknowledgement'), { code: 'EIO' });
+    });
+    try {
+      expect(await submitUncertain()).toMatchObject({ data: { status: 'running' } });
+      await vi.waitFor(async () => expect(await statusUncertain()).toMatchObject({ data: { status: 'failed' } }), { timeout: 6000 });
+      expect(payloads).toHaveLength(2);
+      expect((await new ProjectService().openReadOnly(uncertainOutput)).project.shots).toHaveLength(1);
+      const record = JSON.parse(await readFile(path.join(directory, 'production-recovery', 'episode-compile', uncertainId + '.json'), 'utf8'));
+      expect(record).not.toHaveProperty('legacyRetryable');
+      await connection.stop(); connection = await start();
+      expect(await submitUncertain()).toMatchObject({ data: { status: 'unknown' } });
+      expect(payloads).toHaveLength(2);
+      expect(new Set(await readdir(output))).toEqual(new Set(['保留原工程', '发布后保留.pandastage']));
+    } finally { publish.mockRestore(); }
   } finally {
     await connection?.stop(); shelf.close(); cast.mockRestore(); locality.mockRestore(); speech.spawn.mockReset();
     await rm(directory, { recursive: true, force: true });

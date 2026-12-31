@@ -864,3 +864,184 @@ it('does not classify a real staging read failure as an optional malformed image
     } finally { wrapped.mockRestore(); }
   });
 });
+
+it('reports the missing owned assets directory and affected original lines without requiring source access', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, submit, settle, restart, status, shelf }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const delivery = await settle(id);
+    const saved = (await new ProjectService().openReadOnly(delivery.projectRoot)).project;
+    const shot = saved.shots[0]!, line = shot.dialogues[0]!;
+    const assets = path.join(delivery.projectRoot, 'assets'), offline = path.join(root, 'assets-offline');
+    const projectBytes = await readFile(path.join(delivery.projectRoot, 'project.json'));
+    await rename(assets, offline);
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { assetsDirectoryMissing: true, shotKeys: ['first'], missingRecordings: [1],
+        recordingIssues: [{ ordinal: 1, shotId: shot.id, dialogueId: line.id, reason: 'missing' }] } });
+    await rename(offline, assets);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    expect(await readFile(path.join(delivery.projectRoot, 'project.json'))).toEqual(projectBytes);
+    await shelf.setAgentAccess(assets, { level: 3 });
+    await rename(assets, offline);
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    await rename(offline, assets);
+    await shelf.setAgentAccess(assets, { level: 5 });
+    await rename(assets, offline);
+    await symlink(offline, assets, 'junction');
+    expect(await status(id)).toMatchObject({ status: 'failed' });
+    await rm(assets, { force: true }); await rename(offline, assets);
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+  });
+});
+
+it('uses the original durable project identity for project-scoped recovery and does not widen that grant', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, restart, status, shelf }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const delivery = await settle(id);
+    expect(delivery.status).toBe('completed');
+    const bytes = await readFile(path.join(delivery.projectRoot, 'project.json'));
+    await restart();
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 4, projectId: delivery.projectId });
+    expect(shelf.canOperate(delivery.projectRoot, 4, delivery.projectId)).toBe(true);
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: delivery.projectId });
+    expect(await submit(id, action)).toMatchObject({ status: 'completed', projectId: delivery.projectId });
+    expect(await submit(randomUUID(), action)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 4, projectId: randomUUID() });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(JSON.stringify(await status(id))).not.toContain(delivery.projectRoot);
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 3 });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    await shelf.setAgentAccess(delivery.projectRoot, { level: 5 });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: delivery.projectId });
+    expect(await readFile(path.join(delivery.projectRoot, 'project.json'))).toEqual(bytes);
+  });
+});
+
+it('retains the legacy-first operation identity across failed production and a fresh automation service', async () => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, submit, restart, call }) => {
+    const legacyOutput = path.join(root, 'legacy-output');
+    await mkdir(legacyOutput);
+    const id = randomUUID(), original = unavailableLegacySubmission(source, legacyOutput);
+    const legacy = (submission: object) => call('episode.produce', { operationId: id, action: submission });
+    const legacyStatus = () => legacy({ kind: 'status' });
+    expect(await legacy(original)).toMatchObject({ status: 'running' });
+    await vi.waitFor(async () => expect(await legacyStatus()).toMatchObject({ status: 'failed' }));
+    expect(await submit(id, action)).toMatchObject({ status: 'conflict' });
+    await restart();
+    expect(await submit(id, action)).toMatchObject({ status: 'conflict' });
+    expect(await legacy({ ...original, sheet: { ...original.sheet, name: '另单' } })).toMatchObject({ status: 'conflict' });
+    expect(await legacy(original)).toMatchObject({ status: 'running' });
+    await vi.waitFor(async () => expect(await legacyStatus()).toMatchObject({ status: 'failed' }));
+    expect(await readdir(output)).toEqual([]);
+    expect(await readdir(legacyOutput)).toEqual([]);
+  });
+});
+
+it('cancels a running compile before an unrelated completed receipt read finishes', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, call, shelf }) => {
+    const old = randomUUID(), fresh = randomUUID();
+    await submit(old, action);
+    const original = await settle(old);
+    expect(original).toMatchObject({ status: 'completed' });
+    const oldBytes = await readFile(original.receiptPath);
+    let enteredImport = false, enteredRead = false;
+    let releaseImport!: () => void, releaseRead!: () => void;
+    const importGate = new Promise<void>(resolve => { releaseImport = resolve; });
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    const actualImport = AssetImportService.prototype.importCandidates;
+    const importProbe = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      enteredImport = true; await importGate; return actualImport.apply(this, args);
+    });
+    const { open: actualOpen } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const readProbe = vi.spyOn(fsPromises, 'open').mockImplementation(async (file, flags, mode) => {
+      if (path.basename(String(file)) === 'episode-receipt.json' && String(file) === original.receiptPath && flags === 'r') {
+        enteredRead = true; await readGate;
+      }
+      return actualOpen(file, flags, mode);
+    });
+    let previousQuery: Promise<CompileFixtureResult> | undefined;
+    let cancellation: Promise<CompileFixtureResult> | undefined;
+    try {
+      expect(await submit(fresh, { ...action, name: '被取消新单' })).toMatchObject({ status: 'running' });
+      await vi.waitFor(() => expect(enteredImport).toBe(true));
+      previousQuery = status(old);
+      await vi.waitFor(() => expect(enteredRead).toBe(true));
+      // Even while the unrelated history read is blocked, scoped cancellation
+      // must still reject insufficient grants and immediately accept L5.
+      const cancel = () => call('episode.compile', { mode: 'create', operationId: fresh, action: { kind: 'cancel' } });
+      await shelf.setAgentAccess(output, { level: 4 });
+      let response: CompileFixtureResult | undefined;
+      cancellation = cancel().then(result => { response = result; return result; });
+      await vi.waitFor(() => expect(response).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L5' }), { timeout: 1000 });
+      await shelf.setAgentAccess(output, { level: 5 });
+      response = undefined;
+      cancellation = cancel().then(result => { response = result; return result; });
+      await vi.waitFor(() => expect(response).toMatchObject({ cancelAccepted: true }), { timeout: 1000 });
+      releaseImport();
+      expect(await settle(fresh)).toMatchObject({ status: 'cancelled' });
+      releaseRead();
+      expect(await previousQuery).toMatchObject({ status: 'completed', projectId: original.projectId });
+      expect(await readFile(original.receiptPath)).toEqual(oldBytes);
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    } finally {
+      releaseImport(); releaseRead();
+      await previousQuery?.catch(() => undefined);
+      await cancellation?.catch(() => undefined);
+      await settle(fresh).catch(() => undefined);
+      importProbe.mockRestore(); readProbe.mockRestore();
+    }
+  });
+});
+
+it('does not use project-only authorization to discover an old unbound receipt identity', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, submit, settle, restart, status, shelf }) => {
+    const id = randomUUID();
+    await submit(id, action);
+    const original = await settle(id);
+    const checkpoint = path.join(root, 'production-recovery', 'episode-compile', id + '.json');
+    const record = JSON.parse(await readFile(checkpoint, 'utf8'));
+    expect(record.projectId).toBe(original.projectId);
+    delete record.projectId;
+    await writeFile(checkpoint, JSON.stringify(record));
+    await restart();
+    // Before the trusted store is upgraded, a caller's grant for a claimed
+    // identity cannot serve as evidence of which project the operation owns.
+    await shelf.setAgentAccess(original.projectRoot, { level: 4, projectId: original.projectId });
+    expect(await status(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(JSON.parse(await readFile(checkpoint, 'utf8'))).not.toHaveProperty('projectId');
+    await shelf.setAgentAccess(original.projectRoot, { level: 5 });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId });
+    expect(JSON.parse(await readFile(checkpoint, 'utf8'))).toMatchObject({ projectId: original.projectId });
+    await shelf.setAgentAccess(original.projectRoot, { level: 4, projectId: original.projectId });
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId });
+    const receipt = JSON.parse(await readFile(original.receiptPath, 'utf8'));
+    await writeFile(original.receiptPath, JSON.stringify({ ...receipt, projectId: randomUUID() }));
+    expect(await status(id)).toMatchObject({ status: 'failed' });
+    await writeFile(original.receiptPath, JSON.stringify(receipt));
+    expect(await status(id)).toMatchObject({ status: 'completed', projectId: original.projectId });
+  });
+});
+
+it('does not accept a cancellation after the native publication phase begins', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, call }) => {
+    const original = ProjectService.prototype.publishEpisode;
+    let entered = false, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const probe = vi.spyOn(ProjectService.prototype, 'publishEpisode').mockImplementationOnce(async function (this: ProjectService, ...args) {
+      entered = true; await gate; return original.apply(this, args);
+    });
+    const id = randomUUID();
+    try {
+      expect(await submit(id, action)).toMatchObject({ status: 'running' });
+      await vi.waitFor(() => expect(entered).toBe(true));
+      expect(await call('episode.compile', { mode: 'create', operationId: id, action: { kind: 'cancel' } }))
+        .toMatchObject({ status: 'running', phase: '交付', cancelAccepted: false });
+      release();
+      expect(await settle(id)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+      expect(await readdir(output)).toEqual(['第一次.pandastage']);
+    } finally { release(); await settle(id).catch(() => undefined); probe.mockRestore(); }
+  });
+});

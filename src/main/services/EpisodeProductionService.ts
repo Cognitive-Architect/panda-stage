@@ -43,7 +43,8 @@ const failedMediaSchema = z.object({ key: z.string(), sourceName: z.string(), co
 const recordingIssueSchema = z.object({ ordinal: z.int().positive(), shotId: z.uuid(), dialogueId: z.uuid(),
   audioAssetId: z.uuid(), reason: z.enum(['missing', 'changed-or-unavailable']) });
 const compileGapsSchema = z.object({ missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
-  failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional() });
+  failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional(),
+  assetsDirectoryMissing: z.literal(true).optional() });
 type CompileGaps = z.infer<typeof compileGapsSchema>;
 type RecordingIssue = z.infer<typeof recordingIssueSchema>;
 
@@ -62,18 +63,32 @@ const compileReceiptSchema = z.object({ version: z.literal(2), hash: z.string().
 
 type Submission = Extract<EpisodeProductionRequest['action'], { kind: 'submit' }>;
 type CompileSubmission = Extract<EpisodeCompileCreateRequest['action'], { kind: 'submit' }>;
+type LegacyAdmission = { destination: string; replayOnly: boolean; observedExisting: boolean };
 const pathKey = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
-function assertLexicalEpisodeSource(access: Access, file: string) {
-  if (!access.canOperateLexical(file, 4)) throw new EpisodeAccessDenied(4);
+function assertLexicalEpisodeSource(access: Access, file: string, projectId?: string) {
+  if (!access.canOperateLexical(file, 4, projectId)) throw new EpisodeAccessDenied(4);
   // Canonicalize only the parent, never an unconfirmed cloud leaf.
   let canonicalParent: string;
   try { canonicalParent = realpathSync.native(path.dirname(file)); }
   catch { throw new EpisodeAccessDenied(4); }
-  if (!access.canOperateLexical(path.join(canonicalParent, path.basename(file)), 4)) throw new EpisodeAccessDenied(4);
+  if (!access.canOperateLexical(path.join(canonicalParent, path.basename(file)), 4, projectId)) throw new EpisodeAccessDenied(4);
 }
 function destinationExists(file: string) {
   try { lstatSync(file); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new OwnedDirectoryChangedError(); return false; }
+}
+function legacyDestination(action: Submission, access: Access) {
+  const rawParent = path.resolve(action.parentDirectory);
+  const target = (parent: string) => path.join(parent, action.sheet.name + '.pandastage');
+  const check = (parent: string) => {
+    if (!access.canOperateLexical(parent, 5) || !access.canOperateLexical(parent, 4) ||
+        !access.canOperateLexical(target(parent), 5, undefined, true) ||
+        !access.canOperateLexical(target(parent), 4, undefined, true)) throw new EpisodeAccessDenied(5);
+  };
+  check(rawParent);
+  const canonicalParent = realpathSync.native(rawParent);
+  check(canonicalParent);
+  return target(canonicalParent);
 }
 function pinCompileScope(action: CompileSubmission, access: Access) {
   const rawParent = path.resolve(action.parentDirectory);
@@ -130,29 +145,29 @@ function originalDestination(action: CompileSubmission, access: Access) {
   return { destination, assertOriginal };
 }
 
-function assertReadDestination(access: Access, destination: string) {
+function assertReadDestination(access: Access, destination: string, projectId?: string) {
   if (!path.isAbsolute(destination) || !destination.toLowerCase().endsWith('.pandastage') ||
-      !access.canOperateLexical(destination, 4, undefined, true)) throw new EpisodeAccessDenied(4);
+      !access.canOperateLexical(destination, 4, projectId, true)) throw new EpisodeAccessDenied(4);
 }
 
 /** Recovery reads only the allowed target and its own exact recording bytes.
  * An offline source or loss of write permission cannot require rebuilding it. */
-async function recoverCompile(destination: string, hash: string, operationId: string, access: Access): Promise<{ progress: Progress; assertCurrent: () => void }> {
-  assertReadDestination(access, destination);
+async function recoverCompile(destination: string, hash: string, operationId: string, access: Access, expectedProjectId?: string): Promise<{ progress: Progress; assertCurrent: () => void }> {
+  assertReadDestination(access, destination, expectedProjectId);
   const assertOwned = pinOwnedDirectory(destination);
-  const assertTarget = () => { assertReadDestination(access, destination); assertOwned(); };
+  const assertTarget = () => { assertReadDestination(access, destination, expectedProjectId); assertOwned(); };
   const assertSource = (file: string, lexicalOnly: boolean) => {
     assertTarget();
     if (!isInsideDirectory(destination, file)) throw new EpisodeAccessDenied(4);
-    if (lexicalOnly) assertLexicalEpisodeSource(access, file);
-    else if (!access.canOperate(file, 4)) throw new EpisodeAccessDenied(4);
+    if (lexicalOnly) assertLexicalEpisodeSource(access, file, expectedProjectId);
+    else if (!access.canOperate(file, 4, expectedProjectId)) throw new EpisodeAccessDenied(4);
   };
   const receiptPath = path.join(destination, 'episode-receipt.json');
   const receipt = await readScopedSelectedSourceBytes(receiptPath, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
   let prior: z.infer<typeof compileReceiptSchema>;
   try { prior = compileReceiptSchema.parse(JSON.parse(receipt.bytes.toString('utf8'))); }
   catch { throw new EpisodeCompileRejected('原制作单回执无法读取。'); }
-  if (prior.hash !== hash || prior.operationId !== operationId)
+  if (prior.hash !== hash || prior.operationId !== operationId || (expectedProjectId && prior.projectId !== expectedProjectId))
     throw new EpisodeCompileRejected('目标工程已有其他制作单，请另存副本。');
   const projectFile = await readScopedSelectedSourceBytes(path.join(destination, 'project.json'), assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
   const saved = await new ProjectService().openReadOnly(destination, projectFile.bytes)
@@ -173,6 +188,15 @@ async function recoverCompile(destination: string, hash: string, operationId: st
   const verified = new Map<string, { reason?: RecordingIssue['reason']; assertCurrent?: () => void; authorize: () => void }>();
   const recordingIssues: RecordingIssue[] = [];
   const assetsRoot = path.join(destination, 'assets');
+  // A missing owned directory is a missing delivery dependency, not a
+  // failed canonicalization of an external source. Check the durable target
+  // and scoped grant before observing even its absence; reject a replacement.
+  assertTarget();
+  if (!access.canOperateLexical(assetsRoot, 4, expectedProjectId, true)) throw new EpisodeAccessDenied(4);
+  const assetsDirectoryMissing = !destinationExists(assetsRoot);
+  const assertAssets = assetsDirectoryMissing
+    ? () => { if (destinationExists(assetsRoot)) throw new OwnedDirectoryChangedError(); }
+    : pinOwnedDirectory(assetsRoot);
   for (const row of prior.dialogues) {
     if (!row.audioAssetId || !row.audioClipId || !row.dialogueId || !row.shotId) continue;
     let evidence = verified.get(row.audioAssetId);
@@ -181,14 +205,22 @@ async function recoverCompile(destination: string, hash: string, operationId: st
       if (asset?.kind !== 'audio' || !asset.sha256) throw new EpisodeCompileRejected('原录音身份无法核实，保留现有工程。');
       const file = path.resolve(destination, asset.relativePath);
       if (!isInsideDirectory(assetsRoot, file)) throw new EpisodeCompileRejected('原录音路径超出工程素材目录。');
-      const authorize = () => assertSource(file, true);
+      const authorize = () => {
+        assertTarget(); assertAssets();
+        if (!access.canOperateLexical(file, 4, expectedProjectId)) throw new EpisodeAccessDenied(4);
+        if (!assetsDirectoryMissing) assertSource(file, true);
+      };
       authorize();
       try {
-        const stat = lstatSync(file);
-        if (!stat.isFile() || stat.isSymbolicLink()) evidence = { reason: 'changed-or-unavailable', authorize };
-        else {
-          const result = await verifyScopedSelectedSourceDigest(file, assertSource, asset.sha256);
-          evidence = result.matches ? { assertCurrent: result.assertCurrentSync, authorize } : { reason: 'changed-or-unavailable', authorize };
+        if (assetsDirectoryMissing) {
+          evidence = { reason: 'missing', authorize };
+        } else {
+          const stat = lstatSync(file);
+          if (!stat.isFile() || stat.isSymbolicLink()) evidence = { reason: 'changed-or-unavailable', authorize };
+          else {
+            const result = await verifyScopedSelectedSourceDigest(file, assertSource, asset.sha256);
+            evidence = result.matches ? { assertCurrent: result.assertCurrentSync, authorize } : { reason: 'changed-or-unavailable', authorize };
+          }
         }
       } catch (error) {
         if (error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied || error instanceof OwnedDirectoryChangedError) throw error;
@@ -201,17 +233,22 @@ async function recoverCompile(destination: string, hash: string, operationId: st
   }
   const assertCurrent = () => {
     for (const evidence of verified.values()) { evidence.authorize(); evidence.assertCurrent?.(); }
-    receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget();
+    receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget(); assertAssets();
   };
   assertCurrent();
-  const gaps = recordingIssues.length ? {
+  const missingOriginalAssetIds = new Set(prior.media.flatMap(row => 'assetId' in row ? [row.assetId] : []));
+  const missingAssetShots = assetsDirectoryMissing ? new Set(saved.project.shots.filter(shot =>
+    shot.layers.some(layer => layer.source.kind === 'asset' && missingOriginalAssetIds.has(layer.source.assetId)) ||
+    shot.audioClips.some(clip => missingOriginalAssetIds.has(clip.assetId))).map(shot => shot.id)) : undefined;
+  const gaps = recordingIssues.length || assetsDirectoryMissing ? {
     ...prior.gaps, missingRecordings: [...new Set([...(prior.gaps?.missingRecordings ?? []), ...recordingIssues.map(row => row.ordinal)])].sort((a, b) => a - b),
-    shotKeys: [...new Set([...(prior.gaps?.shotKeys ?? []), ...prior.shots.filter(row => recordingIssues.some(issue => row.shotId === issue.shotId)).map(row => row.key)])],
-    recordingIssues,
+    shotKeys: [...new Set([...(prior.gaps?.shotKeys ?? []), ...prior.shots.filter(row =>
+      recordingIssues.some(issue => row.shotId === issue.shotId) || (row.shotId && missingAssetShots?.has(row.shotId))).map(row => row.key)])],
+    ...(recordingIssues.length && { recordingIssues }), ...(assetsDirectoryMissing && { assetsDirectoryMissing: true as const }),
   } : prior.gaps;
   return { assertCurrent, progress: { status: 'completed', phase: '复用', operationId, projectId: saved.project.id, projectRoot: destination,
     receiptPath, shotCount: saved.project.shots.length, saveStatus: 'saved',
-    delivery: recordingIssues.length ? 'editable-project-with-gaps' : prior.delivery, next: 'open-editor', ...(gaps && { gaps }) } };
+    delivery: recordingIssues.length || assetsDirectoryMissing ? 'editable-project-with-gaps' : prior.delivery, next: 'open-editor', ...(gaps && { gaps }) } };
 }
 
 
@@ -384,28 +421,60 @@ export class EpisodeProductionService {
   async runLegacy(request: EpisodeProductionRequest, access: Access, recovery: EpisodeCompileRecoveryStore) {
     if (request.action.kind !== 'submit') return this.run(request, access);
     if (this.compileAdmissionPending) return { status: 'busy' };
-    // The legacy and compile commands share one operation-ID owner. A
-    // completed compile may have survived a process restart, unlike the
-    // legacy live-job map. Do not let a legacy submit claim its identity.
+    const { action, operationId } = request;
+    const hash = createHash('sha256').update(JSON.stringify(action)).digest('hex');
     return this.compileAdmission.runExclusive('episode.compile', async () => {
+      const live = this.jobs.get(operationId);
+      const conflict = { status: 'conflict', message: '此编号已用于另一份制作单。' };
+      if (live && (live.compile || live.hash !== hash)) return conflict;
+      if (live?.progress.status === 'running') return live.progress;
+      if ([...this.jobs.values()].some(item => item.progress.status === 'running')) return { status: 'busy' };
+      let checkpoint;
+      try { checkpoint = await recovery.read(operationId); }
+      catch { return { status: 'failed', message: '原制作单身份无法核对，请勿重复提交。' }; }
+      if (checkpoint && (checkpoint.kind !== 'legacy' || checkpoint.hash !== hash)) return conflict;
       try {
-        if (await recovery.read(request.operationId))
-          return { status: 'conflict', message: '此编号已用于另一份制作单。' };
-      } catch {
-        return { status: 'failed', message: '原制作单身份无法核对，请勿重复提交。' };
+        const destination = legacyDestination(action, access);
+        if (checkpoint && checkpoint.destination !== destination) return conflict;
+        const exists = destinationExists(destination);
+        // An old accepted operation without a proved pre-publication failure
+        // may only reconcile its exact original output, never build it anew.
+        const replayOnly = exists || !!checkpoint && !checkpoint.legacyRetryable;
+        if (replayOnly && !exists) return { status: 'unknown', operationId, message: '原制作单结果待核对，不会自动重新建工程。' };
+        if (!checkpoint) {
+          await recovery.reserve({ version: 1, operationId, hash, destination, kind: 'legacy' });
+        } else if (checkpoint.legacyRetryable) {
+          // Consume the safe retry before dispatch, so an interrupted retry
+          // is not mistaken for another proved pre-publication failure.
+          await recovery.setLegacyRetryable(operationId, hash, destination, false);
+        }
+        if (legacyDestination(action, access) !== destination) throw new OwnedDirectoryChangedError();
+        return this.runJob(request, access, undefined, recovery, { destination, replayOnly, observedExisting: exists });
+      } catch (error) {
+        const progress: Progress = { status: 'failed', phase: error instanceof EpisodeAccessDenied ? '权限暂停' : '准备',
+          message: error instanceof EpisodeAccessDenied ? error.message : '原制作单身份无法核对，请勿重复提交。' };
+        // Preserve the original legacy status/query behaviour even for a
+        // denied admission, but do not reserve an unauthorized destination.
+        if (!live || live.progress.status !== 'completed') this.jobs.set(operationId, { hash, progress, compile: false });
+        return { ...progress };
       }
-      return this.run(request, access);
     });
   }
 
   async runCompile(request: EpisodeCompileCreateRequest, access: Access, recovery: EpisodeCompileRecoveryStore) {
+    // Control of an already-admitted task belongs to its live job, not the
+    // durable admission queue. In particular an unrelated slow result read
+    // must not delay a permitted cancellation past the publication boundary.
+    const live = this.jobs.get(request.operationId);
+    if (request.action.kind !== 'submit' && live && live.progress.status !== 'completed')
+      return this.runJob(request, access, undefined, recovery);
     return this.compileAdmission.runExclusive('episode.compile', async () => {
       const { operationId, action } = request;
       const job = this.jobs.get(operationId);
       if (job && !job.compile) return { status: 'conflict', message: '此编号已用于另一份制作单。' };
       // Let the existing live owner handle cancellation, running status and
       // known rollback. A completed query or resubmit checks the durable result.
-      if (job && job.progress.status !== 'completed') return this.runJob(request, access);
+      if (job && job.progress.status !== 'completed') return this.runJob(request, access, undefined, recovery);
       const hash = action.kind === 'submit' ? createHash('sha256').update(JSON.stringify(action)).digest('hex') : undefined;
       // Hold before the awaited lookup, not merely before publication. A
       // same-ID legacy job could enter and even settle behind a stale capture.
@@ -415,13 +484,18 @@ export class EpisodeProductionService {
       try {
         const checkpoint = await recovery.read(operationId);
         if (checkpoint) {
-          assertReadDestination(access, checkpoint.destination);
+          if (checkpoint.kind === 'legacy') return { status: 'conflict', message: '此编号已用于另一份制作单。' };
+          assertReadDestination(access, checkpoint.destination, checkpoint.projectId);
           if (hash && checkpoint.hash !== hash) return { status: 'conflict', message: '此编号已用于另一份制作单。' };
           if (action.kind === 'cancel' && !access.canOperateLexical(checkpoint.destination, 5, undefined, true)) throw new EpisodeAccessDenied(5);
           // If the live owner still has the original root pin, retain it.
           job?.scope?.assertCurrent();
           if (!destinationExists(checkpoint.destination)) return { status: 'unknown', operationId, message: '原制作单结果待核对，不会自动重新建工程。' };
-          const { progress, assertCurrent } = await recoverCompile(checkpoint.destination, checkpoint.hash, operationId, access);
+          const { progress, assertCurrent } = await recoverCompile(checkpoint.destination, checkpoint.hash, operationId, access, checkpoint.projectId);
+          if (!checkpoint.projectId) {
+            assertCurrent();
+            await recovery.bindProject(operationId, checkpoint.hash, checkpoint.destination, progress.projectId!);
+          }
           assertCurrent();
           if (job?.progress.cleanupPending) progress.cleanupPending = true;
           return action.kind === 'cancel' ? { ...progress, cancelAccepted: false } : progress;
@@ -436,7 +510,7 @@ export class EpisodeProductionService {
           // reserve a different name on the basis of unverified prior content.
           const { progress, assertCurrent } = await recoverCompile(destination, hash, operationId, access);
           assertOriginal(); assertCurrent();
-          await recovery.reserve(record);
+          await recovery.reserve({ ...record, projectId: progress.projectId });
           assertOriginal(); assertCurrent();
           return progress;
         }
@@ -452,7 +526,7 @@ export class EpisodeProductionService {
         undispatched = { status: 'failed', phase: '准备', operationId };
         this.jobs.set(operationId, { hash, progress: undispatched, compile: true, cancel: false, scope });
         scope.assertGrant(access, 4); scope.assertGrant(access, 5); assertOriginal(); scope.assertCurrent();
-        return this.runJob(request, access, scope);
+        return this.runJob(request, access, scope, recovery);
       } catch (error) {
         const cause = error instanceof SelectedSourceAccessDenied ? error.cause : error;
         const message = cause instanceof EpisodeAccessDenied || error instanceof EpisodeCompileRejected
@@ -465,7 +539,7 @@ export class EpisodeProductionService {
     });
   }
 
-  private runJob(request: EpisodeProductionRequest | EpisodeCompileCreateRequest, access: Access, preparedScope?: CompileScope) {
+  private runJob(request: EpisodeProductionRequest | EpisodeCompileCreateRequest, access: Access, preparedScope?: CompileScope, recovery?: EpisodeCompileRecoveryStore, legacy?: LegacyAdmission) {
     const { operationId, action } = request;
     const compile = request.name === 'episode.compile';
     const job = this.jobs.get(operationId);
@@ -497,10 +571,18 @@ export class EpisodeProductionService {
     const admitted = { hash, progress, compile, cancel: false, scope };
     this.jobs.set(operationId, admitted);
     const execute = request.name === 'episode.compile' && request.action.kind === 'submit'
-      ? this.compileMixed(request.action, hash, operationId, progress, access, scope!, () => admitted.cancel)
-      : this.produce(action as Submission, hash, progress, access);
-    void execute.catch((error: unknown) => {
+      ? this.compileMixed(request.action, hash, operationId, progress, access, scope!, () => admitted.cancel, recovery!)
+      : this.produce(action as Submission, hash, progress, access, legacy);
+    void execute.catch(async (error: unknown) => {
       const denial = error instanceof SelectedSourceAccessDenied || error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
+      if (legacy && recovery && !legacy.replayOnly && !legacy.observedExisting && progress.phase !== '交付') {
+        // Only the live owner knows execution failed before publication. A
+        // crash, a previous output, or an uncertain publication stays closed.
+        try {
+          if (!destinationExists(legacy.destination))
+            await recovery.setLegacyRetryable(operationId, hash, legacy.destination, true);
+        } catch { /* The durable admission remains non-retryable. */ }
+      }
       if (denial instanceof EpisodeCancelled) { progress.status = 'cancelled'; progress.phase = '已取消'; return; }
       if (compile && denial instanceof OwnedDirectoryChangedError) { progress.cleanupPending = true; progress.message = denial.message; }
       progress.status = 'failed';
@@ -514,7 +596,7 @@ export class EpisodeProductionService {
     return { ...progress };
   }
 
-  private async compileMixed(action: CompileSubmission, hash: string, operationId: string, progress: Progress, access: Access, scope: CompileScope, cancelled: () => boolean) {
+  private async compileMixed(action: CompileSubmission, hash: string, operationId: string, progress: Progress, access: Access, scope: CompileScope, cancelled: () => boolean, recovery: EpisodeCompileRecoveryStore) {
     const { name, sheet, media, recordings } = action;
     const { parent, destination: dest } = scope;
     const reservation: { assertStaging?: () => void } = {};
@@ -599,6 +681,11 @@ export class EpisodeProductionService {
         gaps: progress.gaps, authorization: plan.receipt.authorization, deliveryChecks: plan.receipt.deliveryChecks,
         saveStatus: 'saved', next: 'open-editor' };
       assertAccess();
+      // The actual project identity is known before publication. Persist it
+      // first so a subsequent project-only read grant can verify this result
+      // after a restart (without trusting a caller-supplied project ID).
+      await recovery.bindProject(operationId, hash, dest, creation.project.id);
+      assertAccess();
       progress.phase = '交付';
       const publicationGuard = () => { assertAccess(); prepared.assertImportedRoot(); };
       const expected = new Map<string, string>();
@@ -637,7 +724,7 @@ export class EpisodeProductionService {
     }
   }
 
-  private async produce({ parentDirectory, sheet }: Submission, hash: string, progress: Progress, access: Access) {
+  private async produce({ parentDirectory, sheet }: Submission, hash: string, progress: Progress, access: Access, legacy?: LegacyAdmission) {
     const assertOutput = (parent: string) => {
       // The parent holds the temporary assembly while the new project is being made.
       if (!access.canOperate(parent, 5) || !access.canOperate(parent, 4) ||
@@ -657,6 +744,7 @@ export class EpisodeProductionService {
     assertOutput(parentDirectory);
     const parent = await realpath(parentDirectory);
     const dest = path.join(parent, sheet.name + '.pandastage');
+    if (legacy && dest !== legacy.destination) throw new OwnedDirectoryChangedError();
     const assertAccess = () => { assertOutput(parentDirectory); assertOutput(parent); assertSources(); };
     const assertProductionSource = (source: string, lexicalOnly: boolean) => {
       assertAccess();
@@ -671,6 +759,7 @@ export class EpisodeProductionService {
       return null;
     });
     if (exists) {
+      if (legacy) legacy.observedExisting = true;
       const assertReuse = (source: string, lexicalOnly = false) => {
         assertOutput(parentDirectory);
         assertOutput(parent);
@@ -716,6 +805,7 @@ export class EpisodeProductionService {
         projectRoot: dest, receiptPath, shotCount: saved.project.shots.length });
       return;
     }
+    if (legacy?.replayOnly) throw new EpisodeCompileRejected('原制作单结果待核对，不会自动重新建工程。');
     assertAccess();
     const staging = await mkdtemp(path.join(parent, '.episode-'));
     try {
