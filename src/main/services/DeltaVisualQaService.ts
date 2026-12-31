@@ -108,6 +108,25 @@ export function buildDeltaQaFrameKey(target: QaFrameTarget): string {
 export class DeltaVisualQaService {
   private readonly cacheBySlot = new Map<string, CachedSlotRecord>();
 
+  /** A caller may carry forward an explicit review, never a bare capture or a missing image. */
+  static planChanges(targets: readonly QaFrameTarget[], reviewed: (slot: string, key: string) => boolean) {
+    const keyBySlot = new Map<string, string>();
+    const changedSlots = new Set<string>();
+    const contextNeededSlots = new Set<string>();
+
+    for (const target of targets) {
+      const key = buildDeltaQaFrameKey(target);
+      keyBySlot.set(target.slotId, key);
+      if (!reviewed(target.slotId, key)) {
+        changedSlots.add(target.slotId);
+        for (const neighbor of target.contextNeighborSlotIds ?? []) {
+          contextNeededSlots.add(neighbor);
+        }
+      }
+    }
+    return { keyBySlot, changedSlots, contextNeededSlots };
+  }
+
   async runBatch(options: {
     readonly outputDir: string;
     readonly title: string;
@@ -130,21 +149,9 @@ export class DeltaVisualQaService {
     const startMs = performance.now();
     await mkdir(options.outputDir, { recursive: true });
 
-    const keyBySlot = new Map<string, string>();
-    const changedSlots = new Set<string>();
-    const contextNeededSlots = new Set<string>();
-
-    for (const target of options.targets) {
-      const key = buildDeltaQaFrameKey(target);
-      keyBySlot.set(target.slotId, key);
-      const cached = this.cacheBySlot.get(target.slotId);
-      if (!cached || cached.compositeKey !== key) {
-        changedSlots.add(target.slotId);
-        for (const neighbor of target.contextNeighborSlotIds ?? []) {
-          contextNeededSlots.add(neighbor);
-        }
-      }
-    }
+    const { keyBySlot, changedSlots, contextNeededSlots } = DeltaVisualQaService.planChanges(
+      options.targets, (slot, key) => this.cacheBySlot.get(slot)?.compositeKey === key,
+    );
 
     const targetsToCapture: QaFrameTarget[] = [];
     let repeatFetchCount = 0;
@@ -168,17 +175,76 @@ export class DeltaVisualQaService {
         ? await options.captureBatch(targetsToCapture)
         : new Map<string, CapturedQaFrame>();
 
+    const contactSheetHtmlPath = path.join(options.outputDir, 'delta-qa-contact-sheet.html');
+    const manifestPath = path.join(options.outputDir, 'delta-qa-manifest.json');
+
+    const renderContactSheetHtml = (items: readonly DeltaQaFrameEntry[]): string => {
+      const cards = items
+        .map((entry) => {
+          const rel = entry.frame?.thumbnailPath
+            ? path.relative(options.outputDir, entry.frame.thumbnailPath).replaceAll('\\', '/')
+            : '';
+          const badge = `${entry.status.toUpperCase()}${entry.verdict ? ` · ${entry.verdict.verdict}` : ''}`;
+          return `<figure><div class="slot">${escapeHtml(entry.slotId)} · ${escapeHtml(entry.shotName)} (${entry.shotTimeMs}ms)</div>${
+            rel ? `<img src="${escapeHtml(rel)}" alt="${escapeHtml(entry.slotId)}">` : '<div class="pending">待查 (PENDING)</div>'
+          }<figcaption>${escapeHtml(badge)}</figcaption></figure>`;
+        })
+        .join('');
+      return `<!doctype html><meta charset="utf-8"><title>${escapeHtml(options.title)}</title><style>body{font:13px system-ui;background:#111318;color:#eef;padding:16px;margin:0}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}figure{margin:0;background:#1c202a;border-radius:8px;padding:8px}img{width:100%;display:block;border-radius:4px}.pending{height:146px;display:flex;align-items:center;justify-content:center;background:#2a2f3d;color:#f5c26b}.slot{font-weight:600;margin-bottom:6px}figcaption{margin-top:6px;color:#9fb4d9}</style><h1>${escapeHtml(options.title)}</h1><div class="grid">${cards}</div>`;
+    };
+
+    // Write initial overview HTML to disk BEFORE recording overviewReadyMs so timing is factual.
+    const overviewEntries: DeltaQaFrameEntry[] = options.targets.map((target) => {
+      const key = keyBySlot.get(target.slotId)!;
+      const newlyCaptured = capturedMap.get(target.slotId);
+      const cached = this.cacheBySlot.get(target.slotId);
+      if (newlyCaptured) {
+        return {
+          slotId: target.slotId,
+          shotId: target.shotId,
+          shotName: target.shotName,
+          shotTimeMs: target.shotTimeMs,
+          compositeKey: key,
+          status: 'captured',
+          frame: newlyCaptured,
+        };
+      }
+      if (cached && cached.compositeKey === key) {
+        return {
+          slotId: target.slotId,
+          shotId: target.shotId,
+          shotName: target.shotName,
+          shotTimeMs: target.shotTimeMs,
+          compositeKey: key,
+          status: 'reused',
+          frame: cached.frame,
+          ...(cached.verdict ? { verdict: cached.verdict } : {}),
+        };
+      }
+      return {
+        slotId: target.slotId,
+        shotId: target.shotId,
+        shotName: target.shotName,
+        shotTimeMs: target.shotTimeMs,
+        compositeKey: key,
+        status: 'pending',
+        reason: 'uncaptured-frame-pending-review',
+      };
+    });
+    await writeFile(contactSheetHtmlPath, renderContactSheetHtml(overviewEntries), 'utf8');
     const overviewReadyMs = Math.round((performance.now() - startMs) * 100) / 100;
 
-    // 2. Run AI / detailed inspection ONLY on newly captured frames + context neighbors
+    // 2. Run AI / detailed inspection ONLY on newly captured frames + VERIFIED unchanged context neighbors
     const reviewCandidates: Array<{ target: QaFrameTarget; frame: CapturedQaFrame }> = [];
     for (const target of options.targets) {
+      const key = keyBySlot.get(target.slotId)!;
       const newlyCaptured = capturedMap.get(target.slotId);
       if (newlyCaptured) {
         reviewCandidates.push({ target, frame: newlyCaptured });
       } else if (contextNeededSlots.has(target.slotId)) {
         const cached = this.cacheBySlot.get(target.slotId);
-        if (cached) {
+        // Never send stale pre-edit neighbor pixels if the neighbor itself changed and failed capture!
+        if (cached && cached.compositeKey === key) {
           reviewCandidates.push({ target, frame: cached.frame });
         }
       }
@@ -260,28 +326,11 @@ export class DeltaVisualQaService {
       }
     }
 
-    // 4. Write zero-subprocess contact sheet HTML + JSON manifest
-    const contactSheetHtmlPath = path.join(options.outputDir, 'delta-qa-contact-sheet.html');
-    const manifestPath = path.join(options.outputDir, 'delta-qa-manifest.json');
-    const fullReviewMs = Math.round((performance.now() - startMs) * 100) / 100;
-
-    const cards = entries
-      .map((entry) => {
-        const rel = entry.frame?.thumbnailPath
-          ? path.relative(options.outputDir, entry.frame.thumbnailPath).replaceAll('\\', '/')
-          : '';
-        const badge = `${entry.status.toUpperCase()}${entry.verdict ? ` · ${entry.verdict.verdict}` : ''}`;
-        return `<figure><div class="slot">${escapeHtml(entry.slotId)} · ${escapeHtml(entry.shotName)} (${entry.shotTimeMs}ms)</div>${
-          rel ? `<img src="${escapeHtml(rel)}" alt="${escapeHtml(entry.slotId)}">` : '<div class="pending">待查 (PENDING)</div>'
-        }<figcaption>${escapeHtml(badge)}</figcaption></figure>`;
-      })
-      .join('');
-
-    const html = `<!doctype html><meta charset="utf-8"><title>${escapeHtml(options.title)}</title><style>body{font:13px system-ui;background:#111318;color:#eef;padding:16px;margin:0}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}figure{margin:0;background:#1c202a;border-radius:8px;padding:8px}img{width:100%;display:block;border-radius:4px}.pending{height:146px;display:flex;align-items:center;justify-content:center;background:#2a2f3d;color:#f5c26b}.slot{font-weight:600;margin-bottom:6px}figcaption{margin-top:6px;color:#9fb4d9}</style><h1>${escapeHtml(options.title)}</h1><div class="grid">${cards}</div>`;
-
-    const report: DeltaQaRunReport = {
+    // 4. Write updated contact sheet HTML + manifest BEFORE recording fullReviewMs
+    if (reviewVerdicts.size) await writeFile(contactSheetHtmlPath, renderContactSheetHtml(entries), 'utf8');
+    const provisionalReport: DeltaQaRunReport = {
       overviewReadyMs,
-      fullReviewMs,
+      fullReviewMs: Math.round((performance.now() - startMs) * 100) / 100,
       contactSheetHtmlPath,
       manifestPath,
       entries,
@@ -292,13 +341,15 @@ export class DeltaVisualQaService {
       repeatFetchCount,
       aiObservationCount,
     };
-
-    await Promise.all([
-      writeFile(contactSheetHtmlPath, html, 'utf8'),
-      writeFile(manifestPath, JSON.stringify(report, null, 2), 'utf8'),
-    ]);
-
-    return report;
+    await writeFile(manifestPath, JSON.stringify(provisionalReport, null, 2), 'utf8');
+    const finalFullReviewMs = Math.max(
+      overviewReadyMs,
+      Math.round((performance.now() - startMs) * 100) / 100,
+    );
+    return {
+      ...provisionalReport,
+      fullReviewMs: finalFullReviewMs,
+    };
   }
 
   clear(): void {

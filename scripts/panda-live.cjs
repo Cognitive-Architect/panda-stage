@@ -869,7 +869,7 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
+  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode, qaByShot:{shotId:{reviewedKeys?,exceptions?}}. Supply only keys already reviewed from a prior manifest. Matching Shots skip capture; this is not a delivery check. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -939,6 +939,8 @@ async function composeStoryboardOverview(dir, cells) {
 
 async function runStoryboard(descriptor, input, folder) {
   const { session, expectedRevision, projectPage, sampleLimit = projectPage ? 2 : 4, frameIndexesByShot = {}, output, region, cameraMode } = input;
+  const started = performance.now();
+  const { qaByShot } = input;
   let { shotIds } = input;
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
   const validIds = ids => Array.isArray(ids) && ids.length <= storyboardHelp.limit &&
@@ -997,6 +999,7 @@ async function runStoryboard(descriptor, input, folder) {
     shots.push(record);
     try {
       let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
+        ...(qaByShot && Object.hasOwn(qaByShot, shotId) ? { qa: qaByShot[shotId] } : {}),
         samples, ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
       const deadline = Date.now() + 90_000;
@@ -1016,6 +1019,15 @@ async function runStoryboard(descriptor, input, folder) {
         throw new Error(current.message);
       }
       const data = current.data;
+      if (data.status === 'completed' && data.jobId === jobId && data.shotId === shotId &&
+          data.projectId === session.projectId && data.instanceId === session.instanceId && data.revision === expectedRevision &&
+          data.qa && qaByShot && Object.hasOwn(qaByShot, shotId)) {
+        record.qa = data.qa;
+        if (data.delivery === 'review-reuse' && data.qa.pendingCount === 0) {
+          record.status = 'review-reuse';
+          continue;
+        }
+      }
       if (data.status !== 'completed' || data.jobId !== jobId || data.shotId !== shotId ||
           data.projectId !== session.projectId || data.instanceId !== session.instanceId || data.revision !== expectedRevision ||
           typeof data.outputPath !== 'string' || !Array.isArray(data.frames) || !data.frames.length ||
@@ -1053,7 +1065,8 @@ async function runStoryboard(descriptor, input, folder) {
   if (page && shots.some(shot => ['REVISION_CONFLICT', 'STALE_SESSION'].includes(shot.code))) {
     page = { ...page, nextOffset: null, interrupted: true };
   }
-  const exactOverview = shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
+  const reusedShots = shots.filter(shot => shot.status === 'review-reuse').length;
+  const exactOverview = !reusedShots && shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
   const cells = exactOverview ? shots.map(shot => {
     const frameIndex = shot.samples.frameIndexes[0];
     const frame = shot.frames.find(item => item.frameIndex === frameIndex);
@@ -1061,7 +1074,7 @@ async function runStoryboard(descriptor, input, folder) {
       ...(frame ? { status: 'completed', file: frame.file, snapshotId: shot.snapshotId }
         : { status: 'missing', reason: shot.message || shot.status }) };
   }) : undefined;
-  const missing = shots.flatMap(shot => shot.samples.kind === 'frames'
+  const missing = shots.flatMap(shot => shot.status !== 'review-reuse' && shot.samples.kind === 'frames'
     ? shot.samples.frameIndexes.filter(index => !shot.frames.some(frame => frame.frameIndex === index))
       .map(frameIndex => ({ shotId: shot.shotId, frameIndex })) : []);
   const retry = missing.length ? { session, expectedRevision, shotIds: [...new Set(missing.map(item => item.shotId))],
@@ -1069,7 +1082,7 @@ async function runStoryboard(descriptor, input, folder) {
       [shotId, missing.filter(item => item.shotId === shotId).map(item => item.frameIndex)])),
     ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}) } : undefined;
   const overview = cells ? { ...await composeStoryboardOverview(dir, cells), cells } : undefined;
-  const allSucceeded = shots.every(shot => shot.status === 'completed') && (!overview || overview.status === 'completed');
+  const allSucceeded = shots.every(shot => shot.status === 'completed' || shot.status === 'review-reuse') && (!overview || overview.status === 'completed');
   const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
     cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots, ...(overview ? { overview } : {}), ...(retry ? { retry, retryGuidance: 'Retry only while the exact session and revision remain current. Otherwise start a new overview; never merge different revisions.' } : {}) };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
@@ -1081,7 +1094,10 @@ async function runStoryboard(descriptor, input, folder) {
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
     `<h1>Storyboard · revision ${expectedRevision}</h1>${overview?.file ? '<p><a href="overview.png">Overview PNG</a></p>' : overview ? '<p>' + htmlEscape(overview.message) + '</p>' : ''}${retry ? '<p>Missing exact frames: see manifest.json retry receipt. Retry at this same revision only.</p>' : ''}${markup}`, { flag: 'wx' });
-  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count, allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
+  return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count,
+    ...(qaByShot ? { reusedShots, overviewReadyMs: Math.round(performance.now() - started), fullReviewMs: null,
+      aiObservationCount: 0, pendingShots: shots.filter(shot => shot.status !== 'review-reuse').map(shot => shot.shotId) } : {}),
+    allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
 }
 
 const libraryBoard = {

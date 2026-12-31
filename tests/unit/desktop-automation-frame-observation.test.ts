@@ -263,6 +263,25 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, project, false, () => epoch);
   });
 
+  it('reuses only explicitly reviewed matching storyboard frames and asks for changed inputs again', async () => {
+    await fixture(async ({ observation, request, root, result, renders, moveControl }) => {
+      expect(observation.request({ ...request, qa: {} }, root).ok).toBe(true);
+      const first = await result();
+      expect(first).toMatchObject({ status: 'completed', qa: { pendingCount: 2 } });
+      const reviewedKeys = (first.qa as { keys: string[] }).keys;
+      expect(reviewedKeys).toHaveLength(2);
+      const count = renders.length;
+      const retry = { ...request, jobId: randomUUID(), qa: { reviewedKeys } };
+      expect(data(observation.request(retry, root))).toMatchObject({
+        status: 'completed', delivery: 'review-reuse', qa: { pendingCount: 0 },
+      });
+      expect(renders).toHaveLength(count);
+      moveControl(205);
+      expect(data(observation.request({ ...retry, jobId: randomUUID(), expectedRevision: request.expectedRevision + 1 }, root)))
+        .toMatchObject({ status: 'running' });
+    });
+  });
+
   it('sends a self-contained observed shot on its local clock while keeping the full project for fallback', async () => {
     await fixture(async ({ observation, request, root, renderer, result, loads }) => {
       const clocks: number[][] = [], shots: string[][] = [];

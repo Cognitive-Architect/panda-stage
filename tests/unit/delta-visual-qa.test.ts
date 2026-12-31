@@ -144,6 +144,11 @@ describe('#2711 local QA preflight, delta 6-frame inspection, creative exception
 
   it('caps autonomous repair at strictly 2 consecutive rounds and enforces authorization, unique fix, and protection guards', () => {
     expect(MAX_AUTONOMOUS_REPAIR_ROUNDS).toBe(2);
+    for (const invalid of [NaN, Infinity, 1.5]) {
+      const request = { issueId: 'issue-1', authorized: true, candidateFixCount: 1, consecutiveRoundsUsed: 0 };
+      expect(evaluateAutonomousRepairEligibility({ ...request, candidateFixCount: invalid }).allowed).toBe(false);
+      expect(evaluateAutonomousRepairEligibility({ ...request, consecutiveRoundsUsed: invalid }).allowed).toBe(false);
+    }
 
     // Round 1 & Round 2 allowed when authorized, unique deterministic fix, no conflicts
     expect(
@@ -297,5 +302,14 @@ describe('#2711 local QA preflight, delta 6-frame inspection, creative exception
       reason: 'uncaptured-frame-pending-review',
     });
     expect(l49Entry?.verdict).toBeUndefined();
+
+    // Both the edit and its context changed. A missing neighbor must not inherit the old pixels.
+    const changed = makeTargets('v3').map(t => t.slotId === 'L17' ? { ...t, visualFingerprint: 'new-context' } : t);
+    const partial = await service.runBatch({
+      outputDir: dir, title: 'Missing changed context', targets: changed, reviewCaptured,
+      captureBatch: requested => captureBatch(requested.filter(t => t.slotId !== 'L17')),
+    });
+    expect(partial.entries.find(item => item.slotId === 'L17')).toMatchObject({ status: 'pending' });
+    expect(reviewCalls.at(-1)).toEqual(['L20']);
   });
 });

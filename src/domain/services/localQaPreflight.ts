@@ -1,8 +1,10 @@
 import { sha256 } from '@noble/hashes/sha256';
+import { resolveLayerVisualParts, type LayerVisualPart } from '../selectors/visualParts';
+import { projectShotDialogueVisual } from '../selectors/temporalRender';
 import { bytesToHex } from '@noble/hashes/utils';
 import type { Project, Shot } from '../models';
-import { evaluatePreparedShotAtTime } from '../evaluate-shot-at-time';
-import { prepareShot } from '../prepared-shot';
+import { evaluatePreparedShotAtTime, type EvaluatedShot } from '../evaluate-shot-at-time';
+import { prepareShot, type PreparedShot } from '../prepared-shot';
 import { detectFrameObservationAnomalies, type ObservationAnomaly } from './observationAnomalies';
 import { stableReceiptJson } from '../scene/stable-receipt-json';
 
@@ -48,16 +50,39 @@ function stableHash(value: unknown): string {
   return bytesToHex(sha256(stableReceiptJson(value)));
 }
 
-/**
- * Selects event-driven QA timestamps for a shot (#2711):
- * Automatically anchors on pose swaps (`character-action`), expression changes,
- * camera moves, dialogue starts/ends, and shot boundaries instead of blind uniform polling.
- */
-export function selectEventDrivenQaSamples(
+
+
+function computeEvaluatedVisualFingerprint(
   project: Project,
   shot: Shot,
-  maxSamplesPerShot = 4,
-): EventDrivenQaSample[] {
+  timeMs: number,
+  evaluated: EvaluatedShot,
+  assetHashById: ReadonlyMap<string, string>,
+  parts: ReadonlyMap<string, readonly LayerVisualPart[]>,
+): string {
+  const activeDialogues = shot.dialogues
+    .filter((d) => !d.subtitleHidden && d.startMs <= timeMs && timeMs < d.endMs)
+    .map(d => ({ ...d, style: project.subtitleStyles.find(style => style.id === d.subtitleStyleId) }));
+
+  return stableHash({
+    v: 2,
+    width: project.width,
+    height: project.height,
+    shotId: shot.id,
+    timeMs,
+    camera: shot.camera ?? null,
+    subtitles: activeDialogues,
+    layers: evaluated.layers.map(layer => ({
+      state: layer,
+      asset: assetHashById.get(layer.assetId),
+      parts: parts.get(layer.id)?.map(part => ({
+        ...part, content: part.assetId && assetHashById.get(part.assetId),
+      })),
+    })),
+  });
+}
+
+function selectRankedQaTimes(shot: Shot, maxSamplesPerShot: number): Array<[number, Set<string>]> {
   const limit = Math.max(1, Math.min(16, Math.floor(maxSamplesPerShot)));
   const maxTime = Math.max(0, shot.durationMs - 1);
   const reasonsByTime = new Map<number, Set<string>>();
@@ -91,7 +116,7 @@ export function selectEventDrivenQaSamples(
     }
   }
 
-  for (const camKey of shot.camera?.keyframes ?? []) {
+  for (const camKey of shot.camera?.keys ?? []) {
     addTime(camKey.timeMs, 'camera-move');
   }
 
@@ -108,7 +133,6 @@ export function selectEventDrivenQaSamples(
     }
   }
 
-  // Prioritize high-risk events (pose-swap, expression-change, camera-move, occlusion-or-contact) first.
   const priorityOf = (reasons: Set<string>): number => {
     if (reasons.has('pose-swap')) return 100;
     if (reasons.has('expression-change')) return 95;
@@ -121,66 +145,80 @@ export function selectEventDrivenQaSamples(
     return 20;
   };
 
-  const ranked = [...reasonsByTime.entries()]
+  return [...reasonsByTime.entries()]
     .sort((a, b) => priorityOf(b[1]) - priorityOf(a[1]) || a[0] - b[0])
     .slice(0, limit)
     .sort((a, b) => a[0] - b[0]);
+}
 
-  const assetHashById = new Map(project.assets.map((a) => [a.id, a.sha256 ?? a.id]));
-  const characterHashById = new Map(
-    project.characters.map((c) => [
-      c.id,
-      stableHash({
-        id: c.id,
-        parts: c.parts?.length ?? 0,
-        actions: c.actions?.length ?? 0,
-      }),
-    ]),
-  );
-
-  const prepared = prepareShot(project, shot);
+function evaluateShotQaSamples(
+  project: Project,
+  shot: Shot,
+  prepared: PreparedShot,
+  assetHashById: ReadonlyMap<string, string>,
+  maxSamplesPerShot: number,
+  requestedTimes?: readonly number[],
+): Array<{ readonly sample: EventDrivenQaSample; readonly evaluated: EvaluatedShot; readonly parts: Map<string, readonly LayerVisualPart[]> }> {
+  const ranked = requestedTimes
+    ? [...new Set(requestedTimes)].sort((a, b) => a - b).map(time => [time, new Set(['observation'])] as const)
+    : selectRankedQaTimes(shot, maxSamplesPerShot);
   return ranked.map(([timeMs, reasonSet]) => {
-    const evaluated = evaluatePreparedShotAtTime(prepared, timeMs);
-    const visualFingerprint = stableHash({
-      width: project.width,
-      height: project.height,
-      shotId: shot.id,
+    const evaluated = projectShotDialogueVisual(project, shot, evaluatePreparedShotAtTime(prepared, timeMs));
+    const parts = new Map<string, readonly LayerVisualPart[]>();
+    for (const layer of evaluated.layers) {
+      if (layer.visible) parts.set(layer.id, resolveLayerVisualParts(project, shot, layer, timeMs).parts);
+    }
+    const visualFingerprint = computeEvaluatedVisualFingerprint(
+      project,
+      shot,
       timeMs,
-      camera: shot.camera ?? null,
-      layers: evaluated.layers.map((l) => ({
-        id: l.id,
-        visible: l.visible,
-        opacity: Math.round(l.opacity * 1000) / 1000,
-        x: Math.round(l.x * 10) / 10,
-        y: Math.round(l.y * 10) / 10,
-        scaleX: Math.round(l.scaleX * 1000) / 1000,
-        scaleY: Math.round(l.scaleY * 1000) / 1000,
-        rotation: Math.round(l.rotation * 100) / 100,
-        asset: l.assetId ? assetHashById.get(l.assetId) ?? l.assetId : null,
-        character: l.character?.characterId ? characterHashById.get(l.character.characterId) ?? l.character.characterId : null,
-        partsCount: l.character?.parts.length ?? 0,
-      })),
-    });
+      evaluated,
+      assetHashById,
+      parts,
+    );
     return {
-      shotId: shot.id,
-      shotName: shot.name,
-      timeMs,
-      reasons: [...reasonSet],
-      visualFingerprint,
+      sample: {
+        shotId: shot.id,
+        shotName: shot.name,
+        timeMs,
+        reasons: [...reasonSet],
+        visualFingerprint,
+      },
+      evaluated,
+      parts,
     };
   });
 }
 
 /**
+ * Selects event-driven QA timestamps for a shot (#2711):
+ * Anchors on pose swaps (`character-action`), expression changes, camera moves,
+ * dialogue starts/ends, and occlusion/contact boundaries, with full evaluated
+ * visual fingerprinting across layers, character parts, expressions, mouth poses, and subtitles.
+ */
+export function selectEventDrivenQaSamples(
+  project: Project,
+  shot: Shot,
+  maxSamplesPerShot = 4,
+): EventDrivenQaSample[] {
+  const assetHashById = new Map(project.assets.map((a) => [a.id, a.sha256 ?? a.id]));
+  const prepared = prepareShot(project, shot);
+  return evaluateShotQaSamples(project, shot, prepared, assetHashById, maxSamplesPerShot).map(
+    (item) => item.sample,
+  );
+}
+
+/**
  * Fast local static/geometry/timing QA preflight (#2711):
  * Runs purely in-memory in milliseconds before any frame rendering or AI vision call,
- * merging consecutive same-cause anomalies into compact spans.
+ * evaluating each shot once and merging ONLY consecutive same-cause anomalies into spans.
  */
 export function runLocalQaPreflight(
   project: Project,
   options?: {
     readonly shotIds?: readonly string[];
     readonly maxSamplesPerShot?: number;
+    readonly timesByShot?: ReadonlyMap<string, readonly number[]>;
   },
 ): LocalQaPreflightReport {
   const start = performance.now();
@@ -190,76 +228,137 @@ export function runLocalQaPreflight(
     : project.shots;
 
   const assetIds = new Set(project.assets.map((a) => a.id));
-  const rawIssues: Array<{
-    shotId: string;
-    shotName: string;
-    timeMs: number;
-    code: LocalQaIssueCode;
-    severity: 'warning' | 'info';
-    layerIds: readonly string[];
-    message: string;
-  }> = [];
+  const assetHashById = new Map(project.assets.map((a) => [a.id, a.sha256 ?? a.id]));
   const allSamples: EventDrivenQaSample[] = [];
+  const spans: LocalQaMergedSpan[] = [];
+  let rawIssueCount = 0;
 
   for (const shot of shots) {
-    // 1. Timing / dialogue / audio consistency checks
-    const sortedDialogues = [...shot.dialogues].sort((a, b) => a.startMs - b.startMs);
-    for (let i = 0; i < sortedDialogues.length; i += 1) {
-      const line = sortedDialogues[i]!;
+    // 1. Timing / dialogue / audio consistency checks (running maxEndMs catches nested overlaps)
+    const sortedDialogues = [...shot.dialogues].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    let maxEndMs = -1;
+    let maxEndStartMs = 0;
+    for (const line of sortedDialogues) {
       if (line.endMs > shot.durationMs) {
-        rawIssues.push({
+        rawIssueCount += 1;
+        const causeKey = `${shot.id}|dialogue-out-of-shot|${line.id}`;
+        spans.push({
+          issueId: stableHash(causeKey).slice(0, 16),
           shotId: shot.id,
           shotName: shot.name,
-          timeMs: line.startMs,
           code: 'dialogue-out-of-shot',
           severity: 'warning',
           layerIds: line.speakerLayerId ? [line.speakerLayerId] : [],
+          fromMs: line.startMs,
+          toMs: line.endMs,
+          sampleTimesMs: [line.startMs],
           message: `对白 "${line.text.slice(0, 20)}" 结束时间 (${line.endMs}ms) 超出镜头时长 (${shot.durationMs}ms)。`,
         });
       }
-      if (i > 0) {
-        const prev = sortedDialogues[i - 1]!;
-        if (line.startMs < prev.endMs) {
-          rawIssues.push({
-            shotId: shot.id,
-            shotName: shot.name,
-            timeMs: line.startMs,
-            code: 'dialogue-overlap',
-            severity: 'warning',
-            layerIds: [],
-            message: `对白区间 [${prev.startMs}, ${prev.endMs}] 与 [${line.startMs}, ${line.endMs}] 重叠。`,
-          });
-        }
+      if (maxEndMs > line.startMs) {
+        rawIssueCount += 1;
+        const causeKey = `${shot.id}|dialogue-overlap|${line.id}`;
+        spans.push({
+          issueId: stableHash(causeKey).slice(0, 16),
+          shotId: shot.id,
+          shotName: shot.name,
+          code: 'dialogue-overlap',
+          severity: 'warning',
+          layerIds: [],
+          fromMs: line.startMs,
+          toMs: Math.min(maxEndMs, line.endMs),
+          sampleTimesMs: [line.startMs],
+          message: `对白区间 [${maxEndStartMs}, ${maxEndMs}] 与 [${line.startMs}, ${line.endMs}] 重叠。`,
+        });
+      }
+      if (line.endMs > maxEndMs) {
+        maxEndMs = line.endMs;
+        maxEndStartMs = line.startMs;
       }
     }
 
     for (const clip of shot.audioClips) {
       if (clip.endMs > shot.durationMs) {
-        rawIssues.push({
+        rawIssueCount += 1;
+        const causeKey = `${shot.id}|audio-out-of-shot|${clip.id}`;
+        spans.push({
+          issueId: stableHash(causeKey).slice(0, 16),
           shotId: shot.id,
           shotName: shot.name,
-          timeMs: clip.startMs,
           code: 'audio-out-of-shot',
           severity: 'warning',
           layerIds: [],
+          fromMs: clip.startMs,
+          toMs: clip.endMs,
+          sampleTimesMs: [clip.startMs],
           message: `音频片段 "${clip.name}" 结束时间 (${clip.endMs}ms) 超出镜头时长 (${shot.durationMs}ms)。`,
         });
       }
     }
 
-    // 2. Event-driven frame sampling + formal geometry anomaly checks
+    // 2. Single-pass event-driven sampling + formal geometry anomaly checks
     const prepared = prepareShot(project, shot);
-    const samples = selectEventDrivenQaSamples(project, shot, options?.maxSamplesPerShot ?? 4);
-    allSamples.push(...samples);
+    const evaluatedSamples = evaluateShotQaSamples(
+      project,
+      shot,
+      prepared,
+      assetHashById,
+      options?.maxSamplesPerShot ?? 4,
+      options?.timesByShot?.get(shot.id),
+    );
 
-    for (const sample of samples) {
-      const evaluated = evaluatePreparedShotAtTime(prepared, sample.timeMs);
+    // Track currently open spans by causeKey so ONLY consecutive anomalous samples merge!
+    const openSpans = new Map<
+      string,
+      {
+        readonly code: LocalQaIssueCode;
+        readonly severity: 'warning' | 'info';
+        readonly layerIds: readonly string[];
+        readonly message: string;
+        readonly sampleTimesMs: number[];
+      }
+    >();
+
+    const flushSpan = (
+      causeKey: string,
+      span: {
+        readonly code: LocalQaIssueCode;
+        readonly severity: 'warning' | 'info';
+        readonly layerIds: readonly string[];
+        readonly message: string;
+        readonly sampleTimesMs: number[];
+      },
+    ): void => {
+      const fromMs = span.sampleTimesMs[0]!;
+      const toMs = span.sampleTimesMs[span.sampleTimesMs.length - 1]!;
+      spans.push({
+        issueId: stableHash(`${causeKey}|${fromMs}|${toMs}`).slice(0, 16),
+        shotId: shot.id,
+        shotName: shot.name,
+        code: span.code,
+        severity: span.severity,
+        layerIds: span.layerIds,
+        fromMs,
+        toMs,
+        sampleTimesMs: span.sampleTimesMs,
+        message: span.message,
+      });
+    };
+
+    for (const { sample, evaluated, parts } of evaluatedSamples) {
+      allSamples.push(sample);
+      const frameIssues: Array<{
+        causeKey: string;
+        code: LocalQaIssueCode;
+        severity: 'warning' | 'info';
+        layerIds: readonly string[];
+        message: string;
+      }> = [];
+
       const frameAnomalies = detectFrameObservationAnomalies(project, shot, evaluated, null);
       for (const anomaly of frameAnomalies) {
-        rawIssues.push({
-          shotId: shot.id,
-          shotName: shot.name,
-          timeMs: sample.timeMs,
+        frameIssues.push({
+          causeKey: `${shot.id}|${anomaly.code}|${[...anomaly.layerIds].sort().join(',')}`,
           code: anomaly.code,
           severity: anomaly.severity,
           layerIds: anomaly.layerIds,
@@ -267,25 +366,21 @@ export function runLocalQaPreflight(
         });
       }
 
-      // Check character parts referencing missing assets
       for (const layer of evaluated.layers) {
-        if (!layer.visible || !layer.character) continue;
-        for (const part of layer.character.parts) {
-          if (part.visible && part.assetId && !assetIds.has(part.assetId)) {
-            rawIssues.push({
-              shotId: shot.id,
-              shotName: shot.name,
-              timeMs: sample.timeMs,
+        if (shot.layers.find(row => row.id === layer.id)?.source.kind !== 'character') continue;
+        for (const part of parts.get(layer.id) ?? []) {
+          if (part.visible !== false && part.assetId && !assetIds.has(part.assetId)) {
+            frameIssues.push({
+              causeKey: `${shot.id}|missing-character-part-asset|${layer.id}|${part.partId}`,
               code: 'missing-character-part-asset',
               severity: 'warning',
               layerIds: [layer.id],
-              message: `角色部件 "${part.name}" 缺少对应素材 (${part.assetId})。`,
+              message: `角色部件 "${part.partId}" 缺少对应素材 (${part.assetId})。`,
             });
           }
         }
       }
 
-      // Check background edge gap when background layer is scaled smaller than canvas
       if (shot.backgroundLayerId) {
         const bg = evaluated.layers.find((l) => l.id === shot.backgroundLayerId);
         if (bg && bg.visible && bg.assetId) {
@@ -294,10 +389,8 @@ export function runLocalQaPreflight(
             const renderedW = Math.abs(asset.width * bg.scaleX);
             const renderedH = Math.abs(asset.height * bg.scaleY);
             if (renderedW < project.width - 2 || renderedH < project.height - 2) {
-              rawIssues.push({
-                shotId: shot.id,
-                shotName: shot.name,
-                timeMs: sample.timeMs,
+              frameIssues.push({
+                causeKey: `${shot.id}|background-edge-gap|${bg.id}`,
                 code: 'background-edge-gap',
                 severity: 'warning',
                 layerIds: [bg.id],
@@ -307,39 +400,38 @@ export function runLocalQaPreflight(
           }
         }
       }
-    }
-  }
 
-  // 3. Merge consecutive same-cause anomalies within the same shot into compact spans
-  const grouped = new Map<string, LocalQaMergedSpan & { sampleTimesMs: number[] }>();
-  for (const issue of rawIssues) {
-    const causeKey = `${issue.shotId}|${issue.code}|${[...issue.layerIds].sort().join(',')}`;
-    const existing = grouped.get(causeKey);
-    if (!existing) {
-      grouped.set(causeKey, {
-        issueId: stableHash(causeKey).slice(0, 16),
-        shotId: issue.shotId,
-        shotName: issue.shotName,
-        code: issue.code,
-        severity: issue.severity,
-        layerIds: issue.layerIds,
-        fromMs: issue.timeMs,
-        toMs: issue.timeMs,
-        sampleTimesMs: [issue.timeMs],
-        message: issue.message,
-      });
-    } else {
-      const nextFrom = Math.min(existing.fromMs, issue.timeMs);
-      const nextTo = Math.max(existing.toMs, issue.timeMs);
-      if (!existing.sampleTimesMs.includes(issue.timeMs)) {
-        existing.sampleTimesMs.push(issue.timeMs);
-        existing.sampleTimesMs.sort((a, b) => a - b);
+      rawIssueCount += frameIssues.length;
+      const seenThisFrame = new Set<string>();
+      for (const issue of frameIssues) {
+        seenThisFrame.add(issue.causeKey);
+        const existing = openSpans.get(issue.causeKey);
+        if (existing) {
+          if (!existing.sampleTimesMs.includes(sample.timeMs)) {
+            existing.sampleTimesMs.push(sample.timeMs);
+          }
+        } else {
+          openSpans.set(issue.causeKey, {
+            code: issue.code,
+            severity: issue.severity,
+            layerIds: issue.layerIds,
+            message: issue.message,
+            sampleTimesMs: [sample.timeMs],
+          });
+        }
       }
-      grouped.set(causeKey, {
-        ...existing,
-        fromMs: nextFrom,
-        toMs: nextTo,
-      });
+
+      // Close any previously open span that did NOT occur in this sample (prevents non-consecutive merging!).
+      for (const [key, openSpan] of [...openSpans.entries()]) {
+        if (!seenThisFrame.has(key)) {
+          flushSpan(key, openSpan);
+          openSpans.delete(key);
+        }
+      }
+    }
+
+    for (const [key, openSpan] of openSpans.entries()) {
+      flushSpan(key, openSpan);
     }
   }
 
@@ -347,8 +439,8 @@ export function runLocalQaPreflight(
     elapsedMs: Math.round((performance.now() - start) * 100) / 100,
     inspectedShotCount: shots.length,
     inspectedSampleCount: allSamples.length,
-    rawIssueCount: rawIssues.length,
-    spans: [...grouped.values()],
+    rawIssueCount,
+    spans,
     samples: allSamples,
   };
 }

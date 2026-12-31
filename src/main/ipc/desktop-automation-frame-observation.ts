@@ -3,6 +3,7 @@ import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
 import { liveJobReceipt } from './desktop-automation-jobs';
 import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
 import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkService';
+import { planStoryboardQa } from '../services/storyboard-qa';
 import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
@@ -406,6 +407,7 @@ type Job = {
   segment?: Job; segmentOffset?: number;
   timing?: { reusedFrames?: number; queuedMs?: number; elapsedMs?: number; prepareMs?: number; acquireMs?: number; pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
+  qa?: ReturnType<typeof planStoryboardQa>;
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   silhouetteStageSize?: { width: number; height: number };
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam']; jointContinuity?: RehearsalObservationAudit['jointContinuity'];
@@ -1178,7 +1180,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(job.milestones ? { milestones: job.milestones } : {}),
       diagnostics: native?.diagnostics, deliveryWarnings: native?.deliveryWarnings,
       ...(job.status === 'completed' && {
-        ...(job.geometry ? { delivery: 'geometry', geometry: job.geometry } : { outputPath: frames?.some(frame => frame.path) ? job.outputPath : undefined, frames }),
+        ...(job.qa && { qa: job.qa }),
+        ...(job.qa?.pendingCount === 0 ? { delivery: 'review-reuse' } :
+          job.geometry ? { delivery: 'geometry', geometry: job.geometry } :
+            { outputPath: frames?.some(frame => frame.path) ? job.outputPath : undefined, frames }),
         temporary: true, retentionMs, maxReceipts,
         ...(comparison && { comparison }),
       }),
@@ -2488,6 +2493,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     if (existing) return existing.signature === signature ? ok(describeProgress(existing))
       : fail('INVALID_REQUEST', 'This jobId is already assigned to a different observation.');
     const geometryOnly = cmd.delivery === 'geometry';
+    if (cmd.qa && (saved || geometryOnly || cmd.silhouetteProbe || cmd.compareToJobId || cmd.samples.kind === 'sequence')) {
+      return fail('INVALID_REQUEST', 'Storyboard checks require ordinary frames of the open project.');
+    }
     if (cmd.samples.kind === 'silhouette-window' && !cmd.silhouetteProbe) return fail('INVALID_REQUEST', 'Silhouette window requires a native silhouette probe.');
     if ((cmd.samples.kind === 'reach-window' && (!geometryOnly || !cmd.reachProbe)) || (geometryOnly && (cmd.region || cmd.output || cmd.compareToJobId)) || (!geometryOnly && cmd.reachProbe)) {
       return fail('INVALID_REQUEST', 'Geometry observation has no pixels, output settings, crop, or image comparison.');
@@ -2564,6 +2572,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       ...(cmd.samples.kind === 'frames' && times.length <= 3 && { foregroundFrames: true }),
       region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization, protectedWindow: saved?.protectedWindow, soundScope: saved?.soundScope,
     };
+    if (cmd.qa) {
+      try { job.qa = planStoryboardQa(snapshot.project, cmd, times, comparisonKey); }
+      catch { return fail('COMMAND_FAILED', 'Storyboard preflight failed. Retry the requested frames without qa.'); }
+    }
     if (!saved && !geometryOnly && !cmd.silhouetteProbe && !prior && !milestones && times.length === 1 &&
         observationShotProof(snapshot.project, shot)) {
       const epoch = readVisualEpoch?.();
@@ -2585,10 +2597,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
       }
     }
-    if (geometryOnly || cmd.silhouetteProbe) {
+    if (job.qa?.pendingCount === 0 || geometryOnly || cmd.silhouetteProbe) {
       if (cmd.silhouetteProbe) job.unavailableSilhouette = { times, fps: snapshot.project.fps, reason: silhouetteUnavailableReason(shot, cmd.silhouetteProbe),
         includeProtrusion: cmd.silhouetteProbe.includeProtrusion, root: projectRoot, session: cmd.session };
-      else {
+      else if (geometryOnly) {
         try { job.geometry = readGeometry(snapshot.project, shot, times, cmd); }
         catch { return fail('COMMAND_FAILED', 'Formal trajectory evaluation could not be completed.'); }
       }

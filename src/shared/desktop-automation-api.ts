@@ -524,6 +524,13 @@ const IntentBindingShape = {
 
 export const DesktopFrameObservationCommandSchema = z.strictObject({
   name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: z.union([ObservationSamplesSchema, ObservationSilhouetteWindowSchema, ObservationSequenceSchema]),
+  qa: z.strictObject({
+    reviewedKeys: z.array(z.string().regex(/^[a-f0-9]{64}$/u)).max(MAX_OBSERVATION_SAMPLES).optional(),
+    exceptions: z.array(z.strictObject({
+      id: z.uuid(), shotId: z.uuid(), issueCode: z.string().min(1).max(64), directorApproved: z.literal(true),
+      reason: z.string().trim().min(1).max(256), inputFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
+    })).max(24).optional(),
+  }).optional(),
   output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   delivery: z.enum(['png', 'geometry']).optional(), reachProbe: ObservationReachProbeSchema.optional(),
