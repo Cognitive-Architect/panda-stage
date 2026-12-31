@@ -453,6 +453,82 @@ function structuralUpdate(manual = false) {
   return { current, keep: keep!, drop: drop!, run, before, request };
 }
 
+function repeatedShotUpdate(withVoice = false) {
+  const source = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    '镜头：甲\n时长：2000ms\n---\n镜头：乙\n时长：2000ms'))!;
+  const audioAssetId = crypto.randomUUID();
+  const original = withVoice ? new DialogueService().createManyTimed(ProjectSchema.parse({ ...source,
+    assets: [...source.assets, { id: audioAssetId, kind: 'audio', name: '原声', relativePath: 'assets/dialogue.wav',
+      mimeType: 'audio/wav', durationMs: 1000 }] }), { shotId: source.shots[0]!.id, lines: [
+    { text: '提前说', speakerType: 'narrator', audioAssetId, startMs: 100, endMs: 900, offsetMs: 0,
+      audioEndMs: 800, durationMode: 'auto' },
+  ] }).project : source;
+  const [a, b] = original.shots;
+  const sequence = { id: crypto.randomUUID(), name: '连用', occurrences: [a!, b!, a!].map((shot, index) => ({
+    id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000,
+    ...(withVoice && index === 2 && { dialogueOffsetMs: -500 }) })) };
+  const [first, middle, last] = sequence.occurrences;
+  const { sheet, run, before } = setup({ ...original, editorialSequences: [sequence] });
+  const input = { ...sheet, deliveryChecks: [], operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: original.genesisScriptSources![0]!.id },
+    shots: [
+      { key: 'a', fidelity: 'script-cast', targetShotId: a!.id, script: '镜头：甲\n时长：2000ms',
+        references: [{ key: 'again', kind: 'occurrence', id: last!.id, sequenceId: sequence.id, shotId: a!.id }] },
+      { key: 'b', fidelity: 'script-cast', targetShotId: b!.id, script: '镜头：乙\n时长：2000ms' },
+    ], moveOccurrence: { shotKey: 'a', referenceKey: 'again', expectedOrder: sequence.occurrences.map(item => item.id),
+      beforeOccurrenceId: middle!.id } };
+  return { before, run, input, first: first!, middle: middle!, last: last!, sequence };
+}
+
+it('moves only a named repeated occurrence, keeping the shared shot and its other uses intact', () => {
+  const { before, run, input, first, middle, last, sequence } = repeatedShotUpdate();
+  const move = { sequenceId: sequence.id, occurrenceId: last.id, shotId: last.shotId, fromIndex: 2, toIndex: 1 };
+  expect(run(input)).toMatchObject({ ok: true, data: { changed: false, strictReady: true, occurrenceMove: { ...move, status: 'move' } } });
+  expect(store.getSnapshot()).toBe(before);
+  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', impact: {
+    writtenShots: 0, affectedOccurrences: [], movedOccurrence: move } } });
+  const saved = store.getSnapshot()!;
+  expect(saved.project.shots).toEqual(before.project.shots);
+  expect(saved.project.editorialSequences![0]!.occurrences).toEqual([first, last, middle]);
+  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false } });
+  expect(store.getSnapshot()).toBe(saved);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('keeps an early voice intact when moving the repeated occurrence would cut its first 400ms', () => {
+  const { before, run, input, first } = repeatedShotUpdate(true);
+  const request = { ...input, productionMode: 'draft', moveOccurrence: { ...input.moveOccurrence, beforeOccurrenceId: first.id } };
+  expect(run(request)).toMatchObject({ ok: true, data: { complete: false,
+    occurrenceMove: { status: 'conflict', message: expect.stringContaining('1600–2000 ms') } } });
+  expect(run(request, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('does not move a repeated occurrence for an unselected source row', () => {
+  const { before, run, input } = repeatedShotUpdate();
+  const request = { ...input, update: { ...input.update, selected: ['block:2'] } };
+  expect(run(request)).toMatchObject({ ok: true, data: { complete: false,
+    occurrenceMove: { status: 'conflict' } } });
+  expect(run(request, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('rejects stale occurrence order and never applies a renamed shared shot as a local occurrence move', () => {
+  const { before, run, input, first, middle, last } = repeatedShotUpdate();
+  const draft = { ...input, productionMode: 'draft' };
+  for (const move of [{ expectedOrder: [middle.id, first.id, last.id] },
+    { beforeOccurrenceId: crypto.randomUUID() }, { beforeOccurrenceId: last.id }]) {
+    const request = { ...draft, moveOccurrence: { ...draft.moveOccurrence, ...move } };
+    expect(run(request)).toMatchObject({ ok: true, data: { complete: false,
+      occurrenceMove: { status: 'conflict' } } });
+    expect(run(request, 'apply')).toMatchObject({ ok: false });
+  }
+  expect(run({ ...input, shots: [{ ...input.shots[0], script: '镜头：改共享源\n时长：2000ms' }, input.shots[1]] },
+    'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+});
+
 it('inserts a new shot at an explicit position, then permits a second reorder against that saved baseline', () => {
   const { keep, drop, run, before, request } = structuralUpdate();
   const rows = [...request.shots, { key: 'last', fidelity: 'script-cast', targetShotId: drop.id, script: '镜头：撤掉\n时长：2000ms' }];

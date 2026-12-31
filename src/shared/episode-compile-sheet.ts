@@ -27,6 +27,10 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
   deliveryChecks: z.array(note).max(32),
   update: GenesisAdaptationUpdateRequestSchema.optional(),
   shotOrder: z.array(key).min(2).max(64).optional(),
+  moveOccurrence: z.strictObject({
+    shotKey: key, referenceKey: key, expectedOrder: z.array(z.uuid()).min(1).max(2048),
+    beforeOccurrenceId: z.uuid().nullable(),
+  }).optional(),
   expectedSourceOperationId: z.uuid().nullable().optional(),
   shots: z.array(z.strictObject({
     key, fidelity: z.enum(['script-cast', 'storyboard-dialogue', 'director', 'structured']),
@@ -53,6 +57,13 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     if (sheet.operation !== 'update' || new Set(sheet.shotOrder).size !== sheet.shotOrder.length ||
         sheet.shotOrder.some(key => !keys.has(key)))
       ctx.addIssue({ code: 'custom', path: ['shotOrder'], message: 'Order uses distinct keys from this update.' });
+  }
+  if (sheet.moveOccurrence) {
+    const move = sheet.moveOccurrence;
+    const shot = sheet.shots.find(row => row.key === move.shotKey);
+    const ref = shot?.references?.find(row => row.key === move.referenceKey);
+    if (sheet.operation !== 'update' || ref?.kind !== 'occurrence' || ref.shotId !== shot?.targetShotId)
+      ctx.addIssue({ code: 'custom', path: ['moveOccurrence'], message: 'Move requires an exact editorial occurrence of the submitted shot.' });
   }
   if (sheet.shots.reduce((length, row) => length + row.script.length + 5, 0) > 32_000)
     ctx.addIssue({ code: 'custom', path: ['shots'], message: 'Combined script exceeds existing 32,000-character limit.' });

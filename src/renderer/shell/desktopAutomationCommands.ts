@@ -659,8 +659,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         }
         if (!plan.localUpdate || sheet.productionMode === 'strict' && !plan.receipt.complete)
           return fail('INVALID_REQUEST', '本次更新含尚未支持的素材、录音、时序或未解决要求，请先核对计划。');
-        const { project, changedShotIds, contentChangedShotIds, createdShots, removedShotIds } = plan.localUpdate;
-        if (!changedShotIds.length) return outcome(current.revision, { ...plan.receipt,
+        const { project, changedShotIds, contentChangedShotIds, createdShots, removedShotIds, movedOccurrence } = plan.localUpdate;
+        if (!changedShotIds.length && !movedOccurrence) return outcome(current.revision, { ...plan.receipt,
           status: plan.receipt.complete ? 'reused' : 'retained', sourceId: source!.id,
           sourceOperationId: source!.lastOperationId ?? null });
         editorProjectStore.editProject(() => ({ ...project, genesisScriptSources: project.genesisScriptSources?.map(row =>
@@ -671,6 +671,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         return outcome(current.revision, { ...plan.receipt, status: 'applied', sourceId: source!.id, sourceOperationId,
           ...(createdShots.length && { createdShots }), ...(removedShotIds.length && { removedShotIds }),
           impact: { ...plan.receipt.impact, writtenShots: changedShotIds.length,
+            ...(movedOccurrence && { movedOccurrence }),
             affectedOccurrences: (current.project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
               .filter(occurrence => contentChangedShotIds.includes(occurrence.shotId))
               .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId }))) }, changedShotIds });
