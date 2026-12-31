@@ -16,6 +16,7 @@ type Source = {
   canvas: Pick<AssetCanvasImageService, 'read'>;
 };
 const prefix = 'panda-asset://display/';
+const denied = () => new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
 
 /** One use, no file names or bytes in the URL. Only the live editor can issue
  * tickets. A project edit can keep the exact same asset across revisions. */
@@ -58,7 +59,6 @@ export class AssetDisplayProtocol {
   async respond(request: Request): Promise<Response> {
     const ticket = this.tickets.get(request.url);
     const origin = request.headers.get('Origin');
-    const denied = () => new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
     if (!ticket || request.method !== 'GET') return denied();
     // Electron can omit Origin on a custom-scheme fetch. The webRequest
     // listener still checks the exact editor frame before dispatch.
@@ -84,8 +84,24 @@ export class AssetDisplayProtocol {
   }
 }
 
+export type BindAssetDisplay = (display: AssetDisplayProtocol) => void;
+
+// Chromium takes the document's protocol handlers at navigation. The installed
+// editor navigates before Main is ready, so reserve the route without granting
+// access until the editor-frame guard and image services are installed.
+export function registerAssetDisplay(session: Session): BindAssetDisplay | null {
+  let display: AssetDisplayProtocol | undefined;
+  try {
+    session.protocol.handle('panda-asset', request => display?.respond(request) ?? denied());
+    return service => { display = service; };
+  } catch {
+    return null;
+  }
+}
+
 export function installAssetDisplay(session: Session, getWindow: () => BrowserWindow | null,
-  editorUrl: URL, source: Source): AssetDisplayProtocol | undefined {
+  editorUrl: URL, source: Source, bind = registerAssetDisplay(session)): AssetDisplayProtocol | undefined {
+  if (!bind) return undefined;
   const editor = () => {
     const win = getWindow();
     if (!win || win.isDestroyed()) return;
@@ -107,7 +123,7 @@ export function installAssetDisplay(session: Session, getWindow: () => BrowserWi
         (details.resourceType === 'image' || details.resourceType === 'xhr');
       callback({ cancel: !allowed });
     });
-    session.protocol.handle('panda-asset', request => display.respond(request));
+    bind(display);
     return display;
   } catch {
     return undefined;
