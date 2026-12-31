@@ -112,6 +112,7 @@ import { FlaSoundService } from './services/FlaSoundService';
 import { registerFlaImportIpcHandlers } from './ipc/register-fla-import-ipc-handlers';
 import { FlaAssetCommitService } from './services/FlaAssetCommitService';
 import { FlaStaticSnapshotRenderSession } from './services/fla-static-snapshot-render-session';
+import { createResvgFlaRasterizer } from './services/fla-resvg-rasterizer';
 import { FlaStaticSnapshotWindowManager } from './services/fla-static-snapshot-window-manager';
 import { FlaStaticSnapshotCommitService } from './services/FlaStaticSnapshotCommitService';
 import { registerFlaStaticSnapshotIpcHandlers } from './ipc/register-fla-static-snapshot-ipc-handlers';
@@ -1233,7 +1234,7 @@ async function initialize(): Promise<void> {
     },
   };
   const flaSnapshotSession = new FlaStaticSnapshotRenderSession({
-    rasterizer: flaSnapshotWindowManager,
+    rasterizer: createResvgFlaRasterizer({ fallback: flaSnapshotWindowManager }),
     sourceLookup: flaSessionSourceLookup,
   });
   flaSnapshotRenderSession = flaSnapshotSession;

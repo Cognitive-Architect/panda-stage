@@ -9,11 +9,17 @@ import {
 } from '../../domain';
 import { measureFlaGraphicSubtreeBounds } from '../../domain/fla-graphic-subtree';
 import { nativeActionFaceFromVisual } from '../../domain/selectors/nativeActionFace';
+import {
+  fitActorFaceCalibration,
+  mergeActorFaceCalibration,
+  type ActorFaceCalibrationProfile,
+} from '../../domain/services/actorFaceCalibration';
 
 import type { FlaImportService } from './FlaImportService';
 import type { FlaPartPreviewService } from './FlaPartPreviewService';
 import { FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitService';
 import { ProjectService } from './ProjectService';
+import { createResvgFlaRasterizer } from './fla-resvg-rasterizer';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
 import { buildSvgForRenderTarget, prepareFlaStaticSnapshotDisplaySource, stableRenderTargetId } from './fla-static-snapshot-svg-builder';
 
@@ -24,6 +30,7 @@ export interface EpisodeCastInput {
   faceLibraryPath: string;
   extraFaceLibraryPath?: string;
   poses: Record<string, string>;
+  calibrationProfile?: ActorFaceCalibrationProfile;
   flaImportService: FlaImportService;
   partPreviewService: FlaPartPreviewService;
   rasterizer: FlaStaticSnapshotRasterizer;
@@ -158,7 +165,8 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   }) ?? actor.parts.find(part => /^(脸|头)$/.test(part.displayName ?? ''));
   if (!face) throw Error('请校准脸底：' + input.name);
 
-  const { flaImportService, rasterizer } = input;
+  const { flaImportService } = input;
+  const rasterizer = createResvgFlaRasterizer({ fallback: input.rasterizer });
   const inspection = await flaImportService.inspectSource(input.faceLibraryPath, randomUUID(), undefined, undefined, input.assertSourceAccess);
   if (!inspection.ok) throw Error(inspection.error.message);
   const { sessionId } = inspection;
@@ -202,8 +210,29 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
     flaImportService.releaseSession(sessionId);
   }
 
-  const [x, y, scale] = 'master_stand' in input.poses ? [270, 333, .79] : 'sis_stand' in input.poses ?
-    [210, 191, .69] : 'dem_true_stand' in input.poses ? [362, 235, 1.18] : [169, 284, .82];
+  const legacyPreset = 'master_stand' in input.poses
+    ? [270, 333, 0.79] as const
+    : 'sis_stand' in input.poses
+      ? [210, 191, 0.69] as const
+      : 'dem_true_stand' in input.poses
+        ? [362, 235, 1.18] as const
+        : 'mc_stand' in input.poses
+          ? [169, 284, 0.82] as const
+          : null;
+  const firstPoseKey = Object.keys(input.poses)[0];
+  const autoFitted = visual
+    ? fitActorFaceCalibration({ visual, assets: project.assets, poseKey: firstPoseKey })
+    : undefined;
+  const calibrated = autoFitted && input.calibrationProfile
+    ? mergeActorFaceCalibration(autoFitted, input.calibrationProfile, firstPoseKey)
+    : autoFitted;
+  const [x, y, scale] = input.calibrationProfile && calibrated
+    ? [calibrated.centerX, calibrated.centerY, calibrated.scale] as const
+    : legacyPreset
+      ? legacyPreset
+      : calibrated
+        ? [calibrated.centerX, calibrated.centerY, calibrated.scale] as const
+        : [169, 284, 0.82] as const;
   const x0 = x - 61 * scale, y0 = y - 54 * scale;
   const restTransform = { a: scale / 2, b: 0, c: 0, d: scale / 2, tx: x0 + 32 * scale, ty: y0 + 74 * scale };
   const mouthPartId = randomUUID();
