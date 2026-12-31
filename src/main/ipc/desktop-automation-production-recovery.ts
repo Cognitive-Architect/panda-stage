@@ -90,6 +90,8 @@ const rejectedPreparation = z.strictObject({
   })).max(100),
   gaps: z.strictObject({
     missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string().max(64)),
+    unverifiedAuthorizationRefs: z.array(z.int().min(1).max(128)).max(128).optional(),
+    pendingDeliveryChecks: z.array(z.int().min(1).max(32)).max(32).optional(),
     failedMedia: z.array(z.strictObject({ key: z.string(), sourceName: z.string(), code: z.string() })).optional(),
   }),
 });

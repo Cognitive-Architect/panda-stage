@@ -49,6 +49,7 @@ const failedMediaSchema = z.object({ key: z.string(), sourceName: z.string(), co
 const recordingIssueSchema = z.object({ ordinal: z.int().positive(), shotId: z.uuid(), dialogueId: z.uuid(),
   audioAssetId: z.uuid(), reason: z.enum(['missing', 'changed-or-unavailable']) });
 const compileGapsSchema = z.object({ missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
+  unverifiedAuthorizationRefs: z.array(z.int().positive()).optional(), pendingDeliveryChecks: z.array(z.int().positive()).optional(),
   failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional(),
   assetsDirectoryMissing: z.literal(true).optional() });
 type CompileGaps = z.infer<typeof compileGapsSchema>;
@@ -818,10 +819,13 @@ export class EpisodeProductionService {
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
       const complete = plan.receipt.complete && !missingAudio && !failedMedia.length;
-      if (!complete) progress.gaps = { missingRecordings, ...(failedMedia.length && { failedMedia }), shotKeys: plan.receipt.shots.filter(row =>
-        row.proposed !== 'add-candidate' || row.requirements.some(item => item.required) ||
-        row.sceneBindings.some(item => item.binding !== 'candidate-bound') || row.references.some(item => item.binding !== 'candidate-bound') ||
-        !!row.missingOrConflicts?.length || row.dialogues?.some(item => item.status !== 'scheduled')).map(row => row.key) };
+      if (!complete) progress.gaps = { missingRecordings, ...(failedMedia.length && { failedMedia }),
+        ...(plan.receipt.authorization.length && { unverifiedAuthorizationRefs: plan.receipt.authorization.map((_, index) => index + 1) }),
+        ...(plan.receipt.deliveryChecks.length && { pendingDeliveryChecks: plan.receipt.deliveryChecks.map((_, index) => index + 1) }),
+        shotKeys: plan.receipt.shots.filter(row =>
+          row.proposed !== 'add-candidate' || row.requirements.some(item => item.required) ||
+          row.sceneBindings.some(item => item.binding !== 'candidate-bound') || row.references.some(item => item.binding !== 'candidate-bound') ||
+          !!row.missingOrConflicts?.length || row.dialogues?.some(item => item.status !== 'scheduled')).map(row => row.key) };
       if (sheet.productionMode === 'strict' && !complete) throw new StrictCompileRejected({
         gaps: progress.gaps!,
         preparedMedia: [...prepared.media].flatMap(([key, id]) => {

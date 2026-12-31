@@ -771,6 +771,26 @@ it('recalls a strict rejection and reuses only measured recordings of the exact 
   });
 }, 15000);
 
+it('identifies unverified global checks on a strict sheet even when every shot is ready', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, restart, status, output }) => {
+    const strict = { ...action, sheet: { ...action.sheet, authorizationRefs: ['待核授权'], deliveryChecks: ['逐帧', '声画同步'] } };
+    const id = randomUUID();
+    await submit(id, strict);
+    const gaps = { missingRecordings: [], shotKeys: [], unverifiedAuthorizationRefs: [1], pendingDeliveryChecks: [1, 2] };
+    expect(await settle(id)).toMatchObject({ status: 'failed', gaps });
+    await restart();
+    const prior = await status(id);
+    expect(prior).toMatchObject({ status: 'failed', gaps });
+    expect(JSON.stringify(prior)).not.toContain('待核授权');
+    expect(await readdir(output)).toHaveLength(0);
+    const next = randomUUID();
+    await submit(next, { ...strict, sheet: { ...strict.sheet, productionMode: 'draft' } });
+    expect(await settle(next)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps });
+    await restart();
+    expect(await status(next)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps });
+  });
+});
+
 it('requires read permission on the preparation record even for an allowed new output', async () => {
   await withCompileRecoveryFixture(async ({ root, output, action, submit, settle, restart, status, shelf }) => {
     const original = randomUUID(), next = randomUUID(), target = path.join(root, 'second');
