@@ -23,14 +23,165 @@ export function readMpegAudioHeader(bytes: Uint8Array, offset: number) {
 const mpeg1Layer3Rates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
 const mpeg2Layer3Rates = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
+export interface Mp3ProbeInfo {
+  readonly codecName: 'mp3';
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly durationSeconds: number;
+  readonly bitrateKbps: number;
+  readonly frameCount: number;
+  readonly isVbr: boolean;
+}
+
 function readLayer3Frame(bytes: Uint8Array, offset: number) {
   const header = readMpegAudioHeader(bytes, offset);
   if (!header || header.layer !== 1) return undefined;
   const mpeg1 = header.version === 3;
   const sampleRate = [44100, 48000, 32000][header.rateIndex]! / (mpeg1 ? 1 : header.version === 2 ? 2 : 4);
   const bitrate = (mpeg1 ? mpeg1Layer3Rates : mpeg2Layer3Rates)[header.bitrateIndex]!;
+  const samplesPerFrame = mpeg1 ? 1152 : 576;
   const length = Math.floor((mpeg1 ? 144000 : 72000) * bitrate / sampleRate) + header.padding;
-  return { sampleRate, end: offset + length };
+  const channelMode = (bytes[offset + 3]! >> 6) & 3;
+  const channels = channelMode === 3 ? 1 : 2;
+  return { mpeg1, sampleRate, bitrate, samplesPerFrame, channels, end: offset + length };
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset]! << 24) >>> 0) +
+    (bytes[offset + 1]! << 16) +
+    (bytes[offset + 2]! << 8) +
+    bytes[offset + 3]!
+  );
+}
+
+/**
+ * In-process Layer III MP3 probe for fast duration/format inspection without spawning ffprobe.
+ * Handles ID3v2/ID3v1 tags, MPEG-1/2/2.5 Layer III, Xing/Info/VBRI headers, and full frame walks.
+ * Returns undefined on ambiguous, truncated, or non-Layer-III streams so callers can fall back to ffprobe.
+ */
+export function probeMp3Bytes(bytes: Uint8Array): Mp3ProbeInfo | undefined {
+  if (bytes.byteLength < 4) return undefined;
+  const prefix = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 10));
+  let offset: number;
+  try {
+    offset = readId3AudioOffset(prefix);
+  } catch {
+    return undefined;
+  }
+  if (offset > 0) {
+    const version = prefix[3]!;
+    if (version < 2 || version > 4) return undefined;
+    if (version === 4 && (prefix[5]! & 0x10)) {
+      if (offset + 10 > bytes.byteLength) return undefined;
+      if (Buffer.from(bytes.subarray(offset, offset + 3)).toString('ascii') !== '3DI') return undefined;
+      offset += 10;
+    }
+  }
+  if (offset >= bytes.byteLength) return undefined;
+
+  const streamEnd =
+    bytes.byteLength - offset >= 128 &&
+    Buffer.from(bytes.subarray(bytes.byteLength - 128, bytes.byteLength - 125)).toString('ascii') === 'TAG'
+      ? bytes.byteLength - 128
+      : bytes.byteLength;
+
+  // Locate first valid MPEG Layer III frame (allow small leading zero padding <= 64 bytes).
+  let first = readLayer3Frame(bytes, offset);
+  if (!first) {
+    const scanLimit = Math.min(streamEnd - 4, offset + 64);
+    for (let pos = offset + 1; pos <= scanLimit; pos += 1) {
+      if (bytes[pos] === 0xff) {
+        const candidate = readLayer3Frame(bytes, pos);
+        if (candidate && candidate.end <= streamEnd) {
+          offset = pos;
+          first = candidate;
+          break;
+        }
+      }
+    }
+  }
+  if (!first || first.end > streamEnd) return undefined;
+
+  // Check Xing / Info VBR header inside the first frame.
+  const xingSideInfo = first.mpeg1
+    ? (first.channels === 1 ? 17 : 32)
+    : (first.channels === 1 ? 9 : 17);
+  const xingOffset = offset + 4 + xingSideInfo;
+  if (xingOffset + 12 <= first.end) {
+    const tag = Buffer.from(bytes.subarray(xingOffset, xingOffset + 4)).toString('ascii');
+    if (tag === 'Xing' || tag === 'Info') {
+      const flags = readUint32BE(bytes, xingOffset + 4);
+      if ((flags & 0x01) !== 0) {
+        const totalFrames = readUint32BE(bytes, xingOffset + 8);
+        if (totalFrames > 0) {
+          const durationSeconds = (totalFrames * first.samplesPerFrame) / first.sampleRate;
+          return {
+            codecName: 'mp3',
+            sampleRate: first.sampleRate,
+            channels: first.channels,
+            durationSeconds,
+            bitrateKbps: first.bitrate,
+            frameCount: totalFrames,
+            isVbr: tag === 'Xing',
+          };
+        }
+      }
+    }
+  }
+
+  // Check Fraunhofer VBRI header at offset + 4 + 32.
+  const vbriOffset = offset + 36;
+  if (vbriOffset + 18 <= first.end) {
+    const tag = Buffer.from(bytes.subarray(vbriOffset, vbriOffset + 4)).toString('ascii');
+    if (tag === 'VBRI') {
+      const totalFrames = readUint32BE(bytes, vbriOffset + 14);
+      if (totalFrames > 0) {
+        const durationSeconds = (totalFrames * first.samplesPerFrame) / first.sampleRate;
+        return {
+          codecName: 'mp3',
+          sampleRate: first.sampleRate,
+          channels: first.channels,
+          durationSeconds,
+          bitrateKbps: first.bitrate,
+          frameCount: totalFrames,
+          isVbr: true,
+        };
+      }
+    }
+  }
+
+  // Exact frame walk: guarantees accurate duration for CBR & headerless VBR MP3s (e.g., Edge TTS).
+  let frameCount = 1;
+  let totalSamples = first.samplesPerFrame;
+  let end = first.end;
+  let isVbr = false;
+  const MAX_WALK_FRAMES = 100_000;
+  while (end < streamEnd && frameCount < MAX_WALK_FRAMES) {
+    const frame = readLayer3Frame(bytes, end);
+    if (!frame || frame.sampleRate !== first.sampleRate || frame.end > streamEnd) {
+      // Allow trailing APEv2/LYRICS/zero padding only if very small and after >= 2 valid frames.
+      if (frameCount >= 2 && streamEnd - end <= 16) {
+        break;
+      }
+      return undefined;
+    }
+    if (frame.bitrate !== first.bitrate) isVbr = true;
+    totalSamples += frame.samplesPerFrame;
+    frameCount += 1;
+    end = frame.end;
+  }
+  if (frameCount >= MAX_WALK_FRAMES && end < streamEnd) return undefined;
+
+  return {
+    codecName: 'mp3',
+    sampleRate: first.sampleRate,
+    channels: first.channels,
+    durationSeconds: totalSamples / first.sampleRate,
+    bitrateKbps: first.bitrate,
+    frameCount,
+    isVbr,
+  };
 }
 
 /** Confirm an exact Layer III boundary before selecting the MP3 decode path. */

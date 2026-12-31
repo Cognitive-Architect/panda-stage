@@ -31,6 +31,7 @@ import {
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
 import { IncrementalAudioMixCache } from './audio-incremental-mix';
+import { probeMp3Bytes } from './mp3-header';
 import {
   decodeWavMouthPosePcm,
   detectWavSilences,
@@ -2004,6 +2005,23 @@ export class FFmpegAdapter {
         } catch {
           if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
         }
+      } else if (ext === '.mp3') {
+        try {
+          const rawBytes = await readFile(resolvedAudioPath);
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+          const info = probeMp3Bytes(new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
+          if (info && Number.isFinite(info.durationSeconds) && info.durationSeconds > 0) {
+            return {
+              codecName: 'mp3',
+              sampleRate: info.sampleRate,
+              channels: info.channels,
+              durationSeconds: info.durationSeconds,
+              raw: { inProcessMp3: true, frameCount: info.frameCount, isVbr: info.isVbr },
+            };
+          }
+        } catch {
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+        }
       }
     }
     const result = await this.runProcess(this.ffprobePath, args, { signal });
@@ -3135,7 +3153,27 @@ export class FFmpegAdapter {
         const rate = clip.playbackRate ?? 1;
         const sampleRate = Math.round(rate * 48000);
         if (sampleRate < 1 || sampleRate > 2_147_483_647) throw new Error('Composition audio rate exceeds the device range.');
-        const rateFilter = rate === 1 ? '' : `,aresample=48000,asetrate=${sampleRate},aresample=48000`;
+        let rateFilter = '';
+        if (rate !== 1) {
+          if (clip.preservePitch) {
+            const chain: string[] = [];
+            let remaining = rate;
+            while (remaining > 2.0) {
+              chain.push('atempo=2.0');
+              remaining /= 2.0;
+            }
+            while (remaining < 0.5) {
+              chain.push('atempo=0.5');
+              remaining /= 0.5;
+            }
+            if (Math.abs(remaining - 1) > 1e-6) {
+              chain.push(`atempo=${remaining.toFixed(6)}`);
+            }
+            rateFilter = chain.length > 0 ? `,aresample=48000,${chain.join(',')}` : '';
+          } else {
+            rateFilter = `,aresample=48000,asetrate=${sampleRate},aresample=48000`;
+          }
+        }
         const duration = clip.sourceEndMs === undefined ? clipDurationMs * (clip.playbackRate ?? 1)
           : clip.sourceEndMs - clip.sourceOffsetMs;
         return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(duration)},asetpts=PTS-STARTPTS`
