@@ -1,11 +1,16 @@
 import { mkdir, open, rm, writeFile } from 'node:fs/promises';
-import { rmSync } from 'node:fs';
+import { lstatSync, renameSync, rmSync, unlinkSync, type BigIntStats } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import {
   EXPORT_PREPARATION_MAX_SINGLE_ASSET_BYTES,
   EXPORT_WORKBENCH_RESOURCE_BOUNDS,
+  type ExportPreparationMediaManifestEntry,
 } from '../../shared/export-preparation-types';
+import { pinOwnedDirectory } from './owned-directory';
+import { resolveProjectAssetPath } from './project-asset-path';
+import { selectedSourceVersion } from './selected-source-version';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const EXTENSION_BY_MIME_TYPE: Record<string, string> = {
@@ -56,11 +61,12 @@ export function frozenAssetPath(directory: string, contentHandleId: string, mime
   return path.join(directory, 'media', contentHandleId + extension);
 }
 
-export async function readFrozenAssetFile(target: string, mimeType: string): Promise<Uint8Array<ArrayBuffer>> {
+export async function readFrozenAssetFile(target: string, mimeType: string, expectedSize?: number): Promise<Uint8Array<ArrayBuffer>> {
   const handle = await open(target, 'r');
   try {
     const details = await handle.stat();
-    if (!details.isFile() || details.size <= 0 || details.size > frozenFileLimit(mimeType)) {
+    if (!details.isFile() || details.size <= 0 || details.size > frozenFileLimit(mimeType) ||
+        (expectedSize !== undefined && details.size !== expectedSize)) {
       throw new Error('Export preparation asset exceeds its file budget.');
     }
     const bytes = new Uint8Array(details.size);
@@ -74,6 +80,48 @@ export async function readFrozenAssetFile(target: string, mimeType: string): Pro
     return bytes;
   } finally {
     await handle.close();
+  }
+}
+
+/** A fresh copy replaces only the job's damaged leaf. Never write through a link
+ * or rebind a deferred audio/video read to the editable project. */
+export async function restoreFrozenAssetFile(directory: string, projectRoot: string, entry: ExportPreparationMediaManifestEntry) {
+  const target = frozenAssetPath(directory, entry.contentHandleId, entry.mimeType);
+  const folder = path.dirname(target);
+  const assertCurrent = pinOwnedDirectory(folder);
+  const targetVersion = () => {
+    const info = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!info) return;
+    if (!info.isFile() || info.nlink !== 1n) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
+    return selectedSourceVersion(info);
+  };
+  const damaged = targetVersion();
+  const source = await resolveProjectAssetPath(projectRoot, entry.sourceRelativePath);
+  if (!source) return;
+  const bytes = await readFrozenAssetFile(source, entry.mimeType, entry.byteLength);
+  if (createHash('sha256').update(bytes).digest('hex') !== entry.sha256) return;
+  assertCurrent();
+  const temporary = path.join(folder, randomUUID() + '.tmp');
+  const file = await open(temporary, 'wx', 0o600);
+  let owned: BigIntStats | undefined;
+  const isOurs = () => {
+    assertCurrent();
+    const now = lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+    return owned?.ino && now?.isFile() && now.nlink === 1n && now.ino === owned.ino &&
+      now.dev === owned.dev && now.birthtimeNs === owned.birthtimeNs;
+  };
+  try {
+    try {
+      owned = await file.stat({ bigint: true });
+      await file.writeFile(bytes);
+      await file.sync();
+    } finally { await file.close(); }
+    if (!isOurs() || damaged !== targetVersion()) return;
+    renameSync(temporary, target);
+    owned = undefined;
+    return bytes;
+  } finally {
+    if (owned && isOurs()) unlinkSync(temporary);
   }
 }
 

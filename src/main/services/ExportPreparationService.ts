@@ -65,6 +65,7 @@ import {
 import {
   ExportPreparationFileStore,
   NodeExportPreparationFileStore,
+  restoreFrozenAssetFile,
   type ExportPreparationCleanupFailure,
 } from './ExportPreparationFileStore';
 import { SEGMENT_CACHE_BYTES, segmentReadBatchSize } from './export-cache-budget';
@@ -179,7 +180,7 @@ export interface FrozenExportInput {
 /** Both a current export and a previously accepted queue item must recheck
  * their actual frozen media and the exact original output selection. */
 export async function readVerifiedExportMedia(candidate: ExportPreparationCandidate,
-  store: Pick<ExportPreparationFileStore, 'readAsset'>, invalidate?: () => void): Promise<FrozenExportMedia[]> {
+  store: Pick<ExportPreparationFileStore, 'readAsset' | 'getOwnedPath'>, invalidate?: () => void): Promise<FrozenExportMedia[]> {
   const { snapshotId } = candidate;
   if (!store.readAsset && candidate.mediaManifest.length > 0) {
     throw new Error('FROZEN_MEDIA_UNAVAILABLE');
@@ -195,6 +196,13 @@ export async function readVerifiedExportMedia(candidate: ExportPreparationCandid
         }
         return bytes;
       } catch (error) {
+        const directory = store.getOwnedPath?.(snapshotId);
+        const asset = candidate.project.assets.find(item => item.id === entry.assetId);
+        if (directory && asset?.sha256 === entry.sha256 && asset.relativePath === entry.sourceRelativePath &&
+            asset.kind === entry.kind && asset.mimeType === entry.mimeType) {
+          const restored = await restoreFrozenAssetFile(directory, candidate.projectRoot, entry).catch(() => undefined);
+          if (restored) return restored;
+        }
         invalidate?.();
         if (error instanceof Error && error.message.startsWith('FROZEN_MEDIA_')) throw error;
         throw new Error('FROZEN_MEDIA_UNAVAILABLE', { cause: error });
