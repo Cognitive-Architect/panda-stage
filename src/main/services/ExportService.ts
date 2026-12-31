@@ -422,6 +422,7 @@ export class ExportService {
     private readonly onIdlePrediction?: (event: IdlePredictionEvent) => void,
     private readonly foregroundWork?: (since?: number) => 'editing' | 'playback' | undefined,
     private readonly pictureProtection?: PictureProtection,
+    private readonly productionCache?: import('./ProductionCacheManager').ProductionCacheManager,
   ) {
     if (visualIntermediate) this.cacheBudget = new ExportCacheBudget(path.dirname(visualIntermediate.checkpointDirectory));
     if (renderer.encodeAacAudio && mediaAdapter?.setAacEncoder) {
@@ -468,6 +469,14 @@ export class ExportService {
     if (action.kind === 'clear') this.onCacheClear?.(root, projectId, clear);
     const run = async () => {
       const result = await budget.manage(action, cacheOwner(root, projectId));
+      if (action.kind === 'configure' && action.policy.profile !== 'custom') {
+        await this.productionCache?.setPolicy(action.policy).catch(() => { result.failed++; });
+      }
+      if (action.kind === 'clear') {
+        const removed = await this.productionCache?.clear(clear ? undefined : cacheOwner(root, projectId))
+          .catch(() => { result.failed++; return 0; });
+        result.removedBytes += removed ?? 0;
+      }
       if (clear) this.publishedVisuals.clear();
       if (action.kind !== 'inspect') {
         this.rememberRange();
@@ -2334,7 +2343,7 @@ export class ExportService {
         ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest, encoderIdentity) : undefined;
       const edition = mix && this.visualIntermediate && picture
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
-          picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes) : undefined;
+          picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes, this.productionCache) : undefined;
       const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
       const rangeOwner = shortRange ? owner + ':' + input.candidate.openInstanceId : undefined;
       const rangeFrames = rangeOwner && this.rangeFrames?.owner === rangeOwner ? this.rangeFrames : undefined;
@@ -3703,6 +3712,7 @@ export class ExportService {
           ...(clip.gainEnvelope ? { gainEnvelope: rangeGainEnvelope(clip.gainEnvelope,
             prefixMs + clip.startMs, prefixMs + clip.endMs, prefixMs + clip.startMs) } : {}),
           ...(clip.playbackRate ? { playbackRate: clip.playbackRate } : {}),
+          ...(clip.preservePitch ? { preservePitch: clip.preservePitch } : {}),
           ...(clip.reverse ? { reverse: clip.reverse } : {}),
           ...(clip.sourceEndMs !== undefined ? { sourceEndMs: clip.sourceEndMs } : {}),
         };

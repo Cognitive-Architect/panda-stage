@@ -1,4 +1,5 @@
 import { EpisodeProductionService } from './services/EpisodeProductionService';
+import { ProductionCacheManager } from './services/ProductionCacheManager';
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem, tmpdir } from 'node:os';
@@ -447,6 +448,11 @@ async function initialize(): Promise<void> {
   // The observation service leases the same formal renderer. Share only its
   // bounded, proven raster cache, never either service's job/output state.
   const publishedVisuals = new ExportVisualCache();
+  // Temporary/sandboxed profiles can still work without persistent reuse.
+  let productionCache: ProductionCacheManager | undefined;
+  try {
+    productionCache = new ProductionCacheManager({ rootDir: path.join(app.getPath('userData'), 'production-cache') });
+  } catch { /* unavailable local cache */ }
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
     (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, (project, slot) => {
       const limit = Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS);
@@ -455,7 +461,7 @@ async function initialize(): Promise<void> {
         asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
       // Allow for each media set, its upload and the window itself.
       return freemem() > slot * (512 * 1024 * 1024 + 2 * decoded) ? drawingHelpers[slot - 1] : undefined;
-    }, event => idleRendering?.predictionSlot(event), since => arsenalForeground.foregroundWork(since), safeStorage);
+    }, event => idleRendering?.predictionSlot(event), since => arsenalForeground.foregroundWork(since), safeStorage, productionCache);
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
@@ -1550,8 +1556,8 @@ async function initialize(): Promise<void> {
       },
       episodeProduction: new EpisodeProductionService({ flaImportService,
         partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
-          rasterizer: flaSnapshotWindowManager, wallTimeMs: 110000 }),
-        rasterizer: flaSnapshotWindowManager, audioProbe: ffmpegAdapter }),
+          rasterizer: flaRasterizer, wallTimeMs: 110000 }),
+        rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache }),
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,

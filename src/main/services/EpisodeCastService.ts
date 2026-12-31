@@ -31,6 +31,7 @@ export interface EpisodeCastInput {
   extraFaceLibraryPath?: string;
   poses: Record<string, string>;
   calibrationProfile?: ActorFaceCalibrationProfile;
+  productionCache?: import('./ProductionCacheManager').ProductionCacheManager;
   flaImportService: FlaImportService;
   partPreviewService: FlaPartPreviewService;
   rasterizer: FlaStaticSnapshotRasterizer;
@@ -177,7 +178,14 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   async function draw(key: string, width: number, height: number, box: string, nodes: string) {
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" overflow="hidden" viewBox="' + box + '" width="' + width +
       '" height="' + height + '">' + nodes + '</svg>';
-    const { pngBytes } = await rasterizer.rasterize({ requestId: randomUUID(), svg, width, height, pixelCount: width * height });
+    const hash = createHash('sha256').update(svg).digest('hex');
+    const descriptor = { key: 'face:' + hash, category: 'fla-raster' as const, projectId: project.id,
+      authorizationScope: 'authorized-local-svg', deliverySpecHash: width + 'x' + height,
+      dependencyHash: hash, pipelineVersion: 'expression-png-1', extension: 'png' };
+    const hit = await input.productionCache?.get(descriptor).catch(() => undefined);
+    const pngBytes = hit?.hit ? hit.bytes :
+      (await rasterizer.rasterize({ requestId: randomUUID(), svg, width, height, pixelCount: width * height })).pngBytes;
+    if (!hit?.hit) await input.productionCache?.put(descriptor, pngBytes).catch(() => undefined);
     const id = randomUUID();
     const relativePath = 'assets/' + id + '.png';
     await writeFile(path.join(input.projectRoot, relativePath), pngBytes, { flag: 'wx' });
