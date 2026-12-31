@@ -85,9 +85,14 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   const low = cache && (!cache.writable || idle?.result?.reason === 'low-space');
   const total = cache ? cache.encodedBytes + cache.frameBytes + cache.pixelBytes : 0;
   return <div className="export-resource-controls">
+    {idle?.enabled !== undefined && <label>
+      <input type="checkbox" checked={idle.enabled} disabled={pending}
+        onChange={event => run({ kind: 'set-enabled', enabled: event.target.checked })} />
+      允许后台准备
+    </label>}
     {active && <div>
       <span>{scope === 'project' ? '全片' : scope === 'range' ? '选段' : '单镜头'} · {modeNames[idle.mode ?? 'balanced']} · {idle.phase === 'skipped' && idle.result?.reason === 'gpu-lost' ? '显卡进程退出，重启应用后重试' : phases[idle.phase]}</span>
-      {working && <IconButton variant="secondary" disabled={pending}
+      {working && <IconButton variant="secondary" disabled={pending || idle.enabled === false}
         title={paused ? '继续准备' : '暂停准备'} aria-label={paused ? '继续准备' : '暂停准备'}
         icon={paused ? <Play size={15} /> : <Pause size={15} />} onClick={() => run({ kind: paused ? 'resume' : 'pause' })} />}
       <IconButton variant="secondary" title="停止后台准备" aria-label="停止后台准备" icon={<Square size={14} />}
@@ -115,7 +120,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
       {idle.prediction.pendingSlots > 0 && ` · 待验证 ${idle.prediction.pendingSlots} 段`}
       {idle.prediction.limit < 2 && (idle.prediction.limit ? ' · 已收窄预测' : ' · 已停止预测')}
     </small>}
-    {!working && <div>
+    {!working && idle?.enabled !== false && <div>
       <select aria-label="后台准备速度" value={mode} onChange={event => {
         const value = event.target.value as Mode;
         setMode(value);

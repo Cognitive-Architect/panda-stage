@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { cacheDirectory } from './cache-owned-directory';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_PRODUCTION_CACHE_BYTES,
+  ProductionCacheBudgetPolicySchema,
   resolveProductionCacheBudgetBytes,
   type ProductionCacheBudgetPolicy,
 } from '../../shared/export-cache';
@@ -97,6 +99,16 @@ interface IndexFile {
   readonly entries: Record<string, ProductionCacheRecord>;
 }
 
+const VALID_SHA256 = /^[0-9a-f]{64}$/u;
+
+function objectPath(descriptor: ProductionCacheDescriptor): string | undefined {
+  if (typeof descriptor.category !== 'string' || !/^[a-z]+(?:-[a-z]+)*$/u.test(descriptor.category) ||
+      (descriptor.extension !== undefined && typeof descriptor.extension !== 'string')) return;
+  const ext = (descriptor.extension ?? 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+  const keyHash = sha256Hex(Buffer.from(descriptor.key, 'utf8'));
+  return path.join('objects', descriptor.category, keyHash.slice(0, 2), `${keyHash}.${ext}`);
+}
+
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -106,21 +118,32 @@ function isInsideDirectory(candidate: string, parent: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+function isStrictlyInsideDirectory(candidate: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(candidate));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 /**
  * Machine-wide persistent production cache manager (#2710):
  * - Enforces a configurable global budget (default 5 GB, presets 2/5/10 GB or custom).
  * - Strictly isolated from OS/verification temp directories (never mixes temp verification junk).
  * - Persists its manifest atomically so app/project close + reopen preserves verified hits.
+ * - Strictly confines all object reads and deletions inside `<cacheRoot>/objects/`.
+ * - Serializes concurrent mutations and deduplicates `open()` to prevent index corruption races.
  * - Supports verified cross-episode reuse (actors, segments, audio) gated on exact
  *   authorizationScope, deliverySpecHash, dependencyHash, pipelineVersion, and SHA-256 bytes.
  * - Evicts with weighted LRU + recompute cost while preserving unknown user files.
  */
 export class ProductionCacheManager {
   private readonly rootDir: string;
+  private readonly objectsDir: string;
+  private readonly explicitPolicy: boolean;
   private policy: ProductionCacheBudgetPolicy;
   private maxBytes: number;
   private entries = new Map<string, ProductionCacheRecord>();
   private loaded = false;
+  private openPromise: Promise<void> | null = null;
+  private mutationQueue: Promise<void> = Promise.resolve();
   private evictedCount = 0;
   private evictedBytes = 0;
   private hits = 0;
@@ -140,7 +163,11 @@ export class ProductionCacheManager {
       );
     }
     this.rootDir = resolved;
-    this.policy = options.policy ?? { profile: 'balanced' };
+    this.objectsDir = path.join(resolved, 'objects');
+    this.explicitPolicy = options.policy !== undefined;
+    this.policy = options.policy
+      ? ProductionCacheBudgetPolicySchema.parse(options.policy)
+      : { profile: 'balanced' };
     this.maxBytes = resolveProductionCacheBudgetBytes(this.policy);
   }
 
@@ -156,39 +183,80 @@ export class ProductionCacheManager {
     return path.join(this.rootDir, 'production-cache-index.json');
   }
 
+  private resolveSafeObjectPath(relativePath: string): string | null {
+    if (
+      typeof relativePath !== 'string' ||
+      !relativePath ||
+      path.isAbsolute(relativePath)
+    ) {
+      return null;
+    }
+    const resolved = path.resolve(this.rootDir, relativePath);
+    if (!isStrictlyInsideDirectory(resolved, this.objectsDir)) {
+      return null;
+    }
+    return resolved;
+  }
+
+  private serializeMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.mutationQueue.then(fn);
+    this.mutationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async open(): Promise<void> {
     if (this.loaded) return;
-    await mkdir(this.rootDir, { recursive: true });
-    try {
-      const raw = await readFile(this.indexPath(), 'utf8');
-      const parsed = JSON.parse(raw) as Partial<IndexFile>;
-      if (parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
-        this.entries.clear();
-        for (const [key, rec] of Object.entries(parsed.entries)) {
-          if (
-            rec &&
-            typeof rec.key === 'string' &&
-            typeof rec.relativePath === 'string' &&
-            typeof rec.contentSha256 === 'string' &&
-            typeof rec.sizeBytes === 'number' &&
-            rec.sizeBytes >= 0
-          ) {
-            this.entries.set(key, rec);
+    if (this.openPromise) return this.openPromise;
+
+    this.openPromise = (async () => {
+      if (!await cacheDirectory(this.rootDir, this.rootDir, true)) throw Error('Invalid production cache directory');
+      try {
+        const info = await lstat(this.indexPath());
+        if (!info.isFile()) throw Error('Invalid production cache index');
+        const raw = await readFile(this.indexPath(), 'utf8');
+        const parsed = JSON.parse(raw) as Partial<IndexFile>;
+        if (parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
+          this.entries.clear();
+          for (const [key, rec] of Object.entries(parsed.entries)) {
+            if (
+              rec &&
+              typeof rec.key === 'string' &&
+              rec.key === key &&
+              typeof rec.relativePath === 'string' &&
+              rec.relativePath === objectPath(rec) && this.resolveSafeObjectPath(rec.relativePath) !== null &&
+              typeof rec.contentSha256 === 'string' &&
+              VALID_SHA256.test(rec.contentSha256) &&
+              typeof rec.sizeBytes === 'number' &&
+              Number.isSafeInteger(rec.sizeBytes) &&
+              rec.sizeBytes >= 0
+            ) {
+              this.entries.set(key, rec);
+            }
+          }
+          if (!this.explicitPolicy && parsed.policy !== undefined) {
+            const validPolicy = ProductionCacheBudgetPolicySchema.safeParse(parsed.policy);
+            if (validPolicy.success) {
+              this.policy = validPolicy.data;
+              this.maxBytes = resolveProductionCacheBudgetBytes(this.policy);
+            }
           }
         }
-        if (parsed.policy) {
-          this.policy = parsed.policy;
-          this.maxBytes = resolveProductionCacheBudgetBytes(this.policy);
-        }
+      } catch {
+        // Fresh cache directory or unreadable index -> start clean without deleting unknown files.
       }
-    } catch {
-      // Fresh cache directory or unreadable index -> start clean without deleting unknown files.
-    }
-    this.loaded = true;
+      this.loaded = true;
+    })().finally(() => {
+      this.openPromise = null;
+    });
+
+    return this.openPromise;
   }
 
   private async persistIndex(): Promise<void> {
-    await mkdir(this.rootDir, { recursive: true });
+    if (!await cacheDirectory(this.rootDir, this.rootDir)) throw Error('Invalid production cache directory');
     const payload: IndexFile = {
       version: 1,
       policy: this.policy,
@@ -196,52 +264,78 @@ export class ProductionCacheManager {
     };
     const file = this.indexPath();
     const tmp = `${file}.${randomUUID()}.tmp`;
-    await writeFile(tmp, JSON.stringify(payload), 'utf8');
-    await rename(tmp, file);
+    try {
+      await writeFile(tmp, JSON.stringify(payload), 'utf8');
+      await rename(tmp, file);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   async setPolicy(policy: ProductionCacheBudgetPolicy): Promise<ProductionCacheMetrics> {
-    await this.open();
-    this.policy = policy;
-    this.maxBytes = resolveProductionCacheBudgetBytes(policy);
-    await this.enforceBudget();
-    await this.persistIndex();
-    return this.getMetrics();
+    const validated = ProductionCacheBudgetPolicySchema.parse(policy);
+    return this.serializeMutation(async () => {
+      await this.open();
+      this.policy = validated;
+      this.maxBytes = resolveProductionCacheBudgetBytes(validated);
+      await this.enforceBudget();
+      await this.persistIndex();
+      return this.getMetrics();
+    });
   }
 
   async put(descriptor: ProductionCacheDescriptor, payload: Uint8Array): Promise<ProductionCacheRecord> {
-    await this.open();
-    const ext = (descriptor.extension ?? 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
-    const keyHash = sha256Hex(Buffer.from(descriptor.key, 'utf8'));
-    const relativePath = path.join('objects', descriptor.category, keyHash.slice(0, 2), `${keyHash}.${ext}`);
-    const fullPath = path.join(this.rootDir, relativePath);
-    await mkdir(path.dirname(fullPath), { recursive: true });
+    return this.serializeMutation(async () => {
+      await this.open();
+      if (payload.byteLength > this.maxBytes) {
+        throw new Error(
+          `Cache entry "${descriptor.key}" (${payload.byteLength} bytes) exceeds global production cache budget (${this.maxBytes} bytes).`,
+        );
+      }
 
-    const tmp = `${fullPath}.${randomUUID()}.tmp`;
-    await writeFile(tmp, payload);
-    await rename(tmp, fullPath);
+      const relativePath = objectPath(descriptor);
+      if (!relativePath) throw Error('Invalid production cache descriptor');
+      const fullPath = this.resolveSafeObjectPath(relativePath);
+      if (!fullPath) {
+        throw new Error(`Resolved cache path is outside managed objects directory: ${relativePath}`);
+      }
+      if (!await cacheDirectory(this.rootDir, path.dirname(fullPath), true)) throw Error('Unsafe cache bucket');
 
-    const now = Date.now();
-    const record: ProductionCacheRecord = {
-      ...descriptor,
-      recomputeCostMs: Math.max(1, Math.round(descriptor.recomputeCostMs ?? 100)),
-      allowCrossEpisodeReuse: descriptor.allowCrossEpisodeReuse ?? true,
-      contentSha256: sha256Hex(payload),
-      sizeBytes: payload.byteLength,
-      relativePath,
-      createdAtMs: now,
-      lastAccessedAtMs: now,
-      hitCount: 0,
-    };
+      const tmp = `${fullPath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tmp, payload);
+        await rename(tmp, fullPath);
+      } catch (error) {
+        await rm(tmp, { force: true }).catch(() => undefined);
+        throw error;
+      }
 
-    const previous = this.entries.get(descriptor.key);
-    if (previous && previous.relativePath !== relativePath) {
-      await rm(path.join(this.rootDir, previous.relativePath), { force: true }).catch(() => undefined);
-    }
-    this.entries.set(descriptor.key, record);
-    await this.enforceBudget(descriptor.key);
-    await this.persistIndex();
-    return record;
+      const now = Date.now();
+      const record: ProductionCacheRecord = {
+        ...descriptor,
+        recomputeCostMs: Math.max(1, Math.round(descriptor.recomputeCostMs ?? 100)),
+        allowCrossEpisodeReuse: descriptor.allowCrossEpisodeReuse ?? true,
+        contentSha256: sha256Hex(payload),
+        sizeBytes: payload.byteLength,
+        relativePath,
+        createdAtMs: now,
+        lastAccessedAtMs: now,
+        hitCount: 0,
+      };
+
+      const previous = this.entries.get(descriptor.key);
+      if (previous && previous.relativePath !== relativePath) {
+        const prevFull = this.resolveSafeObjectPath(previous.relativePath);
+        if (prevFull && await cacheDirectory(this.rootDir, path.dirname(prevFull))) {
+          await rm(prevFull, { force: true }).catch(() => undefined);
+        }
+      }
+      this.entries.set(descriptor.key, record);
+      await this.enforceBudget(descriptor.key);
+      await this.persistIndex();
+      return record;
+    });
   }
 
   async get(query: {
@@ -279,10 +373,16 @@ export class ProductionCacheManager {
       return { hit: false, reason: 'dependency-changed' };
     }
 
-    const fullPath = path.join(this.rootDir, record.relativePath);
+    const fullPath = this.resolveSafeObjectPath(record.relativePath);
+    if (!fullPath) {
+      this.misses += 1;
+      return { hit: false, reason: 'corrupted' };
+    }
+
     try {
-      const info = await stat(fullPath);
-      if (!info.isFile() || info.size !== record.sizeBytes) {
+      if (!await cacheDirectory(this.rootDir, path.dirname(fullPath))) throw Error('Unsafe cache bucket');
+      const info = await lstat(fullPath);
+      if (!info.isFile() || info.isSymbolicLink() || info.size !== record.sizeBytes) {
         this.misses += 1;
         return { hit: false, reason: 'corrupted' };
       }
@@ -291,10 +391,18 @@ export class ProductionCacheManager {
         this.misses += 1;
         return { hit: false, reason: 'corrupted' };
       }
+      const current = this.entries.get(query.key);
+      if (!current || current.contentSha256 !== record.contentSha256 ||
+          current.authorizationScope !== record.authorizationScope || current.projectId !== record.projectId ||
+          current.dependencyHash !== record.dependencyHash || current.deliverySpecHash !== record.deliverySpecHash ||
+          current.pipelineVersion !== record.pipelineVersion || current.allowCrossEpisodeReuse !== record.allowCrossEpisodeReuse) {
+        this.misses += 1;
+        return { hit: false, reason: 'missing' };
+      }
       const updated: ProductionCacheRecord = {
-        ...record,
+        ...current,
         lastAccessedAtMs: Date.now(),
-        hitCount: record.hitCount + 1,
+        hitCount: current.hitCount + 1,
       };
       this.entries.set(query.key, updated);
       this.hits += 1;
@@ -330,8 +438,28 @@ export class ProductionCacheManager {
       total -= victim.sizeBytes;
       this.evictedCount += 1;
       this.evictedBytes += victim.sizeBytes;
-      await rm(path.join(this.rootDir, victim.relativePath), { force: true }).catch(() => undefined);
+      const victimPath = this.resolveSafeObjectPath(victim.relativePath);
+      if (victimPath && await cacheDirectory(this.rootDir, path.dirname(victimPath))) {
+        await rm(victimPath, { force: true }).catch(() => undefined);
+      }
     }
+  }
+
+  async clear(projectId?: string): Promise<number> {
+    return this.serializeMutation(async () => {
+      await this.open();
+      let removed = 0;
+      for (const [key, rec] of this.entries) {
+        if (projectId !== undefined && rec.projectId !== projectId) continue;
+        const file = this.resolveSafeObjectPath(rec.relativePath);
+        if (!file || !await cacheDirectory(this.rootDir, path.dirname(file))) continue;
+        await rm(file, { force: true });
+        removed += rec.sizeBytes;
+        this.entries.delete(key);
+      }
+      await this.persistIndex();
+      return removed;
+    });
   }
 
   getMetrics(): ProductionCacheMetrics {

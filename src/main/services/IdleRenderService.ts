@@ -9,6 +9,7 @@ import { isAutomaticSpeechDisabled } from '../../domain/models/speechPerformance
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { deliveryPicture } from '../../shared/export-delivery';
 import type { IdleRenderAction, IdleRenderPlan, IdleShotHints } from '../../shared/export-idle';
+import { computePrewarmSavingsReport } from './ProductionCacheManager';
 import type { ExportIdleStatus } from '../../shared/export-resources';
 import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../shared/export-output-profile';
 import { ExportPreparationService, type ExportPreparationServiceOptions } from './ExportPreparationService';
@@ -283,6 +284,7 @@ export class IdleRenderService {
   }
 
   command(target: Target, action: IdleRenderAction) {
+    if (action.kind === 'set-enabled') this.setUserEnabled(action.enabled);
     if (action.kind === 'schedule') {
       this.cancelTask();
       this.circuitBreakerOpen = false;
@@ -298,10 +300,10 @@ export class IdleRenderService {
       this.arm();
     }
     const task = this.task;
-    if (!task || !same(task, target)) return { phase: 'inactive' as const };
+    if (!task || !same(task, target)) return { phase: 'inactive' as const, enabled: this.userEnabled };
     if (action.kind === 'cancel') {
       this.cancelTask();
-      return { phase: 'cancelled' as const };
+      return { phase: 'cancelled' as const, enabled: this.userEnabled };
     }
     if (action.kind === 'focus' && task.plan.hints?.followEditor) {
       const previous = task.plan.hints.focus;
@@ -318,20 +320,28 @@ export class IdleRenderService {
       task.phase = 'paused';
       this.interrupt();
     } else if (action.kind === 'resume' && task.phase === 'paused') {
-      if (!this.userEnabled) return { phase: 'paused' as const, reason: 'user-disabled' };
-      this.circuitBreakerOpen = false;
-      this.consecutiveFailures = 0;
-      if (task.revision !== target.revision) {
-        this.expirePredictions(task);
-        task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
-        task.preparingScope = task.waitingRecordingShots = undefined;
-        this.preserveInterruptedPrefix(task);
+      if (this.userEnabled) {
+        this.circuitBreakerOpen = false;
+        this.consecutiveFailures = 0;
+        if (task.revision !== target.revision) {
+          this.expirePredictions(task);
+          task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
+          task.preparingScope = task.waitingRecordingShots = undefined;
+          this.preserveInterruptedPrefix(task);
+        }
+        task.revision = target.revision;
+        task.reason = undefined;
+        task.phase = 'waiting';
+        this.arm();
       }
-      task.revision = target.revision;
-      task.phase = 'waiting';
-      this.arm();
     }
+    const telemetry = this.getTelemetry();
     return { phase: task.phase, revision: task.revision, mode: task.plan.mode ?? 'balanced', scope: task.plan.scope,
+      enabled: telemetry.enabled, telemetry,
+      ...(action.kind === 'status' && action.comparison && { savings: computePrewarmSavingsReport({
+        ...action.comparison, prewarmCostMs: telemetry.prewarmMs, deliveryHitCount: telemetry.deliveryHitSlots,
+        deliveryHitFrames: telemetry.deliveryHitFrames,
+      }) }),
       ...(task.plan.hints && { hints: task.plan.hints }),
       ...(task.preparingScope && { preparingScope: task.preparingScope }),
       ...(task.waitingRecordingShots && { waitingRecordingShots: task.waitingRecordingShots }),
@@ -376,8 +386,9 @@ export class IdleRenderService {
       task.evidence = undefined;
       task.completedFrames = task.totalFrames = 0;
     }
-    task.result = task.reason = undefined;
+    task.result = undefined;
     if (task.phase === 'paused') return;
+    task.reason = undefined;
     task.phase = 'waiting';
     this.activity();
   }
@@ -390,8 +401,9 @@ export class IdleRenderService {
     task.evidence = task.retainedFrames = task.checkpointIdentity = task.sealedSegments = undefined;
     task.completedFrames = task.totalFrames = 0;
     task.preparingScope = task.waitingRecordingShots = undefined;
-    task.result = task.reason = undefined;
+    task.result = undefined;
     if (task.phase !== 'paused') {
+      task.reason = undefined;
       task.phase = 'waiting';
       this.activity();
     }
@@ -507,11 +519,16 @@ export class IdleRenderService {
     const memoryBytes = valid(observed.memoryBytes), diskBytes = valid(observed.diskBytes);
     const MiB = 1024 * 1024;
     const isStartGate = !this.running;
+    const diskRecovering = task.pressureHeld && diskBytes !== null && diskBytes < 768 * MiB;
+    const memRecovering =
+      memoryBytes !== null &&
+      (task.pressureHeld || (isStartGate && this.recoverMemoryBytes > this.lowMemoryBytes)) &&
+      (memoryBytes < this.recoverMemoryBytes ||
+        (this.recoverMemoryBytes === ADAPTIVE_IDLE_MEMORY_START_BYTES && memoryBytes === this.recoverMemoryBytes));
     const state: PressureState = memoryBytes === null || diskBytes === null ? 'unknown'
       : diskBytes < LOW_IDLE_DISK_BYTES ? 'low-disk'
       : memoryBytes < this.lowMemoryBytes ? 'low-memory'
-      : (task.pressureHeld || (isStartGate && this.recoverMemoryBytes > this.lowMemoryBytes)) &&
-          (diskBytes < 768 * MiB || memoryBytes < this.recoverMemoryBytes) ? 'recovering'
+      : diskRecovering || memRecovering ? 'recovering'
       : 'normal';
     task.pressure = { memoryBytes, diskBytes, state };
     task.pressureHeld = state !== 'normal';

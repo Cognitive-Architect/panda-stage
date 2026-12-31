@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +19,18 @@ import {
 import type { IdleProgress, IdleRenderResult } from '../../src/main/services/ExportService';
 
 const tempDirs: string[] = [];
+
+it('does not write through a redirected cache bucket', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-cache-boundary-'));
+  const other = await mkdtemp(path.join(tmpdir(), 'panda-noncache-'));
+  tempDirs.push(other, dir);
+  await symlink(other, path.join(dir, 'objects'), 'junction');
+  const manager = new ProductionCacheManager({ rootDir: dir, allowTempDirForTests: true });
+  await expect(manager.put({ key: 'episode', category: 'tts-audio', projectId: 'one',
+    authorizationScope: 'local', deliverySpecHash: 'wav', dependencyHash: 'abc', pipelineVersion: '1',
+  }, Buffer.from('voice'))).rejects.toThrow();
+  expect(await readdir(other)).toEqual([]);
+});
 
 afterEach(async () => {
   vi.useRealTimers();
@@ -293,11 +305,21 @@ describe('#2710 machine-wide 5GB production cache, reopen/cross-episode reuse, a
     await vi.advanceTimersByTimeAsync(0);
 
     // 5. User can disable adaptive background pre-render cleanly
-    service.setUserEnabled(false);
+    service.command(target, { kind: 'set-enabled', enabled: false });
+    service.changed(target.root, target.projectId, target.instanceId, target.revision + 1);
+    service.rendererInvalidated();
+    expect(service.command(target, { kind: 'resume' })).toMatchObject({
+      enabled: false, phase: 'paused', reason: 'user-disabled', revision: target.revision + 1,
+    });
     expect(service.isUserEnabled()).toBe(false);
     memoryBytes = 8 * GiB;
     await vi.advanceTimersByTimeAsync(1000);
     expect(render).toHaveBeenCalledTimes(1);
+
+    expect(service.command(target, { kind: 'set-enabled', enabled: true })).toMatchObject({
+      enabled: true, phase: 'waiting',
+    });
+    service.stop();
 
     // 6. Circuit breaker opens after 2 consecutive abnormal failures (no infinite retry!)
     const failingRender = vi.fn(async () => {
