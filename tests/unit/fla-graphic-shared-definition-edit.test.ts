@@ -315,6 +315,15 @@ describe('FLA Graphic Shared Definition Editing (E5)', () => {
     expect(findEvaluatedNodeTransform(def, 1, ['frame1-arm'], 'definition')).toEqual(AUTHORED_ARM);
   });
 
+  it('reuses a held pose with static nested symbols, including its evaluated child geometry', () => {
+    const definition = getDefinition(twoInstanceGraphicProject().project);
+    const at = (internalTimeMs: number) =>
+      evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance', internalTimeMs });
+    const first = at(0);
+    expect(first?.layers?.[0]?.nodes.some(node => node.source.type === 'symbol')).toBe(true);
+    expect(at(41.67)).toBe(first);
+  });
+
   it('updates nested symbolDefinitions once so all referencing symbol instances sync, and locally forbids stale nestedDefinitionId', () => {
     const { project, shotId, layerAId, service } = twoInstanceGraphicProject();
 

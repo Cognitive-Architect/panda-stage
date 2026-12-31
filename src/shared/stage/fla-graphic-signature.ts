@@ -2,6 +2,28 @@ import type { EvaluatedFlaGraphicVisual } from '../../domain';
 
 const flaGraphicRawSignatureCache = new WeakMap<EvaluatedFlaGraphicVisual, string | null>();
 
+// One frozen renderer sees the same immutable source nodes in many poses.
+// Keep a short identity there only. Persistent keys (with images) must still
+// describe the drawing by value, independently of process or evaluation order.
+const sourceIds = new WeakMap<object, number>();
+let nextSourceId = 0;
+
+function localSourceId(source: object): number {
+  const known = sourceIds.get(source);
+  if (known !== undefined) return known;
+  // Preserve the non-finite rejection even inside a shared source subtree.
+  for (const item of Object.values(source)) {
+    if ((typeof item === 'number' && !Number.isFinite(item)) ||
+        (item && typeof item === 'object' && !Number.isFinite(localSourceId(item)))) {
+      sourceIds.set(source, NaN);
+      return NaN;
+    }
+  }
+  const id = ++nextSourceId;
+  sourceIds.set(source, id);
+  return id;
+}
+
 /**
  * Deterministic structural drawing signature for an evaluated FLA Graphic visual.
  * - Includes `hasStructure` (`structureFrame !== null`), `mode`, geometry, instanceColor,
@@ -41,7 +63,10 @@ export function buildFlaGraphicSignature(
       resourceKeys,
       visual.layers ?? null,
     ],
-    (_key, value: unknown) => {
+    (key, value: unknown) => {
+      if (!images && key === 'source' && value && typeof value === 'object') {
+        value = localSourceId(value);
+      }
       if (typeof value === 'number' && !Number.isFinite(value)) finite = false;
       return value;
     },

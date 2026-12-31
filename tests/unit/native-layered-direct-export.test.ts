@@ -3,6 +3,7 @@ import type { EvaluatedFlaGraphicVisual } from '../../src/domain';
 import { selectFlaGraphicSubtreeVisual } from '../../src/domain/fla-graphic-subtree';
 import { renderFlaGraphicSurface } from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
 import {
+  buildFlaGraphicSignature,
   buildLocalEffectsCacheKey,
   canDirectPaintModel,
 } from '../../src/renderer/stage/direct-painter/canDirectPaint';
@@ -252,6 +253,25 @@ describe('#2704 native layered FLA direct export seams', () => {
     expect(raster1).not.toBeNull();
     expect(raster2).toBe(raster1);
     expect(fill).toHaveBeenCalled();
+  });
+
+  it('keeps frozen source paths out of local keys without losing pose or portable drawing identity', () => {
+    const path = 'M10 10 ' + 'L90 10 '.repeat(2000);
+    const visual = createVectorFlaGraphic(path);
+    const layer = visual.layers![0]!;
+    const node = layer.nodes[0]!;
+    const pose = (tx: number) => ({ ...visual, layers: [{ ...layer, nodes: [
+      { ...node, worldTransform: { ...node.worldTransform, tx } },
+    ] }] });
+    const initial = buildFlaGraphicSignature(visual);
+    expect(initial).toBeDefined();
+    expect(initial?.length).toBeLessThan(path.length);
+    expect(buildFlaGraphicSignature(pose(0))).toBe(initial);
+    expect(buildFlaGraphicSignature(pose(0.00001))).not.toBe(initial);
+    expect(buildFlaGraphicSignature(createVectorFlaGraphic(path + 'Z'))).not.toBe(initial);
+    expect(buildFlaGraphicSignature(visual, {})).toEqual(buildFlaGraphicSignature(structuredClone(visual), {}));
+    const invalid = { ...node, source: { ...node.source, drawOrder: Infinity } };
+    expect(buildFlaGraphicSignature({ ...visual, layers: [{ ...layer, nodes: [invalid] }] })).toBeUndefined();
   });
 
   it('accepts flaGraphic parts, flaGraphic layers, and occlusionSplits in canDirectPaintModel while differentiating signatures', () => {

@@ -9,6 +9,7 @@ import {
   type FlaEditableShapeRegion,
 } from './fla-shape-vector';
 import type { FlaGraphicStructureFrame, FlaGraphicStructureNode } from './models';
+import { findAssetById } from './selectors/projectCollectionIndex';
 
 export interface FlaGraphicAssetDimensionLike {
   readonly id: string;
@@ -293,11 +294,6 @@ export function measureFlaGraphicSubtreeBounds(
 ): { x: number; y: number; width: number; height: number } | null {
   if (!visual.layers || visual.layers.length === 0) return null;
 
-  const assetsById = new Map<string, FlaGraphicAssetDimensionLike>();
-  for (const asset of assets) {
-    if (asset.kind === 'image') assetsById.set(asset.id, asset);
-  }
-
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
@@ -367,9 +363,10 @@ export function measureFlaGraphicSubtreeBounds(
         }
       } else if (node.source.type === 'bitmap') {
         if (!node.source.assetId) continue;
-        const asset = assetsById.get(node.source.assetId);
-        const width = asset?.width;
-        const height = asset?.height;
+        const asset = findAssetById(assets, node.source.assetId);
+        if (asset?.kind !== 'image') return false;
+        const width = asset.width;
+        const height = asset.height;
         if (!width || !height || width <= 0 || height <= 0) {
           return false;
         }
