@@ -200,22 +200,41 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       expect(res2.segmentEvidence.segments.map(row => row.outcome)).toEqual(['retained', 'retained']);
       expect(res1.renderedByShot.get(shotId)).toBe(6);
       expect(res2.renderedByShot.size).toBe(0);
-      // A bad byte must not invalidate its neighbor or alter the delivered movie.
-      const { readdir, writeFile } = await import('node:fs/promises');
+      // A single silent segment can be the final movie. Its bytes must not
+      // alias the retained track, even when both are on the same volume.
+      const { readdir, stat, utimes, writeFile } = await import('node:fs/promises');
       const folders = path.join(cacheRoot, 'segments');
       const slots = await readdir(folders);
+      const old = new Date('2020-01-01T00:00:00Z');
+      for (const id of slots) await utimes(path.join(folders, id, 'silent.track'), old, old);
+      const single = path.join(root, 'single.mp4');
+      const singleJob = path.join(root, 'single-job');
+      await mkdir(singleJob);
+      const delivered = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-000000000013', input: fakeInput, layout: layout.slice(0, 1),
+        directory: singleJob, outputPath: single, cacheRoot, cacheOwner: 'test-owner', bitrateKbps: 1500,
+        solidClear: true, media: [], renderSettings: fakeInput.candidate.renderSettings,
+        encodeDirectVideoBatch: mockEncode, fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal, verifyRoute: () => true,
+      });
+      expect(delivered).toMatchObject({ status: 'completed', encodedFramesReused: 24, paintedFrames: 0 });
+      const deliveredBytes = await readFile(single);
+      expect((await stat(single)).mtimeMs).toBeGreaterThan(old.getTime());
+      // A bad byte must not invalidate its neighbor or alter the delivered movie.
       let damaged = false;
       for (const id of slots) {
         const folder = path.join(folders, id);
         const record = JSON.parse(await readFile(path.join(folder, 'silent.json'), 'utf8'));
         if (record.key !== layout[0]!.cacheKey) continue;
         const file = path.join(folder, 'silent.track');
+        expect((await stat(file)).mtimeMs).toBe(old.getTime());
         const bytes = await readFile(file);
         bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
         await writeFile(file, bytes);
         damaged = true;
       }
       expect(damaged).toBe(true);
+      expect(Buffer.compare(await readFile(single), deliveredBytes)).toBe(0);
       const dir3 = path.join(root, 'job3');
       const outputPath = path.join(root, 'repaired.mp4');
       await mkdir(dir3);
