@@ -44,7 +44,7 @@ const idle = z.object({
 });
 const cache = z.object({
   policy: ExportCachePolicySchema, writable: z.boolean(), rendererReady: z.boolean(),
-  encodedBytes: count, projectBytes: count, frameBytes: count, pixelBytes: count,
+  encodedBytes: count, projectBytes: count, frameBytes: count, pixelBytes: count, productionBytes: count.optional(),
   removedBytes: count, failed: count, availableBytes: count,
 });
 export const ExportResourceResponseSchema = z.discriminatedUnion('kind', [

@@ -140,6 +140,7 @@ export class ProductionCacheManager {
   private readonly explicitPolicy: boolean;
   private policy: ProductionCacheBudgetPolicy;
   private maxBytes: number;
+  private allocation?: () => Promise<{ policy: ProductionCacheBudgetPolicy; reservedBytes: number }>;
   private entries = new Map<string, ProductionCacheRecord>();
   private loaded = false;
   private openPromise: Promise<void> | null = null;
@@ -169,6 +170,18 @@ export class ProductionCacheManager {
       ? ProductionCacheBudgetPolicySchema.parse(options.policy)
       : { profile: 'balanced' };
     this.maxBytes = resolveProductionCacheBudgetBytes(this.policy);
+  }
+
+  /** Export slots and this cache share one persisted policy and disk ceiling. */
+  shareExportBudget(allocation: NonNullable<ProductionCacheManager['allocation']>) {
+    this.allocation = allocation;
+  }
+
+  private async applyAllocation() {
+    if (!this.allocation) return;
+    const { policy, reservedBytes } = await this.allocation();
+    this.policy = policy;
+    this.maxBytes = Math.max(0, resolveProductionCacheBudgetBytes(policy) - reservedBytes);
   }
 
   get cacheRoot(): string {
@@ -247,6 +260,8 @@ export class ProductionCacheManager {
       } catch {
         // Fresh cache directory or unreadable index -> start clean without deleting unknown files.
       }
+      await this.applyAllocation();
+      if (this.allocation) await this.enforceBudget();
       this.loaded = true;
     })().finally(() => {
       this.openPromise = null;
@@ -279,6 +294,7 @@ export class ProductionCacheManager {
       await this.open();
       this.policy = validated;
       this.maxBytes = resolveProductionCacheBudgetBytes(validated);
+      await this.applyAllocation();
       await this.enforceBudget();
       await this.persistIndex();
       return this.getMetrics();
@@ -443,6 +459,17 @@ export class ProductionCacheManager {
         await rm(victimPath, { force: true }).catch(() => undefined);
       }
     }
+  }
+
+  async usage(projectId: string) {
+    await this.open();
+    let projectBytes = 0;
+    let productionBytes = 0;
+    for (const rec of this.entries.values()) {
+      productionBytes += rec.sizeBytes;
+      if (rec.projectId === projectId) projectBytes += rec.sizeBytes;
+    }
+    return { projectBytes, productionBytes };
   }
 
   async clear(projectId?: string): Promise<number> {

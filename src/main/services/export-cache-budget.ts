@@ -4,6 +4,7 @@ import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import {
   exportCacheLimits, ExportCachePolicySchema, type ExportCacheAction, type ExportCachePolicy,
+  type ProductionCacheBudgetPolicy, PRODUCTION_CACHE_PRESETS_MIB,
 } from '../../shared/export-cache';
 import { ENCODED_TRACK_BYTES, EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { checkpointFileName } from './export-frame-checkpoint';
@@ -43,10 +44,12 @@ export function planCacheWrites(policy: ExportCachePolicy, freeBytes: number) {
   const { segmentMiB, memoryMiB } = exportCacheLimits(policy);
   // Let the two single-file slots grow together only when space permits.
   // A small volume can still retain a shorter episode and read older files.
-  const available = Math.max(0, freeBytes - reserve - framesAndMetadata);
+  const ceiling = policy.profile === 'custom' && policy.budgetMiB ? policy.budgetMiB * MiB : Infinity;
+  const available = Math.max(0, Math.min(freeBytes - reserve, ceiling) - framesAndMetadata);
   const trackWriteBytes = Math.min(ENCODED_TRACK_BYTES, Math.floor(available / 2));
   const remaining = available - 2 * trackWriteBytes;
-  return { memoryBytes: memoryMiB * MiB, slotLimit: segmentMiB / 2,
+  const slotLimit = Math.min(segmentMiB / 2, Math.floor((ceiling - framesAndMetadata - 2 * trackWriteBytes) / SEGMENT_CACHE_BYTES));
+  return { memoryBytes: memoryMiB * MiB, slotLimit,
     writable: trackWriteBytes >= 64 * MiB, trackWriteBytes, writes: Math.floor(remaining / SEGMENT_CACHE_BYTES) };
 }
 
@@ -82,7 +85,17 @@ export async function readSegmentSlots(root: string, includeExpired = false) {
 export class ExportCacheBudget {
   private policy?: ExportCachePolicy;
 
-  constructor(private readonly root: string) {}
+  constructor(private readonly root: string, private readonly production?: import('./ProductionCacheManager').ProductionCacheManager) {
+    production?.shareExportBudget(() => this.productionAllocation());
+  }
+
+  private async productionAllocation() {
+    const settings = await this.load();
+    const policy: ProductionCacheBudgetPolicy = settings.profile === 'custom'
+      ? { profile: 'custom', budgetMiB: settings.budgetMiB ?? PRODUCTION_CACHE_PRESETS_MIB.balanced } : settings;
+    const { slotLimit, trackWriteBytes } = planCacheWrites(settings, Infinity);
+    return { policy, reservedBytes: framesAndMetadata + 2 * trackWriteBytes + slotLimit * SEGMENT_CACHE_BYTES };
+  }
 
   private async load() {
     if (!this.policy && await existingCacheFolder(this.root)) {
@@ -134,7 +147,8 @@ export class ExportCacheBudget {
     let encodedBytes = 0, projectBytes = 0, segments = 0, projectSegments = 0, removedBytes = 0, failed = 0;
     for (const [index, { record, dir, segment }] of entries.entries()) {
       const own = record.owner === owner;
-      const discard = action.kind === 'configure' ? segment && index >= plan.slotLimit :
+      const discard = action.kind === 'configure' ? (segment ? index >= plan.slotLimit
+        : record.size > planCacheWrites(policy, Infinity).trackWriteBytes) :
         action.kind === 'clear' && (action.scope === 'all' || own);
       if (discard) {
         try {
@@ -164,7 +178,17 @@ export class ExportCacheBudget {
         frameBytes += file.size;
       }
     }
-    return { policy, limits: exportCacheLimits(policy), availableBytes: plan.available, reserveBytes: reserve,
+    let productionBytes = 0;
+    if (this.production) {
+      try {
+        if (action.kind === 'configure') await this.production.setPolicy((await this.productionAllocation()).policy);
+        if (action.kind === 'clear') removedBytes += await this.production.clear(action.scope === 'all' ? undefined : owner);
+        const usage = await this.production.usage(owner);
+        projectBytes += usage.projectBytes;
+        productionBytes = usage.productionBytes;
+      } catch { failed++; }
+    }
+    return { policy, ...(this.production && { productionBytes }), limits: exportCacheLimits(policy), availableBytes: plan.available, reserveBytes: reserve,
       writable: plan.writable, segments, encodedBytes, projectSegments, projectBytes, frameBytes, removedBytes, failed };
   }
 }

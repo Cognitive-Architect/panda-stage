@@ -83,7 +83,7 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
   const scope = (idle?.preparingScope ?? idle?.scope)?.kind;
   const setting = cache?.policy.profile;
   const low = cache && (!cache.writable || idle?.result?.reason === 'low-space');
-  const total = cache ? cache.encodedBytes + cache.frameBytes + cache.pixelBytes : 0;
+  const total = cache ? cache.encodedBytes + cache.frameBytes + cache.pixelBytes + (cache.productionBytes ?? 0) : 0;
   return <div className="export-resource-controls">
     {idle?.enabled !== undefined && <label>
       <input type="checkbox" checked={idle.enabled} disabled={pending}

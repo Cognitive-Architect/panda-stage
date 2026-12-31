@@ -5,7 +5,8 @@ export const ExportCachePolicySchema = z.discriminatedUnion('profile', [
   z.strictObject({ profile: z.literal('balanced') }),
   z.strictObject({ profile: z.literal('frequent') }),
   z.strictObject({ profile: z.literal('custom'), segmentMiB: z.number().int().min(0).max(768).multipleOf(2),
-    memoryMiB: z.number().int().min(0).max(64) }),
+    memoryMiB: z.number().int().min(0).max(64),
+    budgetMiB: z.number().int().min(256).max(102_400).optional() }),
 ]);
 export type ExportCachePolicy = z.infer<typeof ExportCachePolicySchema>;
 

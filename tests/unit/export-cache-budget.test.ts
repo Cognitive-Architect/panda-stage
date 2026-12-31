@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, utimes, writeFil
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { cacheOwner, ExportCacheBudget, planCacheWrites, segmentJoinGroups } from '../../src/main/services/export-cache-budget';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { ExportVisualCache } from '../../src/main/services/export-still-shot';
@@ -11,6 +12,24 @@ import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-a
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+it('shares a custom ceiling and accounts for voice-only projects before their first export', async () => {
+  const { dir, root } = await fixture();
+  const production = new ProductionCacheManager({ rootDir: path.join(dir, 'derived'), allowTempDirForTests: true });
+  const cache = new ExportCacheBudget(root, production);
+  const policy = { profile: 'custom' as const, segmentMiB: 32, memoryMiB: 8, budgetMiB: 1024 };
+  await cache.manage({ kind: 'configure', policy }, 'A');
+  expect(production.budgetBytes).toBe((1024 - 32 - 2 * 128 - 72) * 1024 ** 2);
+  for (const owner of ['A', 'B']) {
+    await production.put({ key: 'voice:' + owner, projectId: owner, category: 'tts-audio', authorizationScope: owner,
+      deliverySpecHash: 'wav', dependencyHash: 'voice', pipelineVersion: '1', extension: 'wav' }, Buffer.alloc(96));
+  }
+  expect(await cache.manage({ kind: 'inspect' }, 'A')).toMatchObject({ productionBytes: 192, projectBytes: 96 });
+  expect(await cache.manage({ kind: 'clear', scope: 'project', confirm: true }, 'A')).toMatchObject({
+    productionBytes: 96, projectBytes: 0, removedBytes: 96, failed: 0,
+  });
+  expect(await cache.manage({ kind: 'inspect' }, 'B')).toMatchObject({ productionBytes: 96, projectBytes: 96 });
 });
 
 async function fixture() {
