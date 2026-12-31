@@ -726,6 +726,69 @@ it.each(['downgrade', 'project-only', 'retarget'])('rechecks a prepared source a
   });
 });
 
+it('recalls a strict rejection and reuses only measured recordings of the exact version after restart', async () => {
+  await withCompileRecoveryFixture(async ({ source, action, submit, settle, restart, status, output }) => {
+    const voice = path.join(source, '旁白.mp3'), bytes = await readFile('tests/fixtures/assets/熊猫 声音.mp3');
+    const media = { ...action.media, voice };
+    await writeFile(voice, bytes);
+    const probe = vi.spyOn(FFmpegAdapter.prototype, 'probeAudioFile');
+    try {
+      const original = randomUUID(), strict = { ...action, media, recordings: {} };
+      await submit(original, strict);
+      const failed = await settle(original);
+      expect(failed).toMatchObject({ status: 'failed', gaps: { missingRecordings: [1] }, preparedMedia: [
+        { key: 'bg', kind: 'image' },
+        { key: 'voice', kind: 'audio', sha256: createHash('sha256').update(bytes).digest('hex'), durationMs: expect.any(Number) },
+      ] });
+      expect(JSON.stringify(failed)).not.toContain('assetId');
+      expect(probe).toHaveBeenCalledOnce();
+      expect(await status(original)).toMatchObject(failed);
+      expect(await submit(original, strict)).toMatchObject(failed);
+      expect(await readdir(output)).toHaveLength(0);
+      await restart();
+      expect(await status(original)).toMatchObject(failed);
+      const fixed = { ...action, media, reusePreparationOperationId: original };
+      const next = randomUUID();
+      await submit(next, fixed);
+      const saved = await settle(next);
+      expect(saved).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+      expect(probe).toHaveBeenCalledOnce();
+      const receipt = JSON.parse(await readFile(saved.receiptPath, 'utf8'));
+      expect(receipt.media[1]).toMatchObject({ key: 'voice', durationSourceOperationId: original });
+      await restart();
+      // The corrected job now occupies the original intended name.
+      expect(await status(original)).toMatchObject(failed);
+      await writeFile(voice, Buffer.concat([bytes, Buffer.alloc(1)]));
+      const changed = randomUUID();
+      await submit(changed, { ...fixed, name: '新录音' });
+      const second = await settle(changed);
+      expect(second.status).toBe('completed');
+      expect(probe).toHaveBeenCalledTimes(2);
+      const updated = JSON.parse(await readFile(second.receiptPath, 'utf8'));
+      expect(updated.media[1]).not.toHaveProperty('durationSourceOperationId');
+      expect(updated.media[1].sha256).not.toBe(receipt.media[1].sha256);
+    } finally { probe.mockRestore(); }
+  });
+}, 15000);
+
+it('requires read permission on the preparation record even for an allowed new output', async () => {
+  await withCompileRecoveryFixture(async ({ root, output, action, submit, settle, restart, status, shelf }) => {
+    const original = randomUUID(), next = randomUUID(), target = path.join(root, 'second');
+    await mkdir(target);
+    await submit(original, { ...action, recordings: {} });
+    expect(await settle(original)).toMatchObject({ status: 'failed', preparedMedia: expect.any(Array) });
+    await restart();
+    await shelf.setAgentAccess(output, { level: 3 });
+    await shelf.setAgentAccess(target, { level: 5 });
+    expect(await status(original)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    await submit(next, { ...action, parentDirectory: target, reusePreparationOperationId: original });
+    const denied = await settle(next);
+    expect(denied).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(denied).not.toHaveProperty('preparedMedia');
+    expect(await readdir(target)).toHaveLength(0);
+  });
+});
+
 it('keeps a compile operation bound to its original delivery after a service restart', async () => {
   await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {
     const id = randomUUID();

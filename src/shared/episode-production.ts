@@ -41,6 +41,7 @@ const compileSubmission = z.strictObject({
   kind: z.literal('submit'), parentDirectory: file, name: ProjectNameSchema,
   sheet: EpisodeCompileMixedSheetSchema.refine(sheet => sheet.operation === 'create', 'New projects require a creation sheet.'),
   castSource: z.strictObject({ projectRoot: file, projectId: z.uuid(), sha256: z.hash('sha256') }).optional(),
+  reusePreparationOperationId: z.uuid().optional(),
   media: z.record(localKey, file).refine(items => Object.keys(items).length <= 100),
   recordings: z.record(z.string().regex(/^[1-9]\d{0,3}$/u), localKey).refine(items => Object.keys(items).length <= 128),
 }).refine(({ media, recordings }) => Object.values(recordings).every(key => Object.hasOwn(media, key)),

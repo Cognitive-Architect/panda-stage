@@ -81,6 +81,8 @@ export interface AssetImportServiceOptions {
   hashService?: HashService;
   inspectionService?: MediaInspectionService;
   audioProbe?: AudioMetadataProbe;
+  /** Native preparation receipts only, after matching the freshly copied bytes. */
+  knownAudioDurationMs?: (sha256: string) => number | undefined;
   videoProbe?: Pick<FFmpegAdapter, 'probeReferenceVideo'>;
   faults?: AssetImportFaultInjector;
   createId?: () => string;
@@ -171,6 +173,7 @@ export class AssetImportService {
   private readonly hashService: HashService;
   private readonly inspectionService: MediaInspectionService;
   private readonly audioProbe: AudioMetadataProbe | undefined;
+  private readonly knownAudioDurationMs?: AssetImportServiceOptions['knownAudioDurationMs'];
   private readonly videoProbe: AssetImportServiceOptions['videoProbe'];
   private readonly faults: AssetImportFaultInjector;
   private readonly createId: () => string;
@@ -186,6 +189,7 @@ export class AssetImportService {
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
     this.audioProbe = options.audioProbe;
+    this.knownAudioDurationMs = options.knownAudioDurationMs;
     this.videoProbe = options.videoProbe;
     this.faults = options.faults ?? {};
     this.createId = options.createId ?? randomUUID;
@@ -587,7 +591,8 @@ export class AssetImportService {
 
               // Probe only owned, verified copies. Duration analysis must not turn an
               // otherwise valid import into a failure when the media tool is unavailable.
-              let durationMs = copiedMedia.pcmDurationMs;
+              let durationMs = copiedMedia.pcmDurationMs ??
+                (copiedMedia.kind === 'audio' ? this.knownAudioDurationMs?.(sha256) : undefined);
               if (copiedMedia.kind === 'audio' && durationMs === undefined && this.audioProbe) {
                 audioProbeSignal ??= AbortSignal.timeout(IMPORT_AUDIO_PROBE_BUDGET_MS);
                 if (!audioProbeSignal.aborted) {
