@@ -182,15 +182,20 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
       await mkdir(finalRoot);
       await writeFile(path.join(finalRoot, 'unrelated.txt'), 'do not overwrite');
     });
+    const publication = vi.spyOn(ProjectService.prototype, 'publishEpisode');
     const finalOp = { ...command, operationId: randomUUID() };
     try {
       await admit({ ...finalOp, action: { ...action, name: finalName } });
+      // A status read can already report scopeDenied between rename and mkdir.
+      // Check preservation only after the actual publish and its rollback settled.
+      await vi.waitFor(() => expect(publication.mock.settledResults[0]?.type).toBe('rejected'), { timeout: 5000 });
       await vi.waitFor(async () => expect(await run('episode.compile', { ...finalOp, action: { kind: 'status' } })).toMatchObject({
         data: { status: 'failed', cleanupPending: true } }), { timeout: 5000 });
       expect(await readFile(path.join(finalRoot, 'unrelated.txt'), 'utf8')).toBe('do not overwrite');
       expect(await readdir(finalRoot)).toEqual(['unrelated.txt']);
       expect(await readdir(movedFinal)).toContain('assets');
     } finally {
+      publication.mockRestore();
       finalProbe.mockRestore();
       await rm(finalRoot, { recursive: true, force: true }); await rm(movedFinal, { recursive: true, force: true });
     }
