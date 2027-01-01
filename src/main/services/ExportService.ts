@@ -411,6 +411,7 @@ export class ExportService {
   private previousMp4?: PublishedMp4 & { expiresAt: number };
   private readonly verifiedSegments = new Map<string, SegmentDecoderProof>();
   private readonly directDrawingKeys = new Map<string, string>();
+  private readonly loadedDrawingKeyOwners = new Set<string>();
   private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
   private lastDecodedSegments?: DecodedMp4Segments;
   private cacheChange?: Promise<unknown>;
@@ -2273,11 +2274,27 @@ export class ExportService {
           return adapter.probeVideo(file, signal, known.frames);
         }
         // A restart discards all in-memory receipts. Recheck the restored
-        // silent bytes and packet clocks against the last protected decode.
+        // silent or edition bytes and packet clocks against the last protected decode.
         if (digest && file === silentVideoPath && protection && retainedTrack?.verifiedDigest === digest && adapter.mp4PictureTable) {
           const tool = await probeIdentity();
           let packets: string[] | undefined;
           if (tool && await retainedTrack.matchesPublishedPicture(protection, tool, async () => {
+            packets = await adapter.mp4PictureTable!(file, record.totalFrames, signal);
+            return packets;
+          }) && tool === await probeIdentity()) {
+            signal.throwIfAborted();
+            const probe = await adapter.probeVideo(file, signal, record.totalFrames);
+            if (tool === await probeIdentity()) {
+              publishedTool = tool;
+              sourcePackets = packets;
+              return probe;
+            }
+          }
+        }
+        if (digest && file === finalOutputStagingPath && restoredEdition && protection && edition?.verifiedDigest === digest && adapter.mp4PictureTable) {
+          const tool = await probeIdentity();
+          let packets: string[] | undefined;
+          if (tool && await edition.matchesPublishedPicture(protection, tool, async () => {
             packets = await adapter.mp4PictureTable!(file, record.totalFrames, signal);
             return packets;
           }) && tool === await probeIdentity()) {
@@ -2306,7 +2323,7 @@ export class ExportService {
           sourcePackets, file, record.totalFrames, signal) : undefined;
         if (copied === false) throw pictureMismatch;
         const uncached = digest && digest !== this.lastMp4?.edition && digest !== this.previousMp4?.edition;
-        const preparingProof = protection && retainingPicture && !closedStarts;
+        const preparingProof = Boolean(protection && (retainingPicture || currentEdition()));
         const before = (closedStarts || uncached || preparingProof) && currentEdition() && adapter.getProbeIdentity
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
@@ -2662,6 +2679,30 @@ export class ExportService {
           plannedPath,
         ]);
         const planStarted = performance.now();
+        if (this.productionCache && !this.loadedDrawingKeyOwners.has(owner)) {
+          this.loadedDrawingKeyOwners.add(owner);
+          const storedPlan = await this.productionCache.get({
+            key: 'direct-plan:' + owner,
+            projectId: owner,
+            authorizationScope: owner,
+            deliverySpecHash: 'direct-plan-v1',
+            dependencyHash: 'drawing-keys',
+            pipelineVersion: 'v1',
+          }).catch(() => undefined);
+          if (storedPlan?.hit) {
+            try {
+              const entries = JSON.parse(storedPlan.bytes.toString('utf8')) as unknown;
+              if (Array.isArray(entries)) {
+                for (const item of entries) {
+                  if (Array.isArray(item) && typeof item[0] === 'string' && typeof item[1] === 'string') {
+                    this.directDrawingKeys.set(item[0], item[1]);
+                  }
+                }
+              }
+            } catch { /* ignore corrupted plan cache */ }
+          }
+        }
+        const beforeDrawingKeyCount = this.directDrawingKeys.size;
         const directPlan = await planDirectBatchSegments(
           input,
           shots,
@@ -2673,6 +2714,21 @@ export class ExportService {
           signal,
           this.directDrawingKeys,
         );
+        if (this.productionCache && this.directDrawingKeys.size !== beforeDrawingKeyCount) {
+          const serialized = Buffer.from(JSON.stringify([...this.directDrawingKeys.entries()]), 'utf8');
+          void this.productionCache.put({
+            key: 'direct-plan:' + owner,
+            category: 'video-segment',
+            projectId: owner,
+            authorizationScope: owner,
+            deliverySpecHash: 'direct-plan-v1',
+            dependencyHash: 'drawing-keys',
+            pipelineVersion: 'v1',
+            recomputeCostMs: 1_200,
+            allowCrossEpisodeReuse: false,
+            extension: 'json',
+          }, serialized).catch(() => undefined);
+        }
         intervals.directPlanMs = Math.round(performance.now() - planStarted);
         if (directPlan && plannedPath === this.renderer.visualCacheIdentity) {
           const batchStartedAt = performance.now();
@@ -3269,7 +3325,7 @@ export class ExportService {
           try {
             await measure('muxMs', () => adapter.attachVerifiedSoundtrack!(silentVideoPath, soundtrackSource, deliveryPath, signal));
             intervals.attachSoundtrackMs = intervals.muxMs!;
-            restoredProbe = await probeDelivery(deliveryPath);
+            restoredProbe = await verifyRemix();
             reusedSoundtrack = true;
           } catch (error) {
             this.throwIfCancelled(active);
@@ -3364,8 +3420,13 @@ export class ExportService {
         this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey: edition ? shortKey : undefined,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
         const rows = inspectedSegments?.rows ?? verified?.packets;
-        if (verified && protection && rows && !restoredVideo && encodedToRetain?.verifiedDigest && currentEdition()) {
-          await encodedToRetain.rememberPublishedPicture(protection, verified.tool, rows);
+        if (verified && protection && rows && currentEdition()) {
+          if (!restoredVideo && encodedToRetain?.verifiedDigest) {
+            await encodedToRetain.rememberPublishedPicture(protection, verified.tool, rows);
+          }
+          if (edition?.verifiedDigest) {
+            await edition.rememberPublishedPicture(protection, verified.tool, rows);
+          }
         }
       }
       mark('cleanupAndPublishMs');

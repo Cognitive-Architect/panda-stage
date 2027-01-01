@@ -3,7 +3,9 @@ import { lstat, mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ExportAudioMixPlan } from '../../shared/audio-mix-types';
 import type { FrozenExportInput } from './ExportPreparationService';
-import { EncodedExportCheckpoint } from './export-encoded-checkpoint';
+import { ENCODED_TRACK_BYTES, EncodedExportCheckpoint, type PictureProtection } from './export-encoded-checkpoint';
+
+const VALID_SHA256 = /^[0-9a-f]{64}$/u;
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -51,7 +53,19 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
   // after successful delivery the complete edition replaces it.
   const soundtrackEntry = new EncodedExportCheckpoint(directory, 'aac-' + mixKey, undefined, owner);
   const mix = { key: 'mix:' + owner + ':' + mixKey, category: 'edition-mix' as const, projectId: owner,
-    authorizationScope: owner, dependencyHash: mixKey, deliverySpecHash: 'm4a', pipelineVersion: 'mix-v1', extension: 'm4a' };
+    authorizationScope: owner, dependencyHash: mixKey, deliverySpecHash: 'm4a', pipelineVersion: 'mix-v1',
+    recomputeCostMs: 6_000, allowCrossEpisodeReuse: false, extension: 'm4a' };
+  const editionObj = { key: 'edition:' + owner + ':' + key, category: 'video-track' as const, projectId: owner,
+    authorizationScope: owner, dependencyHash: key, deliverySpecHash: 'mp4', pipelineVersion: 'edition-v1',
+    recomputeCostMs: 15_000, allowCrossEpisodeReuse: false, extension: 'mp4' };
+  const editionProofObj = { key: 'edition-proof:' + owner + ':' + key, category: 'video-track' as const, projectId: owner,
+    authorizationScope: owner, dependencyHash: key, deliverySpecHash: 'proof', pipelineVersion: 'edition-proof-v1',
+    recomputeCostMs: 15_000, allowCrossEpisodeReuse: false, extension: 'json' };
+  const publicationHash = (verifiedDigest: string, tool: string, rows: string[]) =>
+    createHash('sha256').update(JSON.stringify([
+      'published-mp4-v1', owner, key, verifiedDigest, tool, rows,
+    ])).digest('hex');
+
   return {
     key,
     // Read only the private slot about to be replaced. Its receipt came
@@ -72,7 +86,46 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
     restoreBytes: (output: string, bytes: Uint8Array, expected: string, signal: AbortSignal) =>
       entry.restoreBytes(output, bytes, expected, signal),
     get verifiedDigest() { return entry.verifiedDigest; },
-    restore: (output: string, signal: AbortSignal) => entry.restore(output, signal, true),
+    async restore(output: string, signal: AbortSignal) {
+      if (await entry.restore(output, signal, true)) return true;
+      if (!productionCache) return false;
+      const cached = await productionCache.get(editionObj).catch(() => undefined);
+      if (!cached?.hit || signal.aborted) return false;
+      return entry.restoreBytes(output, cached.bytes, cached.record.contentSha256, signal);
+    },
+    async rememberPublishedPicture(protection: PictureProtection, tool: string, rows: string[]) {
+      await entry.rememberPublishedPicture(protection, tool, rows);
+      const verifiedDigest = entry.verifiedDigest;
+      if (!verifiedDigest || !productionCache || !protection.isEncryptionAvailable()) return;
+      try {
+        const proof = (await protection.encryptStringAsync(publicationHash(verifiedDigest, tool, rows))).toString('base64');
+        const body = Buffer.from(JSON.stringify({ digest: verifiedDigest, proof }), 'utf8');
+        await productionCache.put(editionProofObj, body).catch(() => undefined);
+      } catch { /* A published movie never depends on retaining a cache proof. */ }
+    },
+    async matchesPublishedPicture(protection: PictureProtection, tool: string, packets: () => Promise<string[] | undefined>) {
+      const verifiedDigest = entry.verifiedDigest;
+      if (!verifiedDigest || !protection.isEncryptionAvailable()) return false;
+      let cachedPackets: string[] | undefined | null = null;
+      const readPacketsOnce = async () => {
+        if (cachedPackets === null) cachedPackets = await packets();
+        return cachedPackets;
+      };
+      if (await entry.matchesPublishedPicture(protection, tool, readPacketsOnce)) return true;
+      if (!productionCache) return false;
+      try {
+        const proofLookup = await productionCache.get(editionProofObj).catch(() => undefined);
+        if (!proofLookup?.hit) return false;
+        const parsed = JSON.parse(proofLookup.bytes.toString('utf8')) as { digest?: unknown; proof?: unknown };
+        if (parsed.digest !== verifiedDigest || typeof parsed.proof !== 'string') return false;
+        const { result, shouldReEncrypt } = await protection.decryptStringAsync(Buffer.from(parsed.proof, 'base64'));
+        if (shouldReEncrypt || !VALID_SHA256.test(result)) return false;
+        const rows = await readPacketsOnce();
+        return !!rows && publicationHash(verifiedDigest, tool, rows) === result;
+      } catch {
+        return false;
+      }
+    },
     async restoreSoundtrack(file: string, signal: AbortSignal) {
       if (await soundtrackEntry.restore(file, signal, true)) return true;
       const cached = await productionCache?.get(mix).catch(() => undefined);
@@ -96,7 +149,17 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
       return soundtrackEntry.retain(file, signal, true, writeLimit);
     },
     async retain(file: string, signal: AbortSignal, approved?: Promise<boolean>) {
-      if (writable) await entry.retain(file, signal, true, writeLimit, approved);
+      if (!writable) return;
+      const retained = await entry.retain(file, signal, true, writeLimit, approved);
+      if (!retained || !productionCache || signal.aborted) return;
+      const info = await lstat(file).catch(() => undefined);
+      const limit = Math.min(writeLimit ?? ENCODED_TRACK_BYTES, ENCODED_TRACK_BYTES, productionCache.budgetBytes);
+      if (info?.isFile() && info.size > 0 && info.size <= limit) {
+        const bytes = await readFile(file, { signal }).catch(() => undefined);
+        if (bytes && !signal.aborted) {
+          await productionCache.put(editionObj, bytes).catch(() => undefined);
+        }
+      }
     },
   };
 }

@@ -1,5 +1,6 @@
 import { readH264Sequence } from '../../shared/h264-pskip';
 import { createHash } from 'node:crypto';
+import { crc32 } from 'node:zlib';
 
 export interface Mp4Box {
   readonly type: string;
@@ -574,4 +575,35 @@ export function inspectIndependentMp4Bytes(
     ['time_base', `1/${track.timescale}`],
     ['width', track.width],
   ]);
+}
+
+function crc32HexLower(bytes: Uint8Array): string {
+  return (crc32(bytes) >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * In-process equivalent of `ffprobe -select_streams v:0 -show_entries ... -show_data_hash crc32`
+ * (#2722 Q17): builds the exact packet/stream CRC32 table in RAM (~5 ms vs ~500 ms spawning ffprobe).
+ * Returns undefined on any non-standard structure so callers cleanly fall back to ffprobe.
+ */
+export function buildInProcessMp4PictureTable(
+  bytes: Uint8Array,
+  expectedFrames: number,
+): string[] | undefined {
+  if (!Number.isSafeInteger(expectedFrames) || expectedFrames < 1) return undefined;
+  try {
+    const track = parseMp4VideoFile(bytes);
+    if (track.codecTag !== 'avc1' || track.samples.length !== expectedFrames) return undefined;
+    const rows = new Array<string>(expectedFrames + 1);
+    for (let i = 0; i < expectedFrames; i++) {
+      const s = track.samples[i]!;
+      const sampleBytes = bytes.subarray(s.offset, s.offset + s.size);
+      const flags = s.isSync ? 'K__' : '___';
+      rows[i] = `packet|${s.pts}|${s.dts}|${s.duration}|${s.size}|${flags}|CRC32:${crc32HexLower(sampleBytes)}`;
+    }
+    rows[expectedFrames] = `stream|h264|avc1|1/${track.timescale}|CRC32:${crc32HexLower(track.avcC)}`;
+    return rows;
+  } catch {
+    return undefined;
+  }
 }

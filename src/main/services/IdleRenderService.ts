@@ -46,6 +46,8 @@ export interface IdleAdaptiveOptions {
   readonly defaultEnabled?: boolean;
   /** Consecutive failures before tripping circuit breaker to prevent infinite background retries (default 2). */
   readonly maxConsecutiveFailures?: number;
+  /** Optional persistence callback when the user toggles background pre-render on or off (#2722 Q20). */
+  readonly onUserEnabledChange?: (enabled: boolean) => void;
 }
 
 export interface IdlePrewarmTelemetry {
@@ -57,6 +59,8 @@ export interface IdlePrewarmTelemetry {
   readonly prewarmMs: number;
   readonly deliveryHitSlots: number;
   readonly deliveryHitFrames: number;
+  readonly foregroundInterruptions: number;
+  readonly lastInterruptDrainMs: number | null;
   readonly memoryBytes: number | null;
   readonly diskBytes: number | null;
   readonly pressureState: PressureState | 'unmeasured';
@@ -67,6 +71,7 @@ type Task = Work & {
   recent?: Focus[];
   dialogue?: Pick<Project['shots'][number], 'id' | 'dialogues' | 'audioClips'>;
   changedLine?: string;
+  manualPaused?: boolean;
   pressure?: PressureSample & { state: PressureState };
   pressureHeld?: boolean;
   lastPressureAt?: number;
@@ -101,9 +106,14 @@ export class IdleRenderService {
   private userEnabled: boolean;
   private consecutiveFailures = 0;
   private circuitBreakerOpen = false;
+  private readonly cancelledOpenInstances = new Set<string>();
   private readonly lowMemoryBytes: number;
   private readonly recoverMemoryBytes: number;
   private readonly maxConsecutiveFailures: number;
+
+  private instanceKey(identity: Identity): string {
+    return `${identity.root}\0${identity.projectId}\0${identity.instanceId}`;
+  }
 
   constructor(private readonly render: Render,
     private readonly canStart: (mode: NonNullable<IdleRenderPlan['mode']>) => boolean,
@@ -119,9 +129,13 @@ export class IdleRenderService {
     this.maxConsecutiveFailures = Math.max(1, adaptive?.maxConsecutiveFailures ?? 2);
   }
 
-  /** User-controlled toggle for default-enabled adaptive background pre-render (#2710). */
+  /** User-controlled toggle for default-enabled adaptive background pre-render (#2710, #2722 Q20). */
   setUserEnabled(enabled: boolean): void {
+    const changed = this.userEnabled !== enabled;
     this.userEnabled = enabled;
+    if (changed) {
+      try { this.adaptive?.onUserEnabledChange?.(enabled); } catch { /* preference save is best-effort */ }
+    }
     if (!enabled) {
       if (this.task && (this.task.phase === 'waiting' || this.task.phase === 'preparing' || this.task.phase === 'rendering')) {
         if (this.task.phase === 'preparing' || this.task.phase === 'rendering') {
@@ -134,12 +148,31 @@ export class IdleRenderService {
     } else {
       this.circuitBreakerOpen = false;
       this.consecutiveFailures = 0;
-      if (this.task && this.task.phase === 'paused' && this.task.reason === 'user-disabled') {
+      if (this.task && this.task.phase === 'paused' && this.task.reason === 'user-disabled' && !this.task.manualPaused) {
         this.task.phase = 'waiting';
         this.task.reason = undefined;
         this.arm();
       }
     }
+  }
+
+  /** Automatically schedule low-impact balanced pre-render when a project opens or settles (#2722 Q19-Q20). */
+  autoScheduleOnOpen(target: Target): void {
+    if (!this.userEnabled || this.circuitBreakerOpen) return;
+    if (this.cancelledOpenInstances.has(this.instanceKey(target))) return;
+    if (this.task && same(this.task, target)) {
+      if (this.task.manualPaused) return;
+      this.changed(target.root, target.projectId, target.instanceId, target.revision);
+      return;
+    }
+    const snapshot = this.getSnapshot?.(target.root);
+    if (snapshot && snapshot.project.shots.length === 0) return;
+    this.command(target, {
+      kind: 'schedule',
+      scope: { kind: 'project' },
+      mode: 'balanced',
+      hints: { followEditor: true },
+    });
   }
 
   isUserEnabled(): boolean {
@@ -159,6 +192,8 @@ export class IdleRenderService {
         : 0,
       deliveryHitSlots: task?.prediction?.hitSlots ?? 0,
       deliveryHitFrames: task?.prediction?.hitFrames ?? 0,
+      foregroundInterruptions: task?.interruptions ?? 0,
+      lastInterruptDrainMs: task?.timing.lastInterruptDrainMs ?? null,
       memoryBytes: task?.pressure?.memoryBytes ?? null,
       diskBytes: task?.pressure?.diskBytes ?? null,
       pressureState: task?.pressure?.state ?? 'unmeasured',
@@ -286,6 +321,7 @@ export class IdleRenderService {
   command(target: Target, action: IdleRenderAction) {
     if (action.kind === 'set-enabled') this.setUserEnabled(action.enabled);
     if (action.kind === 'schedule') {
+      this.cancelledOpenInstances.delete(this.instanceKey(target));
       this.cancelTask();
       this.circuitBreakerOpen = false;
       this.consecutiveFailures = 0;
@@ -307,6 +343,7 @@ export class IdleRenderService {
         ...((this.adaptive || action.kind === 'set-enabled' || !this.userEnabled) && { enabled: this.userEnabled }) };
     }
     if (action.kind === 'cancel') {
+      this.cancelledOpenInstances.add(this.instanceKey(target));
       this.cancelTask();
       return { phase: 'cancelled' as const, enabled: this.userEnabled };
     }
@@ -322,10 +359,12 @@ export class IdleRenderService {
     }
     if (action.kind === 'pause') {
       if (task.phase === 'preparing' || task.phase === 'rendering') this.preserveInterruptedPrefix(task);
+      task.manualPaused = true;
       task.phase = 'paused';
       this.interrupt();
     } else if (action.kind === 'resume' && task.phase === 'paused') {
       if (this.userEnabled) {
+        task.manualPaused = false;
         this.circuitBreakerOpen = false;
         this.consecutiveFailures = 0;
         if (task.revision !== target.revision) {
@@ -703,40 +742,90 @@ export class IdleRenderService {
 /** The private selection must never replace the editor's open export dialog.
  * Reuse the exact same preparation checks and the one foreground renderer. */
 export function idleRenderer(options: ExportPreparationServiceOptions, service: Pick<ExportService, 'renderIdle'>): Render {
+  let cached: {
+    readonly key: string;
+    readonly preparation: ExportPreparationService;
+    readonly directory: string;
+    readonly snapshotId: string;
+  } | undefined;
+  const disposeCached = async () => {
+    const prev = cached;
+    cached = undefined;
+    if (!prev) return;
+    try { await prev.preparation.dispose(); } finally { await rmdir(prev.directory).catch(() => undefined); }
+  };
+
   return async ({ root, projectId, instanceId, revision, plan, predictionLimit, nearby }, signal, progress) => {
     const snapshot = options.getCurrentProjectSnapshot(root);
     if (!snapshot || snapshot.project.id !== projectId || snapshot.openInstanceId !== instanceId ||
-        snapshot.revision !== revision) return skip('stale-project');
+        snapshot.revision !== revision) {
+      await disposeCached();
+      return skip('stale-project');
+    }
     signal.throwIfAborted();
     const { project, dirty } = snapshot;
-    const preparation = new ExportPreparationService(options);
-    const attemptId = randomUUID();
-    const cancel = () => preparation.cancel(attemptId);
-    const directory = await mkdtemp(path.join(tmpdir(), 'ps-idle-'));
-    signal.addEventListener('abort', cancel, { once: true });
-    try {
-      signal.throwIfAborted();
-      const context = { projectRoot: root, projectId, openInstanceId: instanceId };
-      const selected = await preparation.selectOutput({ ...context, projectName: project.name, videoFormat: 'mp4' },
-        path.join(directory, 'warm.mp4'), undefined, true);
-      if (selected.status !== 'selected') return skip('selection-unavailable');
-      signal.throwIfAborted();
-      const prepared = await preparation.prepare({ ...context, project, dirty, revision, attemptId,
-        selectionId: selected.selectionId, scope: plan.scope, dialogueSilence: plan.dialogueSilence, cameraMode: plan.cameraMode ?? 'static',
-        output: plan.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION });
-      if (prepared.status !== 'PREPARATION_READY') return skip('preflight-unavailable');
-      signal.throwIfAborted();
-      const id = prepared.candidate.snapshotId;
-      const input = await preparation.acquireCandidateForExport(id);
+    const reuseKey = JSON.stringify([
+      root, projectId, instanceId, revision, dirty, plan.scope, plan.dialogueSilence ?? null,
+      plan.cameraMode ?? 'static', plan.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+    ]);
+    if (cached && cached.key !== reuseKey) {
+      await disposeCached();
+    }
+    if (!cached) {
+      const preparation = new ExportPreparationService(options);
+      const attemptId = randomUUID();
+      const cancel = () => preparation.cancel(attemptId);
+      const directory = await mkdtemp(path.join(tmpdir(), 'ps-idle-'));
+      signal.addEventListener('abort', cancel, { once: true });
+      let kept = false;
       try {
         signal.throwIfAborted();
-        const cut = plan.edition ? { ...input, candidate: { ...input.candidate,
-          project: deliveryPicture(input.candidate.project, plan.edition) } } : input;
-        return await service.renderIdle(cut, signal, progress, nearby?.length ? { ...plan.hints, nearby } : plan.hints, predictionLimit);
-      } finally { await preparation.finalizeCandidateExport(id); }
+        const context = { projectRoot: root, projectId, openInstanceId: instanceId };
+        const selected = await preparation.selectOutput({ ...context, projectName: project.name, videoFormat: 'mp4' },
+          path.join(directory, 'warm.mp4'), undefined, true);
+        if (selected.status !== 'selected') return skip('selection-unavailable');
+        signal.throwIfAborted();
+        const prepared = await preparation.prepare({ ...context, project, dirty, revision, attemptId,
+          selectionId: selected.selectionId, scope: plan.scope, dialogueSilence: plan.dialogueSilence, cameraMode: plan.cameraMode ?? 'static',
+          output: plan.output ?? DEFAULT_EXPORT_OUTPUT_CONFIGURATION });
+        if (prepared.status !== 'PREPARATION_READY') return skip('preflight-unavailable');
+        signal.throwIfAborted();
+        cached = { key: reuseKey, preparation, directory, snapshotId: prepared.candidate.snapshotId };
+        kept = true;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+        if (!kept) {
+          try { await preparation.dispose(); } finally { await rmdir(directory).catch(() => undefined); }
+        }
+      }
+    }
+
+    const activeCache = cached;
+    if (!activeCache) return skip('preflight-unavailable');
+    let input;
+    try {
+      input = await activeCache.preparation.acquireCandidateForExport(activeCache.snapshotId, true);
+    } catch {
+      await disposeCached();
+      return skip('preflight-unavailable');
+    }
+    let completed = false;
+    try {
+      signal.throwIfAborted();
+      const cut = plan.edition ? { ...input, candidate: { ...input.candidate,
+        project: deliveryPicture(input.candidate.project, plan.edition) } } : input;
+      const result = await service.renderIdle(cut, signal, progress, nearby?.length ? { ...plan.hints, nearby } : plan.hints, predictionLimit);
+      completed = result.status === 'ready' || result.status === 'skipped';
+      return result;
     } finally {
-      signal.removeEventListener('abort', cancel);
-      try { await preparation.dispose(); } finally { await rmdir(directory); }
+      if (completed) {
+        await activeCache.preparation.finalizeCandidateExport(activeCache.snapshotId).catch(() => undefined);
+        await disposeCached();
+      } else {
+        await activeCache.preparation.retainCandidateForRetry(activeCache.snapshotId).catch(async () => {
+          await disposeCached();
+        });
+      }
     }
   };
 }

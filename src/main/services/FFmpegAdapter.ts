@@ -17,7 +17,7 @@ import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, lstat, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { inspectIndependentMp4Bytes, NeedsAvcStreamProbe } from './mp4-inspector';
+import { buildInProcessMp4PictureTable, inspectIndependentMp4Bytes, NeedsAvcStreamProbe } from './mp4-inspector';
 import {
   buildFaststartAudioM4a,
   concatIndependentMp4Files,
@@ -1712,6 +1712,22 @@ export class FFmpegAdapter {
    * response or unfamiliar stream cannot qualify for a shortened check. */
   async mp4PictureTable(file: string, frames: number, signal: AbortSignal) {
     signal.throwIfAborted();
+    if (frames >= 1) {
+      try {
+        const info = await lstat(file);
+        if (info.isFile() && !info.isSymbolicLink() && info.size > 0 && info.size <= 256 * 1024 * 1024) {
+          const bytes = await readFile(file, { signal });
+          signal.throwIfAborted();
+          const inProcess = buildInProcessMp4PictureTable(bytes, frames);
+          if (inProcess) {
+            const valid = this.validPictureRows(inProcess, frames);
+            if (valid) return valid;
+          }
+        }
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
     const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
       '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
       'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',

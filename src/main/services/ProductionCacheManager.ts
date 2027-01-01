@@ -34,6 +34,8 @@ export interface ProductionCacheDescriptor {
   readonly pipelineVersion: string;
   /** Estimated recompute cost in ms (used to prefer retaining expensive artifacts during LRU eviction). */
   readonly recomputeCostMs?: number;
+  /** Disposable preview artifacts are evicted ahead of formal production outputs (#2722 Q18). */
+  readonly isPreview?: boolean;
   /** Whether other projects/episodes in the same authorizationScope may reuse this artifact. */
   readonly allowCrossEpisodeReuse?: boolean;
   /** Optional file extension for readability on disk. */
@@ -100,6 +102,15 @@ interface IndexFile {
 }
 
 const VALID_SHA256 = /^[0-9a-f]{64}$/u;
+const CATEGORY_EVICTION_WEIGHT: Record<ProductionCacheCategory, number> = {
+  'video-track': 6,
+  'edition-mix': 5,
+  'assembled-actor': 5,
+  'video-segment': 4,
+  'tts-audio': 3,
+  'audio-pcm': 2,
+  'fla-raster': 1,
+};
 
 function objectPath(descriptor: ProductionCacheDescriptor): string | undefined {
   if (typeof descriptor.category !== 'string' || !/^[a-z]+(?:-[a-z]+)*$/u.test(descriptor.category) ||
@@ -301,54 +312,77 @@ export class ProductionCacheManager {
     });
   }
 
+  private async writeEntryWithoutIndexPersist(
+    descriptor: ProductionCacheDescriptor,
+    payload: Uint8Array,
+  ): Promise<ProductionCacheRecord> {
+    if (payload.byteLength > this.maxBytes) {
+      throw new Error(
+        `Cache entry "${descriptor.key}" (${payload.byteLength} bytes) exceeds global production cache budget (${this.maxBytes} bytes).`,
+      );
+    }
+
+    const relativePath = objectPath(descriptor);
+    if (!relativePath) throw Error('Invalid production cache descriptor');
+    const fullPath = this.resolveSafeObjectPath(relativePath);
+    if (!fullPath) {
+      throw new Error(`Resolved cache path is outside managed objects directory: ${relativePath}`);
+    }
+    if (!await cacheDirectory(this.rootDir, path.dirname(fullPath), true)) throw Error('Unsafe cache bucket');
+
+    const previous = this.entries.get(descriptor.key);
+    const tmp = `${fullPath}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmp, payload);
+      const growth = payload.byteLength - (previous?.sizeBytes ?? 0);
+      if (!await this.enforceBudget(descriptor.key, growth)) throw Error('Production cache space is occupied');
+      if (previous && previous.relativePath !== relativePath) await this.removeObject(previous);
+      await rename(tmp, fullPath);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      await this.persistIndex();
+      throw error;
+    }
+
+    const now = Date.now();
+    const record: ProductionCacheRecord = {
+      ...descriptor,
+      recomputeCostMs: Math.max(1, Math.round(descriptor.recomputeCostMs ?? 100)),
+      allowCrossEpisodeReuse: descriptor.allowCrossEpisodeReuse ?? true,
+      contentSha256: sha256Hex(payload),
+      sizeBytes: payload.byteLength,
+      relativePath,
+      createdAtMs: now,
+      lastAccessedAtMs: now,
+      hitCount: 0,
+    };
+
+    this.entries.set(descriptor.key, record);
+    return record;
+  }
+
   async put(descriptor: ProductionCacheDescriptor, payload: Uint8Array): Promise<ProductionCacheRecord> {
     return this.serializeMutation(async () => {
       await this.open();
-      if (payload.byteLength > this.maxBytes) {
-        throw new Error(
-          `Cache entry "${descriptor.key}" (${payload.byteLength} bytes) exceeds global production cache budget (${this.maxBytes} bytes).`,
-        );
-      }
-
-      const relativePath = objectPath(descriptor);
-      if (!relativePath) throw Error('Invalid production cache descriptor');
-      const fullPath = this.resolveSafeObjectPath(relativePath);
-      if (!fullPath) {
-        throw new Error(`Resolved cache path is outside managed objects directory: ${relativePath}`);
-      }
-      if (!await cacheDirectory(this.rootDir, path.dirname(fullPath), true)) throw Error('Unsafe cache bucket');
-
-      const previous = this.entries.get(descriptor.key);
-      const tmp = `${fullPath}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(tmp, payload);
-        const growth = payload.byteLength - (previous?.sizeBytes ?? 0);
-        if (!await this.enforceBudget(descriptor.key, growth)) throw Error('Production cache space is occupied');
-        if (previous && previous.relativePath !== relativePath) await this.removeObject(previous);
-        await rename(tmp, fullPath);
-      } catch (error) {
-        await rm(tmp, { force: true }).catch(() => undefined);
-        // Some other entries may already have been evicted to make room.
-        await this.persistIndex();
-        throw error;
-      }
-
-      const now = Date.now();
-      const record: ProductionCacheRecord = {
-        ...descriptor,
-        recomputeCostMs: Math.max(1, Math.round(descriptor.recomputeCostMs ?? 100)),
-        allowCrossEpisodeReuse: descriptor.allowCrossEpisodeReuse ?? true,
-        contentSha256: sha256Hex(payload),
-        sizeBytes: payload.byteLength,
-        relativePath,
-        createdAtMs: now,
-        lastAccessedAtMs: now,
-        hitCount: 0,
-      };
-
-      this.entries.set(descriptor.key, record);
+      const record = await this.writeEntryWithoutIndexPersist(descriptor, payload);
       await this.persistIndex();
       return record;
+    });
+  }
+
+  /** Write a batch of cache entries and persist the index once (#2722). */
+  async putMany(
+    items: ReadonlyArray<{ readonly descriptor: ProductionCacheDescriptor; readonly payload: Uint8Array }>,
+  ): Promise<ProductionCacheRecord[]> {
+    if (items.length === 0) return [];
+    return this.serializeMutation(async () => {
+      await this.open();
+      const records: ProductionCacheRecord[] = [];
+      for (const item of items) {
+        records.push(await this.writeEntryWithoutIndexPersist(item.descriptor, item.payload));
+      }
+      await this.persistIndex();
+      return records;
     });
   }
 
@@ -454,14 +488,20 @@ export class ProductionCacheManager {
     if (total <= this.maxBytes) return true;
 
     const now = Date.now();
-    // Weighted LRU + recompute-cost eviction: lower retention score is evicted first.
+    // Weighted LRU + category value + recompute-cost eviction (#2722 Q18):
+    // Disposable short previews always evict before high-value formal production outputs.
     const candidates = [...this.entries.values()]
       .filter((rec) => rec.key !== protectedKey)
       .sort((a, b) => {
+        if (Boolean(a.isPreview) !== Boolean(b.isPreview)) {
+          return a.isPreview ? -1 : 1;
+        }
         const ageA = Math.max(1, now - a.lastAccessedAtMs);
         const ageB = Math.max(1, now - b.lastAccessedAtMs);
-        const valueA = ((a.recomputeCostMs ?? 100) * (1 + a.hitCount * 0.5)) / ageA;
-        const valueB = ((b.recomputeCostMs ?? 100) * (1 + b.hitCount * 0.5)) / ageB;
+        const weightA = CATEGORY_EVICTION_WEIGHT[a.category] ?? 1;
+        const weightB = CATEGORY_EVICTION_WEIGHT[b.category] ?? 1;
+        const valueA = (weightA * (a.recomputeCostMs ?? 100) * (1 + a.hitCount * 0.5)) / ageA;
+        const valueB = (weightB * (b.recomputeCostMs ?? 100) * (1 + b.hitCount * 0.5)) / ageB;
         return valueA - valueB || a.lastAccessedAtMs - b.lastAccessedAtMs;
       });
 

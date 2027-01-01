@@ -6,7 +6,9 @@ import path from 'node:path';
 // One complete picture track or mixed edition. Individual GOPs have their
 // own, much smaller limit. A three-minute 4.8 Mbit/s delivery fits this slot.
 export const ENCODED_TRACK_BYTES = 128 * 1024 * 1024;
-const ttlMs = 24 * 60 * 60_000;
+// Valid derived checkpoints are managed by capacity/value eviction (#2722 Q18),
+// never dropped by a fixed 24-hour TTL. Only abandoned .pending temp files age out after 1 hour.
+const pendingTtlMs = 60 * 60_000;
 const validDigest = /^[0-9a-f]{64}$/u;
 const maximumMarkerBytes = 512;
 export type PictureProtection = Pick<Electron.SafeStorage, 'encryptStringAsync' | 'decryptStringAsync' | 'isEncryptionAvailable'>;
@@ -62,14 +64,14 @@ export class EncodedExportCheckpoint {
 
   /** Read-only hint for planning. Never authorizes publishing a track. */
   static async inspect(directory: string, byteLimit = ENCODED_TRACK_BYTES, includeExpired = false) {
+    void includeExpired;
     const video = path.join(directory, 'silent.track');
     const marker = path.join(directory, 'silent.json');
     try {
       const dir = await lstat(directory);
       if (!dir.isDirectory() || dir.isSymbolicLink()) return;
       const record = await lstat(marker);
-      if (!record.isFile() || record.isSymbolicLink() || record.size > maximumMarkerBytes ||
-          (!includeExpired && Date.now() - record.mtimeMs > ttlMs)) return;
+      if (!record.isFile() || record.isSymbolicLink() || record.size > maximumMarkerBytes) return;
       const fd = await open(marker, 'r');
       let parsed: { priority?: unknown; owner?: unknown; key?: unknown; digest?: unknown; size?: unknown; proof?: unknown };
       try {
@@ -85,7 +87,7 @@ export class EncodedExportCheckpoint {
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
       const owner = typeof parsed.owner === 'string' && validDigest.test(parsed.owner) ? parsed.owner : undefined;
       const proof = typeof parsed.proof === 'string' && /^[a-zA-Z0-9+/]+={0,2}$/u.test(parsed.proof) ? parsed.proof : undefined;
-      return { owner, proof, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs, expiresAt: record.mtimeMs + ttlMs };
+      return { owner, proof, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs, expiresAt: Number.MAX_SAFE_INTEGER };
     } catch { return; }
   }
 
@@ -244,7 +246,7 @@ export class EncodedExportCheckpoint {
           original.size > Math.min(this.byteLimit, writeLimit)) return false;
       for (const pending of [temporary, pendingMarker]) {
         const old = await lstat(pending).catch(() => undefined);
-        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
+        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > pendingTtlMs) await unlink(pending);
       }
       signal.throwIfAborted();
       const mode = await stageTrack(source, temporary, independent);
@@ -302,7 +304,7 @@ export class EncodedExportCheckpoint {
       }
       for (const pending of [temporary, pendingMarker]) {
         const old = await lstat(pending).catch(() => undefined);
-        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
+        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > pendingTtlMs) await unlink(pending);
       }
       signal.throwIfAborted();
       const digest = precomputedDigest && validDigest.test(precomputedDigest)
