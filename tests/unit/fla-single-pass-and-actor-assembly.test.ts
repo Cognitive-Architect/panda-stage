@@ -14,6 +14,9 @@ import { FlaStructureIRSchema } from '../../src/shared/fla-import-api';
 import { preflightFlaBytesAsync } from '../../src/main/services/fla-import-preflight-service';
 import { parseFlaStructureSinglePass } from '../../src/main/services/fla-single-pass-structure';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
+import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
+import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
+import { assembleT01Actor } from '../../src/main/services/EpisodeCastService';
 import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-window-manager';
 import { SharedExpressionLibraryCache } from '../../src/main/services/shared-expression-library';
 import { createResvgFlaRasterizer } from '../../src/main/services/fla-resvg-rasterizer';
@@ -332,6 +335,44 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     bytes.writeUInt32LE(bytes.readUInt32LE(size) + 1, size);
     await writeFile(file, bytes);
     await expect(cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer })).rejects.toMatchObject({ code: 'MALFORMED_ARCHIVE' });
+  });
+
+  it('uses the scoped archive for real actor commits, keeping held frames and honoring the requested library binding across aliases', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-actor-'));
+    tempDirs.push(dir);
+    const sourcePath = path.join(dir, 'source.fla'), faceLibraryPath = path.join(dir, 'face.fla');
+    const zip = await JSZip.loadAsync(await buildSampleFlaBytes({ symbols: [{ name: 'pose', duration: 2 }] }));
+    const xml = await zip.file('LIBRARY/pose.xml')!.async('string');
+    const face = xml.match(/<DOMLayer\b[\s\S]+?<\/DOMLayer>/u)![0];
+    zip.file('LIBRARY/pose.xml', xml.replace(face, face.replace('脸', '抬手') + face + face.replace('脸', '身体')));
+    await writeFile(sourcePath, await zip.generateAsync({ type: 'uint8array' }));
+    await writeFile(faceLibraryPath, await buildExpressionLibraryFla());
+    const rasterizer = createResvgFlaRasterizer();
+    const flaImportService = new FlaImportService({ cancel: vi.fn() } as unknown as FlaParserWindowManager);
+    const renderSession = new FlaStaticSnapshotRenderSession({ rasterizer, sourceLookup: { getSource(sessionId) {
+      const session = flaImportService.getSession(sessionId);
+      return session?.sourceBytes ? { ...session, bytes: session.sourceBytes, sha256: session.ir.source.sha256,
+        basename: session.ir.source.basename, media: session.ir.media } : null;
+    } } });
+    const partPreviewService = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession });
+    const expressionLibraryCache = new SharedExpressionLibraryCache();
+    const extraFaceLibraryPath = path.join(dir, 'extra.fla');
+    const extra = await JSZip.loadAsync(await buildExpressionLibraryFla());
+    extra.file('LIBRARY/不屑.xml', (await extra.file('LIBRARY/开心.xml')!.async('string')).replaceAll('开心', '不屑'));
+    await writeFile(extraFaceLibraryPath, await extra.generateAsync({ type: 'uint8array' }));
+    for (const alias of ['sis_stand', 'unfamiliar']) {
+      const actor = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer, flaImportService, partPreviewService,
+        name: '陌生演员', poses: { [alias]: 'pose' }, projectRoot: path.join(dir, alias + '.pandastage'),
+        expressionLibraryCache, extraFaceLibraryPath, expressionNames: ['f_smug'] });
+      expect(actor.expressionIds.f_smug).toBeTruthy();
+      expect(actor.mouthPartId).toBeTruthy();
+      expect(actor.project.animations[0]?.frames).toHaveLength(2);
+      expect(actor.receipt.inspection).toMatchObject({ parser: 'saxes', symbolCount: 1, fallback: false });
+      expect(actor.receipt.drawing?.vectors).toBeGreaterThan(0);
+      expect(actor.receipt.drawing?.reused).toBeGreaterThan(0);
+      expect(actor.receipt.sampledPeakRssBytes).toBeGreaterThanOrEqual(actor.receipt.endRssBytes!);
+    }
+    partPreviewService.close();
   });
 
   it('rejects transformed/non-path SVGs in compileFlaShapeIrFromSvg and classifies omitted MovieClip placements + ActionScript in single-pass structure', async () => {

@@ -9,9 +9,7 @@ import {
 } from './fla-recovery-classifier.js';
 import type { FlaRecoveryClassification } from './fla-recovery-classifier.js';
 
-function initialTrace(
-  source: FlaSourceBytes,
-): FlaInspectionTrace {
+function initialTrace(source: FlaSourceBytes): FlaInspectionTrace {
   return {
     ingestMode: 'strict',
     recoveryApplied: false,
@@ -28,7 +26,6 @@ function initialTrace(
 function candidateReason(classification: FlaRecoveryClassification): string | undefined {
   return classification.reasonCodes.find((code) => code.startsWith('RECOVERY_'));
 }
-
 
 function rejected(code: FlaImportErrorCode, message: string, options: { trace: FlaInspectionTrace; diagnostics: FlaDiagnostic[] }) {
   return { ok: false as const, error: new FlaPreflightError(code, message), ...options };

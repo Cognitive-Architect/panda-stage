@@ -446,7 +446,7 @@ export async function parseFlaStructureSinglePass(
       }
       case 'Include': {
         const href = attrs.href?.trim();
-        if (href && /\.xml$/iu.test(href)) symbolHrefs.push(href);
+        if (!options.roots?.length && href && /\.xml$/iu.test(href)) symbolHrefs.push(href);
         break;
       }
       default:
@@ -468,40 +468,27 @@ export async function parseFlaStructureSinglePass(
   let buttonCount = 0;
   const movieClipSymbolNames = new Set<string>();
 
-  // Read referenced symbol XMLs (or fallback to all LIBRARY/*.xml if <symbols> omitted)
-  const seenSymbolPaths = new Set<string>();
-  const symbolCandidates: Array<{ entry: FlaArchiveEntry; href: string }> = [];
-  for (const href of symbolHrefs) {
-    const normalized = normalizeEntryKey(`LIBRARY/${href}`);
-    const entry = entryMap.get(normalized) ?? entryMap.get(normalizeEntryKey(href));
-    if (entry && !seenSymbolPaths.has(normalized)) {
-      seenSymbolPaths.add(normalized);
-      symbolCandidates.push({ entry, href });
-    }
-  }
-  if (symbolCandidates.length === 0) {
-    for (const entry of preflight.entries) {
-      const key = normalizeEntryKey(entry.name);
-      if (key.startsWith('library/') && key.endsWith('.xml') && !seenSymbolPaths.has(key)) {
-        seenSymbolPaths.add(key);
-        symbolCandidates.push({ entry, href: entry.name.replace(/^LIBRARY\//iu, '') });
-      }
-    }
-  }
-
   // Follow nested placements on every exposure of the selected poses. An unresolved
   // alias requires the full compatibility parser, never a partial actor.
-  const pending = options.roots?.length ? [] as typeof symbolCandidates : symbolCandidates;
+  const pending: Array<{ entry: FlaArchiveEntry; href: string }> = [];
   const queued = new Set<FlaArchiveEntry>();
-  const enqueue = (name: string) => {
-    const href = name + '.xml';
-    const entry = entryMap.get(normalizeEntryKey('LIBRARY/' + href));
-    if (!entry) throw new Error('Unresolved actor symbol: ' + name);
+  const enqueue = (href: string) => {
+    const entry = entryMap.get(normalizeEntryKey('LIBRARY/' + href)) ?? entryMap.get(normalizeEntryKey(href));
+    if (!entry) throw new Error('Unresolved symbol in FLA structure: ' + href);
     if (queued.has(entry)) return;
     queued.add(entry);
     pending.push({ entry, href });
   };
-  for (const root of options.roots ?? []) enqueue(root);
+  if (options.roots?.length) {
+    for (const root of options.roots) enqueue(root + '.xml');
+  } else if (symbolHrefs.length) {
+    for (const href of symbolHrefs) enqueue(href);
+  } else {
+    for (const entry of preflight.entries) {
+      const key = normalizeEntryKey(entry.name);
+      if (key.startsWith('library/') && key.endsWith('.xml')) enqueue(entry.name.replace(/^LIBRARY\//iu, ''));
+    }
+  }
   for (const { entry, href } of pending) {
     signal?.throwIfAborted();
     const xml = await readFlaArchiveEntryTextAsync(preflight.bytes, entry);
@@ -510,7 +497,7 @@ export async function parseFlaStructureSinglePass(
     const symParsed = await parseTimelinesFromXml(xml, `${preflight.sha256}:sym:${defaultSymName}`, bitmapIdByName, soundIdByName, options, signal);
     if (options.roots?.length) {
       for (const timeline of symParsed.timelines) for (const layer of timeline.layers) {
-        for (const frame of layer.frames) for (const instance of frame.symbolInstances) enqueue(instance.libraryItemName);
+        for (const frame of layer.frames) for (const instance of frame.symbolInstances) enqueue(instance.libraryItemName + '.xml');
       }
     }
     const symName = symParsed.symbolName ?? defaultSymName;

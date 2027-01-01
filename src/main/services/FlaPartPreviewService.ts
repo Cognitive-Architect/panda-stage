@@ -2086,7 +2086,7 @@ export class FlaPartPreviewService {
     ) {
       return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'The Graphic Definition frame count or source frame rate is not verified.' };
     }
-    const actorPass = Boolean(options?.onActorDrawing);
+    const actorPass = Boolean(source.actorSource);
     const captured = new Map<number, {
       displayList: FlaResolvedDisplayList;
       shapeBlocks: ReadonlyMap<string, string>;
@@ -2142,19 +2142,22 @@ export class FlaPartPreviewService {
     let requiresFullFrame = false;
     let failedIsolationFrameIndex: number | undefined;
     let anyFrameHasPartialFidelityFeatures = false;
+    let lastDrawn: (typeof frames)[number] | undefined;
     for (let ordinal = 0; ordinal < frameCount; ordinal += 1) {
       if (!execution.shouldContinue()) return interrupted();
       // A held shape does not need SVG composition again. Nested playheads and
       // tweens still resolve at their authored times. Preserve the frame slots.
-      const previous = frames.at(-1);
-      if (actorPass && previous && !descriptor.hasNestedSymbol &&
+      const previous = lastDrawn;
+      if (actorPass && previous && !descriptor.hasNestedSymbol && !sourceLayerEvidence.rows.length && !sourceLayerEvidence.omitted &&
           descriptor.frameSpanIndex.layers.every(layer => !layer.visible || layer.spans.some(span =>
             span.index < ordinal && ordinal < span.endExclusive && span.tweenType === 'none'))) {
         expandedBytes += previous.byteLength;
         if (expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes) {
           return { ok: false, code: 'RENDER_FAILED', message: 'Held frames exceed the bounded SVG asset bytes.' };
         }
-        frames.push({ ...previous, ordinal, sourceFrameIndex: ordinal, get svg() { return previous.svg; } });
+        const { byteLength, sha256, width, height, sourceViewport } = previous;
+        frames.push({ ordinal, sourceFrameIndex: ordinal, get svg() { return previous.svg; },
+          byteLength, sha256, width, height, sourceViewport });
         reused++;
         continue;
       }
@@ -2255,6 +2258,7 @@ export class FlaPartPreviewService {
         height: finalHeight,
         sourceViewport: { ...viewport },
       });
+      lastDrawn = frames.at(-1);
       await execution.yieldToEventLoop();
     }
     let groupEditPreview: FlaGraphicGroupEditPreview | undefined;

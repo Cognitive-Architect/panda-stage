@@ -204,7 +204,7 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
   });
   const poseLayers: NonNullable<EpisodeCastReceipt['poseLayers']> = {};
   const face = actor.parts.find(p => p.partId === actor.faceBinding?.targetPartId)?.visualSource;
-  let reference;
+  let reference: ReturnType<typeof nativeActionFaceFromVisual>;
   for (const [name, pose] of Object.entries(poses)) {
     const definition = project.animations.find(item => item.id === pose.animationId);
     if (!definition || !isFlaGraphicDefinition(definition)) continue;
