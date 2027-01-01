@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
+import { EpisodeCompileMixedSheetSchema } from '../../src/shared/episode-compile-sheet';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import * as mixedEpisode from '../../src/domain/scene/mixedEpisodeCompile';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
@@ -527,6 +528,16 @@ it('rejects stale occurrence order and never applies a renamed shared shot as a 
   expect(run({ ...input, shots: [{ ...input.shots[0], script: '镜头：改共享源\n时长：2000ms' }, input.shots[1]] },
     'apply')).toMatchObject({ ok: false });
   expect(store.getSnapshot()).toBe(before);
+});
+
+it('accepts explicit reordering up to the same 128 shots as the update sheet', () => {
+  const { request } = structuralUpdate();
+  const shots = Array.from({ length: 128 }, (_, index) => ({ ...request.shots[1], key: 'pickup' + index }));
+  const shotOrder = shots.map(row => row.key).reverse();
+  const sheet = { ...request, shots, shotOrder };
+  expect(EpisodeCompileMixedSheetSchema.safeParse(sheet).success).toBe(true);
+  expect(EpisodeCompileMixedSheetSchema.safeParse({ ...sheet, shotOrder: [...shotOrder, shotOrder[0]] }).success).toBe(false);
+  expect(EpisodeCompileMixedSheetSchema.safeParse({ ...sheet, shots: [...shots, { ...shots[0], key: 'extra' }] }).success).toBe(false);
 });
 
 it('inserts a new shot at an explicit position, then permits a second reorder against that saved baseline', () => {

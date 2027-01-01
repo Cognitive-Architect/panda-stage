@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { DesktopScriptInputSchema } from './structured-script-input';
 import { GenesisAdaptationUpdateRequestSchema, GenesisSceneOverridesSchema } from './genesis-script-api';
 
+const maxShots = 128;
 const key = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
 const note = z.string().trim().min(1).max(2000);
 const reference = z.discriminatedUnion('kind', [
@@ -26,7 +27,7 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
   authorizationRefs: z.array(note).max(128),
   deliveryChecks: z.array(note).max(32),
   update: GenesisAdaptationUpdateRequestSchema.optional(),
-  shotOrder: z.array(key).min(2).max(64).optional(),
+  shotOrder: z.array(key).min(2).max(maxShots).optional(),
   moveOccurrence: z.strictObject({
     shotKey: key, referenceKey: key, expectedOrder: z.array(z.uuid()).min(1).max(2048),
     beforeOccurrenceId: z.uuid().nullable(),
@@ -40,7 +41,7 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     targetShotId: z.uuid().nullable().optional(),
     references: z.array(reference).max(128).refine(distinct, 'Duplicate reference key.').optional(),
     requirements: z.array(requirement).max(128).refine(distinct, 'Duplicate requirement key.').optional(),
-  })).min(1).max(128).refine(distinct, 'Duplicate shot key.'),
+  })).min(1).max(maxShots).refine(distinct, 'Duplicate shot key.'),
   previewShotKey: key.optional(),
 }).superRefine((sheet, ctx) => {
   if (sheet.operation === 'update' && (!sheet.update || sheet.expectedSourceOperationId === undefined))
