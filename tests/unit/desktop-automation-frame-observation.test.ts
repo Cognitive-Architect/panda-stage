@@ -292,7 +292,7 @@ describe('formal desktop frame observation', () => {
       const original = renderer.renderFrame.bind(renderer);
       renderer.renderFrame = async input => {
         const frame = await original(input);
-        return { ...frame, pngBytes: encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(255) }) };
+        return { ...frame, pngBytes: new Uint8Array(encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(255) })) };
       };
       const rows = shots.map(({ id }) => ({ shotId: id, frameIndex: project.fps,
         qa: { reviewedKeys: [] } as NonNullable<DesktopFrameObservationCommand['qa']> }));

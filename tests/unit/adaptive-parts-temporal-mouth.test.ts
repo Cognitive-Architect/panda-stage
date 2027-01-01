@@ -967,7 +967,7 @@ it('loops a shared talking animation on the clip clock and restores the current 
   })) };
   expect(at(150, stepped, configuredRest, {}).talkingAnimationElapsedMs).toBe('rest');
   expect(at(450, stepped, configuredRest, {}).talkingAnimationElapsedMs).toBe(350);
-  const muted = { ...stepped, audioClips: stepped.audioClips.map(clip => ({ ...clip, muted: true })) };
+  const muted = { ...stepped, audioClips: stepped.audioClips.map(clip => ({ ...clip, muted: true as const })) };
   expect(at(450, muted, configuredRest, {}).talkingAnimationElapsedMs).toBe('rest');
   const zero = { ...stepped, audioClips: stepped.audioClips.map(clip => ({ ...clip, volume: 0 })) };
   expect(at(450, zero, configuredRest, {}).talkingAnimationElapsedMs).toBe('rest');

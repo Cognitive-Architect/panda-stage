@@ -865,7 +865,7 @@ export class EpisodeProductionService {
       for (const [ordinal, assetId] of Object.entries(audio)) {
         if (!assetId) continue;
         const asset = prepared.project.assets.find(item => item.id === assetId);
-        if (!asset?.durationMs || !asset.sha256) continue;
+        if (asset?.kind !== 'audio' || !asset.durationMs || !asset.sha256) continue;
         await analyze(path.join(prepared.projectRoot, asset.relativePath), asset.sha256, asset.durationMs);
         const samples = await analyzed.get(asset.sha256);
         if (samples?.length) levels[Number(ordinal)] = samples;

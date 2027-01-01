@@ -1645,7 +1645,7 @@ it('fills only authorized missing readings, coalesces repeated speech and shares
 });
 
 it.each(['unlink-failed', 'revoked-after-unlink'])('preserves unverified shared bytes on %s', async failure => {
-  const root = await mkdtemp(path.join(tmpdir(), 'panda-episode-ownership-'));
+  const root = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'panda-episode-ownership-')));
   const from = path.join(root, 'assembly'), to = path.join(root, 'final');
   const { unlink } = await vi.importActual<typeof fsPromises>('node:fs/promises');
   const source = path.join(from, 'line.wav'), target = path.join(to, 'line.wav');

@@ -429,7 +429,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       continue;
     }
     if (result.project === initial) continue;
-    const confirmed = initial === finalProject ? result : evaluate(finalProject, i);
+    const confirmed: ReturnType<typeof evaluate> = initial === finalProject ? result : evaluate(finalProject, i);
     if (confirmed.blocked || !areJsonValuesEqual(confirmed.receipts, result.receipts)) { unsafe = true; continue; }
     finalProject = confirmed.project;
     const id = nativeShotRow(i)?.shotId;
