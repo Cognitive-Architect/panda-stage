@@ -552,6 +552,7 @@ export async function startDesktopAutomation(options: {
   seriesContinuity?: ReturnType<typeof createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   episodeProduction?: import('../services/EpisodeProductionService').EpisodeProductionService;
+  ensureEpisodeSession?: () => Promise<void>;
   openEpisodeEditor?: () => Promise<void>;
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -2623,6 +2624,15 @@ export async function startDesktopAutomation(options: {
         } else reply({ ok: true, data: await options.episodeProduction.runLegacy(command, libraryShelf, recoveryStore.episodeCompile) });
         return;
       }
+      // A worker only starts the shared session for an explicit initial open.
+      // Never infer a destination from a build receipt or re-open a stale edit.
+      if (command.name === 'project.open' && command.expected === null && options.ensureEpisodeSession && !options.getWindow()) {
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新读取桌面会话。')); return; }
+        socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+        try { await options.ensureEpisodeSession(); }
+        catch { reply(failure('UNAVAILABLE', '后台工程会话未就绪，请重新查询。')); return; }
+        if (socket.destroyed) return;
+      }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
       let finalCastingMedia: (() => Promise<boolean>) | undefined;
@@ -3142,6 +3152,11 @@ export async function startDesktopAutomation(options: {
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let library: { scope: string; visual: Awaited<ReturnType<typeof visualSearch.status>> } | undefined;
         const currentCommand = (name: string, context: EditorAvailability) => {
+          if (name === 'project.open' && !readyWindow && options.ensureEpisodeSession &&
+              options.allowWindowlessSeriesDelivery?.()) return {
+            name, category: 'lifecycle', requiresProject: false, requiresEditor: false, registered: true,
+            availability: { status: 'conditional', reason: 'EXPLICIT_INITIAL_PROJECT_OPEN_REQUIRED' },
+          };
           if (name === 'episode.produce' || name === 'episode.build') return {
             name, category: 'edit', requiresProject: false, requiresEditor: false, registered: true,
             availability: options.episodeProduction ? { status: 'conditional', reason: 'AUTHORIZED_SHEET_AND_DESTINATION_REQUIRED' }

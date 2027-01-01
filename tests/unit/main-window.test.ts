@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { createMainWindow } from '../../src/main/windows/main-window';
-import { launchEditor, prepareEditor } from '../../src/main/windows/start-editor';
+import { launchEditor, prepareEditor, prepareEpisodeSession } from '../../src/main/windows/start-editor';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
 const order = vi.hoisted(() => [] as string[]);
@@ -166,4 +166,28 @@ it('opens browser storage before signaling Main and still starts if storage is b
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('lazily binds an invisible production session and waits for its own subscribed main frame', async () => {
+  order.length = 0;
+  const bound = vi.fn();
+  const ready = vi.fn();
+  const opening = prepareEpisodeSession(bound).then(ready);
+  expect(bound).toHaveBeenCalledOnce();
+  expect(order).not.toContain('ready-to-show');
+  expect(order).not.toContain('show');
+  expect(navigate.mock.calls.at(-1)).toEqual([expect.any(String), { query: expect.objectContaining({ productionSession: '1' }) }]);
+  const [channel, call] = handshake.on.mock.calls.at(-1)!;
+  expect(channel).toBe(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED);
+  const event = { sender, senderFrame: (sender as { mainFrame: object }).mainFrame };
+  call({ ...event, sender: {} });
+  call({ ...event, senderFrame: {} });
+  call(event, { unwanted: true });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(ready).not.toHaveBeenCalled();
+  call(event);
+  await opening;
+  expect(ready).toHaveBeenCalledOnce();
+  expect(handshake.removeListener).toHaveBeenCalledWith(channel, call);
+  expect(order).not.toContain('show');
 });

@@ -1093,6 +1093,8 @@ For a multi-person video reference, both extraction commands accept optional `re
 
 明确以 `--episode-worker` 启动的会话，可在 `session.info` 的 `editorReady: false` 时使用相同的 `series.delivery`（明确的已保存来源和目标），以及 `export.queue` / `job.status` 查看、恢复和取消原队列任务。单独 `preview` 不提交；正式 `submit` 仍沿用冻结版和原队列的隐藏渲染器、编码及实际文件核验。启动普通编辑器、关闭或前台取图时仍让路；已冻结交付与当前编辑会话分开。此入口不替代需要活动工程的编辑命令，也不会打开完整编辑器。
 
+要接续制作，在同一后台会话明确调用 `project.open`（`sessionId`、`expected: null`、已授权副本的 `projectRoot`）。这一步按需加载隐藏的正式工程会话，不弹出工作台，也不从创建回执猜测路径。用 `query` 的 `target: {kind:"project"}` 取得当前 `session` 与 `revision`，按该版本执行 `episode.patch` 计划与更新；更新后重读版本，再做内联取图、`export.prepare` 或显式 `project.save`。导演接手用 `episode.produce`（MCP 用省略 mode 的 `episode.build`，带 `sessionId`、`operationId`、`action:{kind:"openEditor"}`），直接显示同一会话，保留未保存修改和撤销历史；不要重新打开磁盘副本。
+
 `series.delivery.retarget` 只处理单个暂停、失败或需处理的任务。新目标必须安全且不存在。 `mode:"frozen"` 保留原修订、素材和规格，即使源项目已有新编辑；若原来未冻结成功或冻结数据不可用，需以 `mode:"reprepare"` 和明确的 `expectedSavedAt` 选择保存版本。用同一 `operationId` 查询或重放不会再次投递，回执区别原冻结稿与重新准备，并保留原输出文件。取消的任务不得复活。
 
 ### OpenTimelineIO 交换

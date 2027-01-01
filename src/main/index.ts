@@ -51,7 +51,7 @@ import { FFmpegAdapter } from './services/FFmpegAdapter';
 import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
-import { registerAssetScheme, type StartingEditor } from './windows/start-editor';
+import { prepareEpisodeSession, registerAssetScheme, type StartingEditor } from './windows/start-editor';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { resolveMediaToolPaths } from './services/production-resources';
@@ -327,6 +327,7 @@ function bindEditorWindow(window: BrowserWindow, painted = false): void {
     arsenalForeground, recordForegroundInteraction, () => idleRendering?.stop());
   // Binding clears the previous editor's warmup. Queue the current one afterwards.
   if (painted) warm();
+  else if (episodeWorker) window.once('show', warm);
   else window.once('ready-to-show', warm);
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
@@ -1563,6 +1564,7 @@ async function initialize(): Promise<void> {
       render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
     } : undefined, flaEmbeddedVideoService ?? undefined);
   arsenalForeground.connect(blocked => libraryInspection.setQueueForegroundBlocked(blocked));
+  let openingSession: Promise<void> | undefined;
   let automation: Promise<() => void>;
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
@@ -1582,7 +1584,7 @@ async function initialize(): Promise<void> {
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
       ipcMain,
-      getWindow: () => mainWindow,
+      getWindow: () => openingSession ? null : mainWindow,
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
       directorReviews: performances,
@@ -1591,8 +1593,24 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       libraryVideo: libraryMedia,
       localDialogueRecognition,
+      ensureEpisodeSession: async () => {
+        if (openingSession) return openingSession;
+        if (!episodeWorker || mainWindow || quitting) return;
+        openingSession = prepareEpisodeSession(bindEditorWindow);
+        try { await openingSession; } finally { openingSession = undefined; }
+      },
       openEpisodeEditor: async () => {
-        if (!(episodeWorker || drainingEpisode) || mainWindow || quitting) return;
+        if (openingSession) await openingSession;
+        if (!(episodeWorker || drainingEpisode) || quitting) return;
+        if (mainWindow) {
+          if (episodeWorker && !mainWindow.isDestroyed()) {
+            // Adopt the same instance, including all unsaved work and Undo.
+            mainWindow.show();
+            episodeWorker = false;
+            void visualReuse.retryAfterWindowLoad();
+          }
+          return;
+        }
         const wasWorker = episodeWorker;
         episodeWorker = false;
         try {

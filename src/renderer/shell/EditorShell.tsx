@@ -4286,6 +4286,20 @@ export function EditorShell(): React.JSX.Element {
     },
   });
 
+  // Keep the formal project controller, History and automation hooks alive.
+  // Mount the panels once on handoff, never unmount them on later minimization.
+  const [productionOnly, setProductionOnly] = useState(() =>
+    new URLSearchParams(window.location.search).get('productionSession') === '1');
+  useEffect(() => {
+    if (!productionOnly) return;
+    window.pandaStage.desktopAutomation?.projectChanged?.();
+    const reveal = () => { if (!document.hidden) setProductionOnly(false); };
+    document.addEventListener('visibilitychange', reveal);
+    reveal();
+    return () => document.removeEventListener('visibilitychange', reveal);
+  }, [productionOnly]);
+  if (productionOnly) return <></>;
+
   const historicalCopyFeedback = pendingHistoricalCopies.current.size ? (
     <div className="recovery-prompt" data-testid="historical-copy-pending" role="status">
       <strong>待核对的历史副本（结果未知，不会重写）</strong>

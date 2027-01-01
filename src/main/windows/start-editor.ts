@@ -11,6 +11,38 @@ export function registerAssetScheme(): void {
 
 export type StartingEditor = (bind: (window: BrowserWindow, painted: boolean) => void) => Promise<void>;
 
+// An explicit project.open in worker mode needs the real session and History,
+// not the Dockview surface. Navigation alone can precede the automation hook.
+export async function prepareEpisodeSession(bind: (window: BrowserWindow) => void): Promise<void> {
+  let editor: BrowserWindow | undefined;
+  let ready!: () => void;
+  const subscribed = new Promise<void>(resolve => { ready = resolve; });
+  const changed = (event: IpcMainEvent, ...args: unknown[]) => {
+    if (!args.length && editor && !editor.isDestroyed() && event.sender === editor.webContents &&
+        event.senderFrame === editor.webContents.mainFrame) ready();
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('后台工程会话启动超时。')), 15_000);
+  });
+  ipcMain.on(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, changed);
+  try {
+    const loaded = createMainWindow({ productionSession: true, onCreated(window) {
+      editor = window;
+      bind(window);
+    } });
+    await Promise.race([Promise.all([loaded, subscribed]), deadline]);
+    if (!editor || editor.isDestroyed()) throw new Error('后台工程会话已关闭。');
+  } catch (error) {
+    // No automation command can reach this unready session.
+    if (editor && !editor.isDestroyed()) editor.destroy();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    ipcMain.removeListener(IPC_CHANNELS.DESKTOP_AUTOMATION_CHANGED, changed);
+  }
+}
+
 // Only the installed Windows editor uses this overlap. It loads the same local
 // document as normal. The hidden page has no trusted sender or working calls
 // until the registered services and the native close guard own this window.
