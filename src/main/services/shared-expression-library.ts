@@ -238,7 +238,16 @@ export class SharedExpressionLibraryCache {
       options.assertSourceAccess,
       options.signal,
     );
-    const bundleKey = `extra:${library.sourceSha256}:${options.prefix}`;
+    const matchingCrops = options.crops.filter((crop) => crop.alias.startsWith(options.prefix));
+    const cropsKey = createHash('sha256')
+      .update(
+        JSON.stringify(
+          matchingCrops.map((crop) => [crop.alias, crop.symbol, crop.first, crop.after ?? null, crop.box]),
+        ),
+      )
+      .digest('hex')
+      .slice(0, 16);
+    const bundleKey = `extra:${library.sourceSha256}:${options.prefix}:${cropsKey}`;
     const cached = this.bundlesByKey.get(bundleKey);
     if (cached) {
       this.memoryHits += 1;

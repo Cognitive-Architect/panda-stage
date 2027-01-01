@@ -260,4 +260,37 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     expect(third.sourceSha256).not.toBe(first.sourceSha256);
     expect(exprCache.getStats().archiveParses).toBe(2);
   });
+
+  it('rejects transformed/non-path SVGs in compileFlaShapeIrFromSvg and classifies omitted MovieClip placements + ActionScript in single-pass structure', async () => {
+    expect(
+      compileFlaShapeIrFromSvg('<svg viewBox="0 0 100 100"><g transform="scale(2)"><path d="M0 0L10 10Z"/></g></svg>'),
+    ).toBeUndefined();
+    expect(
+      compileFlaShapeIrFromSvg('<svg viewBox="0 0 100 100"><rect x="0" y="0" width="10" height="10"/></svg>'),
+    ).toBeUndefined();
+
+    const zip = new JSZip();
+    zip.file(
+      'DOMDocument.xml',
+      `<DOMDocument width="100" height="100">
+        <symbols><Include href="ClipA.xml"/></symbols>
+        <timelines><DOMTimeline name="Scene 1"><layers><DOMLayer name="L1"><frames>
+          <DOMFrame index="0" duration="1"><Actionscript><script>stop();</script></Actionscript><elements>
+            <DOMSymbolInstance libraryItemName="ClipA"/>
+          </elements></DOMFrame>
+        </frames></DOMLayer></layers></DOMTimeline></timelines>
+      </DOMDocument>`,
+    );
+    zip.file(
+      'LIBRARY/ClipA.xml',
+      `<DOMSymbolItem name="ClipA"><timeline><DOMTimeline name="ClipA"><layers><DOMLayer name="L1"><frames>
+        <DOMFrame index="0" duration="1"><elements/></DOMFrame>
+      </frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>`,
+    );
+    const bytes = Uint8Array.from(await zip.generateAsync({ type: 'uint8array' }));
+    const preflight = await preflightFlaBytesAsync({ bytes, basename: 'mc.fla', sourcePath: 'mc.fla' }, new AbortController().signal);
+    const ir = await parseFlaStructureSinglePass(preflight, new AbortController().signal);
+    expect(ir.timelines[0]?.layers[0]?.frames[0]?.symbolInstances?.[0]?.symbolType).toBe('movieclip');
+    expect(ir.compatibility.some((c) => c.feature === 'actionscript' && c.status === 'unsupported')).toBe(true);
+  });
 });

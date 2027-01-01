@@ -7,7 +7,10 @@ import {
   FlaStructureIRSchema,
   type FlaStructureIR,
 } from '../../shared/fla-import-api';
-import { xflDefinitionSymbolType } from '../../shared/fla-xfl-symbol-type';
+import {
+  xflDefinitionSymbolType,
+  xflPlacementSymbolType,
+} from '../../shared/fla-xfl-symbol-type';
 import {
   readFlaArchiveEntryTextAsync,
   type FlaArchiveEntry,
@@ -45,6 +48,8 @@ type MutableFrame = {
   };
   symbolInstances: Array<{
     libraryItemName: string;
+    rawSymbolType: string | undefined;
+    hasGraphicPlaybackAttributes: boolean;
     symbolType: 'graphic' | 'movieclip' | 'button';
     loop: 'loop' | 'play once' | 'single frame';
     displaySlot?: string;
@@ -94,11 +99,6 @@ function parsePlaybackMode(raw: string | undefined): 'loop' | 'play once' | 'sin
   return 'loop';
 }
 
-function parseSymbolType(raw: string | undefined): 'graphic' | 'movieclip' | 'button' {
-  if (raw === 'graphic' || raw === 'button' || raw === 'movieclip') return raw;
-  return 'graphic';
-}
-
 function parseSoundSync(raw: string | undefined): 'event' | 'start' | 'stop' | 'stream' {
   if (raw === 'start' || raw === 'stop' || raw === 'stream') return raw;
   return 'event';
@@ -108,6 +108,8 @@ interface ParsedTimelineResult {
   readonly timelines: MutableTimeline[];
   readonly tweenCount: number;
   readonly hasActionScript: boolean;
+  readonly symbolName?: string;
+  readonly symbolTypeAttr?: string;
 }
 
 function parseTimelinesFromXml(
@@ -118,6 +120,9 @@ function parseTimelinesFromXml(
 ): ParsedTimelineResult {
   const parser = new SaxesParser({ xmlns: false });
   const timelines: MutableTimeline[] = [];
+  let symbolName: string | undefined;
+  let symbolTypeAttr: string | undefined;
+  let capturedSymbolRoot = false;
   let currentTimeline: MutableTimeline | null = null;
   let currentLayer: MutableLayer | null = null;
   let currentFrame: MutableFrame | null = null;
@@ -133,6 +138,14 @@ function parseTimelinesFromXml(
   parser.on('opentag', (node) => {
     const attrs = node.attributes as Record<string, string | undefined>;
     switch (node.name) {
+      case 'DOMSymbolItem': {
+        if (!capturedSymbolRoot) {
+          if (attrs.name?.trim()) symbolName = attrs.name.trim();
+          symbolTypeAttr = attrs.symbolType;
+          capturedSymbolRoot = true;
+        }
+        break;
+      }
       case 'DOMTimeline': {
         const name = (attrs.name ?? `Timeline ${timelineOrd + 1}`).slice(0, 500);
         currentTimeline = {
@@ -234,9 +247,14 @@ function parseTimelinesFromXml(
         const firstFrame = parseIntNonNeg(attrs.firstFrame);
         const lastFrame = parseIntNonNeg(attrs.lastFrame);
         const instanceName = attrs.name?.trim();
+        const hasGraphicPlaybackAttributes = Boolean(
+          attrs.loop !== undefined || attrs.firstFrame !== undefined || attrs.lastFrame !== undefined,
+        );
         currentFrame.symbolInstances.push({
           libraryItemName: libName.slice(0, 500),
-          symbolType: parseSymbolType(attrs.symbolType),
+          rawSymbolType: attrs.symbolType,
+          hasGraphicPlaybackAttributes,
+          symbolType: xflPlacementSymbolType(attrs.symbolType, hasGraphicPlaybackAttributes, false),
           loop: parsePlaybackMode(attrs.loop),
           ...(instanceName ? { instanceName } : {}),
           ...(firstFrame !== undefined ? { firstFrame } : {}),
@@ -267,7 +285,7 @@ function parseTimelinesFromXml(
   });
 
   parser.write(xml).close();
-  return { timelines, tweenCount, hasActionScript };
+  return { timelines, tweenCount, hasActionScript, symbolName, symbolTypeAttr };
 }
 
 /**
@@ -425,9 +443,11 @@ export async function parseFlaStructureSinglePass(
   }> = [];
 
   let totalTweenCount = mainParsed.tweenCount;
+  let totalHasActionScript = preflight.containsActionScript || mainParsed.hasActionScript;
   let movieClipCount = 0;
   let graphicCount = 0;
   let buttonCount = 0;
+  const movieClipSymbolNames = new Set<string>();
 
   // Read referenced symbol XMLs (or fallback to all LIBRARY/*.xml if <symbols> omitted)
   const seenSymbolPaths = new Set<string>();
@@ -453,28 +473,18 @@ export async function parseFlaStructureSinglePass(
   for (const { entry, href } of symbolCandidates) {
     signal?.throwIfAborted();
     const xml = await readFlaArchiveEntryTextAsync(preflight.bytes, entry);
-    let symName = href.replace(/\.xml$/iu, '');
-    let symTypeAttr: string | undefined;
-    const headParser = new SaxesParser({ xmlns: false });
-    let capturedRoot = false;
-    headParser.on('opentag', (node) => {
-      if (capturedRoot) return;
-      if (node.name === 'DOMSymbolItem') {
-        const attrs = node.attributes as Record<string, string | undefined>;
-        if (attrs.name?.trim()) symName = attrs.name.trim();
-        symTypeAttr = attrs.symbolType;
-        capturedRoot = true;
-      }
-    });
-    headParser.write(xml).close();
-
-    const symbolType = xflDefinitionSymbolType(symTypeAttr);
-    if (symbolType === 'movieclip') movieClipCount += 1;
-    else if (symbolType === 'button') buttonCount += 1;
+    const defaultSymName = href.replace(/\.xml$/iu, '');
+    const symParsed = parseTimelinesFromXml(xml, `${preflight.sha256}:sym:${defaultSymName}`, bitmapIdByName, soundIdByName);
+    const symName = symParsed.symbolName ?? defaultSymName;
+    const symbolType = xflDefinitionSymbolType(symParsed.symbolTypeAttr);
+    if (symbolType === 'movieclip') {
+      movieClipCount += 1;
+      movieClipSymbolNames.add(symName);
+    } else if (symbolType === 'button') buttonCount += 1;
     else graphicCount += 1;
 
-    const symParsed = parseTimelinesFromXml(xml, `${preflight.sha256}:sym:${symName}`, bitmapIdByName, soundIdByName);
     totalTweenCount += symParsed.tweenCount;
+    if (symParsed.hasActionScript) totalHasActionScript = true;
     const firstTl = symParsed.timelines[0];
     symbolTimelines.push({
       name: symName.slice(0, 500),
@@ -512,7 +522,23 @@ export async function parseFlaStructureSinglePass(
       duration: frame.duration,
       instances: frame.instances,
       ...(frame.sound ? { sound: frame.sound } : {}),
-      ...(frame.symbolInstances.length > 0 ? { symbolInstances: frame.symbolInstances } : {}),
+      ...(frame.symbolInstances.length > 0
+        ? {
+            symbolInstances: frame.symbolInstances.map((inst) => ({
+              libraryItemName: inst.libraryItemName,
+              symbolType: xflPlacementSymbolType(
+                inst.rawSymbolType,
+                inst.hasGraphicPlaybackAttributes,
+                movieClipSymbolNames.has(inst.libraryItemName),
+              ),
+              loop: inst.loop,
+              ...(inst.displaySlot ? { displaySlot: inst.displaySlot } : {}),
+              ...(inst.instanceName ? { instanceName: inst.instanceName } : {}),
+              ...(inst.firstFrame !== undefined ? { firstFrame: inst.firstFrame } : {}),
+              ...(inst.lastFrame !== undefined ? { lastFrame: inst.lastFrame } : {}),
+            })),
+          }
+        : {}),
     }));
 
   const normalizedTimelines = mainParsed.timelines.map((tl) => ({
@@ -555,6 +581,13 @@ export async function parseFlaStructureSinglePass(
         status: 'exact',
         reason: 'Parsed in-process from preflighted archive entries without hidden parser window.',
       },
+      ...(totalHasActionScript
+        ? [{
+            feature: 'actionscript',
+            status: 'unsupported' as const,
+            reason: 'ActionScript code blocks are ignored during import.',
+          }]
+        : []),
     ],
     summary: {
       placedInstanceCount,

@@ -65,14 +65,15 @@ export {
 
 export function executeAsyncQueuedDesktopAutomation(input: {
   readonly request: DesktopAutomationRendererRequest;
-  readonly expired: boolean;
-  readonly state: DesktopAutomationAsyncEditorState;
+  readonly getState: () => DesktopAutomationAsyncEditorState;
   readonly bridge: NonNullable<NonNullable<typeof window.pandaStage>['desktopAutomation']>;
   readonly canCommit: () => boolean;
   readonly canCommitLifecycle: () => boolean;
 }): Promise<DesktopAutomationResult> {
-  const { request, expired, state, bridge, canCommit, canCommitLifecycle } = input;
-  const { genesisScript, lifecycle, syncAssetImport } = state;
+  const { request, getState, bridge, canCommit, canCommitLifecycle } = input;
+  const expired = Date.now() >= request.deadlineMs;
+  const initialState = getState();
+  const { genesisScript, lifecycle, syncAssetImport } = initialState;
   const name = request.command.name;
 
   const asynchronous = !expired && (request.command.name === 'episode.compile' && request.command.sheet.version === 1 || request.command.name === 'episode.retake' ||
@@ -80,11 +81,12 @@ export function executeAsyncQueuedDesktopAutomation(input: {
       (request.command.name === 'dialogue.schedule.plan' || request.command.name === 'dialogue.schedule.apply') &&
         request.command.recordingFit === 'existing-gaps')
     ? prepareEpisodeAudio(request, request.command, canCommit,
-        (episodeAudioMs, recordingSteps) => executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, state.previewDraft))
+        (episodeAudioMs, recordingSteps) => executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, getState().previewDraft))
     : request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
       && request.command.action.observeAfter && syncAssetImport
     ? (async () => {
-        const result = executeDesktopAutomationEdit(request, state.previewDraft, state.readPreviewGeneration);
+        const current = getState();
+        const result = executeDesktopAutomationEdit(request, current.previewDraft, current.readPreviewGeneration);
         const snapshot = editorProjectStore.getSnapshot();
         if (result.ok && result.data.status === 'confirmed' && snapshot && snapshot.revision === result.data.revision) {
           try { await syncAssetImport(snapshot); } catch { /* Main still verifies the revision before capture. */ }
@@ -107,44 +109,48 @@ export function executeAsyncQueuedDesktopAutomation(input: {
           if (!assetId) throw Error('音效原件不明确。');
           await verifyCreativeIntentAudio(snapshot, assetId);
           if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程或编辑授权已变化。');
-          return executeDesktopAutomation(request, state.previewDraft, assetId, undefined, undefined, undefined, 'static', state.readPreviewGeneration);
+          const current = getState();
+          return executeDesktopAutomation(request, current.previewDraft, assetId, undefined, undefined, undefined, 'static', current.readPreviewGeneration);
         } catch (error) {
           return { ok: false as const, code: 'COMMAND_FAILED' as const, message: error instanceof Error ? error.message : '原件核对失败。' };
         }
       })()
     : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'artwork-return-impact'
-    ? readArtworkGrips(request.command.action.input, executeDesktopAutomation(request, state.previewDraft), window.pandaStage.assets)
+    ? readArtworkGrips(request.command.action.input, executeDesktopAutomation(request, getState().previewDraft), window.pandaStage.assets)
     : !expired && (request.command.name === 'audio.mix.preview' || request.command.name === 'audio.mix.apply' ||
       request.command.name === 'audio.marker.remove' || request.command.name === 'audio.search' || request.command.name === 'audio.event.preview' || request.command.name === 'audio.event.apply')
-    ? executeRecordingCommand(request, request.command, state.previewDraft, canCommit)
+    ? executeRecordingCommand(request, request.command, getState().previewDraft, canCommit)
     : !expired && request.command.name === 'audio.onset'
     ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)
     : request.command.name === 'dialogue.recording-review.decide'
-    ? executeRecordingDecision(request, request.command, window.pandaStage.assets, canCommit, state.previewDraft)
+    ? executeRecordingDecision(request, request.command, window.pandaStage.assets, canCommit, getState().previewDraft)
     : request.command.name === 'dialogue.script-line.voice.preview' || request.command.name === 'dialogue.script-line.voice.apply'
-    ? executeDesktopScriptLineVoiceRevision(request, request.command, window.pandaStage.assets, canCommit, state.previewDraft)
+    ? executeDesktopScriptLineVoiceRevision(request, request.command, window.pandaStage.assets, canCommit, getState().previewDraft)
     : request.command.name === 'dialogue.voice.splice.preview' || request.command.name === 'dialogue.edit' &&
       (request.command.edit.kind === 'voice.splice' || request.command.edit.kind === 'voice.splice.restore')
-    ? executeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit, state.previewDraft)
+    ? executeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit, getState().previewDraft)
     : request.command.name === 'dialogue.voice.splice.analyze'
     ? analyzeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit)
     : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'voice-audition'
     ? prepareDesktopVoiceAudition(request, request.command, request.command.action, window.pandaStage.assets, canCommit,
-      calibrated => executeDesktopAutomation(calibrated, state.previewDraft, undefined, undefined, true))
+      calibrated => executeDesktopAutomation(calibrated, getState().previewDraft, undefined, undefined, true))
     : request.command.name === 'asset.import' && syncAssetImport
     ? executeDesktopAssetImport(request, request.command, bridge, syncAssetImport, canCommit)
     : request.command.name === 'review.occlusion.check'
     ? runRegionOcclusionSource(request, request.command, window.pandaStage.assets,
-      (command, unavailable) => executeDesktopAutomation({ ...request, command }, state.previewDraft, undefined, undefined, undefined, unavailable, state.autoCameraEnabled ? 'speaker-focus' : 'static'))
+      (command, unavailable) => {
+        const current = getState();
+        return executeDesktopAutomation({ ...request, command }, current.previewDraft, undefined, undefined, undefined, unavailable, current.autoCameraEnabled ? 'speaker-focus' : 'static');
+      })
     : request.command.name === 'graphic.palette.plan' || request.command.name === 'graphic.palette.apply'
     ? runDesktopGraphicPalette(request, request.command, window.pandaStage.assets, canCommit)
     : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'
     ? runDesktopNativeBitmapTrace(request, request.command, window.pandaStage.assets, canCommit)
     : name === 'graphic.native.boolean' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.import'
-    ? executeDesktopNativeGeometry(request, canCommit, state.previewDraft)
+    ? executeDesktopNativeGeometry(request, canCommit, getState().previewDraft)
     : request.command.name === 'graphic.shape.edit'
     ? runDesktopGraphicShapeSource(request, request.command, window.pandaStage.assets,
-      svg => executeDesktopAutomation(request, state.previewDraft, undefined, svg), canCommit)
+      svg => executeDesktopAutomation(request, getState().previewDraft, undefined, svg), canCommit)
     : request.command.name === 'asset.delete' && syncAssetImport
     ? executeDesktopAssetDelete(request, request.command, window.pandaStage.assets, syncAssetImport, canCommit)
     : syncAssetImport && (request.command.name === 'resource.source' || request.command.name === 'resource.preview' || request.command.name === 'resource.apply')
@@ -176,22 +182,26 @@ export function executeAsyncQueuedDesktopAutomation(input: {
       : genesisScript && (name === 'visual.plan' || name === 'visual.apply' || name === 'visual.supplement')
         ? executeGenesisVisualCommand(request, genesisScript, canCommit)
       : (name === 'arrangement.apply' || name === 'arrangement.plan')
-        ? executeVerifiedCreativeIntentBinding(request, canCommit, state.previewDraft)
+        ? executeVerifiedCreativeIntentBinding(request, canCommit, getState().previewDraft)
         : name === 'completion.plan' || name === 'completion.apply'
           ? executeGenesisCompletionCommand(request, canCommit)
         : isAutoRigDesktopCommand(request.command)
           ? runDesktopAutoRigCommand(request.command, request, canCommit)
-          : prepareDesktopFaceBinding(request, canCommit, prepared => executeDesktopAutomationEdit(
-              prepared, state.previewDraft, state.readPreviewGeneration, state.closePreview,
-            ));
+          : prepareDesktopFaceBinding(request, canCommit, prepared => {
+              const current = getState();
+              return executeDesktopAutomationEdit(
+                prepared, current.previewDraft, current.readPreviewGeneration, current.closePreview,
+              );
+            });
 
   if (asynchronous) return asynchronous;
+  const current = getState();
   return Promise.resolve(
     executeDesktopAutomationEdit(
       request,
-      state.previewDraft,
-      state.readPreviewGeneration,
-      state.closePreview,
+      current.previewDraft,
+      current.readPreviewGeneration,
+      current.closePreview,
     ),
   );
 }

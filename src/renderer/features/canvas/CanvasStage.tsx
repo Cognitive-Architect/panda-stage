@@ -3105,18 +3105,10 @@ export function CanvasStage({
   if (!adaptivePreviewQualityRef.current) {
     adaptivePreviewQualityRef.current = new AdaptivePreviewQualityController();
   }
-  const [adaptivePreviewScale, setAdaptivePreviewScale] = useState<number>(1);
   useEffect(() => {
     directPainterRef.current?.clearCaches(false);
     adaptivePreviewQualityRef.current?.reset();
-    setAdaptivePreviewScale(1);
   }, [projectInstanceId, currentShotId]);
-  useEffect(() => {
-    if (!playbackActive && !timelineScrubbing) {
-      adaptivePreviewQualityRef.current?.settle();
-      setAdaptivePreviewScale(1);
-    }
-  }, [playbackActive, timelineScrubbing]);
   useEffect(() => () => {
     directPainterRef.current?.dispose();
     directPainterRef.current = null;
@@ -3126,12 +3118,10 @@ export function CanvasStage({
       ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
       : editorCanvasPixelRatio;
   const activeMotion = playbackActive || timelineScrubbing;
+  if (!activeMotion) {
+    adaptivePreviewQualityRef.current.settle();
+  }
   const adaptiveContext = { activeMotion, lightPlayback: Boolean(viewport.lightPlayback) };
-  // adaptivePreviewScale triggers re-evaluation after heavy/fast frame streaks.
-  const directPixelRatio = adaptivePreviewScale > 0
-    ? adaptivePreviewQualityRef.current.resolvePixelRatio(fullPixelRatio, adaptiveContext)
-    : fullPixelRatio;
-  const previewRasterScale = adaptivePreviewQualityRef.current.resolveRasterScale(adaptiveContext);
   useLayoutEffect(() => {
     const canvas = directCanvasRef.current;
     if (!activeMotion || !directPlaybackActive || !canvas) return;
@@ -3149,6 +3139,9 @@ export function CanvasStage({
       if (konvaCanvas) delete konvaCanvas.dataset.stageContent;
       directCanvas.dataset.stageContent = 'true';
       const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
+      const controller = adaptivePreviewQualityRef.current!;
+      const directPixelRatio = controller.resolvePixelRatio(fullPixelRatio, adaptiveContext);
+      const previewRasterScale = controller.resolveRasterScale(adaptiveContext);
       const options = {
         camera: displayCamera ?? null,
         backgroundColor: displayCamera ? 'black' : '#111914',
@@ -3167,13 +3160,8 @@ export function CanvasStage({
         const paintStartMs = performance.now();
         paint(painter, directCanvas, directStagePlan.model, options);
         const paintDurationMs = performance.now() - paintStartMs;
-        const nextScale = adaptivePreviewQualityRef.current!.recordFrameDuration(paintDurationMs, {
-          activeMotion,
-          lightPlayback: Boolean(viewport.lightPlayback),
-        });
-        if (nextScale !== adaptivePreviewScale) {
-          setAdaptivePreviewScale(nextScale);
-        }
+        // Record into the ref for subsequent frames without triggering a synchronous double-paint.
+        controller.recordFrameDuration(paintDurationMs, adaptiveContext);
       }
       lastPlayback.current = frame ? { canvas: directCanvas, paint, frame } : null;
     } else {
@@ -3185,7 +3173,7 @@ export function CanvasStage({
       }
     }
     prevDirectPlaybackActiveRef.current = directPlaybackActive;
-  }, [activeCaptions, activeMotion, adaptivePreviewScale, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera, occlusionSplit, paint, previewRasterScale, viewport.lightPlayback]);
+  }, [activeCaptions, activeMotion, directPlaybackActive, directStagePlan, displayCamera, fullPixelRatio, occlusionSplit, paint, viewport.lightPlayback]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}

@@ -69,3 +69,4 @@ export * from './services/CharacterMotionService';
 export * from './services/LayerMotionService';
 export * from './layout';
 export * from './scene';
+export * from './fla-shape-ir';

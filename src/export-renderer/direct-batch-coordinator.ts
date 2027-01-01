@@ -24,9 +24,34 @@ type AvcVideoEncoderConfig = VideoEncoderConfig & {
 
 const MAX_BATCH_WORKERS = 8;
 
+let cachedGpuRendererToken: string | undefined;
+
+function probeGpuRendererToken(): string {
+  if (cachedGpuRendererToken !== undefined) return cachedGpuRendererToken;
+  try {
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const probe = new OffscreenCanvas(1, 1);
+      const gl = probe.getContext('webgl') ?? probe.getContext('webgl2');
+      if (gl) {
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        if (ext) {
+          const vendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? '');
+          const renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '');
+          cachedGpuRendererToken = `${vendor}/${renderer}`;
+          return cachedGpuRendererToken;
+        }
+      }
+    }
+  } catch {
+    // Headless / test environments without WebGL cleanly omit GPU token.
+  }
+  cachedGpuRendererToken = 'no-webgl';
+  return cachedGpuRendererToken;
+}
+
 function currentEnvironmentFingerprint(): string {
   if (typeof navigator === 'undefined') return 'node-default';
-  return `${navigator.userAgent}|cores:${navigator.hardwareConcurrency ?? 0}`;
+  return `${navigator.userAgent}|cores:${navigator.hardwareConcurrency ?? 0}|gpu:${probeGpuRendererToken()}`;
 }
 
 async function selectWebCodecsH264Config(
@@ -176,7 +201,10 @@ export class DirectBatchCoordinator {
     const profileKey = `${renderSettings.width}x${renderSettings.height}@${renderSettings.fps}:${bitrateKbps}`;
     const envFingerprint = currentEnvironmentFingerprint();
     const level = selectH264LevelHex(renderSettings.width, renderSettings.height, renderSettings.fps);
-    const cacheKey = `${envFingerprint}|${profileKey}|hw:${this.trackPolicy.isHardwareDisabledForJob(jobId) ? 'off' : 'auto'}`;
+    const preferSoftwareTrack =
+      this.trackPolicy.isHardwareDisabledForJob(jobId) ||
+      this.trackPolicy.shouldPreferSoftware(envFingerprint, profileKey);
+    const cacheKey = `${envFingerprint}|${profileKey}|hw:${preferSoftwareTrack ? 'off' : 'auto'}`;
     let encoderConfig = this.configCache.get(cacheKey);
     if (encoderConfig === undefined) {
       const candidates = this.trackPolicy.getCandidates(level, envFingerprint, profileKey, jobId);
@@ -321,6 +349,8 @@ export class DirectBatchCoordinator {
 
     const results: ExportEncodedVideoBatchSegment[] = [];
     let streamedCount = 0;
+    let encodedFrameTotal = 0;
+    let allPSkipClean = true;
     let yielding = false;
     const unsupportedSegments: Array<{ segmentIndex: number; reason: string }> = [];
     let totalPaintMs = 0;
@@ -430,6 +460,8 @@ export class DirectBatchCoordinator {
                 chunkFlags: msg.chunkFlags,
                 chunkRepeatCounts: msg.chunkRepeatCounts,
               };
+              encodedFrameTotal += segment.totalFrames;
+              if (segment.discardedPass) allPSkipClean = false;
               if (!accept) {
                 results.push(segment);
                 dispatchNext(worker);
@@ -469,17 +501,21 @@ export class DirectBatchCoordinator {
 
       if (failure) {
         const fail = failure as { fallbackReason?: string; error: string };
-        // On runtime hardware failure mid-job (not user cancel and before streaming mixed avcC),
-        // demote hardware for this job and retry seamlessly on the software track (#2729 Q12).
+        // On runtime hardware failure mid-job (not user cancel), always demote hardware
+        // for this job so subsequent batches/jobs switch cleanly to software (#2729 Q12).
+        // Retry the current batch seamlessly when no mixed-avcC segments were streamed yet.
         if (
           encoderConfig.hardwareAccelerated &&
-          streamedCount === 0 &&
           !this.cancelledJobs.has(jobId) &&
           !this.trackPolicy.isHardwareDisabledForJob(jobId)
         ) {
           this.trackPolicy.recordHardwareFailure(jobId, envFingerprint, profileKey, fail.fallbackReason ?? fail.error);
           this.configCache.delete(cacheKey);
-          return this.encodeBatchInternal(request, accept);
+          if (streamedCount === 0) {
+            // Preserve continuation lineage across the local SW retry.
+            this.videoPool = previous;
+            return this.encodeBatchInternal(request, accept);
+          }
         }
         return {
           requestId,
@@ -498,16 +534,14 @@ export class DirectBatchCoordinator {
         };
       }
 
-      const encodedFrameTotal = results.reduce((sum, s) => sum + s.totalFrames, 0);
       if (encodedFrameTotal > 0 && totalEncodeMs > 0) {
-        const pskipSupported = results.every((s) => !s.discardedPass);
         this.trackPolicy.recordSegmentPerformance({
           env: envFingerprint,
           profileKey,
           hardwareAccelerated: encoderConfig.hardwareAccelerated,
           frames: encodedFrameTotal,
           encodeMs: totalEncodeMs,
-          pskipSupported,
+          pskipSupported: allPSkipClean,
         });
       }
 

@@ -11,15 +11,19 @@ interface RasterExports {
 export const MOTION_RASTER_BYTES = 20 * 1024 * 1024;
 let compiled: WebAssembly.Module | undefined;
 
+export type I420ColorMatrix = 'bt601' | 'bt709';
+
 /**
- * Deterministic BT.601 studio-range RGBA -> planar I420 converter (#2729) matching
- * Chromium/libyuv ARGBToI420 coefficients (`[16..235]` Y, 2x2 box-averaged `[16..240]` UV).
+ * Deterministic studio-range RGBA -> planar I420 converter (#2729) matching
+ * ITU-R BT.601 / BT.709 (libyuv ARGBToI420 / ARGBToH420 integer coefficients:
+ * `[16..235]` Y, 2x2 box-averaged `[16..240]` UV).
  */
 export function convertRgbaToI420(
   rgba: Uint8Array,
   width: number,
   height: number,
   target?: Uint8Array<ArrayBuffer>,
+  matrix: I420ColorMatrix = 'bt601',
 ): Uint8Array<ArrayBuffer> {
   if ((width & 1) !== 0 || (height & 1) !== 0 || width < 2 || height < 2) {
     throw new Error(`I420 requires even dimensions >= 2x2 (got ${width}x${height}).`);
@@ -33,6 +37,16 @@ export function convertRgbaToI420(
   const uOffset = ySize;
   const vOffset = ySize + uvSize;
   const rowStride = width * 4;
+
+  const yr = matrix === 'bt709' ? 47 : 66;
+  const yg = matrix === 'bt709' ? 157 : 129;
+  const yb = matrix === 'bt709' ? 16 : 25;
+  const ur = matrix === 'bt709' ? -26 : -38;
+  const ug = matrix === 'bt709' ? -86 : -74;
+  const ub = 112;
+  const vr = 112;
+  const vg = matrix === 'bt709' ? -102 : -94;
+  const vb = matrix === 'bt709' ? -10 : -18;
 
   for (let row = 0; row < height; row += 2) {
     const srcRow0 = row * rowStride;
@@ -52,18 +66,18 @@ export function convertRgbaToI420(
       const r10 = rgba[p10]!, g10 = rgba[p10 + 1]!, b10 = rgba[p10 + 2]!;
       const r11 = rgba[p11]!, g11 = rgba[p11 + 1]!, b11 = rgba[p11 + 2]!;
 
-      out[yRow0 + col] = ((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16;
-      out[yRow0 + col + 1] = ((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16;
-      out[yRow1 + col] = ((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16;
-      out[yRow1 + col + 1] = ((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16;
+      out[yRow0 + col] = ((yr * r00 + yg * g00 + yb * b00 + 128) >> 8) + 16;
+      out[yRow0 + col + 1] = ((yr * r01 + yg * g01 + yb * b01 + 128) >> 8) + 16;
+      out[yRow1 + col] = ((yr * r10 + yg * g10 + yb * b10 + 128) >> 8) + 16;
+      out[yRow1 + col + 1] = ((yr * r11 + yg * g11 + yb * b11 + 128) >> 8) + 16;
 
       const rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
       const gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
       const bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
       const uvIdx = uvRow + (col >> 1);
-      out[uOffset + uvIdx] = ((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128;
-      out[vOffset + uvIdx] = ((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128;
+      out[uOffset + uvIdx] = ((ur * rAvg + ug * gAvg + ub * bAvg + 128) >> 8) + 128;
+      out[vOffset + uvIdx] = ((vr * rAvg + vg * gAvg + vb * bAvg + 128) >> 8) + 128;
     }
   }
   return out;
@@ -98,7 +112,7 @@ class MotionRaster {
   get byteLength() { return this.memory.byteLength + (this.i420Buffer?.byteLength ?? 0); }
 
   /** Convert the current composited RGBA raster directly into a reusable planar I420 buffer. */
-  toI420(): Uint8Array<ArrayBuffer> | undefined {
+  toI420(matrix: I420ColorMatrix = 'bt601'): Uint8Array<ArrayBuffer> | undefined {
     if ((this.width & 1) !== 0 || (this.height & 1) !== 0 || this.width < 2 || this.height < 2) {
       return undefined;
     }
@@ -106,7 +120,7 @@ class MotionRaster {
     if (!this.i420Buffer || this.i420Buffer.byteLength !== size) {
       this.i420Buffer = new Uint8Array(size);
     }
-    return convertRgbaToI420(this.pixels, this.width, this.height, this.i420Buffer);
+    return convertRgbaToI420(this.pixels, this.width, this.height, this.i420Buffer, matrix);
   }
 
   startSegment() { this.canEvict = true; }

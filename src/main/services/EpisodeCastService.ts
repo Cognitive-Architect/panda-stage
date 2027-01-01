@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  CharacterService, ProjectSchema, evaluateFlaGraphicVisual, isFlaGraphicDefinition,
+  CharacterService, ProjectSchema, classifyActorPoseBuckets, evaluateFlaGraphicVisual, isFlaGraphicDefinition,
   type AdaptivePartsCharacter, type Project,
 } from '../../domain';
 import { measureFlaGraphicSubtreeBounds } from '../../domain/fla-graphic-subtree';
@@ -133,10 +133,32 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
   }
 }
 
+export interface EpisodeCastReceipt {
+  readonly name: string;
+  readonly sourceSha256: string;
+  readonly sampledFirstFrame: string[];
+  readonly needsFaceCalibration?: boolean;
+  readonly partCount: number;
+  readonly elapsedMs: number;
+  readonly poseBuckets?: {
+    readonly backStaticCount: number;
+    readonly dynamicCount: number;
+    readonly frontOccluderCount: number;
+  };
+  readonly timings?: {
+    readonly inspectAndPosesMs: number;
+    readonly faceInstallMs: number;
+    readonly saveMs: number;
+    readonly totalMs: number;
+  };
+  readonly peakRssBytes?: number;
+}
+
 export async function assembleT01Actor(input: EpisodeCastInput) {
   const start = performance.now();
   const service = new ProjectService();
   const { project, revision, sourceSha256, sampled } = await importPoses(input, service);
+  const posesDone = performance.now();
   const actor = project.characters[0];
   if (actor?.mode !== 'adaptive-parts') throw Error('原件未装配为分层演员');
   const poses: Record<string, Pose> = {};
@@ -153,10 +175,36 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
   if (input.calibrationProfile?.sourceFingerprint && input.calibrationProfile.sourceFingerprint !== sourceSha256) {
     throw Error('校准对应的演员原件已改变，请重新确认：' + input.name);
   }
+  const faceStart = performance.now();
   const { mouthPartId, expressionIds, needsFaceCalibration } = await installFace(input, project, actor);
+  const faceDone = performance.now();
+  const poseBuckets = classifyActorPoseBuckets(actor.parts, {
+    dynamicPartIds: new Set(mouthPartId ? [mouthPartId] : []),
+  });
+  const saveStart = performance.now();
   const saved = await service.save(input.projectRoot, ProjectSchema.parse(project), revision + 1);
+  const saveDone = performance.now();
   const { assets, animations, characters, voiceProfiles } = saved.project;
-  const receipt = { name: input.name, sourceSha256, sampledFirstFrame: sampled, ...(needsFaceCalibration && { needsFaceCalibration }), partCount: actor.parts.length, elapsedMs: Math.round(performance.now() - start) };
+  const receipt: EpisodeCastReceipt = {
+    name: input.name,
+    sourceSha256,
+    sampledFirstFrame: sampled,
+    ...(needsFaceCalibration && { needsFaceCalibration }),
+    partCount: actor.parts.length,
+    poseBuckets: {
+      backStaticCount: poseBuckets.backStatic.length,
+      dynamicCount: poseBuckets.dynamic.length,
+      frontOccluderCount: poseBuckets.frontOccluders.length,
+    },
+    timings: {
+      inspectAndPosesMs: Math.round(posesDone - start),
+      faceInstallMs: Math.round(faceDone - faceStart),
+      saveMs: Math.round(saveDone - saveStart),
+      totalMs: Math.round(saveDone - start),
+    },
+    peakRssBytes: process.memoryUsage().rss,
+    elapsedMs: Math.round(saveDone - start),
+  };
   return { project: saved.project, projectRoot: saved.projectRoot, revision: revision + 1, characterId: actor.id,
     actionIds, expressionIds, mouthPartId, poses, delta: { assets, animations, characters, voiceProfiles }, receipt };
 }

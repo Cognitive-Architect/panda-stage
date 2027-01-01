@@ -154,29 +154,30 @@ describe('#2730 Direct-canvas parity for occlusion splits and native layered FLA
 
     const flaGraphic = createMinimalFlaGraphic([resourceAssetId]);
     const stageModel: EditorStageRenderModel = {
-      shotId: shot.id,
-      timeMs: 0,
+      ...baseStageModel,
       layers: [
         {
           ...firstNonBgLayer,
           visual: {
+            ...firstNonBgLayer.visual,
             kind: 'composite-character',
             parts: [
               {
                 partId: 'head-vector-part',
+                ownerLayerId: firstNonBgLayer.layer.id,
                 slot: 'head',
                 drawOrder: 0,
                 ownerZIndex: firstNonBgLayer.evaluated.zIndex,
-                source: { kind: 'character-part', characterPartId: 'head' },
+                source: { kind: 'adaptive-part-fla-graphic', characterPartId: 'head', animationId: 'anim-1' },
                 flaGraphic,
                 localRect: { x: -100, y: -100, width: 200, height: 200 },
-                transform: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0 },
+                rotationDeg: 0,
+                flipX: false,
                 opacity: 1,
                 visible: true,
               },
             ],
             combinedLocalBounds: { x: -100, y: -100, width: 200, height: 200 },
-            missingAssetIds: [],
           },
         },
       ],

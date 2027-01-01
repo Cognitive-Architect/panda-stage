@@ -7,6 +7,7 @@ import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
+import { AUTORIG_COMMAND_NAMES } from './desktopAutomationCommandSets';
 import { executeDesktopAutomationEdit, readDesktopAutomationEditReceipt } from './desktopAutomationEditReceipt';
 import type { DesktopProjectLifecycle } from './desktopAutomationLifecycle';
 import { readDesktopProductionMediaReceipt, rememberDesktopProductionMediaReceipt } from './desktopAutomationMediaReceipt';
@@ -37,26 +38,18 @@ type EditorState = {
   ) => boolean;
 };
 
-const AUTORIG_COMMAND_NAMES: ReadonlySet<string> = new Set([
-  'character.autorig.import.psd',
-  'character.autorig.prepare',
-  'character.autorig.inspect',
-  'character.autorig.edit',
-  'character.autorig.apply',
-  'character.skin.mesh.generate',
-  'motion.universal.list',
-  'motion.universal.capture',
-  'motion.universal.retarget.plan',
-  'motion.universal.retarget.apply',
-  'motion.universal.batch',
-  'motion.universal.delete',
-]);
-
 type AsyncHandlersModule = typeof import('./desktopAutomationAsyncHandlers');
 let asyncHandlersPromise: Promise<AsyncHandlersModule> | undefined;
 
 function loadDesktopAutomationAsyncHandlers(): Promise<AsyncHandlersModule> {
-  return (asyncHandlersPromise ??= import('./desktopAutomationAsyncHandlers'));
+  if (!asyncHandlersPromise) {
+    asyncHandlersPromise = import('./desktopAutomationAsyncHandlers').catch((error) => {
+      // Never poison subsequent calls on a transient chunk load failure.
+      asyncHandlersPromise = undefined;
+      throw error;
+    });
+  }
+  return asyncHandlersPromise;
 }
 
 function canCoalescePresentation(command: DesktopAutomationRendererRequest['command']): boolean {
@@ -234,8 +227,7 @@ export function useDesktopAutomation(state: EditorState): void {
           void loadDesktopAutomationAsyncHandlers()
             .then((handlers) => handlers.executeAsyncQueuedDesktopAutomation({
               request,
-              expired,
-              state: currentState,
+              getState: () => latest.current,
               bridge: bridge!,
               canCommit,
               canCommitLifecycle,
@@ -325,6 +317,10 @@ export function useDesktopAutomation(state: EditorState): void {
           .then((handlers) => handlers.readDesktopPartSource(request, command, window.pandaStage.assets))
           .then(result => {
             if (!disposed) bridge.respond({ requestId: request.requestId, result });
+          }, () => {
+            if (!disposed) bridge.respond({ requestId: request.requestId, result: {
+              ok: false, code: 'COMMAND_FAILED', message: 'The part source could not be read.',
+            } });
           });
         return;
       }
@@ -353,6 +349,10 @@ export function useDesktopAutomation(state: EditorState): void {
           .then((handlers) => handlers.runDesktopGraphicShapeSource(request, target, window.pandaStage.assets))
           .then(result => {
             if (!disposed) bridge.respond({ requestId: request.requestId, result });
+          }, () => {
+            if (!disposed) bridge.respond({ requestId: request.requestId, result: {
+              ok: false, code: 'COMMAND_FAILED', message: 'The graphic shape source could not be read.',
+            } });
           });
         return;
       }

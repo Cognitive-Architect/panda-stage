@@ -14,6 +14,7 @@ interface ProfileHistory {
   hw?: TrackStats;
   sw?: TrackStats;
   hwFailures: number;
+  lastFailureReason?: string;
 }
 
 /**
@@ -45,8 +46,7 @@ export class EncoderTrackPolicy {
     return this.disabledHwJobs.has(jobId);
   }
 
-  recordHardwareFailure(jobId: string, env: string, profileKey: string, _reason: string): void {
-    void _reason;
+  recordHardwareFailure(jobId: string, env: string, profileKey: string, reason: string): void {
     this.disabledHwJobs.add(jobId);
     if (this.disabledHwJobs.size > 64) {
       const oldest = this.disabledHwJobs.values().next().value;
@@ -54,6 +54,7 @@ export class EncoderTrackPolicy {
     }
     const history = this.getHistory(env, profileKey);
     history.hwFailures += 1;
+    history.lastFailureReason = reason;
   }
 
   recordSegmentPerformance(sample: {
@@ -74,7 +75,7 @@ export class EncoderTrackPolicy {
     bucket.pskipSupported = bucket.pskipSupported && sample.pskipSupported;
   }
 
-  private shouldPreferSoftware(env: string, profileKey: string): boolean {
+  shouldPreferSoftware(env: string, profileKey: string): boolean {
     const history = this.historyByEnv.get(env)?.get(profileKey);
     if (!history) return false;
     if (history.hwFailures >= 2) return true;

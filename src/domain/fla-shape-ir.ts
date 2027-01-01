@@ -201,7 +201,14 @@ function readAttr(tag: string, name: string): string | undefined {
  * callers cleanly retain legacy SVG fallback compatibility.
  */
 export function compileFlaShapeIrFromSvg(svg: string): FlaShapeIR | undefined {
-  if (/<(?:text|image|filter|foreignObject|use)\b/iu.test(svg)) return undefined;
+  // Reject SVGs with transforms, defs/clipPath/masks, or non-path primitives so
+  // callers cleanly retain legacy SVG fallback without corrupting vector geometry.
+  if (
+    /<(?:text|image|filter|foreignObject|use|defs|clipPath|mask|rect|circle|ellipse|polygon|polyline|line)\b/iu.test(svg) ||
+    /\btransform\s*=/iu.test(svg)
+  ) {
+    return undefined;
+  }
   const svgTag = svg.match(/<svg\b[^>]*>/iu)?.[0];
   if (!svgTag) return undefined;
 
@@ -232,7 +239,7 @@ export function compileFlaShapeIrFromSvg(svg: string): FlaShapeIR | undefined {
     const fillRaw = readAttr(tag, 'fill')?.trim();
     const fillOpacityRaw = Number(readAttr(tag, 'fill-opacity') ?? readAttr(tag, 'opacity') ?? '1');
     const fillOpacity = Number.isFinite(fillOpacityRaw) ? Math.max(0, Math.min(1, fillOpacityRaw)) : 1;
-    const fillRule = readAttr(tag, 'fill-rule') === 'evenodd' ? 'evenodd' : 'nonzero';
+    const fillRule: 'nonzero' | 'evenodd' = readAttr(tag, 'fill-rule') === 'evenodd' ? 'evenodd' : 'nonzero';
     const strokeRaw = readAttr(tag, 'stroke')?.trim();
     const strokeWidthRaw = Number(readAttr(tag, 'stroke-width') ?? '1');
     const strokeOpacityRaw = Number(readAttr(tag, 'stroke-opacity') ?? readAttr(tag, 'opacity') ?? '1');

@@ -35,7 +35,7 @@ import { editorialClock, editorialSequence, editorialView } from '../../domain/s
 export type SegmentDecoderProof = { decoder: string; averageVideoBitrateKbps?: number };
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
 type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: boolean; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; editorial?: SegmentEvidenceRow['editorial']; editorialDependencies?: ExportSegmentEvidence['editorialDependencies']; outputSpecKey?: string };
-type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
+type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean; yuv420p?: boolean; preset?: 'faster' | 'superfast'; cavlc?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {
   constructor(readonly stage: FailureStage, cause: unknown, format: 'MP4' | 'WebM' = 'MP4') {
@@ -852,7 +852,7 @@ export async function runIndependentMp4<T>(options: {
           const previous = drainingEncoder && (options.drawingWorkers?.() ?? 1) > 1 ? drainingEncoder : undefined;
           // The RGB rawvideo reader blocks on its first frame before opening x264.
           // Overlap process startup only. Keep other adapters serialized as before.
-          const prepareInput = profile.raw && profile.rgb24;
+          const prepareInput = profile.raw && (profile.rgb24 || profile.yuv420p);
           if (previous && !prepareInput) {
             await previous;
             assertRoute();
@@ -863,7 +863,19 @@ export async function runIndependentMp4<T>(options: {
           stream = input;
           running = adapter.encodeIndependentMp4Segment({
             outputPath: file, fps: profile.fps, frameCount: chunk.count, quality: profile.quality, videoBitrateKbps: profile.videoBitrateKbps, reordered,
-            ...(profile.raw && { rawVideo: { width: profile.width, height: profile.height, ...(profile.rgb24 && { rgb24: true }) } }),
+            ...(profile.preset ? { preset: profile.preset } : {}),
+            ...(profile.cavlc ? { cavlc: true } : {}),
+            ...(profile.raw && {
+              rawVideo: {
+                width: profile.width,
+                height: profile.height,
+                ...(profile.yuv420p
+                  ? { pixelFormat: 'yuv420p' as const }
+                  : profile.rgb24
+                    ? { rgb24: true }
+                    : {}),
+              },
+            }),
           }, input, signal);
           void running.catch(error => input.destroy(error instanceof Error ? error : new Error(String(error))));
           if (previous && prepareInput) {

@@ -393,7 +393,8 @@ async function runVideoEncoderPass(
         if (raster && context) {
           try {
             if (painter.tryPaintBitmaps(context, run.model, options, raster)) {
-              const i420 = raster.toI420();
+              const isHd = cfg.width >= 1280 || cfg.height >= 720;
+              const i420 = raster.toI420(isHd ? 'bt709' : 'bt601');
               if (i420) {
                 try {
                   localFrame = new VideoFrame(i420, {
@@ -401,12 +402,9 @@ async function runVideoEncoderPass(
                     codedWidth: cfg.width,
                     codedHeight: cfg.height,
                     timestamp: 0,
-                    colorSpace: {
-                      primaries: 'bt709',
-                      transfer: 'bt709',
-                      matrix: 'smpte170m',
-                      fullRange: false,
-                    },
+                    colorSpace: isHd
+                      ? { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false }
+                      : { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false },
                   });
                 } catch {
                   localFrame = new VideoFrame(raster.pixels, {

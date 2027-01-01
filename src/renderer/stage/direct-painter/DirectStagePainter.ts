@@ -766,7 +766,7 @@ export class DirectStagePainter {
               ctx.restore();
               return;
             }
-            const cacheKey = buildLocalEffectsCacheKey(layer, null);
+            const cacheKey = `s${targetCacheScale}:${buildLocalEffectsCacheKey(layer, null)}`;
             const cached = this.effectsPool.renderAndCacheLocal(cacheKey, rendered.rect, fx, (localCtx) => {
               localCtx.drawImage(
                 rendered.canvas,
@@ -775,7 +775,7 @@ export class DirectStagePainter {
                 rendered.rect.width,
                 rendered.rect.height,
               );
-            });
+            }, targetCacheScale);
             if (cached) {
               ctx.globalAlpha *= render.opacity;
               if (fx.blend && fx.blend !== 'normal') {

@@ -3129,6 +3129,7 @@ export class FFmpegAdapter {
     }
     const fixedPreset = request.independent && request.quality === 'standard' && request.videoBitrateKbps !== undefined;
     const x264Preset = request.preset ?? (fixedPreset ? 'faster' : undefined);
+    const effectiveReordered = request.cavlc ? false : Boolean(request.reordered);
     // A short raw segment already has a bounded producer. Avoid a second
     // asynchronous queue at its tail. Keep rate-control lookahead unchanged.
     const x264Parts = ['open-gop=0', 'scenecut=0'];
@@ -3158,8 +3159,9 @@ export class FFmpegAdapter {
       ...(request.webmAlpha ? ['-auto-alt-ref', '0'] : []),
       '-r',
       String(request.fps),
-      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', request.reordered ? '3' : '0',
-        '-x264-params', x264Params, '-video_track_timescale', String(request.fps * 1000)] : []),
+      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', effectiveReordered ? '3' : '0',
+        '-x264-params', x264Params, '-video_track_timescale', String(request.fps * 1000)]
+        : !webm && !request.h264Encoder && request.cavlc ? ['-bf', '0', '-x264-params', x264Params] : []),
       // Only the joined movie needs its index at the front. Avoid a second
       // pass over every private segment while the next input is waiting.
       ...(webm || request.independent ? [] : ['-movflags', '+faststart']),

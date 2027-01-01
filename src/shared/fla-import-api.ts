@@ -303,6 +303,8 @@ export const FlaStructureIRSchema = AnimationImportIRSchema.extend({
   media: z.array(FlaBitmapMetadataIRSchema).max(FLA_IMPORT_LIMITS.maxMediaCount),
 });
 
+export type FlaStructureIR = z.infer<typeof FlaStructureIRSchema>;
+
 export const FlaImportErrorSchema = z
   .object({
     code: FlaImportErrorCodeSchema,

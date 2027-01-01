@@ -227,16 +227,28 @@ export class FlaStaticSnapshotRenderSession {
     this.wallTimeMs = options.wallTimeMs ?? FLA_STATIC_SNAPSHOT_LIMITS.previewWallTimeMs;
   }
 
-  private clearPreparedDisplaySource(sessionId?: string): void {
+  private clearPreparedDisplaySource(sessionId?: string, purgeSharedSha = false): void {
     if (sessionId) {
-      const prior = this.preparedDisplaySources.get(sessionId);
-      if (prior) this.preparedBySha256.delete(prior.sourceSha256);
+      if (purgeSharedSha) {
+        const prior = this.preparedDisplaySources.get(sessionId);
+        if (prior) this.preparedBySha256.delete(prior.sourceSha256);
+      }
       this.preparedDisplaySources.delete(sessionId);
     } else {
       this.preparedDisplaySources.clear();
       this.preparedBySha256.clear();
     }
     this.preparedDisplaySourceEpoch += 1;
+  }
+
+  private storePreparedDisplaySource(sessionId: string, entry: CachedPreparedDisplaySource): void {
+    this.preparedDisplaySources.delete(sessionId);
+    while (this.preparedDisplaySources.size >= MAX_CACHED_DISPLAY_SOURCES) {
+      const oldestKey = this.preparedDisplaySources.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.preparedDisplaySources.delete(oldestKey);
+    }
+    this.preparedDisplaySources.set(sessionId, entry);
   }
 
   private isCatalogOperationCurrent(operation: ActiveCatalogOperation): boolean {
@@ -300,7 +312,7 @@ export class FlaStaticSnapshotRenderSession {
     if (shaHit) {
       this.preparedBySha256.delete(source.sha256);
       this.preparedBySha256.set(source.sha256, shaHit);
-      this.preparedDisplaySources.set(sessionId, {
+      this.storePreparedDisplaySource(sessionId, {
         sessionId,
         sourceSha256: source.sha256,
         sourceBytes: source.bytes,
@@ -337,12 +349,7 @@ export class FlaStaticSnapshotRenderSession {
       currentSource?.bytes === source.bytes && currentSource.sha256 === source.sha256;
     const cachedResult = allowCache && withinCacheBudget && cacheStillCurrent;
     if (cachedResult) {
-      while (this.preparedDisplaySources.size >= MAX_CACHED_DISPLAY_SOURCES) {
-        const oldestKey = this.preparedDisplaySources.keys().next().value;
-        if (oldestKey === undefined) break;
-        this.preparedDisplaySources.delete(oldestKey);
-      }
-      this.preparedDisplaySources.set(sessionId, {
+      this.storePreparedDisplaySource(sessionId, {
         sessionId,
         sourceSha256: source.sha256,
         sourceBytes: source.bytes,
@@ -392,7 +399,10 @@ export class FlaStaticSnapshotRenderSession {
       };
     }
     const cached = this.preparedDisplaySources.get(sessionId);
-    const cacheHit = Boolean(cached && cached.sourceSha256 === source.sha256 && cached.sourceBytes === source.bytes);
+    const cacheHit = Boolean(
+      (cached && cached.sourceSha256 === source.sha256 && cached.sourceBytes === source.bytes) ||
+      this.preparedBySha256.has(source.sha256),
+    );
     const prepared = await this.getPreparedDisplaySource(
       sessionId,
       source,
@@ -789,7 +799,7 @@ export class FlaStaticSnapshotRenderSession {
     // replaced it.
     if (request.sessionId) {
       releasedPreview = [...this.confirmed.values()].some((preview) => preview.sessionId === request.sessionId);
-      this.invalidateSession(request.sessionId);
+      this.invalidateSession(request.sessionId, { purgeSharedSha: true });
     } else if (request.requestId) {
       const confirmed = this.confirmed.get(request.requestId);
       releasedPreview = Boolean(confirmed);
@@ -813,9 +823,9 @@ export class FlaStaticSnapshotRenderSession {
    * commit-eligible until a new successful preview pins one. Safe to call
    * on selection change, explicit cancel, or review close.
    */
-  invalidateSession(sessionId: string): void {
+  invalidateSession(sessionId: string, options?: { readonly purgeSharedSha?: boolean }): void {
     this.cancelCatalogOperations(sessionId);
-    this.clearPreparedDisplaySource(sessionId);
+    this.clearPreparedDisplaySource(sessionId, options?.purgeSharedSha === true);
     if (this.directoryCache?.sessionId === sessionId) this.directoryCache = null;
     this.latestAccepted.delete(sessionId);
     for (const [requestId, preview] of [...this.confirmed.entries()]) {

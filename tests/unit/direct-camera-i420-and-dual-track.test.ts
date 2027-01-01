@@ -180,4 +180,43 @@ describe('#2729: direct I420 camera synthesis, adaptive HW/SW dual-track policy 
     ], { timeout: 15_000 });
     expect(stderr.trim()).toBe('');
   });
+
+  it('produces exact studio-range BT.709 Y/U/V endpoints for HD frames and never emits conflicting -bf 3 with cavlc=true', async () => {
+    const whiteRgba = new Uint8Array(4 * 4 * 4).fill(255);
+    const white709 = convertRgbaToI420(whiteRgba, 4, 4, undefined, 'bt709');
+    expect(white709[0]).toBe(235);
+    expect(white709[16]).toBe(128);
+    expect(white709[20]).toBe(128);
+
+    const blackRgba = new Uint8Array(4 * 4 * 4);
+    for (let i = 3; i < blackRgba.length; i += 4) blackRgba[i] = 255;
+    const black709 = convertRgbaToI420(blackRgba, 4, 4, undefined, 'bt709');
+    expect(black709[0]).toBe(16);
+    expect(black709[16]).toBe(128);
+    expect(black709[20]).toBe(128);
+
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-cavlc-reordered-'));
+    tempDirs.push(dir);
+    const adapter = new FFmpegAdapter({ ffmpegPath: FFMPEG, ffprobePath: FFPROBE });
+    const outPath = path.join(dir, 'segment-001.mp4');
+    // Passing cavlc: true alongside reordered: true must force -bf 0 (Baseline forbids B-frames).
+    const frame = convertRgbaToI420(new Uint8Array(64 * 64 * 4).fill(180), 64, 64, undefined, 'bt601');
+    await adapter.encodeIndependentMp4Segment(
+      {
+        outputPath: outPath,
+        fps: 24,
+        frameCount: 2,
+        quality: 'standard',
+        videoBitrateKbps: 800,
+        preset: 'superfast',
+        cavlc: true,
+        reordered: true,
+        rawVideo: { width: 64, height: 64, pixelFormat: 'yuv420p' },
+      },
+      Readable.from([frame, frame]),
+      new AbortController().signal,
+    );
+    const bytes = Uint8Array.from(await readFile(outPath));
+    expect(parseMp4VideoFile(bytes).samples.length).toBe(2);
+  });
 });

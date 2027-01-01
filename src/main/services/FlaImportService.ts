@@ -288,6 +288,10 @@ export class FlaImportService {
           ir = await parseFlaStructureSinglePass(preflight, abortController.signal);
         } catch (singlePassError) {
           if (abortController.signal.aborted) throw singlePassError;
+          finishFlaProfile('fla.source.single-pass-fallback', parserStartedAt, {
+            requestId,
+            reason: singlePassError instanceof Error ? singlePassError.message : String(singlePassError),
+          });
           ir = undefined;
         }
       }
