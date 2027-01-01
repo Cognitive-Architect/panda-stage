@@ -2,13 +2,17 @@ import {
   buildEditorStageRenderModel,
   resolveCharacterPartVisualSource,
   resolveImageAsset,
+  type EvaluatedFlaGraphicVisual,
   type Project,
   type Shot,
 } from '../../../domain';
+import { buildFlaGraphicSignature } from '../../../shared/stage/fla-graphic-signature';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 
 const SHOT_THUMBNAIL_MAX_EDGE = 256;
 export const SHOT_THUMBNAIL_MAX_CONCURRENT_RENDERS = 1;
+// Keep a 50-shot episode warm while dropping old revisions after repeated edits.
+const MAX_READY_SHOT_THUMBNAILS = 64;
 
 export type ShotThumbnailResult =
   | {
@@ -165,10 +169,25 @@ function unresolvedFingerprint(project: Project, shot: Shot): string {
   });
 }
 
+function graphicFingerprint(project: Project, graphic?: EvaluatedFlaGraphicVisual) {
+  if (!graphic) return null;
+  return {
+    drawing: buildFlaGraphicSignature(graphic) ?? {
+      mode: graphic.mode,
+      frameOrdinal: graphic.frameOrdinal,
+      instanceColor: graphic.instanceColor,
+      layers: graphic.layers,
+    },
+    resources: graphic.resourceAssetIds.map(id => assetContentFingerprint(project, id)),
+  };
+}
+
 /**
  * The thumbnail key intentionally excludes shot name, duration, dialogue,
  * subtitle, and audio fields. Only inputs that change the base composition
  * participate, so unrelated editor revisions do not rebuild every thumbnail.
+ * These keys live only in this renderer. Share immutable FLA source nodes
+ * across poses instead of copying their vector paths into every row.
  */
 export function shotThumbnailFingerprint(
   project: Project,
@@ -177,7 +196,7 @@ export function shotThumbnailFingerprint(
   try {
     const model = buildEditorStageRenderModel(project, shot);
     return JSON.stringify({
-      version: 4,
+      version: 5,
       stage: { width: model.width, height: model.height },
       backgroundLayerId: model.backgroundLayerId,
       layers: model.layers.map(({ evaluated, render, visual }) => ({
@@ -192,16 +211,7 @@ export function shotThumbnailFingerprint(
           partId: part.partId,
           slot: part.slot,
           asset: part.assetId ? assetContentFingerprint(project, part.assetId) : null,
-          flaGraphic: part.flaGraphic
-            ? {
-                mode: part.flaGraphic.mode,
-                frameOrdinal: part.flaGraphic.frameOrdinal,
-                layers: part.flaGraphic.layers,
-                resources: part.flaGraphic.resourceAssetIds.map((assetId) =>
-                  assetContentFingerprint(project, assetId),
-                ),
-              }
-            : null,
+          flaGraphic: graphicFingerprint(project, part.flaGraphic),
           localRect: part.localRect,
           imageTransform: part.imageTransform ?? null,
           visible: part.visible ?? true,
@@ -209,17 +219,7 @@ export function shotThumbnailFingerprint(
           flipX: part.flipX,
           drawOrder: part.drawOrder,
         })),
-        flaGraphic: visual.flaGraphic
-          ? {
-              mode: visual.flaGraphic.mode,
-              frameOrdinal: visual.flaGraphic.frameOrdinal,
-              instanceColor: visual.flaGraphic.instanceColor,
-              layers: visual.flaGraphic.layers,
-              resources: visual.flaGraphic.resourceAssetIds.map((assetId) =>
-                assetContentFingerprint(project, assetId),
-              ),
-            }
-          : null,
+        flaGraphic: graphicFingerprint(project, visual.flaGraphic),
       })),
     });
   } catch {
@@ -658,6 +658,10 @@ export function requestShotThumbnail(
   ).then(
     (dataUrl): ShotThumbnailResult => {
       readyThumbnails.set(key, dataUrl);
+      if (readyThumbnails.size > MAX_READY_SHOT_THUMBNAILS) {
+        const oldest = readyThumbnails.keys().next().value;
+        if (oldest !== undefined) readyThumbnails.delete(oldest);
+      }
       inFlightThumbnails.delete(key);
       return { status: 'ready', dataUrl, fingerprint };
     },

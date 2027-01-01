@@ -8,6 +8,7 @@ import { migrateProject, ShotService } from '../../src/domain';
 import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { ShotManager } from '../../src/renderer/features/shots/ShotManager';
 import { ShotThumbnailPlaceholder } from '../../src/renderer/features/shots/ShotThumbnailPlaceholder';
+import * as thumbnail from '../../src/renderer/features/shots/shotThumbnail';
 
 describe('#1554 actual docked Shot consumer', () => {
   it.each([false, true])('exposes the authored Shot list and actions through the resource tab (empty=%s)', async (empty) => {
@@ -36,6 +37,45 @@ describe('#1554 actual docked Shot consumer', () => {
         expect(host.querySelector('[data-thumbnail-compact="true"]')).not.toBeNull();
       }
     } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('waits until a shot row enters view before evaluating its composition', async () => {
+    const project = migrateProject(exampleProject);
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const setVisible = new Map<Element, (visible: boolean) => void>();
+    const evaluate = vi.spyOn(thumbnail, 'shotThumbnailFingerprint');
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly notify: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe(row: Element) {
+        setVisible.set(row, isIntersecting => this.notify([{ isIntersecting }]));
+      }
+      disconnect() {}
+    });
+    try {
+      const render = (revision: number) => root.render(createElement(ShotManager, {
+        snapshot: { project: { ...project }, projectRoot: 'D:/shot-row-visibility', dirty: false, revision },
+      }));
+      await act(async () => render(0));
+      const row = host.querySelector('.shot-list-item')!;
+      const visible = setVisible.get(row)!;
+      expect(evaluate).not.toHaveBeenCalled();
+      await act(async () => visible(true));
+      expect(evaluate).toHaveBeenCalled();
+      await act(async () => visible(false));
+      evaluate.mockClear();
+      await act(async () => render(1));
+      expect(evaluate).not.toHaveBeenCalled();
+      expect(row.querySelector('[data-shot-thumbnail]')?.getAttribute('aria-label')).toContain('等待显示');
+      await act(async () => visible(true));
+      expect(evaluate).toHaveBeenCalled();
+    } finally {
+      evaluate.mockRestore();
       await act(async () => root.unmount());
       host.remove();
       vi.unstubAllGlobals();

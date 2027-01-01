@@ -475,6 +475,8 @@ describe('Shot thumbnail composite rendering (Issue #608)', () => {
     const graphicLayer = model.layers.find(({ visual }) => visual.kind === 'fla-graphic')!;
     expect(graphicLayer.visual.flaGraphic?.frameOrdinal).toBe(0);
     const baseline = shotThumbnailFingerprint(project, shot);
+    expect(baseline).not.toContain('Library/bitmap.png');
+    expect(shotThumbnailFingerprint(project, { ...shot, name: 'Renamed' })).toBe(baseline);
     const readThumbnail = vi.fn(async (assetId: string) => readyThumbnail(assetId));
     const canvases = installBrowser(readThumbnail);
 
@@ -973,6 +975,22 @@ describe('Shot thumbnail composite rendering (Issue #608)', () => {
     for (const changed of [changedAffine, changedVisibility, changedOrder]) {
       expect(shotThumbnailFingerprint(changed, changed.shots[0]!)).not.toBe(baseline);
     }
+  });
+
+  it('keeps a full episode warm but evicts older thumbnail revisions', async () => {
+    const project = makeCompositeProject();
+    const shot = project.shots[0]!;
+    const canvases = installBrowser(async (assetId: string) => readyThumbnail(assetId));
+    const render = (offset: number) => requestShotThumbnail({
+      projectRoot: 'D:/shot-thumbnail-revisions', project,
+      shot: { ...shot, layers: shot.layers.map(layer => ({ ...layer, x: layer.x + offset })) },
+    });
+    for (let i = 0; i < 65; i++) expect((await render(i)).status).toBe('ready');
+    const drawn = canvases.length;
+    await render(15);
+    expect(canvases).toHaveLength(drawn);
+    await render(0);
+    expect(canvases.length).toBeGreaterThan(drawn);
   });
 
   it('deduplicates simultaneous Shot previews, reuses a ready Body across changed pixels, and isolates project roots', async () => {
