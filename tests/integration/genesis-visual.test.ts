@@ -37,6 +37,7 @@ import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { GenesisVisualEdit, GenesisVisualPlanRequest, GenesisVisualPlanResponse } from '../../src/shared/genesis-visual-api';
+import { SupplementShelfRequestSchema } from '../../src/shared/genesis-visual-api';
 import { renderGenesisVisual } from '../../src/main/services/genesis-actor-art';
 
 vi.mock('node:fs/promises', async importOriginal => {
@@ -1649,6 +1650,9 @@ async function orderWorkspace(newProp = false, episodeId?: string) {
   const visual = createService();
   const send = async (command: SupplementOrderCommand, service = visual) => service.shelf({...capture(),shotId,
     action:{kind:'order',command:SupplementOrderCommand.parse(command)}});
+  const approve = (command: SupplementOrderCommand, service: GenesisVisualService) => service.shelf(SupplementShelfRequestSchema.parse({
+    ...capture(), shotId, action: { kind: 'order', command, desktopApproval: true },
+  }));
   const order = async (command: SupplementOrderCommand, service = visual) => {
     const reply = await send(command,service);
     if (!reply.ok || !reply.orders) throw Error(reply.ok?'no orders':reply.message);
@@ -1658,8 +1662,93 @@ async function orderWorkspace(newProp = false, episodeId?: string) {
   const authority = { kind:'authorize' as const, grantId, batchId:randomUUID(), brief, reviewId, confirmed:true as const,
     offer:account.offers[newProp ? 1 : 0]!, limits:{requests:1,images:1,minor:5},expiresAt };
   const run = {kind:'produce' as const,grantId,version:1,reviewId,operationId:randomUUID(),images:1};
-  return {...w,visual,brief,review:check.supplementReview,account,authority,send,order,run,sent,gateway,createService};
+  return {...w,visual,brief,review:check.supplementReview,account,authority,send,approve,order,run,sent,gateway,createService};
 }
+
+it('allows the assistant to use and reduce a desktop Images approval but not issue or expand one', async () => {
+  const episodeId = randomUUID(), w = await orderWorkspace(true, episodeId);
+  const { root, capture, shotId, authority } = w;
+  const limits = { requests: 2, images: 2, minor: 10 };
+  const offer = { ...authority.offer, provider: 'images' as const };
+  const sessionId = randomUUID();
+  editorProjectStore.open(root, capture().project);
+  const snapshot = editorProjectStore.getSnapshot()!, instanceId = editorProjectStore.getProjectInstanceId()!;
+  const session = { sessionId, instanceId, projectId: snapshot.project.id };
+  const sendOnce = vi.fn(async () => { throw Error('private service detail'); });
+  const reopen = () => new GenesisVisualService({ ...w.options,
+    getSnapshot: file => ({ ...w.options.getSnapshot(file)!, revision: snapshot.revision, openInstanceId: instanceId }),
+    imagesBroker: { account: () => ({ ...w.account, offers: [offer] }), sendOnce },
+  });
+  const scope = { ...capture(), baseRevision: snapshot.revision, openInstanceId: instanceId };
+  const review = await reopen().plan({ ...scope, edit: { kind: 'supplement-review', shotId, brief: authority.brief } });
+  if (!review.ok || !review.supplementReview) throw Error('missing review');
+  const { reviewId } = review.supplementReview;
+  const approval = { ...authority, reviewId, offer, episodeId, episodeLimits: limits, limits };
+  const run = { ...w.run, reviewId };
+  const shelf = (raw: unknown) => reopen().shelf(SupplementShelfRequestSchema.parse(raw));
+  vi.stubGlobal('window', { pandaStage: { assets: { supplementShelf: shelf } } });
+  const request = (order: unknown) => ({ sessionId, appVersion: 'test', requestId: randomUUID(), deadlineMs: Date.now() + 15_000,
+    command: { name: 'visual.supplement', session, expectedRevision: snapshot.revision, shotId, order } });
+  const cli = (order: SupplementOrderCommand) => executeGenesisVisualCommand(
+    DesktopAutomationRendererRequestSchema.parse(request(order)),
+    { plan: vi.fn(), commit: vi.fn(), preview: vi.fn(), planVisual: vi.fn(), commitVisual: vi.fn() }, () => true);
+  const desktop = (command: SupplementOrderCommand) => shelf({ ...scope, shotId, action: { kind: 'order', command, desktopApproval: true } });
+  expect(await cli(approval)).toMatchObject({ ok: false, message: expect.stringContaining('桌面') });
+  expect(DesktopAutomationRendererRequestSchema.safeParse(request({ ...approval, desktopApproval: true })).success).toBe(false);
+  expect(await cli({ kind: 'history' })).toMatchObject({ ok: true, data: { orders: { grants: [], jobs: [] } } });
+  expect(await desktop(approval)).toMatchObject({ ok: true, orders: { grants: [{ desktopApproved: true, version: 1 }] } });
+  const revise = { kind: 'revise' as const, grantId: approval.grantId, version: 1, confirmed: true as const,
+    expiresAt: approval.expiresAt, limits, episodeLimits: limits };
+  for (const expansion of [
+    { expiresAt: new Date(Date.parse(approval.expiresAt) + 1_000).toISOString() },
+    ...['requests', 'images', 'minor'].flatMap(key => ['limits', 'episodeLimits'].map(scope => ({
+      [scope]: { ...limits, [key]: 99 },
+    }))),
+  ]) expect(await cli({ ...revise, ...expansion })).toMatchObject({ ok: false, message: expect.stringContaining('桌面') });
+  expect(sendOnce).not.toHaveBeenCalled();
+  const reduced = { ...revise, limits: authority.limits, episodeLimits: authority.limits,
+    expiresAt: new Date(Date.parse(revise.expiresAt) - 60_000).toISOString() };
+  expect(await cli(reduced)).toMatchObject({ ok: true, data: { orders: { grants: [{ version: 2, limits: authority.limits }] } } });
+  expect(await cli(run)).toMatchObject({ ok: false });
+  const active = { ...run, version: 2 };
+  const sent = await cli(active);
+  expect(sent).toMatchObject({ ok: true, data: { orders: { jobs: [{ state: 'unknown' }] } } });
+  expect(JSON.stringify(sent)).not.toContain('private service detail');
+  expect(await cli({ kind: 'revoke', grantId: run.grantId, version: 2 })).toMatchObject({ ok: true });
+  expect(await cli(active)).toMatchObject({ ok: true, data: { orders: { grants: [{ revoked: true }],
+    jobs: [{ state: 'unknown' }], balances: [{ available: { requests: 0, images: 0 } }] } } });
+  expect(await cli({ ...active, operationId: randomUUID() })).toMatchObject({ ok: false });
+  expect(sendOnce).toHaveBeenCalledTimes(1);
+  expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+}, 30000);
+
+it('keeps legacy Images records readable but requires desktop confirmation before another delivery', async () => {
+  const w = await orderWorkspace(true);
+  const offer = { ...w.authority.offer, provider: 'images' as const };
+  const sendOnce = vi.fn(async () => { throw Error('intercepted'); });
+  const service = () => new GenesisVisualService({ ...w.options, imagesBroker: {
+    account: () => ({ ...w.account, offers: [offer] }), sendOnce,
+  } });
+  const approval = { ...w.authority, offer };
+  expect((await w.approve(approval, service())).ok).toBe(true);
+  // The previous file format had no distinction between an assistant's
+  // confirmed flag and a button click in the properties panel.
+  const file = path.join(w.options.userData!, 'part-supplements', 'orders.json');
+  const journal = JSON.parse(await readFile(file, 'utf8'));
+  delete journal.grants[0].grant.desktopApproved;
+  await writeFile(file, JSON.stringify(journal));
+  const revise = { kind: 'revise' as const, grantId: approval.grantId, version: 1, confirmed: true as const,
+    limits: approval.limits, expiresAt: approval.expiresAt };
+  expect(await w.order({ kind: 'history' }, service())).toMatchObject({ grants: [{ version: 1 }], jobs: [] });
+  expect(await w.send(w.run, service())).toMatchObject({ ok: false, message: expect.stringContaining('桌面') });
+  expect(await w.order(revise, service())).toMatchObject({ grants: [{ version: 2 }], jobs: [] });
+  expect((await w.send({ ...w.run, version: 2 }, service())).ok).toBe(false);
+  expect(sendOnce).not.toHaveBeenCalled();
+  expect(await w.approve({ ...revise, version: 2 }, service())).toMatchObject({ ok: true,
+    orders: { grants: [{ version: 3, desktopApproved: true }] } });
+  expect(await w.order({ ...w.run, version: 3 }, service())).toMatchObject({ jobs: [{ state: 'unknown' }] });
+  expect(sendOnce).toHaveBeenCalledTimes(1);
+}, 30000);
 
 it('approves only reviewed materials against confirmed gift credit, enforces both caps and stops a last-minute revocation', async () => {
   const w = await orderWorkspace();
@@ -1876,8 +1965,8 @@ it('posts exactly one credential-free Images edit to a memory transport, with on
     sendOnce:memory,lookup:bill}});
   const reviewId=material.reviewId;
   const approved={...authority,offer,brief:reviewBrief,reviewId};
-  expect((await send({...approved,offer:{...offer,model:'other-model'}},service)).ok).toBe(false);
-  await order(approved,service);
+  expect((await w.approve({...approved,offer:{...offer,model:'other-model'}},service)).ok).toBe(false);
+  expect((await w.approve(approved,service)).ok).toBe(true);
   expect((await send({...run,reviewId,scenario:'ok'},service)).ok).toBe(false);
   expect((await send({...run,reviewId,images:2},service)).ok).toBe(false);
   expect(memory).not.toHaveBeenCalled();
@@ -2015,7 +2104,7 @@ it('keeps generation text-only through the memory transport and never auto-retri
   const offer={...w.authority.offer,provider:'images' as const,model:'authorized-prop',perImageMicros:31549};
   const service=new GenesisVisualService({...w.options,imagesBroker:{
     account:()=>({...w.account,offers:[offer]}),sendOnce:memory}});
-  await w.order({...w.authority,offer},service);
+  expect((await w.approve({...w.authority,offer},service)).ok).toBe(true);
   const response=await w.order(w.run,service);
   expect(response.jobs[0]).toMatchObject({state:'unknown',reason:expect.stringContaining('额度'),estimateMicros:31549});
   expect(await w.order(w.run,service)).toEqual(response);

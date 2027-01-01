@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { SupplementOrdersPanel } from '../../src/renderer/features/properties/SupplementOrdersPanel';
 import { simulationAccount } from '../../src/main/services/supplement-quota';
 import type { SupplementOrders } from '../../src/shared/supplement-order-api';
+import type { SupplementShelfRequest } from '../../src/shared/genesis-visual-api';
 import { buildProject, IDS } from './domain/testProject';
 
 it('requires a new explicit approval when the same preview switches service or price', async () => {
@@ -19,7 +20,7 @@ it('requires a new explicit approval when the same preview switches service or p
     grants:[{grantId,version:1,offer:offered,batchId:crypto.randomUUID(),brief,reviewId,limits,
       expiresAt:'2099-01-01T00:00:00.000Z',revoked:false}],balances:[{grantId,available:limits}],
   };
-  const submit = vi.fn(async () => ({ok:true,orders:structuredClone(orders)}));
+  const submit = vi.fn(async (_request: SupplementShelfRequest) => ({ok:true,orders:structuredClone(orders)}));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
   vi.stubGlobal('pandaStage',{assets:{supplementShelf:submit}});
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
@@ -34,7 +35,22 @@ it('requires a new explicit approval when the same preview switches service or p
     await refresh();
     expect(host.textContent).toContain('确认授权此图文');
     expect(host.textContent).not.toContain('确认制作');
+    expect(submit.mock.calls.at(-1)?.[0].action).toEqual({ kind: 'order', command: { kind: 'history' } });
+    const approve = () => act(async () => {
+      [...host.querySelectorAll('button')].find(node => node.textContent === '确认授权此图文')!.click();
+    });
+    await approve();
+    expect(submit.mock.calls.at(-1)?.[0].action).toMatchObject({ kind: 'order', desktopApproval: true, command: { kind: 'authorize' } });
     orders.grants[0]!.offer = orders.offers[0]!;
+    orders.balances[0]!.available = { requests: 0, images: 0, minor: 1 };
+    await refresh();
+    expect(host.textContent).toContain('余 0 次 · 0 张 · 1 美分');
+    expect(host.textContent).toContain('确认授权此图文');
+    expect(host.textContent).not.toContain('确认制作');
+    await approve();
+    expect(submit.mock.calls.at(-1)?.[0].action).toMatchObject({ kind: 'order', desktopApproval: true, command: { kind: 'revise', grantId } });
+    orders.grants[0]!.desktopApproved = true;
+    orders.balances[0]!.available = limits;
     await refresh();
     expect(host.textContent).toContain('确认制作');
     orders.offers[0] = {...orders.offers[0]!,perImageMicros:42000};
@@ -45,7 +61,7 @@ it('requires a new explicit approval when the same preview switches service or p
     await refresh();
     expect(host.textContent).toContain('撤回授权');
     expect(host.textContent).not.toContain('确认制作');
-    expect(submit).toHaveBeenCalledTimes(4);
+    expect(submit).toHaveBeenCalledTimes(7);
   } finally {
     await act(async () => root.unmount());
     host.remove();

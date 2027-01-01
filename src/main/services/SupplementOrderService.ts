@@ -5,7 +5,7 @@ import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { readImageSourceEvidence } from '../../domain/services/PartSourceEvidenceService';
 import type { SupplementShelfRequest } from '../../shared/genesis-visual-api';
 import type { SupplementReview } from '../../shared/part-supplement-api';
-import { SupplementGrant, SupplementJob, SupplementOrders, minorUnits, type SupplementOrderCommand } from '../../shared/supplement-order-api';
+import { SupplementGrant, SupplementJob, SupplementOrders, minorUnits, type SupplementLimits, type SupplementOrderCommand } from '../../shared/supplement-order-api';
 import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { offlineImagesGateway } from './supplement-images';
@@ -61,6 +61,9 @@ function verifyScope(scope: SupplementShelfRequest, grant: SupplementGrant, acco
     refusal('领取赠额的组织、独立项目或币种未核实。');
 }
 
+const increases = (before: SupplementLimits, after: SupplementLimits) =>
+  after.requests > before.requests || after.images > before.images || after.minor > before.minor;
+
 async function reviewed(scope: SupplementShelfRequest, grant: SupplementGrant) {
   const { brief } = grant;
   let checked;
@@ -76,6 +79,9 @@ async function reviewed(scope: SupplementShelfRequest, grant: SupplementGrant) {
 }
 
 function capacity(account: SupplementAccount, jobs: SupplementJob[], grant: SupplementGrant, images: number) {
+  // Legacy receipts are still queryable and reconcilable. They don't establish
+  // who approved a new delivery.
+  if (grant.offer.provider === 'images' && !grant.desktopApproved) refusal('请在桌面确认本次图文授权。');
   const { credit } = account;
   if (credit.giftOnly !== true) refusal('未确认只扣赠额，未发送。');
   if (!(Date.parse(credit.expiresAt) > Date.now())) refusal('Pro 赠额已过期或到期日未核实。');
@@ -114,10 +120,12 @@ export class SupplementOrderService {
     action: Extract<SupplementOrderCommand, {kind:'authorize'|'revise'|'revoke'}>, live: () => void) {
     await this.transact(async (journal, save) => {
       live();
+      const desktop = scope.action.kind === 'order' && scope.action.desktopApproval;
       if (action.kind === 'authorize') {
         const { grantId, batchId, episodeId, brief, reviewId, offer, limits, episodeLimits, expiresAt } = action;
+        if (offer.provider === 'images' && !desktop) refusal('请在桌面确认本次图文授权。');
         const grant: SupplementGrant = { grantId, batchId, episodeId, brief, reviewId, offer, limits, episodeLimits, expiresAt,
-          version: 1, revoked: false };
+          version: 1, revoked: false, ...(offer.provider === 'images' && { desktopApproved: true }) };
         const previous = journal.grants.find(row => row.grant.grantId === grantId);
         if (previous) {
           if (previous.owner === owner && same(previous.grant, grant)) return;
@@ -141,7 +149,16 @@ export class SupplementOrderService {
         if (action.kind === 'revoke') { grant.revoked = true; grant.version++; }
         else {
           const { expiresAt, limits, episodeLimits } = action;
+          const liveOffer = grant.offer.provider === 'images';
+          if (liveOffer && !desktop && (Date.parse(expiresAt) > Date.parse(grant.expiresAt) ||
+              increases(grant.limits, limits) || (episodeLimits && grant.episodeLimits && increases(grant.episodeLimits, episodeLimits))))
+            refusal('请在桌面确认延长授权或提高上限。');
           verifyScope(scope, { ...grant, expiresAt, episodeLimits }, await this.gateway.account());
+          if (liveOffer && desktop && !grant.desktopApproved) {
+            const { pins } = await reviewed(scope, grant);
+            if (!pins.every(pin => pin.stillCurrent())) refusal('素材已变，请重新核对。');
+            grant.desktopApproved = true;
+          }
           live();
           grant.expiresAt = expiresAt;
           for (const { grant: row } of journal.grants) {

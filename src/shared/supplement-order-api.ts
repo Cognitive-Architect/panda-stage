@@ -22,7 +22,8 @@ const Scope = {
   reviewId: z.hash('sha256'), brief: SupplementBriefSchema, ...Allowance,
 };
 const Revision = { grantId: Id, version: z.int().positive() };
-export const SupplementGrant = z.strictObject({ ...Scope, ...Revision, revoked: z.boolean() });
+export const SupplementGrant = z.strictObject({ ...Scope, ...Revision, revoked: z.boolean(),
+  desktopApproved: z.literal(true).optional() });
 export type SupplementGrant = z.infer<typeof SupplementGrant>;
 
 export const simulationCases = {
