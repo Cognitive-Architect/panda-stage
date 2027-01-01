@@ -23,6 +23,7 @@ import {
 } from './export-independent-mp4';
 import {
   planDirectBatchSegments,
+  planDirectSegmentLayout,
   runDirectPngSequenceBatch,
   unpackPngBatchResult,
   runDirectWebCodecsBatch,
@@ -555,6 +556,19 @@ export class ExportService {
       settings.width * settings.height * 4 <= MAX_RAW_EXPORT_FRAME_BYTES;
   }
 
+  private directBatchProfile(candidate: FrozenExportInput['candidate']) {
+    const settings = candidate.renderSettings;
+    const preference = process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH;
+    if (preference === '0' || process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 === '0' ||
+        process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || candidate.stageSize || candidate.actorDelivery ||
+        this.renderer.directTargetOutput || typeof this.renderer.encodeDirectVideoBatch !== 'function' ||
+        !('format' in settings) || settings.format !== 'mp4' || settings.width % 2 || settings.height % 2) return;
+    if ('quality' in settings && settings.quality === 'high' &&
+        !('videoBitrateKbps' in settings && settings.videoBitrateKbps !== undefined) && preference !== 'force') return;
+    const bitrateKbps = resolveDirectBatchBitrateKbps(settings);
+    return { bitrateKbps, identity: `direct-webcodecs-h264-v2:${bitrateKbps}` };
+  }
+
   /** Optional, read-only preflight. Count encoder slots, not renderer calls:
    * identical drawings may still reduce captures on a segment miss. */
   async estimateReuse(candidate: FrozenExportInput['candidate'], signal?: AbortSignal): Promise<ExportReuseEstimate> {
@@ -577,7 +591,9 @@ export class ExportService {
     const { shots, durationMs, sampleDurationMs } = resolveExportScope(project, scope);
     const visual = visualManifest(candidate, shots, storage.subtitleEnvironment);
     if (visual.reason) return unavailable(visual.reason);
-    const encoder = editorial ? editorialEncoder : await adapter.getResumeEncoderIdentity?.();
+    // The manifest check above has already excluded video media and hardware probing.
+    const direct = editorial ? undefined : this.directBatchProfile(candidate);
+    const encoder = direct?.identity ?? (editorial ? editorialEncoder : await adapter.getResumeEncoderIdentity?.());
     if (!encoder) return unavailable('encoder-identity');
     const renderer = JSON.stringify([storage.rendererIdentity, this.renderer.visualCacheIdentity]);
     const totalFrames = formalFrameCount(durationMs, settings.fps, sampleDurationMs);
@@ -594,13 +610,16 @@ export class ExportService {
       }
     }
     const preference = process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4;
-    if (project.activeEditorialSequenceId || !visual.complex || preference === '0' || (!raw && preference !== '1') ||
+    if (!direct && (project.activeEditorialSequenceId || !visual.complex || preference === '0' || (!raw && preference !== '1') ||
         !adapter.encodeIndependentMp4Segment || !adapter.inspectIndependentMp4 || !adapter.joinIndependentMp4Segments ||
-        !supportsIndependentMp4(candidate, totalFrames)) return unavailable('no-segment-plan');
+        !supportsIndependentMp4(candidate, totalFrames))) return unavailable('no-segment-plan');
     const frames = iterateScopedExportFrames(project, scope, settings.fps);
-    const layout = await planShotSegments(candidate, visual, frames, totalFrames, renderer, encoder, raw, signal);
+    const layout = direct
+      ? await planDirectSegmentLayout(candidate, visual, frames, totalFrames, renderer, encoder, signal)
+      : await planShotSegments(candidate, visual, frames, totalFrames, renderer, encoder, raw, signal);
     if (!layout) return unavailable('no-segment-plan');
-    const { matches } = await matchSegmentSlots(root, layout, raw, (await this.cacheBudget?.plan())?.slotLimit);
+    // Only the raw FFmpeg route reorders B-frames and namespaces the corresponding segment keys.
+    const { matches } = await matchSegmentSlots(root, layout, !direct && raw, (await this.cacheBudget?.plan())?.slotLimit);
     const ranges: Extract<ExportReuseEstimate, { status: 'estimated' }>['ranges'] = [];
     const shotNames = new Map(shots.map(shot => [shot.id, shot.name]));
     let encoderInputFrames = 0;
@@ -2055,28 +2074,10 @@ export class ExportService {
         (Boolean(project.activeEditorialSequenceId) && (!exportScope || exportScope.kind === 'project' ||
           exportScope.kind === 'range' && exportScope.sampleDurationMs === undefined));
       const directBatchPreference = process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH;
-      const directQuality = 'quality' in settings ? settings.quality : undefined;
-      const directBitrateOverride = 'videoBitrateKbps' in settings ? settings.videoBitrateKbps : undefined;
-      const mayUseDirectBatch = Boolean(
-        directBatchPreference !== '0' &&
-        segmentPreference !== '0' &&
-        process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT !== '1' &&
-        !hasVideoMedia &&
-        !mayProbeHardware &&
-        !input.candidate.stageSize &&
-        !input.candidate.actorDelivery &&
-        !editorialScope &&
-        !this.renderer.directTargetOutput &&
-        typeof this.renderer.encodeDirectVideoBatch === 'function' &&
-        'format' in settings &&
-        settings.format === 'mp4' &&
-        !(settings.width % 2 || settings.height % 2) &&
-        (directQuality !== 'high' || directBitrateOverride !== undefined || directBatchPreference === 'force'),
-      );
-      const directBitrateKbps = mayUseDirectBatch ? resolveDirectBatchBitrateKbps(settings) : 0;
-      const directEncoderIdentity = mayUseDirectBatch
-        ? `direct-webcodecs-h264-v2:${directBitrateKbps}`
-        : undefined;
+      const direct = hasVideoMedia || mayProbeHardware || editorialScope ? undefined : this.directBatchProfile(input.candidate);
+      const mayUseDirectBatch = Boolean(direct);
+      const directBitrateKbps = direct?.bitrateKbps ?? 0;
+      const directEncoderIdentity = direct?.identity;
       // Session evidence is only a scheduling hint. Each staged segment must
       // still pass the usual byte, timing and renderer checks before reuse.
       const mayReuseSegments = !idle && !!this.lastDecodedSegments && segmentPreference !== '0' &&
