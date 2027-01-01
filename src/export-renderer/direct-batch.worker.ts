@@ -1,6 +1,6 @@
 import { encoderFailure, openVideoEncoder } from './encoder-track-policy';
 import type { CameraView, Project, Shot } from '../domain';
-import { createMotionRaster, motionRasterBudget } from './motion-raster';
+import { createMotionRaster, MOTION_RASTER_BYTES } from './motion-raster';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
@@ -372,12 +372,11 @@ async function runVideoEncoderPass(
   const bytesPerFrame = cfg.width * cfg.height * 4;
   const budget = MAX_RAW_EXPORT_FRAME_BYTES - (cacheBackground ? bytesPerFrame : 0);
   const scratch = budget - repeated * bytesPerFrame;
-  const rasterBytes = motionRasterBudget(cfg.width, cfg.height);
-  if (scratch < rasterBytes) motionRaster = undefined;
+  if (scratch < MOTION_RASTER_BYTES) motionRaster = undefined;
   else if (moving) motionRaster ??= createMotionRaster(cfg.width, cfg.height);
   let raster = moving ? motionRaster : undefined;
   raster?.startSegment();
-  const freeBytes = budget - (motionRaster ? rasterBytes : 0);
+  const freeBytes = budget - (motionRaster ? MOTION_RASTER_BYTES : 0);
   let motionScene: ReturnType<DirectStagePainter['prepareMotionScene']>;
   let localFrame: VideoFrame | undefined;
   try {
