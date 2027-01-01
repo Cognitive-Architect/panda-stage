@@ -792,7 +792,7 @@ async function initialize(): Promise<void> {
       const queue = new ExportQueue(store, exporter,
         () => exportQueueForegroundBlocked({ editorAvailable: Boolean(mainWindow && !mainWindow.isDestroyed()),
           episodeWorker, captureActive: Boolean(frameObservationJobs?.hasActiveCapture()), quitting }),
-        output => formalOutputNameSeries.recordCompletedOutput(output), recordForegroundInteraction,
+        output => formalOutputNameSeries.recordCompletedOutput(output), () => idleRendering?.activity(),
         deliveryProcessor(files, ffmpegAdapter), ffmpegAdapter.inspectDeliveryAudioWindow.bind(ffmpegAdapter), ffmpegAdapter.readDeliveryReviewMedia.bind(ffmpegAdapter),
         active => arsenalForeground.setDeliveryQueueActive(active));
       await queue.open();

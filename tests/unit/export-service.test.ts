@@ -27,6 +27,7 @@ import type {
 } from '../../src/shared/export-types';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
+import { ArsenalForegroundActivity } from '../../src/main/services/ArsenalForegroundActivity';
 import { encodedTrackKey, frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
 import { frozenVisualInputs } from '../../src/main/services/export-visual-inputs';
 import { buildProject } from './domain/testProject';
@@ -982,7 +983,7 @@ describe('ExportService', () => {
     }
   });
 
-  it.each(['submit', 'edit', 'playback', 'queued'] as const)('serves an awaited frame, then shares direct workers after %s', async activity => {
+  it.each(['submit', 'edit', 'playback', 'queued-edit', 'queued-idle'] as const)('serves an awaited frame, then shares direct workers after %s', async activity => {
     let workers: number | undefined;
     const requests: string[] = [];
     const renderer = Object.assign(new MemoryRenderer(), {
@@ -994,20 +995,26 @@ describe('ExportService', () => {
     });
     const fs = new MemoryFileSystem();
     // The export waited for its frozen snapshot. An edit during that wait must still count.
-    const submitted = performance.now() - 100;
-    const lastInput = activity === 'edit' || activity === 'queued' ? submitted + 50 : submitted;
+    const gate = new ArsenalForegroundActivity();
+    const queued = activity.startsWith('queued');
+    const time = vi.spyOn(performance, 'now').mockReturnValue(0);
+    gate.setWindowOpen(true);
+    time.mockReturnValue(1000);
+    if (queued) gate.setDeliveryQueueActive(true);
+    else gate.activity();
+    const submitted = queued ? undefined : performance.now();
+    time.mockReturnValue(1050);
+    if (activity === 'edit' || activity === 'queued-edit') gate.activity();
+    if (activity === 'playback') gate.setPlayback({ root: '/project', projectId: 'p', instanceId: 1 }, true);
+    time.mockReturnValue(1100);
     const service = new ExportService(renderer, fs, new MemoryMediaAdapter(fs),
-      undefined, undefined, undefined, undefined, undefined, (since = -Infinity) => {
-        if (lastInput > since) return 'editing';
-        return activity === 'playback' ? 'playback' : undefined;
-      });
+      undefined, undefined, undefined, undefined, undefined, since => gate.foregroundWork(since));
     const input = { candidate: {
       project: buildProject(), projectRoot: '/project', cameraMode: 'static',
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false }, 'mp4'),
       outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
     }, media: [] } as unknown as FrozenExportInput;
-    const job = service.startFormalExport(input, async () => undefined, undefined,
-      activity === 'queued' ? undefined : submitted);
+    const job = service.startFormalExport(input, async () => undefined, undefined, submitted);
     const outcome = job.completion.catch(() => undefined);
     let release: (() => void) | undefined;
     try {
@@ -1017,13 +1024,15 @@ describe('ExportService', () => {
       release();
       release = await service.acquireForegroundRenderer(new AbortController().signal);
       expect(requests).toEqual([job.jobId]);
-      if (activity === 'submit') expect(workers).toBeGreaterThan(1); // Low memory can cap balanced at two.
+      if (activity === 'submit' || activity === 'queued-idle') expect(workers).toBeGreaterThan(1); // Low memory can cap balanced at two.
       else expect(workers).toBe(activity === 'playback' ? 2 : 1);
       expect(renderer.requests.length).toBeGreaterThan(0);
     } finally {
       service.cancelJob(job.jobId);
       release?.();
       await outcome;
+      gate.stop();
+      time.mockRestore();
     }
   });
 
