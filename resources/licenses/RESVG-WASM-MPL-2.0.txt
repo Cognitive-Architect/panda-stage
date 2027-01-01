@@ -1,4 +1,4 @@
-resvg-wasm 2.6.2
+@resvg/resvg-wasm, @resvg/resvg-js and its platform binary 2.6.2
 Unmodified package source and build instructions at https://github.com/thx/resvg-js/tree/v2.6.2
 
 Mozilla Public License Version 2.0

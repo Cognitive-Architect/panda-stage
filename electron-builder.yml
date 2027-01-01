@@ -19,6 +19,7 @@ files:
   # Retain the pinned Windows DirectML redistributable for opt-in visual inference.
   - '!node_modules/onnxruntime-node/bin/napi-v6/win32/x64/dxcompiler.dll'
 asarUnpack:
+  - node_modules/@resvg/resvg-js-*/**/*.node
   - dist-electron/main/autorig-worker.js
   - node_modules/onnxruntime-node/**/*
 extraResources:

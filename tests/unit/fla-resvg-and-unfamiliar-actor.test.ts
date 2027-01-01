@@ -107,6 +107,24 @@ describe('#2708 windowless resvg rasterizer, linear gradient stroke lifting, and
     expect(fallbackRasterize).toHaveBeenCalledTimes(1);
   });
 
+  it.runIf(process.platform === 'win32' && process.arch === 'x64')('falls back on a missing native renderer and keeps ordinary drawings on WASM (#2728)', async () => {
+    const renderAsync = vi.fn().mockRejectedValue(new Error('missing binary'));
+    vi.doMock('@resvg/resvg-js', () => ({ renderAsync }));
+    const rasterizer = createResvgFlaRasterizer();
+    const input = { svg: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>',
+      width: 8, height: 8, pixelCount: 64 };
+    try {
+      const plain = await rasterizer.rasterize({ ...input, requestId: 'plain' });
+      expect(renderAsync).not.toHaveBeenCalled();
+      const compact = await rasterizer.rasterize({ ...input, requestId: 'dense', actorFallback: true });
+      expect(renderAsync).toHaveBeenCalledOnce();
+      expect(compact).toEqual(plain);
+    } finally {
+      rasterizer.close();
+      vi.doUnmock('@resvg/resvg-js');
+    }
+  });
+
   it('auto-fits an unfamiliar actor face & mouth from evaluated geometry without hardcoded pose names, and preserves manual calibration overrides', () => {
     expect(faceLabel('面部')).toBeGreaterThan(0);
     expect(isFaceOccluder('斗笠前檐')).toBe(true);

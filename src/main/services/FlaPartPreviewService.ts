@@ -2,7 +2,7 @@ import { FLA_SOURCE_LAYER_EVIDENCE_LIMIT, type FlaGraphicSourceLayerEvidence } f
 import crypto from 'node:crypto';
 import { faceLabel, isFaceOccluder } from '../../domain/selectors/nativeActionFace';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
-import { retainGraphicDrawing } from './fla-graphic-frame-storage';
+import { graphicRasterKey, retainGraphicDrawing } from './fla-graphic-frame-storage';
 import { compileFlaShapeIrFromSvg, type FlaShapeIR } from '../../domain/fla-shape-ir';
 import { decodePngBufferToRgba } from './autorig/RgbaImageCodec';
 import { pickPoseMember, pickSceneMember, wrappedPose } from './fla-picked-part';
@@ -2155,6 +2155,7 @@ export class FlaPartPreviewService {
     let totalBytes = 0;
     let expandedBytes = 0;
     let rasterizedFrames = 0;
+    const rasterFrames = new Map<string, (typeof frames)[number]>();
     let requiresFullFrame = false;
     let failedIsolationFrameIndex: number | undefined;
     let anyFrameHasPartialFidelityFeatures = false;
@@ -2260,17 +2261,37 @@ export class FlaPartPreviewService {
       // Dense actors can embed the same bitmap and thousands of paths on
       // every cell. Only compact the full-frame fallback. The original
       // display list, part vectors, transforms and timeline stay editable.
-      let drawing = await retainGraphicDrawing(svgBytes, frameCount);
-      if (actorPass && svgBytes.length * frameCount > FLA_IMPORT_LIMITS.maxSourceBytes &&
+      const compactFrame = actorPass && svgBytes.length * frameCount > FLA_IMPORT_LIMITS.maxSourceBytes &&
           finalWidth <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth && finalHeight <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight &&
-          finalWidth * finalHeight <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels) {
-        const raster = await this.rasterizer.rasterize({
+          finalWidth * finalHeight <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels;
+      const key = compactFrame ? graphicRasterKey(finalSvg) : undefined;
+      const existing = key && rasterFrames.get(key);
+      if (existing && existing.width === finalWidth && existing.height === finalHeight) {
+        expandedBytes += existing.byteLength;
+        if (expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes) {
+          return { ok: false, code: 'RENDER_FAILED', message: 'Repeated frames exceed the bounded SVG asset bytes.' };
+        }
+        // Only the stored image is shared. The current frame still owns its
+        // display list, editable parts, playhead and viewport.
+        lastDrawn = { ordinal, sourceFrameIndex: ordinal, get svg() { return existing.svg; },
+          sha256: existing.sha256, byteLength: existing.byteLength, width: finalWidth, height: finalHeight,
+          sourceViewport: { ...viewport } };
+        frames.push(lastDrawn);
+        reused++;
+        await execution.yieldToEventLoop();
+        continue;
+      }
+      const original = retainGraphicDrawing(svgBytes, frameCount);
+      const rasterTask = compactFrame ? this.rasterizer.rasterize({
           requestId: crypto.randomUUID(), svg: finalSvg, width: finalWidth, height: finalHeight,
-          pixelCount: finalWidth * finalHeight,
-        }).catch(() => undefined);
-        if (!execution.shouldContinue()) return interrupted();
+          pixelCount: finalWidth * finalHeight, actorFallback: true,
+        }).catch(() => undefined) : undefined;
+      const [retained, raster] = await Promise.all([original, rasterTask]);
+      let drawing = retained;
+      if (!execution.shouldContinue()) return interrupted();
+      if (key && raster) {
         // A single unusually large cell need not overflow the actual batch.
-        if (raster && raster.width === finalWidth && raster.height === finalHeight &&
+        if (raster.width === finalWidth && raster.height === finalHeight &&
             raster.pngBytes.byteLength < svgBytes.length && hasValidSnapshotPng(raster)) {
           const size = `width="${finalWidth}" height="${finalHeight}"`;
           const compact = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" ${size}><image ${size} href="data:image/png;base64,${Buffer.from(raster.pngBytes).toString('base64')}"/></svg>`);
@@ -2304,6 +2325,7 @@ export class FlaPartPreviewService {
         sourceViewport: { ...viewport },
       });
       lastDrawn = frames.at(-1);
+      if (key && drawing !== retained && lastDrawn) rasterFrames.set(key, lastDrawn);
       await execution.yieldToEventLoop();
     }
     let groupEditPreview: FlaGraphicGroupEditPreview | undefined;

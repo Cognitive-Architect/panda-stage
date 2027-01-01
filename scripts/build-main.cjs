@@ -14,7 +14,7 @@ async function bundle(entry, file) {
       minify: true,
       rolldownOptions: {
         external: [
-          'electron', 'onnxruntime-node', '@resvg/resvg-wasm',
+          'electron', 'onnxruntime-node', '@resvg/resvg-wasm', '@resvg/resvg-js',
           '@ffmpeg-installer/win32-x64', '@ffprobe-installer/win32-x64',
           // Paper loads runtime-specific adapters relative to its own package.
           'paper/dist/paper-core',
