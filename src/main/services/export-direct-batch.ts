@@ -704,34 +704,38 @@ export async function runDirectWebCodecsBatch(options: {
 
     // Bounded FIFO persistence pipeline so batch N's async disk retention overlaps batch N+1's worker encode.
     let pendingSaveBytes = 0;
-    const pendingSaveWaiters: Array<() => void> = [];
+    let pendingSaveError: unknown;
     const pendingSaveTasks: Array<{ promise: Promise<void>; bytes: number }> = [];
     let saveChain: Promise<void> = Promise.resolve();
     const activeDispatchIntervals: Array<{ start: number; end: number }> = [];
     const activeSaveIntervals: Array<{ start: number; end: number }> = [];
 
-    const notifySaveWaiters = () => {
-      while (pendingSaveWaiters.length > 0 && pendingSaveBytes < maxPendingSaveBytes) {
-        pendingSaveWaiters.shift()?.();
-      }
-    };
     const waitForSaveBudget = async (incomingBytes: number) => {
       while (pendingSaveTasks.length > 0 && pendingSaveBytes + incomingBytes > maxPendingSaveBytes) {
         await pendingSaveTasks[0]!.promise;
       }
+      if (pendingSaveError !== undefined) throw pendingSaveError;
     };
     const drainPendingSaves = async () => {
       while (pendingSaveTasks.length > 0) {
         await pendingSaveTasks[0]!.promise;
       }
       await saveChain;
+      if (pendingSaveError !== undefined) {
+        const err = pendingSaveError;
+        pendingSaveError = undefined;
+        throw err;
+      }
     };
     const enqueueSaveTask = (bytes: number, task: () => Promise<void>) => {
       pendingSaveBytes += bytes;
       const run = saveChain.then(async () => {
+        if (pendingSaveError !== undefined) return;
         const t0 = performance.now();
         try {
           await task();
+        } catch (error) {
+          if (pendingSaveError === undefined) pendingSaveError = error;
         } finally {
           const t1 = performance.now();
           saveAndRetainMs += t1 - t0;
@@ -739,10 +743,9 @@ export async function runDirectWebCodecsBatch(options: {
           pendingSaveBytes = Math.max(0, pendingSaveBytes - bytes);
           const idx = pendingSaveTasks.findIndex((entry) => entry.promise === run);
           if (idx >= 0) pendingSaveTasks.splice(idx, 1);
-          notifySaveWaiters();
         }
       });
-      saveChain = run.catch(() => undefined);
+      saveChain = run;
       pendingSaveTasks.push({ promise: run, bytes });
     };
 
@@ -790,6 +793,9 @@ export async function runDirectWebCodecsBatch(options: {
 
     try {
       for (let batchStart = 0; batchStart < missingSpecs.length;) {
+        if (pendingSaveError !== undefined) {
+          await drainPendingSaves();
+        }
         // Respect memory budget before dispatching the next batch.
         if (pendingSaveBytes >= maxPendingSaveBytes) {
           await waitForSaveBudget(1);

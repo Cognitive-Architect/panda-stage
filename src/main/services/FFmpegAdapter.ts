@@ -1255,7 +1255,7 @@ export class FFmpegAdapter {
                 pcm,
                 encoder || fastAac
                   ? {
-                      encoder: encoder ?? 'webcodecs-aac-mft',
+                      encoder,
                       segments: this.encodedAudio,
                       persistent: this.persistentAacSegments,
                       parallel: timing.parallel,

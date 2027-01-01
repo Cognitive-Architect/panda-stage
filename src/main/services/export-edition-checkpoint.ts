@@ -36,7 +36,8 @@ export function matchesEditionPictureKey(markerKey: string | undefined, pictureK
 /** One private, expiring copy. Never open the user's previous delivery or
  * use its filename/overwrite permission. All restores still verify bytes. */
 export async function openEditionCheckpoint(cacheRoot: string, pictureKey: string, mixKey: string, owner: string,
-  writable: boolean, writeLimit?: number, productionCache?: import('./ProductionCacheManager').ProductionCacheManager) {
+  writable: boolean, writeLimit?: number, productionCache?: import('./ProductionCacheManager').ProductionCacheManager,
+  isPreview = false) {
   const directory = path.join(cacheRoot, 'edition');
   const existing = async (folder: string) => {
     const stat = await lstat(folder).catch(() => undefined);
@@ -54,13 +55,13 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
   const soundtrackEntry = new EncodedExportCheckpoint(directory, 'aac-' + mixKey, undefined, owner);
   const mix = { key: 'mix:' + owner + ':' + mixKey, category: 'edition-mix' as const, projectId: owner,
     authorizationScope: owner, dependencyHash: mixKey, deliverySpecHash: 'm4a', pipelineVersion: 'mix-v1',
-    recomputeCostMs: 6_000, allowCrossEpisodeReuse: false, extension: 'm4a' };
+    recomputeCostMs: isPreview ? 500 : 6_000, isPreview, allowCrossEpisodeReuse: false, extension: 'm4a' };
   const editionObj = { key: 'edition:' + owner + ':' + key, category: 'video-track' as const, projectId: owner,
     authorizationScope: owner, dependencyHash: key, deliverySpecHash: 'mp4', pipelineVersion: 'edition-v1',
-    recomputeCostMs: 15_000, allowCrossEpisodeReuse: false, extension: 'mp4' };
+    recomputeCostMs: isPreview ? 500 : 15_000, isPreview, allowCrossEpisodeReuse: false, extension: 'mp4' };
   const editionProofObj = { key: 'edition-proof:' + owner + ':' + key, category: 'video-track' as const, projectId: owner,
     authorizationScope: owner, dependencyHash: key, deliverySpecHash: 'proof', pipelineVersion: 'edition-proof-v1',
-    recomputeCostMs: 15_000, allowCrossEpisodeReuse: false, extension: 'json' };
+    recomputeCostMs: isPreview ? 500 : 15_000, isPreview, allowCrossEpisodeReuse: false, extension: 'json' };
   const publicationHash = (verifiedDigest: string, tool: string, rows: string[]) =>
     createHash('sha256').update(JSON.stringify([
       'published-mp4-v1', owner, key, verifiedDigest, tool, rows,
@@ -151,12 +152,13 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
     async retain(file: string, signal: AbortSignal, approved?: Promise<boolean>) {
       if (!writable) return;
       const retained = await entry.retain(file, signal, true, writeLimit, approved);
-      if (!retained || !productionCache || signal.aborted) return;
+      if (!retained || !entry.verifiedDigest || !productionCache || signal.aborted) return;
       const info = await lstat(file).catch(() => undefined);
       const limit = Math.min(writeLimit ?? ENCODED_TRACK_BYTES, ENCODED_TRACK_BYTES, productionCache.budgetBytes);
-      if (info?.isFile() && info.size > 0 && info.size <= limit) {
+      if (info?.isFile() && !info.isSymbolicLink() && info.size > 0 && info.size <= limit) {
         const bytes = await readFile(file, { signal }).catch(() => undefined);
-        if (bytes && !signal.aborted) {
+        if (bytes && !signal.aborted &&
+            createHash('sha256').update(bytes).digest('hex') === entry.verifiedDigest) {
           await productionCache.put(editionObj, bytes).catch(() => undefined);
         }
       }

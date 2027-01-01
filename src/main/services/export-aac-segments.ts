@@ -172,7 +172,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
   signal: AbortSignal, intervals: Record<string, number>, run: (args: string[], stdin?: Buffer) => Promise<boolean>,
   canStartEncoders?: () => boolean, windows?: () => PcmWindow[] | undefined, preparedPcm?: Buffer,
   reuse?: {
-    encoder: string;
+    encoder?: string;
     segments: { get(key: string): Buffer | undefined; set(key: string, bytes: Buffer, size: number): void };
     persistent?: PersistentAacSegmentStore;
     parallel: boolean;
@@ -242,11 +242,30 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
               .update(input)
               .digest('hex')
           : undefined;
-        let bytes = key && reuse ? reuse.segments.get(key) : undefined;
-        let fromCache = Boolean(bytes);
-        if (!bytes && key && reuse?.persistent) {
-          bytes = await reuse.persistent.get(key).catch(() => undefined);
-          fromCache = Boolean(bytes);
+        let bytes: Buffer | undefined;
+        let validated: ReturnType<typeof validateSegmentTrack> | undefined;
+        let fromCache = false;
+        if (key && reuse) {
+          const ramHit = reuse.segments.get(key);
+          if (ramHit) {
+            const check = validateSegmentTrack(ramHit, channels, length, allowedEditMedia);
+            if (check) {
+              bytes = ramHit;
+              validated = check;
+              fromCache = true;
+            }
+          }
+          if (!bytes && reuse.persistent) {
+            const diskHit = await reuse.persistent.get(key).catch(() => undefined);
+            if (diskHit) {
+              const check = validateSegmentTrack(diskHit, channels, length, allowedEditMedia);
+              if (check) {
+                bytes = diskHit;
+                validated = check;
+                fromCache = true;
+              }
+            }
+          }
         }
         if (!bytes) {
           if (useFast && fastEncode && channels === 2) {
@@ -292,11 +311,12 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
             }
             bytes = await readFile(file, { signal });
           }
+          validated = validateSegmentTrack(bytes, channels, length, allowedEditMedia);
+          if (!validated) return;
           encodedCount++;
         } else {
           reusedCount++;
         }
-        const validated = validateSegmentTrack(bytes, channels, length, allowedEditMedia);
         if (!validated) return;
         const { track, primingPackets } = validated;
         return {
@@ -310,21 +330,22 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
       };
 
       const tracks: NonNullable<Awaited<ReturnType<typeof encode>>>[] = [];
-      const lanes = useFast
-        ? 1
-        : reuse && !reuse.parallel
-          ? (canStartEncoders?.() === false ? 1 : 2)
-          : groups;
+      const lanes = useFast || (reuse && !reuse.parallel) ? 1 : groups;
       let next = 0;
+      let stoppedByForeground = false;
       const runLane = async () => {
         while (next < cuts.length - 1) {
           const i = next++;
           signal.throwIfAborted();
-          const track = i >= lanes && canStartEncoders?.() === false
-            ? undefined : await encode(cuts[i + 1]!, i).catch((error) => {
-              if (signal.aborted) throw error;
-              return undefined;
-            });
+          if (i >= lanes && canStartEncoders?.() === false) {
+            stoppedByForeground = true;
+            next = cuts.length;
+            return false;
+          }
+          const track = await encode(cuts[i + 1]!, i).catch((error) => {
+            if (signal.aborted) throw error;
+            return undefined;
+          });
           if (!track) {
             next = cuts.length;
             return false;
@@ -335,17 +356,19 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
       };
       const jobs = await Promise.allSettled(Array.from({ length: lanes }, runLane));
       signal.throwIfAborted();
+      if (stoppedByForeground) return { abortedByForeground: true as const };
       if (jobs.some(job => job.status !== 'fulfilled' || !job.value)) return;
       const first = tracks[0]!.track;
       if (tracks.some(({ track }) => track.channels !== first.channels ||
           track.editMediaTime !== first.editMediaTime ||
           !Buffer.from(first.audioSpecificConfig).equals(track.audioSpecificConfig))) return;
-      return { tracks, first, reusedCount, encodedCount };
+      return { abortedByForeground: false as const, tracks, first, reusedCount, encodedCount };
     };
 
-    const result = (fastEncode && channels === 2 ? await runEncodingPass(true) : undefined)
-      ?? await runEncodingPass(false);
-    if (!result) return;
+    const fastResult = fastEncode && channels === 2 ? await runEncodingPass(true) : undefined;
+    if (fastResult?.abortedByForeground) return;
+    const result = fastResult ?? await runEncodingPass(false);
+    if (!result || result.abortedByForeground) return;
 
     const { tracks, first, reusedCount, encodedCount } = result;
     const encoded = performance.now();

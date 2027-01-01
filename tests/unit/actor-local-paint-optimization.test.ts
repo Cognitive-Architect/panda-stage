@@ -379,24 +379,26 @@ describe('#2723 actor local paint, occlusion & memory optimization', () => {
       h: number,
     ): StageRenderPart => ({
       id,
+      slot: 'adaptive-part',
       drawOrder,
       sourceUrl: `blob:${assetId}`,
       asset: { id: assetId, kind: 'image', name: id, sha256: assetId } as StageRenderPart['asset'],
       render: {
-        x, y, width: w, height: h, offsetX: 0, offsetY: 0,
+        id, assetId, x, y, width: w, height: h, offsetX: 0, offsetY: 0,
         scaleX: 1, scaleY: 1, rotationDeg: 0, opacity: 1, visible: true, zIndex: drawOrder,
+        isBackground: false, listening: false, coverScale: 1,
       },
     });
 
     const buildModel = (mouthId: string): StageRenderModel => {
-      const layer: StageRenderLayer = {
+      const layer = {
         id: 'char-layer-1',
-        kind: 'character',
         name: 'Hero',
         effectiveDepth: 0,
         render: {
-          x: 60, y: 40, width: 100, height: 120, offsetX: 0, offsetY: 0,
-          scaleX: 2, scaleY: 2, rotationDeg: 0, opacity: 1, visible: true, zIndex: 1, isBackground: false,
+          id: 'char-layer-1', assetId: 'char-layer-1', x: 60, y: 40, width: 100, height: 120, offsetX: 0, offsetY: 0,
+          scaleX: 2, scaleY: 2, rotationDeg: 0, opacity: 1, visible: true, zIndex: 1,
+          isBackground: false, listening: false, coverScale: 1,
         },
         visual: {
           kind: 'adaptive-parts-character',
@@ -409,7 +411,7 @@ describe('#2723 actor local paint, occlusion & memory optimization', () => {
           makePart('bangs', bangsAsset, 3, 18, 6, 44, 16),
           makePart('hat', hatAsset, 4, 14, 0, 52, 20),
         ],
-      };
+      } as unknown as StageRenderLayer;
       return {
         shotId: 'shot-1',
         timeMs: 0,

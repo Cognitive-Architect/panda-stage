@@ -43,6 +43,8 @@ export interface ParsedMp4VideoTrack {
   readonly totalSampleBytes: number;
   readonly moovBeforeMdat: boolean;
   readonly trackCount: number;
+  readonly videoTrackCount?: number;
+  readonly editListEntryCount?: number;
   readonly hasAudio: boolean;
 }
 
@@ -357,6 +359,7 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
   const traks = moovChildren.filter((b) => b.type === 'trak');
 
   let videoTrack: ParsedMp4VideoTrack | undefined;
+  let videoTrackCount = 0;
   let hasAudio = false;
 
   for (const trak of traks) {
@@ -372,6 +375,8 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
       continue;
     }
     if (handler !== 'vide') continue;
+    videoTrackCount++;
+    if (videoTrack) continue;
 
     const mdhd = findBox(mdiaChildren, 'mdhd');
     const minf = findBox(mdiaChildren, 'minf');
@@ -428,6 +433,11 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
       }
     }
 
+    const edtsBox = findBox(trakChildren, 'edts');
+    const elstBox = edtsBox ? findBox(iterateMp4Boxes(bytes, edtsBox.dataStart, edtsBox.dataEnd), 'elst') : undefined;
+    const editListEntryCount = elstBox && elstBox.dataStart + 8 <= elstBox.dataEnd
+      ? readU32(bytes, elstBox.dataStart + 4)
+      : 0;
     const editMediaTime = parseEditListMediaTime(bytes, trakChildren);
     const { samples, totalSampleBytes } = parseTrackSampleTable(bytes, stblChildren, editMediaTime);
 
@@ -449,12 +459,14 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
       totalSampleBytes,
       moovBeforeMdat,
       trackCount: traks.length,
+      videoTrackCount,
+      editListEntryCount,
       hasAudio,
     };
   }
 
   if (!videoTrack) throw new Error('MP4 does not contain a valid H.264 video track.');
-  return { ...videoTrack, hasAudio };
+  return { ...videoTrack, videoTrackCount, hasAudio };
 }
 
 /** Verify that an AVCC-framed H.264 sample contains at least one VCL NAL unit and every VCL NAL is type 5 (IDR). */
@@ -593,7 +605,14 @@ export function buildInProcessMp4PictureTable(
   if (!Number.isSafeInteger(expectedFrames) || expectedFrames < 1) return undefined;
   try {
     const track = parseMp4VideoFile(bytes);
-    if (track.codecTag !== 'avc1' || track.samples.length !== expectedFrames) return undefined;
+    if (
+      track.codecTag !== 'avc1' ||
+      track.samples.length !== expectedFrames ||
+      (track.videoTrackCount !== undefined && track.videoTrackCount !== 1) ||
+      (track.editListEntryCount !== undefined && track.editListEntryCount > 1)
+    ) {
+      return undefined;
+    }
     const rows = new Array<string>(expectedFrames + 1);
     for (let i = 0; i < expectedFrames; i++) {
       const s = track.samples[i]!;

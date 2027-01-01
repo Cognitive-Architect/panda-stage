@@ -8,6 +8,7 @@ import { EncodedExportCheckpoint, type PictureProtection } from '../../src/main/
 import { openEditionCheckpoint } from '../../src/main/services/export-edition-checkpoint';
 import { buildInProcessMp4PictureTable } from '../../src/main/services/mp4-inspector';
 import { DEFAULT_PRODUCTION_CACHE_BYTES, ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
+import { createProductionAudioStores } from '../../src/main/services/production-audio-stores';
 import {
   ADAPTIVE_IDLE_MEMORY_PAUSE_BYTES,
   ADAPTIVE_IDLE_MEMORY_START_BYTES,
@@ -316,5 +317,29 @@ describe('#2722: unified production cache, persisted decode proofs & auto-idle s
     expect(telemetry.maxConcurrentTasks).toBe(1);
     expect(telemetry.maxWorkers).toBe(1);
     service.stop();
+  });
+
+  it('round-trips decoded PCM clips and AAC segments through createProductionAudioStores backed by ProductionCacheManager', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-audio-stores-'));
+    tempDirs.push(dir);
+    const cache = new ProductionCacheManager({ rootDir: dir, allowTempDirForTests: true });
+    const stores = createProductionAudioStores(cache);
+
+    expect(await stores.clips.get('missing-clip')).toBeNull();
+    expect(await stores.aacSegments.get('missing-seg')).toBeUndefined();
+
+    const stereo = new Float32Array([0.25, -0.25, 0.5, -0.5, 0.75, -0.75]);
+    await stores.clips.set('clip-1', { sampleRate: 48_000, frameCount: 3, stereo });
+    const restoredClip = await stores.clips.get('clip-1');
+    expect(restoredClip).not.toBeNull();
+    expect(restoredClip!.sampleRate).toBe(48_000);
+    expect(restoredClip!.frameCount).toBe(3);
+    expect(Array.from(restoredClip!.stereo)).toEqual(Array.from(stereo));
+
+    const segBuf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+    await stores.aacSegments.set('seg-1', segBuf);
+    const restoredSeg = await stores.aacSegments.get('seg-1');
+    expect(Buffer.isBuffer(restoredSeg)).toBe(true);
+    expect(restoredSeg?.equals(segBuf)).toBe(true);
   });
 });

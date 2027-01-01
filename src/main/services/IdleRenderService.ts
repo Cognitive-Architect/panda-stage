@@ -21,6 +21,7 @@ type Target = Identity & { revision: number };
 type Focus = NonNullable<IdleShotHints['focus']>;
 type Work = Target & { plan: IdleRenderPlan; predictionLimit?: number; nearby?: Focus[] };
 type Render = (work: Work, signal: AbortSignal, progress: IdleProgress) => Promise<IdleRenderResult>;
+const idleRendererDisposers = new WeakMap<Render, () => Promise<void> | void>();
 type Phase = 'waiting' | 'preparing' | 'rendering' | 'paused' | IdleRenderResult['status'] | 'failed';
 type ScopeEvidence = {
   shot: Project['shots'][number];
@@ -158,11 +159,17 @@ export class IdleRenderService {
 
   /** Automatically schedule low-impact balanced pre-render when a project opens or settles (#2722 Q19-Q20). */
   autoScheduleOnOpen(target: Target): void {
+    // Always propagate project/revision changes to existing tasks first so project switches
+    // clear stale foreground/task bindings and edits invalidate stale revisions even while paused/disabled.
+    if (this.task) {
+      this.changed(target.root, target.projectId, target.instanceId, target.revision);
+    } else if (this.foreground?.root === target.root &&
+        (this.foreground.projectId !== target.projectId || this.foreground.instanceId !== target.instanceId)) {
+      this.foreground = undefined;
+    }
     if (!this.userEnabled || this.circuitBreakerOpen) return;
     if (this.cancelledOpenInstances.has(this.instanceKey(target))) return;
     if (this.task && same(this.task, target)) {
-      if (this.task.manualPaused) return;
-      this.changed(target.root, target.projectId, target.instanceId, target.revision);
       return;
     }
     const snapshot = this.getSnapshot?.(target.root);
@@ -537,6 +544,7 @@ export class IdleRenderService {
   private cancelTask() {
     this.interrupt();
     this.task = undefined;
+    void Promise.resolve(idleRendererDisposers.get(this.render)?.()).catch(() => undefined);
   }
 
   private interrupt() {
@@ -755,7 +763,7 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
     try { await prev.preparation.dispose(); } finally { await rmdir(prev.directory).catch(() => undefined); }
   };
 
-  return async ({ root, projectId, instanceId, revision, plan, predictionLimit, nearby }, signal, progress) => {
+  const render: Render = async ({ root, projectId, instanceId, revision, plan, predictionLimit, nearby }, signal, progress) => {
     const snapshot = options.getCurrentProjectSnapshot(root);
     if (!snapshot || snapshot.project.id !== projectId || snapshot.openInstanceId !== instanceId ||
         snapshot.revision !== revision) {
@@ -828,4 +836,6 @@ export function idleRenderer(options: ExportPreparationServiceOptions, service: 
       }
     }
   };
+  idleRendererDisposers.set(render, disposeCached);
+  return render;
 }

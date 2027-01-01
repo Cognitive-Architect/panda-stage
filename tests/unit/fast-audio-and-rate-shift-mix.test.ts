@@ -75,10 +75,10 @@ describe('#2721 fast audio encoding and incremental rate-shift mix', () => {
       durationMs: 30_000,
       preserveSilentTail: true,
       clips: [
-        { sourcePath: '/bgm.mp3', startMs: 0, endMs: 30_000, sourceOffsetMs: 0, volume: 1 },
-        { sourcePath: '/line1.mp3', startMs: 2_000, endMs: 5_000, sourceOffsetMs: 0, volume: 1 },
-        { sourcePath: '/line2.mp3', startMs: 12_000, endMs: 15_000, sourceOffsetMs: 0, volume: 1 },
-        { sourcePath: '/line3.mp3', startMs: 22_000, endMs: 25_000, sourceOffsetMs: 0, volume: 1 },
+        { clipId: 'c-bgm', assetId: 'a-bgm', role: 'bgm', sourcePath: '/bgm.mp3', startMs: 0, endMs: 30_000, sourceOffsetMs: 0, volume: 1 },
+        { clipId: 'c-l1', assetId: 'a-l1', role: 'dialogue', sourcePath: '/line1.mp3', startMs: 2_000, endMs: 5_000, sourceOffsetMs: 0, volume: 1 },
+        { clipId: 'c-l2', assetId: 'a-l2', role: 'dialogue', sourcePath: '/line2.mp3', startMs: 12_000, endMs: 15_000, sourceOffsetMs: 0, volume: 1 },
+        { clipId: 'c-l3', assetId: 'a-l3', role: 'dialogue', sourcePath: '/line3.mp3', startMs: 22_000, endMs: 25_000, sourceOffsetMs: 0, volume: 1 },
       ],
     };
 
@@ -103,6 +103,9 @@ describe('#2721 fast audio encoding and incremental rate-shift mix', () => {
         basePlan.clips[0]!,
         basePlan.clips[1]!,
         {
+          clipId: 'c-l2',
+          assetId: 'a-l2',
+          role: 'dialogue',
           sourcePath: '/line2.mp3',
           startMs: 12_000,
           endMs: 15_000,

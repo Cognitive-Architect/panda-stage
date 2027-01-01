@@ -410,7 +410,7 @@ export class ExportService {
   private rangeIdle?: NodeJS.Timeout;
   private previousMp4?: PublishedMp4 & { expiresAt: number };
   private readonly verifiedSegments = new Map<string, SegmentDecoderProof>();
-  private readonly directDrawingKeys = new Map<string, string>();
+  private readonly directDrawingKeysByOwner = new Map<string, Map<string, string>>();
   private readonly loadedDrawingKeyOwners = new Set<string>();
   private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
   private lastDecodedSegments?: DecodedMp4Segments;
@@ -474,8 +474,16 @@ export class ExportService {
     const clear = action.kind === 'clear' && action.scope === 'all';
     if (action.kind === 'clear') this.onCacheClear?.(root, projectId, clear);
     const run = async () => {
-      const result = await budget.manage(action, cacheOwner(root, projectId));
-      if (clear) this.publishedVisuals.clear();
+      const owner = cacheOwner(root, projectId);
+      const result = await budget.manage(action, owner);
+      if (clear) {
+        this.publishedVisuals.clear();
+        this.directDrawingKeysByOwner.clear();
+        this.loadedDrawingKeyOwners.clear();
+      } else if (action.kind === 'clear') {
+        this.directDrawingKeysByOwner.delete(owner);
+        this.loadedDrawingKeyOwners.delete(owner);
+      }
       if (action.kind === 'clear') this.mediaAdapter?.clearAudioMixCache?.();
       if (action.kind !== 'inspect') {
         this.rememberRange();
@@ -2275,26 +2283,17 @@ export class ExportService {
         }
         // A restart discards all in-memory receipts. Recheck the restored
         // silent or edition bytes and packet clocks against the last protected decode.
-        if (digest && file === silentVideoPath && protection && retainedTrack?.verifiedDigest === digest && adapter.mp4PictureTable) {
+        const persistedTarget = digest && protection && adapter.mp4PictureTable
+          ? file === silentVideoPath && retainedTrack?.verifiedDigest === digest
+            ? retainedTrack
+            : file === finalOutputStagingPath && edition?.verifiedDigest === digest
+              ? edition
+              : undefined
+          : undefined;
+        if (persistedTarget && protection && adapter.mp4PictureTable) {
           const tool = await probeIdentity();
           let packets: string[] | undefined;
-          if (tool && await retainedTrack.matchesPublishedPicture(protection, tool, async () => {
-            packets = await adapter.mp4PictureTable!(file, record.totalFrames, signal);
-            return packets;
-          }) && tool === await probeIdentity()) {
-            signal.throwIfAborted();
-            const probe = await adapter.probeVideo(file, signal, record.totalFrames);
-            if (tool === await probeIdentity()) {
-              publishedTool = tool;
-              sourcePackets = packets;
-              return probe;
-            }
-          }
-        }
-        if (digest && file === finalOutputStagingPath && restoredEdition && protection && edition?.verifiedDigest === digest && adapter.mp4PictureTable) {
-          const tool = await probeIdentity();
-          let packets: string[] | undefined;
-          if (tool && await edition.matchesPublishedPicture(protection, tool, async () => {
+          if (tool && await persistedTarget.matchesPublishedPicture(protection, tool, async () => {
             packets = await adapter.mp4PictureTable!(file, record.totalFrames, signal);
             return packets;
           }) && tool === await probeIdentity()) {
@@ -2330,11 +2329,18 @@ export class ExportService {
           closedStarts, this.lastDecodedSegments, signal,
           !idle && record.drawing?.mode !== 'quiet' && !this.foregroundRequest && !this.foregroundOwnsRenderer &&
           !this.foregroundWork?.() && availableParallelism() >= 6);
+        const usesPersistedProof = Boolean(
+          digest &&
+          protection &&
+          adapter.mp4PictureTable &&
+          ((file === silentVideoPath && retainedTrack?.verifiedDigest === digest) ||
+            (file === finalOutputStagingPath && edition?.verifiedDigest === digest)),
+        );
         let decodedFrames: number | undefined;
         const full = () => probeMp4(file, digest, frames => { decodedFrames = frames; });
         let packets: string[] | undefined;
         let result: VideoProbeResult;
-        if ((uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
+        if (!usesPersistedProof && (uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
           const [checked, table] = await Promise.allSettled([
             full(), adapter.mp4PictureTable(file, record.totalFrames, signal),
           ]);
@@ -2342,13 +2348,23 @@ export class ExportService {
           if (checked.status === 'rejected') throw checked.reason;
           result = checked.value;
           if (table.status === 'fulfilled') packets = table.value;
-        } else result = revision?.probe ?? (copied || revision?.decoded
-          ? await adapter.probeVideo(file, signal, record.totalFrames) : await full());
+        } else {
+          result = revision?.probe ?? (copied || revision?.decoded
+            ? await adapter.probeVideo(file, signal, record.totalFrames) : await full());
+          packets = sourcePackets ?? revision?.candidate?.rows;
+        }
         if (copied && publishedTool && publishedTool !== await probeIdentity()) result = await full();
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         inspectedSegments = revision?.candidate;
-        inspectedEdition = (revision?.probe || decodedFrames === record.totalFrames) && before?.[0] && before[1]
+        const proofEligible = Boolean(
+          revision?.probe ||
+          revision?.decoded ||
+          copied ||
+          decodedFrames === record.totalFrames ||
+          (usesPersistedProof && sourcePackets),
+        );
+        inspectedEdition = proofEligible && before?.[0] && before[1]
           ? { tool: before[0], file: before[1], packets } : undefined;
         return result;
       });
@@ -2360,7 +2376,8 @@ export class ExportService {
         ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest, encoderIdentity) : undefined;
       let edition = mix && this.visualIntermediate && picture
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
-          picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes, this.productionCache) : undefined;
+          picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes,
+          this.productionCache, Boolean(input.candidate.scope && input.candidate.scope.kind !== 'project')) : undefined;
       const currentEdition = () => picture === checkpoint && getEncodedCheckpoint() ? edition : undefined;
       const rangeOwner = shortRange ? owner + ':' + input.candidate.openInstanceId : undefined;
       const rangeFrames = rangeOwner && this.rangeFrames?.owner === rangeOwner ? this.rangeFrames : undefined;
@@ -2679,6 +2696,11 @@ export class ExportService {
           plannedPath,
         ]);
         const planStarted = performance.now();
+        let ownerDrawingKeys = this.directDrawingKeysByOwner.get(owner);
+        if (!ownerDrawingKeys) {
+          ownerDrawingKeys = new Map<string, string>();
+          this.directDrawingKeysByOwner.set(owner, ownerDrawingKeys);
+        }
         if (this.productionCache && !this.loadedDrawingKeyOwners.has(owner)) {
           this.loadedDrawingKeyOwners.add(owner);
           const storedPlan = await this.productionCache.get({
@@ -2695,14 +2717,14 @@ export class ExportService {
               if (Array.isArray(entries)) {
                 for (const item of entries) {
                   if (Array.isArray(item) && typeof item[0] === 'string' && typeof item[1] === 'string') {
-                    this.directDrawingKeys.set(item[0], item[1]);
+                    ownerDrawingKeys.set(item[0], item[1]);
                   }
                 }
               }
             } catch { /* ignore corrupted plan cache */ }
           }
         }
-        const beforeDrawingKeyCount = this.directDrawingKeys.size;
+        const beforeDrawingKeysSnapshot = this.productionCache ? JSON.stringify([...ownerDrawingKeys.entries()]) : '';
         const directPlan = await planDirectBatchSegments(
           input,
           shots,
@@ -2712,22 +2734,25 @@ export class ExportService {
           directEncoderIdentity!,
           this.visualIntermediate?.subtitleEnvironment,
           signal,
-          this.directDrawingKeys,
+          ownerDrawingKeys,
         );
-        if (this.productionCache && this.directDrawingKeys.size !== beforeDrawingKeyCount) {
-          const serialized = Buffer.from(JSON.stringify([...this.directDrawingKeys.entries()]), 'utf8');
-          void this.productionCache.put({
-            key: 'direct-plan:' + owner,
-            category: 'video-segment',
-            projectId: owner,
-            authorizationScope: owner,
-            deliverySpecHash: 'direct-plan-v1',
-            dependencyHash: 'drawing-keys',
-            pipelineVersion: 'v1',
-            recomputeCostMs: 1_200,
-            allowCrossEpisodeReuse: false,
-            extension: 'json',
-          }, serialized).catch(() => undefined);
+        if (this.productionCache) {
+          const afterDrawingKeysSnapshot = JSON.stringify([...ownerDrawingKeys.entries()]);
+          if (afterDrawingKeysSnapshot !== beforeDrawingKeysSnapshot) {
+            const serialized = Buffer.from(afterDrawingKeysSnapshot, 'utf8');
+            void this.productionCache.put({
+              key: 'direct-plan:' + owner,
+              category: 'video-segment',
+              projectId: owner,
+              authorizationScope: owner,
+              deliverySpecHash: 'direct-plan-v1',
+              dependencyHash: 'drawing-keys',
+              pipelineVersion: 'v1',
+              recomputeCostMs: 1_200,
+              allowCrossEpisodeReuse: false,
+              extension: 'json',
+            }, serialized).catch(() => undefined);
+          }
         }
         intervals.directPlanMs = Math.round(performance.now() - planStarted);
         if (directPlan && plannedPath === this.renderer.visualCacheIdentity) {

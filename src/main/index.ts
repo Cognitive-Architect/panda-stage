@@ -1,5 +1,6 @@
 import { EpisodeProductionService } from './services/EpisodeProductionService';
 import { ProductionCacheManager } from './services/ProductionCacheManager';
+import { createProductionAudioStores } from './services/production-audio-stores';
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem, tmpdir } from 'node:os';
@@ -23,7 +24,7 @@ import {
   type BrowserWindow,
   type IpcMainEvent,
 } from 'electron';
-import { lstat, mkdir, readFile, statfs, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, statfs, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { rendererDir } from './runtime-paths';
 import { pathToFileURL } from 'node:url';
@@ -455,78 +456,7 @@ async function initialize(): Promise<void> {
     productionCache = new ProductionCacheManager({ rootDir: path.join(app.getPath('userData'), 'production-cache') });
   } catch { /* unavailable local cache */ }
   if (productionCache) {
-    const cache = productionCache;
-    ffmpegAdapter.setPersistentAudioStores({
-      clips: {
-        async get(key) {
-          const hit = await cache.get({
-            key: `audio-clip:${key}`,
-            projectId: 'machine-audio',
-            authorizationScope: 'local-audio',
-            deliverySpecHash: 'pcm-f32le-48k-stereo',
-            dependencyHash: key,
-            pipelineVersion: 'audio-clip-v1',
-          }).catch(() => undefined);
-          if (!hit?.hit || hit.bytes.byteLength < 8) return undefined;
-          const totalFrames = hit.bytes.readUInt32LE(0);
-          const payloadBytes = hit.bytes.byteLength - 4;
-          if (payloadBytes !== totalFrames * 8) return undefined;
-          const copy = new ArrayBuffer(payloadBytes);
-          new Uint8Array(copy).set(hit.bytes.subarray(4));
-          return {
-            sampleRate: 48_000,
-            channels: 2,
-            samples: new Float32Array(copy),
-            totalFrames,
-          };
-        },
-        async set(key, clip) {
-          const pcmBytes = new Uint8Array(clip.samples.buffer, clip.samples.byteOffset, clip.samples.byteLength);
-          const packed = Buffer.allocUnsafe(4 + pcmBytes.byteLength);
-          packed.writeUInt32LE(clip.totalFrames, 0);
-          packed.set(pcmBytes, 4);
-          await cache.put({
-            key: `audio-clip:${key}`,
-            category: 'audio-pcm',
-            projectId: 'machine-audio',
-            authorizationScope: 'local-audio',
-            deliverySpecHash: 'pcm-f32le-48k-stereo',
-            dependencyHash: key,
-            pipelineVersion: 'audio-clip-v1',
-            recomputeCostMs: 400,
-            allowCrossEpisodeReuse: true,
-            extension: 'pcm',
-          }, packed).catch(() => undefined);
-        },
-      },
-      aacSegments: {
-        async get(key) {
-          const hit = await cache.get({
-            key: `aac-seg:${key}`,
-            projectId: 'machine-audio',
-            authorizationScope: 'local-audio',
-            deliverySpecHash: 'aac-m4a-48k',
-            dependencyHash: key,
-            pipelineVersion: 'aac-seg-v1',
-          }).catch(() => undefined);
-          return hit?.hit ? Uint8Array.from(hit.bytes) : undefined;
-        },
-        async set(key, bytes) {
-          await cache.put({
-            key: `aac-seg:${key}`,
-            category: 'edition-mix',
-            projectId: 'machine-audio',
-            authorizationScope: 'local-audio',
-            deliverySpecHash: 'aac-m4a-48k',
-            dependencyHash: key,
-            pipelineVersion: 'aac-seg-v1',
-            recomputeCostMs: 600,
-            allowCrossEpisodeReuse: true,
-            extension: 'm4a',
-          }, bytes).catch(() => undefined);
-        },
-      },
-    });
+    ffmpegAdapter.setPersistentAudioStores(createProductionAudioStores(productionCache));
   }
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
     (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, (project, slot) => {
@@ -849,6 +779,20 @@ async function initialize(): Promise<void> {
       const parsedPrefs = JSON.parse(rawPrefs) as { enabled?: unknown };
       if (typeof parsedPrefs.enabled === 'boolean') idleDefaultEnabled = parsedPrefs.enabled;
     } catch { /* default enabled */ }
+    let idlePrefsWriteChain: Promise<void> = Promise.resolve();
+    const persistIdleEnabled = (enabled: boolean) => {
+      idlePrefsWriteChain = idlePrefsWriteChain
+        .then(async () => {
+          const tmpPath = `${idlePrefsPath}.${randomUUID()}.tmp`;
+          try {
+            await writeFile(tmpPath, JSON.stringify({ enabled }), 'utf8');
+            await rename(tmpPath, idlePrefsPath);
+          } catch {
+            await unlink(tmpPath).catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    };
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
@@ -870,9 +814,7 @@ async function initialize(): Promise<void> {
       recoverMemoryBytes: ADAPTIVE_IDLE_MEMORY_START_BYTES,
       defaultEnabled: idleDefaultEnabled,
       maxConsecutiveFailures: 2,
-      onUserEnabledChange: (enabled) => {
-        void writeFile(idlePrefsPath, JSON.stringify({ enabled }), 'utf8').catch(() => undefined);
-      },
+      onUserEnabledChange: persistIdleEnabled,
     });
   }
   const queueReady = openQueue(projectService, exportService, exportFileSystem);

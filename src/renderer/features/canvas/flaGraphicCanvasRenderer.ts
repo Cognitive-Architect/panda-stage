@@ -340,6 +340,7 @@ const MAX_RENDER_PIXELS = 4_194_304;
 const MAX_SUPERSAMPLE_SCALE = 4;
 const MAX_COMPOSITE_DEPTH = 8;
 const MAX_RENDERED_CANVAS_CACHE_BYTES = 48 * 1024 * 1024;
+const MAX_RENDERED_CANVAS_CACHE_ENTRIES = 256;
 
 export interface FlaGraphicRenderOptions {
   /** Crop the offscreen surface to visible drawable leaves (+ AA margin) on the anchored grid. */
@@ -398,11 +399,17 @@ function storeRenderedCanvasEntry(
   }
   const previous = bucket.byKey.get(cacheKey);
   if (previous) evictRenderedCanvasEntry(previous);
+  // Never pin null/empty rasters in the strong LRU; keep them weak-only inside WeakMap.
+  if (!raster) {
+    bucket.byKey.set(cacheKey, { visual, cacheKey, bytes: 0, imageSources, raster: null });
+    return;
+  }
   const bytes = estimateRasterBytes(raster);
   if (bytes > MAX_RENDERED_CANVAS_CACHE_BYTES) return;
   while (
     renderedCanvasLru.size > 0 &&
-    renderedCanvasCacheBytes + bytes > MAX_RENDERED_CANVAS_CACHE_BYTES
+    (renderedCanvasCacheBytes + bytes > MAX_RENDERED_CANVAS_CACHE_BYTES ||
+      renderedCanvasLru.size >= MAX_RENDERED_CANVAS_CACHE_ENTRIES)
   ) {
     const oldest = renderedCanvasLru.keys().next().value;
     if (!oldest) break;
@@ -762,13 +769,15 @@ function renderFlaGraphicCanvasUncached(
   if (!outputSurface) return null;
   const { canvas, context } = outputSurface;
 
+  const scaleX = width / sourceWidth;
+  const scaleY = height / sourceHeight;
   const rootTransform: [number, number, number, number, number, number] = [
-    scale,
+    scaleX,
     0,
     0,
-    scale,
-    -scale * left,
-    -scale * top,
+    scaleY,
+    -scaleX * left,
+    -scaleY * top,
   ];
   const visibleRect = contentRight > contentLeft && contentBottom > contentTop ? {
     x: contentLeft - visual.anchor.x - visual.canvas.width / 2,

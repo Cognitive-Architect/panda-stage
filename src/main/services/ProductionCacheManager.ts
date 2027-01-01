@@ -378,11 +378,16 @@ export class ProductionCacheManager {
     return this.serializeMutation(async () => {
       await this.open();
       const records: ProductionCacheRecord[] = [];
-      for (const item of items) {
-        records.push(await this.writeEntryWithoutIndexPersist(item.descriptor, item.payload));
+      let dirty = false;
+      try {
+        for (const item of items) {
+          records.push(await this.writeEntryWithoutIndexPersist(item.descriptor, item.payload));
+          dirty = true;
+        }
+        return records;
+      } finally {
+        if (dirty) await this.persistIndex();
       }
-      await this.persistIndex();
-      return records;
     });
   }
 
