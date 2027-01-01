@@ -37,8 +37,12 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
   // Match the same shot inputs used by final approval, regardless of which frames are retried.
   const basis = inputs ?? captureStoryboardInputs(project, shot);
   const inputFingerprint = hash([captureScope, project.width, project.height, project.fps, basis]);
-  const exceptions = (cmd.qa?.exceptions ?? []).filter(item => item.shotId === shot.id)
-    .map(item => createCreativeException(item));
+  const saved = (project.storyboardExceptions ?? []).flatMap(item => {
+    const target = item.targets.find(row => row.shotId === shot.id);
+    return target ? [createCreativeException({ ...item, ...target })] : [];
+  });
+  const exceptions = [...saved, ...(cmd.qa?.exceptions ?? []).filter(item => item.shotId === shot.id)
+    .map(item => createCreativeException(item))];
   const issues = report.spans.map(span => {
     const layer = span.layerIds.length === 1 && shot.layers.find(row => row.id === span.layerIds[0]);
     const result = matchCreativeException(exceptions, {

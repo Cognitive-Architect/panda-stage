@@ -56,7 +56,7 @@ import { SeriesSingleEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '.
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
 import { EditorialAudioMixSchema, LocalSfxGainRequestSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
-import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
+import { ShotStoryboardSchema, StoryboardExceptionSchema } from '../domain/models/shotStoryboard';
 import { ArsenalNoteEditSchema } from '../domain/models/arsenalNote';
 import { DirectorPreferenceEditSchema, DirectorPreferenceFamilySchema, DirectorPreferencePatchSchema, DirectorPreferenceScopeSchema, DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { ComicExtractionSchema, EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
@@ -1884,6 +1884,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   ]) }),
   z.strictObject({ name: z.literal('storyboard'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), shotId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('qa-exception'), expectedRevision: TimeMsSchema, grant: StoryboardExceptionSchema }),
+    z.strictObject({ kind: z.literal('qa-revoke'), expectedRevision: TimeMsSchema, id: z.uuid() }),
     z.strictObject({ kind: z.literal('edit'), expectedRevision: TimeMsSchema, shotId: z.uuid(), notes: ShotStoryboardSchema }),
     z.strictObject({ kind: z.literal('play'), expectedRevision: TimeMsSchema }),
     z.strictObject({ kind: z.literal('duration'), expectedRevision: TimeMsSchema, commit: z.boolean().default(false),

@@ -69,7 +69,7 @@ import { editorialClock, editorialSequence, editorialView } from '../../domain/s
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
   sequencesReferencingShot, switchEditorialSequence, planEditorialTakeAudition } from '../../domain/services/EditorialSequenceService';
-import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
+import { editStoryboard, editStoryboardException, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { editArsenalNote, linkedReworkNotes, recordLinkedRework } from '../../domain/services/ArsenalNotes';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { backupDirectorPreference, editDirectorPreference, saveDirectorPreferences } from '../../domain/scene/director-preferences';
@@ -1678,9 +1678,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       const { action } = command;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'qa-exception' || action.kind === 'qa-revoke') {
+        const grant = action.kind === 'qa-exception' ? action.grant : action.id;
+        const next = editStoryboardException(current.project, grant);
+        if (next !== current.project) editorProjectStore.editProject(() => next, '编辑分镜质检例外');
+        return outcome(current.revision, { id: typeof grant === 'string' ? grant : grant.id, changed: next !== current.project });
+      }
       if (action.kind === 'inspect') return outcome(current.revision, { shots: current.project.shots
         .filter(shot => !action.shotId || shot.id === action.shotId).slice(0, 128).map(shot => ({
           shotId: shot.id, title: shot.name, notes: shot.storyboard, durationMs: shot.durationMs,
+          exceptionIds: current.project.storyboardExceptions?.filter(item => item.targets.some(target => target.shotId === shot.id)).map(item => item.id),
           dialogue: shot.dialogues.map(line => ({ id: line.id, text: line.text, startMs: line.startMs, endMs: line.endMs, voiced: !!line.audioClipId })),
         })) });
       if (action.kind === 'play') {
