@@ -1,7 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { PROJECT_SCHEMA_VERSION, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import {
   AutosaveService,
@@ -35,7 +37,8 @@ import type {
 } from '../../src/shared/recovery-api';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
-const PROJECT_ROOT = 'D:\\projects\\shell.pandastage';
+const PROJECT_ROOT = realpathSync.native(mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'editor-session-')));
+afterAll(() => rmdirSync(PROJECT_ROOT));
 const SECOND_PROJECT_ROOT = 'D:\\projects\\second.pandastage';
 const PROJECT = migrateProject(exampleProject);
 const inertClock: AutosaveClock = {
