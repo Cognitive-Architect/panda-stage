@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PROJECT_SCHEMA_VERSION, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import {
   AutosaveService,
@@ -37,8 +37,7 @@ import type {
 } from '../../src/shared/recovery-api';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
-const PROJECT_ROOT = realpathSync.native(mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'editor-session-')));
-afterAll(() => rmdirSync(PROJECT_ROOT));
+const PROJECT_ROOT = 'D:\\projects\\shell.pandastage';
 const SECOND_PROJECT_ROOT = 'D:\\projects\\second.pandastage';
 const PROJECT = migrateProject(exampleProject);
 const inertClock: AutosaveClock = {
@@ -1100,14 +1099,17 @@ describe('EditorShell project session integration', () => {
     expect(markup).toContain('忽略会保留快照');
   });
 
-  it('immediately syncs restored adoption snapshot before a rapid follow-up edit and explicit save against real AutosaveService (#1611 R10)', async () => {
+  it('immediately syncs restored adoption snapshot before a rapid follow-up edit and explicit save against real AutosaveService (#1611 R10)', async ({ onTestFinished }) => {
+    const projectRoot = realpathSync.native(mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'editor-session-')));
+    onTestFinished(() => rmdirSync(projectRoot));
     const recoveredProject = migrateProject({
       ...structuredClone(exampleProject),
       name: 'Recovered Snapshot A',
     });
     const recoveryCandidate: RecoveryCandidate = {
       ...candidate(recoveredProject),
-      recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
+      projectRoot,
+      recoveryFilePath: `${projectRoot}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
     };
     const store = new EditorProjectStore();
     const autosave = new AutosaveService({
@@ -1154,7 +1156,7 @@ describe('EditorShell project session integration', () => {
       recoveryApi: {
         restore: vi.fn(async () => {
           const adoptionToken = autosave.issueRestoreAdoptionToken(
-            PROJECT_ROOT,
+            projectRoot,
             recoveryCandidate,
           );
           return {
@@ -1190,7 +1192,7 @@ describe('EditorShell project session integration', () => {
       },
     });
 
-    await session.switchProject(PROJECT_ROOT);
+    await session.switchProject(projectRoot);
     const restored = await session.restoreRecovery();
     expect(restored.ok).toBe(true);
 
