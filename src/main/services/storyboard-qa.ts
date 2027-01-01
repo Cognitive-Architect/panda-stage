@@ -15,8 +15,9 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
   });
   const assets = new Map(project.assets.map(asset => [asset.id, asset.sha256]));
   const audioFingerprint = hash([shot.dialogues, shot.audioClips.map(clip => [clip, assets.get(clip.assetId)])]);
-  const inputFingerprint = hash([captureScope, project.fps, audioFingerprint,
-    report.samples.map(sample => sample.visualFingerprint)]);
+  // A director's exception follows this shot and its source catalogue, not the
+  // subset of frames that happened to be missing from a previous request.
+  const inputFingerprint = hash([captureScope, { ...project, shots: [shot], updatedAt: undefined }]);
   const exceptions = (cmd.qa?.exceptions ?? []).filter(item => item.shotId === shot.id)
     .map(item => createCreativeException(item));
   const issues = report.spans.map(span => {
@@ -27,12 +28,15 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
   });
   const exceptionFingerprint = hash(issues.map(issue => [issue.issueId, issue.exceptionId]));
   const reviewed = new Set(cmd.qa?.reviewedKeys);
-  const { keyBySlot, changedSlots } = DeltaVisualQaService.planChanges(report.samples.map(sample => ({
+  const targets = report.samples.map(sample => ({
     slotId: String(sample.timeMs), shotId: shot.id, shotName: shot.name, shotTimeMs: sample.timeMs,
     visualFingerprint: hash([captureScope, project.fps, sample.visualFingerprint]),
     audioFingerprint, exceptionFingerprint,
-  })), (_, key) => reviewed.has(key));
-  return { inputFingerprint, issues, preflightMs: report.elapsedMs, keys: [...keyBySlot.values()],
+  }));
+  const { keyBySlot, changedSlots } = DeltaVisualQaService.planChanges(targets, (_, key) => reviewed.has(key));
+  // Count fetching the same picture, even if the review decision changed.
+  const captureKeys = targets.filter(t => changedSlots.has(t.slotId)).map(t => t.visualFingerprint);
+  return { captureKeys, inputFingerprint, issues, preflightMs: report.elapsedMs, keys: [...keyBySlot.values()],
     pendingCount: changedSlots.size, pendingTimesMs: [...changedSlots].map(Number),
     reusedFrameIndexes: cmd.samples.kind === 'frames'
       ? cmd.samples.frameIndexes.filter((_, i) => !changedSlots.has(String(times[i]))) : [] };

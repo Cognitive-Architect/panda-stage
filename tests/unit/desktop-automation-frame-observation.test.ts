@@ -295,6 +295,12 @@ describe('formal desktop frame observation', () => {
       expect(observation.request(partial, root).ok).toBe(true);
       expect(await result(partial.jobId)).toMatchObject({ status: 'completed', totalFrames: 1,
         frames: [{ shotTimeMs: 1251 }], qa: { pendingCount: 1, repeatFetchCount: 1 } });
+      const one = { ...request, jobId: randomUUID(), qa: {}, samples: { kind: 'times' as const, timesMs: [1251] } };
+      expect(observation.request(one, root).ok).toBe(true);
+      const fingerprint = (first.qa as { inputFingerprint: string }).inputFingerprint;
+      expect(await result(one.jobId)).toMatchObject({ status: 'completed', qa: {
+        inputFingerprint: fingerprint, pendingCount: 1, repeatFetchCount: 1,
+      } });
       moveControl(205);
       expect(data(observation.request({ ...retry, jobId: randomUUID(), expectedRevision: request.expectedRevision + 1 }, root)))
         .toMatchObject({ status: 'running' });
