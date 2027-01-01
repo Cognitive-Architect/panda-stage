@@ -24,6 +24,7 @@ import { ProjectService } from './ProjectService';
 import { prepareEpisodeActorParts } from './episode-actor-parts';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
 import { stableRenderTargetId } from './fla-static-snapshot-svg-builder';
+import { FLA_PART_PREVIEW_LIMITS } from '../../shared/fla-part-preview-api';
 import {
   sharedExpressionLibraryCache,
   type SharedExpressionLibraryCache,
@@ -88,14 +89,18 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
     const session = flaImportService.getSession(sessionId);
     if (!session?.sourceBytes) throw Error('原件会话已失效');
     const renderTargetId = stableRenderTargetId(session.sourceBytes, 'scene\u0000timeline\u00000');
-    const preview = await partPreviewService.preview({
-      format: 'fla-part-preview', version: 1, requestId: randomUUID(), sessionId, generation: 1,
-      purpose: 'graphic-instance', target: { renderTargetId, selectedFrameIndex: 0 },
-    });
-    if (!preview.ok) throw Error(preview.error.message);
-    if (preview.capability !== 'GRAPHIC_INSTANCES_READY') throw Error('原件未提供可拆的元件实例');
-    const plan = partPreviewService.getPlan(preview.planId, sessionId, 1);
-    if (!plan) throw Error('导入计划已失效');
+    const previewPlan = async (generation: number) => {
+      const preview = await partPreviewService.preview({
+        format: 'fla-part-preview', version: 1, requestId: randomUUID(), sessionId, generation,
+        purpose: 'graphic-instance', target: { renderTargetId, selectedFrameIndex: 0 },
+      });
+      if (!preview.ok) throw Error(preview.error.message);
+      if (preview.capability !== 'GRAPHIC_INSTANCES_READY') throw Error('原件未提供可拆的元件实例');
+      const current = partPreviewService.getPlan(preview.planId, sessionId, generation);
+      if (!current) throw Error('导入计划已失效');
+      return current;
+    };
+    let plan = await previewPlan(1);
     const original = await projectService.create(projectRoot, { name: input.name });
     let project = original.project;
     let revision = 0;
@@ -105,13 +110,19 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
     });
     const graphicActions: { name: string; animationId: string }[] = [];
     for (const [alias, symbol] of Object.entries(input.poses)) {
+      // Slow poses can outlive one preview. Re-plan on the same inspected
+      // session between poses, without reviving a cancelled or replaced plan.
+      if (graphicActions.length && Date.parse(plan.expiresAt) - Date.now() <= FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs) {
+        if (!partPreviewService.getPlan(plan.planId, sessionId, plan.generation)) throw Error('导入计划已失效');
+        plan = await previewPlan(plan.generation + 1);
+      }
       const unit = plan.units.find(row => row.sourceSymbolId === symbol);
       if (!unit) throw Error('缺少姿势：' + symbol);
       const response = await commit.commit(
         {
           format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot: original.projectRoot,
           projectId: project.id, baseRevision: revision, openInstanceId: 1, startTimeMs: 0,
-          plan: { sessionId, planId: preview.planId, generation: 1, poseIdentity: preview.poseIdentity, unitId: unit.unitId },
+          plan: { sessionId, planId: plan.planId, generation: plan.generation, poseIdentity: plan.poseIdentity, unitId: unit.unitId },
         },
         { sampleSingleHeldFrameZero: true, onActorDrawing: result => {
           if (result.sampled) sampled.push(symbol);
