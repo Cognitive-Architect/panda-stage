@@ -4223,6 +4223,9 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
+  // Keep the project controller and History alive, but never claim an unmounted player.
+  const [productionOnly, setProductionOnly] = useState(() =>
+    new URLSearchParams(window.location.search).get('productionSession') === '1');
   useDesktopAutomation({
     autoCameraEnabled,
     readTransport: () => ({ playback: editorPlayback.status, previewOpen: productPreviewOpenRef.current, save: saveState }),
@@ -4264,6 +4267,7 @@ export function EditorShell(): React.JSX.Element {
     closePreview: closeProductPreview,
     readPreviewGeneration: () => productPreviewOpenRef.current ? productPreviewSessionRef.current : undefined,
     previewDraft: (project, shotId, range, geometry, retained) => {
+      if (productionOnly) return false;
       if (range && geometry?.readOnlySource) {
         const opened = openVerifiedLiveEditorialPreview(geometry.readOnlySource, shotId, geometry.startTimeMs ?? 0, project, range, geometry.takeAudition, geometry.soundAudition, geometry.validateSoundAudition);
         if (opened) {
@@ -4285,6 +4289,16 @@ export function EditorShell(): React.JSX.Element {
       return true;
     },
   });
+
+  useEffect(() => {
+    if (!productionOnly) return;
+    window.pandaStage.desktopAutomation?.projectChanged?.();
+    const reveal = () => { if (!document.hidden) setProductionOnly(false); };
+    document.addEventListener('visibilitychange', reveal);
+    reveal();
+    return () => document.removeEventListener('visibilitychange', reveal);
+  }, [productionOnly]);
+  if (productionOnly) return <></>;
 
   const historicalCopyFeedback = pendingHistoricalCopies.current.size ? (
     <div className="recovery-prompt" data-testid="historical-copy-pending" role="status">

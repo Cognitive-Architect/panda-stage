@@ -1054,6 +1054,15 @@ export function ShotManager({
           projectRoot={snapshot?.projectRoot}
           shot={takeShot}
           onClose={() => setTakeRequest(null)}
+          onConvert={candidate => {
+            if (!active || !panelVisible || playbackActive) return '请先停止播放并回到镜头列表。';
+            const stale = validateShotSessionCommit(editorProjectStore, takeRequest);
+            if (stale) return stale;
+            const live = editorProjectStore.getSnapshot();
+            if (!live || live.project !== project || live.revision !== takeRequest.revision) return '工程已变化，请重新对照。';
+            editorProjectStore.updateProject(candidate, '批选阶梯对白');
+            return null;
+          }}
           onCommit={action => {
             if (!active || !panelVisible || playbackActive) return '请先停止播放并回到镜头列表。';
             const stale = validateShotSessionCommit(editorProjectStore, takeRequest);

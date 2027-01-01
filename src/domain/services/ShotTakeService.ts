@@ -35,6 +35,16 @@ export function preserveShotTakes(previous: Project, next: Project): Project {
   return changed ? { ...next, shotTakes: sets } : next;
 }
 
+/** Batch trials can fork several sets before one validated editor commit. */
+export function forkShotTakeSet(shot: Shot, stored: ShotTakeSet | undefined, name: string,
+  createId: () => string = () => crypto.randomUUID()): ShotTakeSet {
+  if (shot.sharedSceneLink) throw new Error('请先将共享场景转为独立镜头。');
+  const activeId = createId();
+  const takes = stored?.takes ?? [{ id: createId(), name: name === '原版' ? '原版 1' : '原版', overrides: [] }];
+  if (takes.some(item => item.name === name)) throw new Error('已有同名方案，请换一个名称。');
+  return { shotId: shot.id, activeId, takes: [...takes, { id: activeId, name, overrides: [] }] };
+}
+
 export function editShotTake(project: Project, shotId: string, input: ShotTakeAction,
   createId: () => string = () => crypto.randomUUID()): Project {
   assertShotEditable(project, shotId);
@@ -46,11 +56,7 @@ export function editShotTake(project: Project, shotId: string, input: ShotTakeAc
   let next = shot;
   let set: ShotTakeSet;
   if (action.kind === 'fork') {
-    if (shot.sharedSceneLink) throw new Error('请先将共享场景转为独立镜头。');
-    const activeId = createId();
-    const takes = stored?.takes ?? [{ id: createId(), name: action.name === '原版' ? '原版 1' : '原版', overrides: [] }];
-    if (takes.some(item => item.name === action.name)) throw new Error('已有同名方案，请换一个名称。');
-    set = { shotId, activeId, takes: [...takes, { id: activeId, name: action.name, overrides: [] }] };
+    set = forkShotTakeSet(shot, stored, action.name, createId);
   } else {
     const target = stored?.takes.find(item => item.id === action.takeId);
     if (!stored || !target) throw new Error('方案已不存在，请刷新镜头。');

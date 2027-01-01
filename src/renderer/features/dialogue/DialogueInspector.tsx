@@ -908,17 +908,21 @@ export function DialogueInspector({
                       data-asset-id={asset.id}
                       data-testid="dialogue-inspector-audio-option"
                       disabled={!ready || readOnly || failed}
-                      onClick={() => {
-                        if (readOnly || failed || dialogue.voiceSplice || editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id) return;
-                        const applied = report(
-                          'audio',
-                          () => dialogueStore.bindAudio(dialogue.id, asset.id),
-                          '配音绑定失败。',
-                        );
-                        if (applied) {
+                      onClick={async event => {
+                        if (readOnly || failed || dialogue.voiceSplice || editorProjectStore.getSnapshot() !== snapshot ||
+                            shotStore.getCurrentShotId() !== shot.id || !isCurrentDockedTarget()) return;
+                        const button = event.currentTarget;
+                        try {
+                          const pending = dialogueStore.bindAudio(dialogue.id, asset.id,
+                            () => button.isConnected && !button.disabled && isCurrentDockedTarget());
+                          if (pending) await pending;
+                          setError(null);
                           setSourceAudition(undefined);
                           setAudioPickerOpen(false);
                           audioPickerTriggerRef.current?.focus();
+                        } catch (error) {
+                          if (button.isConnected && isCurrentDockedTarget())
+                            setError({ scope: 'audio', message: error instanceof Error ? error.message : '配音绑定失败。' });
                         }
                       }}
                       type="button"

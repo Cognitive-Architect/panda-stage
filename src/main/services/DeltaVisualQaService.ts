@@ -108,6 +108,11 @@ export function buildDeltaQaFrameKey(target: QaFrameTarget): string {
 export class DeltaVisualQaService {
   private readonly cacheBySlot = new Map<string, CachedSlotRecord>();
 
+  /** Main owns the retained observation files. Import only receipts it has just revalidated. */
+  retain(target: QaFrameTarget, frame: CapturedQaFrame, verdict?: QaFrameVerdict): void {
+    this.cacheBySlot.set(target.slotId, { compositeKey: buildDeltaQaFrameKey(target), frame, verdict, updatedAtMs: Date.now() });
+  }
+
   /** A caller may carry forward an explicit review, never a bare capture or a missing image. */
   static planChanges(targets: readonly QaFrameTarget[], reviewed: (slot: string, key: string) => boolean) {
     const keyBySlot = new Map<string, string>();
@@ -128,7 +133,8 @@ export class DeltaVisualQaService {
   }
 
   async runBatch(options: {
-    readonly outputDir: string;
+    readonly outputDir?: string;
+    readonly publishOverview?: (entries: readonly DeltaQaFrameEntry[]) => Promise<void>;
     readonly title: string;
     readonly targets: readonly QaFrameTarget[];
     /**
@@ -138,16 +144,20 @@ export class DeltaVisualQaService {
     readonly captureBatch: (
       targetsToCapture: readonly QaFrameTarget[],
     ) => Promise<ReadonlyMap<string, CapturedQaFrame>>;
+    /** Explicit local drill-down, including retained slots with newly reported suspicions.
+     * A technical check is not an AI observation or a new approval. */
+    readonly localReviewSlots?: ReadonlySet<string>;
     /**
      * Optional review callback for newly captured frames (thumbnails -> suspect high-res/audio drilldown).
-     * Never invoked for unchanged reused frames!
+     * Retained frames only on explicit request or when needed as context.
      */
     readonly reviewCaptured?: (
       captured: readonly { readonly target: QaFrameTarget; readonly frame: CapturedQaFrame }[],
     ) => Promise<ReadonlyMap<string, QaFrameVerdict>>;
   }): Promise<DeltaQaRunReport> {
     const startMs = performance.now();
-    await mkdir(options.outputDir, { recursive: true });
+    if (!options.outputDir && !options.publishOverview) throw new Error('A QA overview destination is required.');
+    if (options.outputDir) await mkdir(options.outputDir, { recursive: true });
 
     const { keyBySlot, changedSlots, contextNeededSlots } = DeltaVisualQaService.planChanges(
       options.targets, (slot, key) => this.cacheBySlot.get(slot)?.compositeKey === key,
@@ -175,14 +185,14 @@ export class DeltaVisualQaService {
         ? await options.captureBatch(targetsToCapture)
         : new Map<string, CapturedQaFrame>();
 
-    const contactSheetHtmlPath = path.join(options.outputDir, 'delta-qa-contact-sheet.html');
-    const manifestPath = path.join(options.outputDir, 'delta-qa-manifest.json');
+    const contactSheetHtmlPath = options.outputDir ? path.join(options.outputDir, 'delta-qa-contact-sheet.html') : '';
+    const manifestPath = options.outputDir ? path.join(options.outputDir, 'delta-qa-manifest.json') : '';
 
     const renderContactSheetHtml = (items: readonly DeltaQaFrameEntry[]): string => {
       const cards = items
         .map((entry) => {
           const rel = entry.frame?.thumbnailPath
-            ? path.relative(options.outputDir, entry.frame.thumbnailPath).replaceAll('\\', '/')
+            ? path.relative(options.outputDir!, entry.frame.thumbnailPath).replaceAll('\\', '/')
             : '';
           const badge = `${entry.status.toUpperCase()}${entry.verdict ? ` · ${entry.verdict.verdict}` : ''}`;
           return `<figure><div class="slot">${escapeHtml(entry.slotId)} · ${escapeHtml(entry.shotName)} (${entry.shotTimeMs}ms)</div>${
@@ -231,17 +241,19 @@ export class DeltaVisualQaService {
         reason: 'uncaptured-frame-pending-review',
       };
     });
-    await writeFile(contactSheetHtmlPath, renderContactSheetHtml(overviewEntries), 'utf8');
+    if (options.publishOverview) await options.publishOverview(overviewEntries);
+    if (contactSheetHtmlPath) await writeFile(contactSheetHtmlPath, renderContactSheetHtml(overviewEntries), 'utf8');
     const overviewReadyMs = Math.round((performance.now() - startMs) * 100) / 100;
 
     // 2. Run AI / detailed inspection ONLY on newly captured frames + VERIFIED unchanged context neighbors
     const reviewCandidates: Array<{ target: QaFrameTarget; frame: CapturedQaFrame }> = [];
     for (const target of options.targets) {
       const key = keyBySlot.get(target.slotId)!;
+      if (options.localReviewSlots && !options.localReviewSlots.has(target.slotId)) continue;
       const newlyCaptured = capturedMap.get(target.slotId);
       if (newlyCaptured) {
         reviewCandidates.push({ target, frame: newlyCaptured });
-      } else if (contextNeededSlots.has(target.slotId)) {
+      } else if (contextNeededSlots.has(target.slotId) || options.localReviewSlots?.has(target.slotId)) {
         const cached = this.cacheBySlot.get(target.slotId);
         // Never send stale pre-edit neighbor pixels if the neighbor itself changed and failed capture!
         if (cached && cached.compositeKey === key) {
@@ -253,7 +265,7 @@ export class DeltaVisualQaService {
     let aiObservationCount = 0;
     let reviewVerdicts = new Map<string, QaFrameVerdict>();
     if (options.reviewCaptured && reviewCandidates.length > 0) {
-      aiObservationCount = reviewCandidates.length;
+      aiObservationCount = options.localReviewSlots ? 0 : reviewCandidates.length;
       const map = await options.reviewCaptured(reviewCandidates);
       reviewVerdicts = new Map(map.entries());
     }
@@ -327,7 +339,7 @@ export class DeltaVisualQaService {
     }
 
     // 4. Write updated contact sheet HTML + manifest BEFORE recording fullReviewMs
-    if (reviewVerdicts.size) await writeFile(contactSheetHtmlPath, renderContactSheetHtml(entries), 'utf8');
+    if (contactSheetHtmlPath && reviewVerdicts.size) await writeFile(contactSheetHtmlPath, renderContactSheetHtml(entries), 'utf8');
     const provisionalReport: DeltaQaRunReport = {
       overviewReadyMs,
       fullReviewMs: Math.round((performance.now() - startMs) * 100) / 100,
@@ -341,14 +353,14 @@ export class DeltaVisualQaService {
       repeatFetchCount,
       aiObservationCount,
     };
-    await writeFile(manifestPath, JSON.stringify(provisionalReport, null, 2), 'utf8');
+    if (manifestPath) await writeFile(manifestPath, JSON.stringify(provisionalReport, null, 2), 'utf8');
     const finalFullReviewMs = Math.max(
       overviewReadyMs,
       Math.round((performance.now() - startMs) * 100) / 100,
     );
     const report = { ...provisionalReport, fullReviewMs: finalFullReviewMs };
     // Publish the measured cost of the completed payload, excluding only this timing correction.
-    if (finalFullReviewMs !== provisionalReport.fullReviewMs) {
+    if (manifestPath && finalFullReviewMs !== provisionalReport.fullReviewMs) {
       await writeFile(manifestPath, JSON.stringify(report, null, 2), 'utf8');
     }
     return report;

@@ -462,6 +462,10 @@ export class FFmpegAdapter {
     this.encodedAudio.clear();
   }
 
+  prepareDialogueAudio(source: string, sha256: string, assertCurrent: () => void, signal?: AbortSignal) {
+    return this.incrementalAudioCache.prepareVoice(source, sha256, assertCurrent, signal);
+  }
+
   private async decodeAudioClipsToStereo48k(
     sourcePaths: string[],
     opts: import('./audio-incremental-mix').AudioDecodeOptions,

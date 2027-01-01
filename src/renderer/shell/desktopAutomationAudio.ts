@@ -1,3 +1,4 @@
+import type { RecordingSteps } from '../../domain/services/DialogueService';
 import { AudioClipService, DialogueService, integerFrameSpanMs, resolveTimelineFrameTime, type AudioClip, type Dialogue, type Project } from '../../domain';
 import { deleteMouthCueEvent, upsertMouthCueEventAtTime } from '../../domain/services/MouthCueEventService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -33,7 +34,7 @@ function audioReceipt(clip: AudioClip) {
 }
 
 function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { name: 'dialogue.edit' }>,
-  assertAssetAvailable: (id: string) => void): SoundEditResult {
+  assertAssetAvailable: (id: string) => void, recordingSteps?: RecordingSteps): SoundEditResult {
   const { shotId, dialogueId, edit } = command;
   const target = { shotId, dialogueId };
   const shot = project.shots.find(candidate => candidate.id === shotId);
@@ -69,7 +70,7 @@ function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { na
       break;
     case 'voice.bind':
       assertAssetAvailable(edit.source.assetId);
-      next = dialogues.bindAudio(project, { ...target, ...edit.source, preserveRecordingLength: true });
+      next = dialogues.bindAudio(project, { ...target, ...edit.source, preserveRecordingLength: true, recordingSteps });
       label = '绑定对白配音';
       break;
     case 'voice.edit': {
@@ -124,8 +125,9 @@ function applyMouthCueEdit(project: Project, command: Extract<SoundCommand, { na
 }
 
 export function applyDesktopSoundEdit(project: Project, command: SoundCommand,
-  assertAssetAvailable: (id: string) => void): SoundEditResult {
-  if (command.name === 'dialogue.edit') return applyDialogueEdit(project, command, assertAssetAvailable);
+  assertAssetAvailable: (id: string) => void, steps?: ReadonlyMap<string, RecordingSteps>): SoundEditResult {
+  if (command.name === 'dialogue.edit') return applyDialogueEdit(project, command, assertAssetAvailable,
+    command.edit.kind === 'voice.bind' ? steps?.get(command.edit.source.assetId) : undefined);
   if (command.name === 'mouth.cue') return applyMouthCueEdit(project, command);
   const { shotId } = command;
   if (command.name === 'dialogue.create') {

@@ -1,4 +1,4 @@
-import { isAutomaticSpeechDisabled, speechPerformanceMotion } from '../models/speechPerformance';
+import { isAutomaticSpeechDisabled, speechPerformanceMotion, speechStepChanges } from '../models/speechPerformance';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
@@ -64,6 +64,7 @@ export function countGenesisOutputFaces(project: Project, shots: readonly Shot[]
       if (line.audioClipId && !voice) return [];
       const { startMs, endMs } = voice ?? line;
       add(startMs); add(endMs);
+      for (const time of speechStepChanges(line, voice)) add(time);
       return isAutomaticSpeechDisabled(line) ? [] : [{ startMs, endMs, periodMs: speechPerformanceMotion(line.speechPerformance, line.speechArrangement).periodMs }];
     });
     const times = [...changes].sort((a, b) => a - b);

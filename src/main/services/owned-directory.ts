@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from 'node:fs';
-import { rmdir, unlink } from 'node:fs/promises';
+import { link, rmdir, unlink } from 'node:fs/promises';
 import { selectedSourceVersion } from './selected-source-version';
 import path from 'node:path';
 
@@ -113,6 +113,35 @@ export class OwnedTreeLedger {
     this.assertFile(file);
   }
   assertFinalizedFiles() { for (const file of [...this.finalized.keys(), ...this.documents.keys()]) this.assertFile(file); }
+  /** Consume an exclusive private staging inode only. Link never overwrites
+   * an unexpected target. Unsupported volumes use the verified copy path. */
+  async transferFile(source: string, target: string, destination: OwnedTreeLedger, guard: () => void): Promise<boolean> {
+    guard(); this.assertFile(source);
+    destination.checkAncestors(path.dirname(destination.local(target)));
+    const identity = lstatSync(source, { bigint: true });
+    if (identity.nlink !== 1n) throw new OwnedDirectoryChangedError();
+    try { await link(source, target); }
+    catch (error) {
+      if (['EXDEV', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+      throw error;
+    }
+    try {
+      destination.trackFile(target, identity);
+      guard(); this.assertFile(source); destination.assertFile(target);
+      await unlink(source);
+      this.forgetFile(source);
+      guard(); destination.assertFile(target);
+      if (lstatSync(target, { bigint: true }).nlink !== 1n) throw new OwnedDirectoryChangedError();
+      return true;
+    } catch (error) {
+      // Both names can point at the very same inode, including after a
+      // failed unlink. Neither still proves ownership of its current bytes.
+      destination.forgetFile(target); destination.markCleanupPending();
+      this.forgetFile(source); this.markCleanupPending();
+      throw error;
+    }
+  }
+
   async cleanupWithin(directory = this.root): Promise<boolean> {
     const root = this.local(directory);
     let complete = true;

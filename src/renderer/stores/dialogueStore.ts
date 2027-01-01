@@ -24,6 +24,8 @@ import {
   EditorProjectStore,
   editorProjectStore,
 } from './EditorProjectStore';
+import { prepareRecordingSteps } from '../features/dialogue/recordingSpeechSteps';
+import type { RecordingSteps } from '../../domain/services/DialogueService';
 import { shotStore } from './shotStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { dialogueSelectionStore } from './dialogueSelectionStore';
@@ -264,12 +266,29 @@ export class DialogueStore {
     this.editShot((project, shotId) => this.service.fitDialogueToVoice(project, shotId, dialogueId), '按配音重新适配对白时长');
   }
 
-  bindAudio(dialogueId: string, assetId: string): void {
-    this.editShot(
-      (project, shotId) =>
-        this.service.bindAudio(project, { shotId, dialogueId, assetId, preserveRecordingLength: true } satisfies BindDialogueAudioInput),
+  private bindingGeneration = 0;
+
+  bindAudio(dialogueId: string, assetId: string, current = () => true): void | Promise<void> {
+    const generation = ++this.bindingGeneration;
+    const bind = (recordingSteps?: RecordingSteps) => this.editShot(
+      (project, shotId) => this.service.bindAudio(project, { shotId, dialogueId, assetId, recordingSteps,
+        preserveRecordingLength: true } satisfies BindDialogueAudioInput),
       'Bind dialogue audio',
     );
+    const snapshot = this.editorStore.getSnapshot();
+    const shotId = this.shotSelection.getCurrentShotId();
+    const shot = snapshot?.project.shots.find(row => row.id === shotId);
+    if (!snapshot || !shot?.dialogues.some(d => d.id === dialogueId && d.speechSteps)) return bind();
+    const instance = this.editorStore.getProjectInstanceId();
+    const pending = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, window.pandaStage.assets);
+    if (!pending) return bind();
+    return pending.then(steps => {
+      if (!current() || generation !== this.bindingGeneration || this.shotSelection.getCurrentShotId() !== shotId ||
+          this.editorStore.getSnapshot() !== snapshot || this.editorStore.getProjectInstanceId() !== instance)
+        throw Error('配音目标已变化，请重新选择。');
+      this.editorStore.assertAssetNotDeleting(assetId);
+      bind(steps);
+    });
   }
 
   editBoundAudio(input: Omit<EditBoundDialogueAudioInput, 'shotId'>): void {

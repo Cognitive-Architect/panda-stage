@@ -7,6 +7,7 @@ import type { AuditionChoice } from '../../../domain/scene/shotAudition';
 import { listShotTakes } from '../../../domain/services/ShotTakeService';
 import { Button, IconButton } from '../../ui';
 import { trapDialogTabKey } from '../../ui/dialogFocus';
+import { SpeechConversionControl } from './SpeechConversionControl';
 import { ShotAudition } from './ShotAudition';
 import { MotionJoinControl } from './MotionJoinControl';
 import { EnvironmentTakeControl } from './EnvironmentTakeControl';
@@ -17,10 +18,12 @@ interface Props {
   projectRoot?: string;
   shot: Shot;
   onCommit: (action: ShotTakeAction) => string | null;
+  onConvert?: (candidate: Project) => string | null;
   onClose: () => void;
 }
 
-export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit }: Props) {
+export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit, onConvert }: Props) {
+  const [converting, setConverting] = useState(false);
   const [name, setName] = useState('');
   const [rename, setRename] = useState<string>();
   const [removing, setRemoving] = useState<string>();
@@ -61,14 +64,15 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
   }
   return createPortal(
     <div className="shot-template-dialog-backdrop">
-      <div className="shot-template-dialog" role="dialog" aria-modal="true" data-comparing={!!choice || !!joining || !!environment}
+      <div className="shot-template-dialog" role="dialog" aria-modal="true" data-comparing={converting || !!choice || !!joining || !!environment}
         aria-labelledby="shot-takes-title" data-testid="shot-takes"
         onKeyDown={event => {
           trapDialogTabKey(event.currentTarget, event);
           if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
           if (event.target instanceof Element && event.target.closest('dialog:modal')) return;
           event.stopPropagation();
-          if (environment) setEnvironment(false);
+          if (converting) setConverting(false);
+          else if (environment) setEnvironment(false);
           else if (removing) setRemoving(undefined);
           else if (rename) edit();
           else if (joining) setJoining(undefined);
@@ -79,6 +83,15 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
           <h3 id="shot-takes-title" className="shot-template-list-name">镜头方案 · {shot.name}</h3>
           <IconButton aria-label="关闭镜头方案" icon={<X size={16} />} onClick={onClose} variant="secondary" />
         </header>
+        {projectRoot && !joining && !environment && onConvert && !choice &&
+          <Button variant="secondary" onClick={() => { setError(null); setConverting(!converting); }}>
+            {converting ? '返回方案' : '批选阶梯对白'}
+          </Button>}
+        {converting && projectRoot && onConvert ? <SpeechConversionControl project={project} root={projectRoot}
+          onApply={candidate => {
+            const failure = onConvert(candidate);
+            if (failure) setError(failure); else onClose();
+          }} /> : <>
         {projectRoot && !joining && <Button variant="secondary" onClick={() => setEnvironment(!environment)}>
           {environment ? '返回方案' : '布景切版'}
         </Button>}
@@ -142,8 +155,9 @@ export function ShotTakesDialog({ project, projectRoot, shot, onClose, onCommit 
           {rename && <Button variant="secondary" onClick={() => edit()}>取消</Button>}
           <Button type="submit" disabled={!name.trim()}>{rename ? '重命名' : '新建方案'}</Button>
         </form>
-        {error && <p role="alert" className="shot-template-dialog-error">{error}</p>}
         </>}
+        </>}
+        {error && <p role="alert" className="shot-template-dialog-error">{error}</p>}
       </div>
     </div>, document.body,
   );

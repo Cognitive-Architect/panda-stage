@@ -64,14 +64,14 @@ import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'e
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceAdoptionMediaSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, EpisodeCompileSocketCommand, EpisodeEditorUploadInput, DesktopAutomationRendererResponseSchema,
-  DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
+  EpisodeBuildAlias, EpisodePatchAlias, DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
 import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionSavedSlot, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
-import { screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
+import { faceRepairHasException, screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary, searchDesktopLibraryMotion } from './desktop-automation-library';
@@ -230,12 +230,16 @@ const projectLifecycleNames = new Set(['project.create', 'project.open', 'projec
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : schema === EpisodeCompileSocketCommand ? 'episode.compile' : 'series.continuity', schema]),
 );
+commandOptions.set('episode.build', EpisodeBuildAlias);
+commandOptions.set('episode.patch', EpisodePatchAlias);
 // Guidance over the registered formal entries, never a second execution or
 // permission route. Mixed read/write commands name the safe planning action.
 const productionWorkflowRoutes: Record<'whole-episode' | 'local-repair' | 'direct-edit' | 'observe' | 'export', Record<string, string>> = {
   'whole-episode': {
     'script.plan': 'Plan an authorized structured script in the open Project without editing.',
     'script.apply': 'Apply the explicitly accepted script plan in the current Project and revision.',
+    'episode.build': 'Plan a new V2 sheet in the editor, or create a new authorized project. Omit mode only for legacy production.',
+    'episode.patch': 'Plan or apply a V2 sheet update to the current guarded editor session.',
     'episode.compile': 'Plan or edit a specified sheet; mode:create publishes a new editable Project from granted local assets and recordings.',
     'episode.produce': 'Create a new episode from an explicitly authorized local sheet and destination; submit is a write.',
     'series.production': 'Plan or submit identified episode scripts with a versioned local template. Use action:plan for assistance only.',
@@ -533,8 +537,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'prepareRecentFrame' | 'discardPreparedFrame' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestStoryboard' | 'hasActiveCapture' | 'prepareRecentFrame' | 'discardPreparedFrame' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestStoryboard' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'>>;
   queueReady?: Promise<void>;
@@ -548,6 +552,7 @@ export async function startDesktopAutomation(options: {
   seriesContinuity?: ReturnType<typeof createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   episodeProduction?: import('../services/EpisodeProductionService').EpisodeProductionService;
+  ensureEpisodeSession?: () => Promise<void>;
   openEpisodeEditor?: () => Promise<void>;
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
     snapshot: import('../services/ExportPreparationService').ExportPreparationServiceOptions['getCurrentProjectSnapshot'] };
@@ -794,6 +799,9 @@ export async function startDesktopAutomation(options: {
     const snapshot = options.readLiveProjectSnapshot?.(root);
     if (!snapshot || snapshot.openInstanceId !== session.instanceId || snapshot.project.id !== session.projectId || snapshot.revision !== revision)
       throw new Error('当前工程快照已变。');
+    if (focus.allowVerifiedRestore && (snapshot.project.shots.find(row => row.id === focus.shotId)?.preservePerformance ||
+        await faceRepairHasException(root, snapshot.project, focus)))
+      throw new Error('导演保留的表演或质检例外须先人工核对。');
     await verifyFaceRepairMedia(root, snapshot.project, focus);
     const latest = options.readLiveProjectSnapshot?.(root);
     if (!latest || latest.openInstanceId !== session.instanceId || latest.revision !== revision ||
@@ -2619,6 +2627,15 @@ export async function startDesktopAutomation(options: {
         } else reply({ ok: true, data: await options.episodeProduction.runLegacy(command, libraryShelf, recoveryStore.episodeCompile) });
         return;
       }
+      // A worker only starts the shared session for an explicit initial open.
+      // Never infer a destination from a build receipt or re-open a stale edit.
+      if (command.name === 'project.open' && command.expected === null && options.ensureEpisodeSession && !options.getWindow()) {
+        if (command.sessionId !== sessionId) { reply(failure('STALE_SESSION', '请重新读取桌面会话。')); return; }
+        socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+        try { await options.ensureEpisodeSession(); }
+        catch { reply(failure('UNAVAILABLE', '后台工程会话未就绪，请重新查询。')); return; }
+        if (socket.destroyed) return;
+      }
       const window = options.getWindow();
       const readyWindow = window && !window.isDestroyed() && !window.webContents.isLoadingMainFrame() ? window : null;
       let finalCastingMedia: (() => Promise<boolean>) | undefined;
@@ -3138,7 +3155,12 @@ export async function startDesktopAutomation(options: {
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let library: { scope: string; visual: Awaited<ReturnType<typeof visualSearch.status>> } | undefined;
         const currentCommand = (name: string, context: EditorAvailability) => {
-          if (name === 'episode.produce') return {
+          if (name === 'project.open' && !readyWindow && options.ensureEpisodeSession &&
+              options.allowWindowlessSeriesDelivery?.()) return {
+            name, category: 'lifecycle', requiresProject: false, requiresEditor: false, registered: true,
+            availability: { status: 'conditional', reason: 'EXPLICIT_INITIAL_PROJECT_OPEN_REQUIRED' },
+          };
+          if (name === 'episode.produce' || name === 'episode.build') return {
             name, category: 'edit', requiresProject: false, requiresEditor: false, registered: true,
             availability: options.episodeProduction ? { status: 'conditional', reason: 'AUTHORIZED_SHEET_AND_DESTINATION_REQUIRED' }
               : { status: 'blocked', reason: 'EPISODE_PRODUCTION_UNAVAILABLE' },
@@ -3452,8 +3474,24 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'observe.frames') {
         const frames = options.frameObservation;
         if (!frames) reply(failure('UNAVAILABLE', 'Formal frame observation is unavailable.'));
-        else authorizeProject(readyWindow, command.session, command.expectedRevision, root =>
-          options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => {
+          if (options.exportJobs?.has(command.jobId)) return failure('INVALID_REQUEST', 'This jobId belongs to another command.');
+          if (command.storyboard) {
+            if (!frames.requestStoryboard) return failure('UNAVAILABLE', 'Batch storyboard unavailable.');
+            socket.setTimeout(91_000);
+            return frames.requestStoryboard(command, root, () => !socket.destroyed && !readyWindow.isDestroyed(),
+              () => new Promise(resolve => readObservationScope(readyWindow, command.session, command.expectedRevision, scope =>
+                resolve(!scope.ok ? scope : scope.root === root ? undefined : failure('STALE_SESSION', 'The storyboard Project changed.')))),
+              async focus => {
+                const directory = await repairBudget.locate({ root, projectId: command.session.projectId, shotId: focus.shotId,
+                  markerId: focus.expressionEventId, faceOccurrence: focus.occurrence?.occurrenceId ?? 'source',
+                  faceSequenceId: focus.occurrence?.sequenceId });
+                if (unconfirmedRepairStops.has(directory)) throw new Error('试修状态待核对。');
+                return repairBudget.read(directory);
+              });
+          }
+          return frames.request(command, root);
+        });
         return;
       }
       if (command.name === 'series.production') {

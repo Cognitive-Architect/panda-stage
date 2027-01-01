@@ -7,8 +7,9 @@ import { DialogueService, ProjectSchema, frameTimeMs, type Project } from '../..
 import { unchangedOffsetFrames } from '../../src/main/ipc/desktop-automation-flat-reuse';
 import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
-import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
+import { createDesktopFrameObservationJobs, faceRepairHasException } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { planStoryboardQa } from '../../src/main/services/storyboard-qa';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -23,6 +24,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-out
 import { applyPngOffsets, extractPngOffsetContinuation, type ExportEncodePngBatchRequest, ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 import { RehearsalChangeSchema } from '../../src/shared/desktop-automation-rehearsal-api';
+import { buildFaceRepairFixture } from '../helpers/faceRepairFixture';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 
 const jobId = '10000000-0000-4000-8000-000000000100';
@@ -277,6 +279,215 @@ describe('formal desktop frame observation', () => {
       if (mode === 'share') expect(b.frames).toEqual(a.frames);
       if (mode === 'cancel-first') expect(a.frames).toBeUndefined();
     }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('rechecks a retained suspect using the formal original without accepting or editing it', async () => {
+    await fixture(async ({ request, observation, root, renders, readProject, renderer }) => {
+      const render = renderer.renderFrame.bind(renderer);
+      renderer.renderFrame = async input => {
+        const frame = await render(input);
+        if (frame.width !== 96 || frame.height !== 54) return frame;
+        return { ...frame, pngBytes: new Uint8Array(encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4) })) };
+      };
+      const before = readProject();
+      const run = async (qa?: DesktopFrameObservationCommand['qa']) => data(await observation.requestStoryboard({
+        ...request, jobId: randomUUID(), qa, layerIds: undefined, samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: [{ shotId: IDS.shot, frameIndex: 1 }],
+      }, root));
+      const first = await run();
+      const key = (first.shots as { qa: { keys: string[] } }[])[0]!.qa.keys[0]!;
+      const result = await run({ review: { key, verdict: 'fail' }, verifyOriginal: true });
+      expect(result.fullReviewMs).toEqual(expect.any(Number));
+      expect(result.fullReviewMs).toBeGreaterThanOrEqual(result.overviewReadyMs as number);
+      expect(result).toMatchObject({ reusedCount: 2, aiObservationCount: 0, shots: [
+        { qa: { pendingCount: 1, originalEvidence: { jobId: expect.any(String), sha256: expect.any(String) },
+          followUp: { automaticEdit: false, repair: { reason: 'not-authorized' } } } }, {},
+      ] });
+      expect(renders).toHaveLength(3);
+      expect(readProject()).toBe(before);
+    }, false, false, undefined, undefined, undefined, false, () => 'renderer-1');
+  });
+
+  it('checks the bounded native original and durable budget even when the face file is absent', async () => {
+    const png = encodeRgbaPng({ width: 640, height: 640, data: new Uint8Array(640 * 640 * 4).fill(255) });
+    const { project, scope } = buildFaceRepairFixture(createHash('sha256').update(png).digest('hex'));
+    const other = { ...project.shots[0]!, id: secondShotId, layers: [], backgroundLayerId: null,
+      timelineEvents: [], dialogues: [], audioClips: [] };
+    const model = ProjectSchema.parse({ ...project, shots: [...project.shots, other],
+      assets: project.assets.map(row => row.id === IDS.assetBg ? { ...row, relativePath: 'assets/background.png' } : row) });
+    await fixture(async ({ request, observation, root, readProject, replaceSnapshot }) => {
+      await mkdir(path.join(root, 'assets'));
+      await writeFile(path.join(root, 'assets/original.png'), png);
+      await writeFile(path.join(root, 'assets/background.png'), png);
+      let fingerprint = '';
+      const run = async (consumed: number, approve?: true, expectedRevision = 8) => {
+        const result = data(await observation.requestStoryboard({
+          ...request, expectedRevision, jobId: randomUUID(), shotId: scope.shotId, layerIds: undefined, samples: { kind: 'frames', frameIndexes: [5] },
+          qa: { faceProbe: { expressionEventId: scope.expressionEventId, originalSha256: scope.originalSha256, allowVerifiedRestore: approve } },
+          storyboard: [{ shotId: secondShotId, frameIndex: 1 }],
+        }, root, undefined, undefined, async () => ({ consumed })));
+        const qa = (result.shots as { qa: { faceCheck: unknown; inputFingerprint: string } }[])[0]!.qa;
+        fingerprint = qa.inputFingerprint;
+        return qa.faceCheck;
+      };
+      expect(await run(0)).toMatchObject({ reason: 'not-authorized' });
+      expect(await run(1, true)).toMatchObject({ status: 'candidate', round: 2, scope: { expressionEventId: scope.expressionEventId } });
+      expect(await run(2, true)).toMatchObject({ reason: 'round-limit-reached' });
+      await writeFile(path.join(root, 'assets/missing.png'), png);
+      expect(await run(0, true)).toMatchObject({ reason: 'source-or-protection-unverified' });
+      expect(readProject()).toBe(model);
+      await unlink(path.join(root, 'assets/missing.png'));
+      replaceSnapshot(ProjectSchema.parse({ ...model, storyboardExceptions: [{ id: randomUUID(), directorApproved: true,
+        reason: '旧构图', issueCode: 'background-edge-gap', targets: [{ shotId: scope.shotId, inputFingerprint: '0'.repeat(64) }] }] }));
+      expect(await run(0, true, 9)).toMatchObject({ status: 'candidate', round: 1 });
+      expect(await faceRepairHasException(root, readProject(), scope)).toBe(false);
+      const protectedShot = ProjectSchema.parse({ ...model, storyboardExceptions: [{ id: randomUUID(), directorApproved: true,
+        reason: '保留缺脸', issueCode: 'missing-face', targets: [{ shotId: scope.shotId, inputFingerprint: fingerprint }] }] });
+      replaceSnapshot(protectedShot);
+      expect(await run(0, true, 10)).toMatchObject({ reason: 'creative-exception-active' });
+      expect(await faceRepairHasException(root, protectedShot, scope)).toBe(true);
+      const id = randomUUID();
+      replaceSnapshot(ProjectSchema.parse({ ...model, activeEditorialSequenceId: id, editorialSequences: [
+        { id, name: '变速', occurrences: [{ id: randomUUID(), shotId: scope.shotId, sourceInMs: 100, sourceOutMs: 900, rate: 2 }] },
+      ] }));
+      expect(await run(0, true, 11)).toMatchObject({ status: 'pending', reason: 'no-bound-comparison' });
+    }, false, false, undefined, undefined, model, false, () => 'renderer-1');
+  });
+
+  it('keeps six current storyboard slots, refreshes L20, fills a missing PNG and rejects interrupted capture', async () => {
+    const base = buildProject();
+    const shots = ['L08', 'L17', 'L20', 'L28', 'L40', 'L49'].map(name => ({
+      ...base.shots[0]!, name, id: randomUUID(), backgroundLayerId: null, layers: [], timelineEvents: [], audioClips: [],
+      dialogues: [{ id: randomUUID(), speakerType: 'narrator', startMs: 0, endMs: 1500, text: name,
+        subtitleStyleId: base.subtitleStyles[0]!.id }],
+    }));
+    const project = ProjectSchema.parse({ ...base, shots, assets: [], characters: [], voiceProfiles: [] });
+    let epoch = 'renderer-1';
+    await fixture(async ({ request, observation, root, renderer, replaceSnapshot, renders }) => {
+      const original = renderer.renderFrame.bind(renderer);
+      renderer.renderFrame = async input => {
+        const frame = await original(input);
+        if (frame.width !== 96 || frame.height !== 54) return frame;
+        return { ...frame, pngBytes: new Uint8Array(encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(255) })) };
+      };
+      const rows = shots.map(({ id }) => ({ shotId: id, frameIndex: project.fps,
+        qa: { reviewedKeys: [] } as NonNullable<DesktopFrameObservationCommand['qa']> }));
+      const run = (expectedRevision = 8, denied = false) => observation.requestStoryboard({ ...request, layerIds: undefined,
+        jobId: randomUUID(), expectedRevision, shotId: rows[0]!.shotId, qa: rows[0]!.qa,
+        samples: { kind: 'frames', frameIndexes: [project.fps] }, storyboard: rows.slice(1) }, root, undefined,
+        async () => denied ? { ok: false, code: 'PAUSED', message: 'Paused during capture' } : undefined);
+      const first = data(await run());
+      expect(first).toMatchObject({ capturedCount: 6, reusedCount: 0, pendingCount: 0, fullReviewMs: null, aiObservationCount: 0 });
+      expect(Buffer.from(String(first.overviewPngBase64), 'base64').readUInt32BE(16)).toBe(1152);
+      type Receipt = { qa: { keys: string[] }; frames: { path: string }[] };
+      (first.shots as Receipt[]).forEach((shot, i) => { rows[i]!.qa.reviewedKeys = shot.qa.keys; });
+      expect(new Set(rows.map(row => row.qa.reviewedKeys![0])).size).toBe(6);
+      rows[1]!.qa.review = { key: rows[1]!.qa.reviewedKeys![0]!, verdict: 'suspect' };
+      expect(await run(8, true)).toMatchObject({ ok: false, code: 'PAUSED' });
+      delete rows[1]!.qa.review;
+      rows[4]!.qa.review = { key: rows[4]!.qa.reviewedKeys![0]!, verdict: 'suspect' };
+      const edit = structuredClone(project);
+      edit.shots[2]!.dialogues[0]!.text = '改字';
+      replaceSnapshot(edit);
+      const delta = data(await run(9));
+      expect(delta).toMatchObject({ capturedCount: 1, reusedCount: 5, pendingCount: 0, repeatFetchCount: 0 });
+      expect(renders).toHaveLength(7);
+      expect((delta.shots as Receipt[]).map((row, i) => row.qa.keys[0] === rows[i]!.qa.reviewedKeys![0]))
+        .toEqual([true, true, false, true, true, true]);
+      expect((delta.shots as Receipt[])[1]!.qa).not.toHaveProperty('verdict.verdict');
+      expect((delta.shots as Receipt[])[4]!.qa).toMatchObject({ verdict: { verdict: 'suspect' }, followUp: {
+        automaticEdit: false, original: { name: 'observe.frames', shotId: rows[4]!.shotId, expectedRevision: 9 },
+        adjacentWithAudio: { name: 'observe.clip', expectedRevision: 9 } } });
+      await rm((delta.shots as Receipt[])[4]!.frames[0]!.path);
+      const capture = renderer.renderFrame;
+      renderer.renderFrame = async () => { throw new Error('Transiently missing'); };
+      const hole = data(await run(9));
+      expect(hole).toMatchObject({ capturedCount: 0, reusedCount: 5, pendingCount: 1 });
+      expect((hole.shots as Receipt[])[4]).toMatchObject({ status: 'pending', frames: [], qa: { keys: [], pendingCount: 1 } });
+      renderer.renderFrame = capture;
+      const retry = data(await run(9));
+      expect(retry).toMatchObject({ capturedCount: 1, reusedCount: 5, pendingCount: 0 });
+      expect(renders).toHaveLength(8);
+      const short = structuredClone(edit);
+      short.shots[2]!.dialogues = [];
+      short.shots[2]!.durationMs = frameTimeMs(short.fps, short.fps);
+      replaceSnapshot(ProjectSchema.parse(short));
+      const shortened = data(await run(10));
+      expect(shortened).toMatchObject({ pendingCount: 1, reusedCount: 5, capturedCount: 0 });
+      expect((shortened.shots as Receipt[])[2]).toMatchObject({ frameIndex: project.fps, status: 'pending', frames: [], qa: { keys: [] } });
+      expect(shortened.overviewPngBase64).toBeTruthy();
+      expect(renders).toHaveLength(8);
+      rows[0]!.qa.verifyOriginal = true;
+      rows[2]!.qa.verifyOriginal = true;
+      const partial = data(await run(10));
+      expect(partial.fullReviewMs).toBeNull();
+      expect((partial.shots as Receipt[])[0]!.qa).toHaveProperty('originalEvidence.jobId');
+      epoch = 'renderer-2';
+      renderer.renderFrame = async input => { replaceSnapshot(project); return original(input); };
+      expect(await run(10)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('invalidates just the reviewed recording slot when only project-use permission changes', async () => {
+    await fixture(async ({ request, observation, root, readProject, replaceSnapshot }) => {
+      const project = readProject(), asset = project.assets[0]!;
+      const allowed = recordPartSourceEvidence(project, asset.id, asset.sha256!,
+        { use: 'project-use', decision: 'allowed', basis: 'test' });
+      replaceSnapshot(allowed);
+      const run = async (expectedRevision: number, key?: string) => data(await observation.requestStoryboard({
+        ...request, layerIds: undefined, shotId: secondShotId, expectedRevision,
+        qa: key ? { review: { key, verdict: 'pass' } } : {}, samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: [{ shotId: IDS.shot, frameIndex: 1 }],
+      }, root));
+      const first = await run(9);
+      const key = (first.shots as { qa: { keys: string[] } }[])[0]!.qa.keys[0]!;
+      expect((await run(9, key)).shots).toMatchObject([{ qa: { verdict: { verdict: 'pass' } } }, {}]);
+      replaceSnapshot(recordPartSourceEvidence(allowed, asset.id, asset.sha256!,
+        { use: 'project-use', decision: 'restricted', basis: 'revoked' }));
+      expect(await run(10, key)).toMatchObject({ reusedCount: 1, shots: [
+        { qa: { pendingCount: 1, verdict: undefined } }, { status: 'reused' },
+      ] });
+    }, false, false, undefined, undefined, undefined, true, () => 'renderer-1');
+  });
+
+  it('invalidates a storyboard exception after a physical asset swap with unchanged project metadata', async () => {
+    const base = buildProject();
+    const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+    const asset = { ...base.assets.find(row => row.id === IDS.assetBg)!, relativePath: 'assets/still.png',
+      sha256: createHash('sha256').update(png).digest('hex'), width: 2, height: 2 };
+    const original = base.shots[0]!;
+    const shot = { ...original, id: secondShotId, layers: [original.layers.find(layer => layer.source.kind === 'asset')!],
+      timelineEvents: [], dialogues: [], audioClips: [] };
+    const project = ProjectSchema.parse({ ...base, assets: [asset], characters: [], voiceProfiles: [],
+      shots: [shot, { ...shot, id: IDS.shot, layers: [], backgroundLayerId: null }] });
+    await fixture(async ({ observation, request, root, replaceSnapshot }) => {
+      await mkdir(path.join(root, 'assets'));
+      const file = path.join(root, 'assets', 'still.png');
+      await writeFile(file, png);
+      const run = async (qa?: DesktopFrameObservationCommand['qa'], expectedRevision = 8) => {
+        const batch = data(await observation.requestStoryboard({ ...request, layerIds: undefined, qa, expectedRevision,
+          samples: { kind: 'frames', frameIndexes: [1] }, storyboard: [{ shotId: IDS.shot, frameIndex: 1 }] }, root));
+        return (batch.shots as { qa: { inputFingerprint: string; issues: { exceptionId?: string }[] } }[])[0]!.qa;
+      };
+      const allowed = recordPartSourceEvidence(project, asset.id, asset.sha256,
+        { use: 'project-use', decision: 'allowed', basis: 'author' });
+      replaceSnapshot(allowed);
+      const { inputFingerprint } = await run(undefined, 9);
+      const exception = { id: randomUUID(), issueCode: 'background-edge-gap', directorApproved: true as const,
+        shotId: secondShotId, reason: 'Intentional border', inputFingerprint };
+      const qa = { exceptions: [exception] };
+      expect((await run(qa, 9)).issues.some(issue => issue.exceptionId === exception.id)).toBe(true);
+      replaceSnapshot(recordPartSourceEvidence(allowed, asset.id, asset.sha256,
+        { use: 'project-use', decision: 'restricted', basis: 'revoked' }));
+      expect((await run(qa, 10)).issues.every(issue => !issue.exceptionId)).toBe(true);
+      replaceSnapshot(allowed);
+      expect((await run(qa, 11)).issues.some(issue => issue.exceptionId === exception.id)).toBe(true);
+      await writeFile(file, encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(50) }));
+      const changed = await run(qa, 11);
+      expect(changed.inputFingerprint).not.toBe(inputFingerprint);
+      expect(changed.issues).toContainEqual(expect.objectContaining({ code: 'background-edge-gap' }));
+      expect(changed.issues.every(issue => !issue.exceptionId)).toBe(true);
+    }, false, false, undefined, undefined, project, false, () => 'renderer-1');
   });
 
   it('rechecks only the affected frames when a dialogue overlap exception is withdrawn', async () => {

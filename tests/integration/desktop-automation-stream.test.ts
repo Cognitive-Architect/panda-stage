@@ -310,6 +310,43 @@ it('accepts a cold verification only for the launcher-started, ready desktop wit
   await expect(launch('open-project').run).rejects.toThrow('no Project opened');
 }, 20_000);
 
+it.skipIf(process.platform === 'darwin')('cold starts MCP on first tool use without waiting for a visible editor', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'panda-mcp-worker-'));
+  const dir = path.join(home, 'Panda Stage');
+  await mkdir(dir);
+  vi.stubEnv('APPDATA', home);
+  vi.stubEnv('XDG_CONFIG_HOME', home);
+  const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs');
+  let worker: Awaited<ReturnType<typeof openWire>> | undefined;
+  const start = vi.fn(async () => {
+    worker = await openWire(dir, () => undefined, undefined, () => false);
+    return process.pid;
+  });
+  const input = new PassThrough(), output = new PassThrough();
+  const reader = createInterface({ input: output });
+  const lines = reader[Symbol.asyncIterator]();
+  try {
+    const run = runDesktopAutomationCli(['mcp'], output, input, start, async () => ({ close() {} }));
+    input.write(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } }) + '\n');
+    expect(await readJsonLine(lines)).toMatchObject({ id: 0, result: { capabilities: { tools: {} } } });
+    expect(start).not.toHaveBeenCalled();
+    input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    input.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'session.info' } }) + '\n');
+    const reply = await readJsonLine(lines);
+    expect(start).toHaveBeenCalledExactlyOnceWith('episode-worker');
+    expect(JSON.parse(reply.result.content[0].text)).toMatchObject({ ok: true,
+      data: { sessionId: worker!.sessionId, processId: process.pid, editorReady: false } });
+    expect(await run).toBe(0);
+  } finally {
+    input.end();
+    reader.close();
+    worker?.stop();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform === 'darwin')('cold starts only the unqualified bundled stream and reuses the live editor on the next invocation', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'panda-stream-start-'));
   const dir = path.join(home, 'Panda Stage');

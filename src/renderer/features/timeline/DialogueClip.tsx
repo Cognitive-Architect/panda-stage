@@ -76,6 +76,8 @@ export function DialogueClip({
     JSON.stringify([projectRoot, shotId, dialogue.id]), setPreview, suspended,
   );
   const [error, setError] = useState<string | null>(null);
+  const suspendedRef = useRef(suspended);
+  useLayoutEffect(() => { suspendedRef.current = suspended; }, [suspended]);
   const timed = dialogue.endMs > dialogue.startMs;
   const displayedStartMs = preview?.startMs ?? dialogue.startMs;
   const displayedEndMs = preview?.endMs ?? dialogue.endMs;
@@ -270,7 +272,7 @@ export function DialogueClip({
           event.dataTransfer.dropEffect = 'copy';
         }
       }}
-      onDrop={(event) => {
+      onDrop={async (event) => {
         if (!timed || suspended || !event.dataTransfer.types.includes(ASSET_DRAG_MIME)) return;
         event.preventDefault();
         event.stopPropagation();
@@ -285,7 +287,10 @@ export function DialogueClip({
             })) throw new Error('素材拖放已过期，请重新拖入。');
           const payload = parseAssetDropPayload(event.dataTransfer.getData(ASSET_DRAG_MIME));
           if (payload.type !== 'audio') throw new Error('请拖入音频素材。');
-          dialogueStore.bindAudio(dialogue.id, payload.assetId);
+          const target = event.currentTarget;
+          const pending = dialogueStore.bindAudio(dialogue.id, payload.assetId,
+            () => target.isConnected && !suspendedRef.current && !target.closest('[inert], [hidden]'));
+          if (pending) await pending;
           setError(null);
         } catch (problem) {
           setError(problem instanceof Error ? problem.message : '无法绑定此配音。');

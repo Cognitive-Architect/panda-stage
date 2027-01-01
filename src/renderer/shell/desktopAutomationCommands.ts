@@ -36,6 +36,7 @@ import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../doma
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
+import type { RecordingSteps } from '../../domain/services/DialogueService';
 import { retakeEpisode } from './desktopAutomationRetake';
 import { mixedEpisodeUpdateOperationId, planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
 import { compileEpisodeScene } from './desktopAutomationEpisode';
@@ -68,7 +69,7 @@ import { editorialClock, editorialSequence, editorialView } from '../../domain/s
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { rebindEditorialOccurrence, replaceEditorialOccurrences, saveEditorialSequence,
   sequencesReferencingShot, switchEditorialSequence, planEditorialTakeAudition } from '../../domain/services/EditorialSequenceService';
-import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
+import { editStoryboard, editStoryboardException, planStoryboardDurations, storyboardPlayback } from '../../domain/services/StoryboardService';
 import { editArsenalNote, linkedReworkNotes, recordLinkedRework } from '../../domain/services/ArsenalNotes';
 import { withdrawScriptRework } from '../../domain/scene/scriptReworkWithdrawal';
 import { backupDirectorPreference, editDirectorPreference, saveDirectorPreferences } from '../../domain/scene/director-preferences';
@@ -556,7 +557,7 @@ export async function executeDesktopNativeGeometry(request: DesktopAutomationRen
   return executeDesktopAutomation({ ...request, geometry }, previewDraft);
 }
 
-export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry; episodeAudioMs?: ReadonlyMap<string, number> },
+export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry; episodeAudioMs?: ReadonlyMap<string, number>; recordingSteps?: ReadonlyMap<string, RecordingSteps> },
   previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined,
   closePreview?: () => void): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
@@ -616,7 +617,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   try {
     editorProjectStore.assertProjectOperationIdle();
     if (command.name === 'episode.retake') {
-      const result = retakeEpisode(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
+      const result = retakeEpisode(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs, request.recordingSteps);
       if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换录已超时，未写入工程。');
       const preview = command.mode === 'plan';
       if (!preview && result.project !== current.project)
@@ -672,6 +673,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
             onStale: () => Error('工程已变更，请重新预览剧本差异。') },
         });
         return outcome(current.revision, { ...plan.receipt, status: 'applied', sourceId: source!.id, sourceOperationId,
+          shots: plan.receipt.shots.map(row => ({ ...row, requirements: row.requirements.map(item =>
+            item.status === 'candidate-bound' ? { ...item, status: 'satisfied' } : item) })),
           ...(createdShots.length && { createdShots }), ...(removedShotIds.length && { removedShotIds }),
           impact: { ...plan.receipt.impact, writtenShots: changedShotIds.length,
             ...(movedOccurrence && { movedOccurrence }) }, changedShotIds });
@@ -1265,7 +1268,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return { ok: true, data: { revision: current.revision, ...inspectDialogueAlignment(current.project, command) } };
     }
     if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
-      const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));
+      const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.recordingSteps);
       if (!prepared.project) return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
       const project = prepared.project;
       editorProjectStore.editProject(() => project, '对白配音排程');
@@ -1318,7 +1321,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create' ||
         command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
-        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId), request.recordingSteps));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'action.edit') {
@@ -1675,9 +1678,16 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       const { action } = command;
       if ('expectedRevision' in action && action.expectedRevision !== current.revision)
         return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
+      if (action.kind === 'qa-exception' || action.kind === 'qa-revoke') {
+        const grant = action.kind === 'qa-exception' ? action.grant : action.id;
+        const next = editStoryboardException(current.project, grant);
+        if (next !== current.project) editorProjectStore.editProject(() => next, '编辑分镜质检例外');
+        return outcome(current.revision, { id: typeof grant === 'string' ? grant : grant.id, changed: next !== current.project });
+      }
       if (action.kind === 'inspect') return outcome(current.revision, { shots: current.project.shots
         .filter(shot => !action.shotId || shot.id === action.shotId).slice(0, 128).map(shot => ({
           shotId: shot.id, title: shot.name, notes: shot.storyboard, durationMs: shot.durationMs,
+          exceptionIds: current.project.storyboardExceptions?.filter(item => item.targets.some(target => target.shotId === shot.id)).map(item => item.id),
           dialogue: shot.dialogues.map(line => ({ id: line.id, text: line.text, startMs: line.startMs, endMs: line.endMs, voiced: !!line.audioClipId })),
         })) });
       if (action.kind === 'play') {

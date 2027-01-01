@@ -1094,7 +1094,10 @@ function projectAdaptivePartsFaceVisual(input: {
     resolvedHeight: chosenAsset.height,
   });
   const geom = facePixelGeometry(project, chosenAsset, evaluated.id);
-  const replacedImageTransform = composeAffine(placementMatrix, geom.pixelToCanvas);
+  const height = independentTarget ? evaluated.mouthHeight : undefined;
+  const adjusted = height ? composeAffine(placementMatrix, { a: 1, b: 0, c: 0, d: height,
+    tx: 0, ty: chosenAsset.height * (1 - height) / 2 }) : placementMatrix;
+  const replacedImageTransform = composeAffine(adjusted, geom.pixelToCanvas);
 
   const replacedTarget: LayerVisualPart = {
     partId: targetVisual.partId,

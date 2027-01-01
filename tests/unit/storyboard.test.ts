@@ -1,6 +1,8 @@
+import { planStoryboardQa } from '../../src/main/services/storyboard-qa';
+import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
 import { describe, expect, it } from 'vitest';
 import { DialogueService, ProjectSchema, ShotService, mapProjectTime, scanAssetReferences } from '../../src/domain';
-import { editStoryboard, planStoryboardDurations, storyboardPlayback } from '../../src/domain/services/StoryboardService';
+import { editStoryboard, editStoryboardException, planStoryboardDurations, storyboardPlayback } from '../../src/domain/services/StoryboardService';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -61,4 +63,40 @@ describe('formal shot storyboards', () => {
     expect(restored.project.shots[0]?.timelineEvents.map(row => row.id)).toEqual([event]);
     expect(restored.project.shots[1]).toEqual(original.shots[1]);
   });
+});
+
+it('persists explicit series exceptions for the reviewed compositions only; revoke and scope changes recheck them', () => {
+  const seriesId = crypto.randomUUID();
+  const seedProject = buildProject();
+  const empty = { ...seedProject.shots[0]!, layers: [], timelineEvents: [], audioClips: [], backgroundLayerId: null };
+  const project = ProjectSchema.parse({ ...seedProject,
+    seriesTemplate: { kind: 'template', spec: { seriesId, templateId: crypto.randomUUID(), versionId: crypto.randomUUID(),
+      version: 1, slots: [], retain: { actors: false, sets: false, recipes: false, director: false, subtitles: false, delivery: false } },
+      source: { projectId: seedProject.id, projectName: 'test', updatedAt: seedProject.updatedAt } },
+    shots: Array.from({ length: 3 }, () => ({ ...empty, id: crypto.randomUUID(),
+      dialogues: ['A', 'B'].map(text => ({ id: crypto.randomUUID(), speakerType: 'narrator', text, startMs: 0, endMs: 300,
+        subtitleStyleId: seedProject.subtitleStyles[0]!.id })) })),
+  });
+  const session = { sessionId: crypto.randomUUID(), projectId: project.id, instanceId: 1 };
+  const plan = (p: typeof project, i: number) => planStoryboardQa(p, {
+    name: 'observe.frames', session, jobId: crypto.randomUUID(), expectedRevision: 1, shotId: p.shots[i]!.id,
+    samples: { kind: 'frames', frameIndexes: [0] },
+  }, [0], 'original');
+  const targets = project.shots.slice(0, 2).map((shot, i) => ({ shotId: shot.id, inputFingerprint: plan(project, i).inputFingerprint }));
+  const grant = { id: crypto.randomUUID(), directorApproved: true as const, reason: '导演指定重叠', issueCode: 'dialogue-overlap', targets };
+  const broad = { ...grant, scope: 'series' as const, seriesId };
+  const action = (value: object) => DesktopAutomationSocketCommandSchema.safeParse({ name: 'storyboard', session,
+    action: { kind: 'qa-exception', expectedRevision: 1, grant: value } }).success;
+  expect(action(grant)).toBe(false);
+  expect(action({ ...broad, directorApproved: false })).toBe(false);
+  expect(action(broad)).toBe(true);
+  const matches = (p: typeof project) => p.shots.map((_, i) => plan(p, i).issues.some(row => row.exceptionId === grant.id));
+  expect(matches(editStoryboardException(project, { ...grant, targets: targets.slice(0, 1) }))).toEqual([true, false, false]);
+  const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editStoryboardException(project, broad))));
+  expect(matches(saved)).toEqual([true, true, false]);
+  expect(editStoryboardException(saved, broad)).toBe(saved);
+  expect(matches(editStoryboardException(saved, grant.id))).toEqual([false, false, false]);
+  expect(matches({ ...saved, seriesTemplate: undefined })).toEqual([false, false, false]);
+  saved.shots[1]!.dialogues[0]!.text = '改稿';
+  expect(matches(saved)).toEqual([true, false, false]);
 });

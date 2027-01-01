@@ -499,7 +499,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
           (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
 
-        const request = parsed.command;
+        const request = normalizeEpisode(parsed.command);
         if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT && request.name !== 'production.submit' && !isEpisodeSubmission(request)) {
           throw new Error('Only production.submit or episode.compile create submit or V2 plan/apply may exceed the short stream line limit.');
         }
@@ -704,6 +704,96 @@ function command(descriptor, name, params, timeout) {
   return call(port, { protocol, credential, command: { ...params, name } }, timeout);
 }
 
+// A write is a separate explicit command. Never promote a contact sheet, a
+// client's verdict or an unverified candidate to a native repair approval.
+async function repairStoryboard(descriptor, params) {
+  const { session, expectedRevision, shotId, frameIndex, contextShotId, expressionEventId,
+    originalSha256, attemptId, protectedRanges, allowVerifiedRestore } = params;
+  if (allowVerifiedRestore !== true || !Number.isSafeInteger(frameIndex) || frameIndex < 0 ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !shotId || !contextShotId ||
+      shotId === contextShotId || !expressionEventId || !originalSha256 || !attemptId)
+    return { ok: false, code: 'INVALID_REQUEST', message: 'An explicit bounded restore and its original identities are required.' };
+  const receiptIds = { shotId, attemptId, observationJobId: randomUUID() };
+  const send = async (name, args, timeout) => {
+    try {
+      const result = await command(descriptor, name, args, timeout);
+      return result.ok ? result : { ...result, data: { ...receiptIds, ...result.data, allSucceeded: false } };
+    } catch (error) {
+      return { ok: false, code: error.code ?? 'UNAVAILABLE', message: error.message, outcomeUnknown: true,
+        data: { ...receiptIds, allSucceeded: false } };
+    }
+  };
+  const check = await send('observe.frames', {
+    session, expectedRevision, jobId: receiptIds.observationJobId, shotId, samples: { kind: 'frames', frameIndexes: [frameIndex] },
+    qa: { faceProbe: { expressionEventId, originalSha256, protectedRanges, allowVerifiedRestore } },
+    storyboard: [{ shotId: contextShotId, frameIndex: 0 }], output: { width: 320, height: 180 },
+  }, 93_000);
+  if (!check.ok) return check;
+  const target = check.data.shots?.[0];
+  const probe = target?.qa?.faceCheck;
+  const scope = probe?.scope;
+  const pending = reason => ({ ok: true, data: { status: 'pending', reason, ...receiptIds, allSucceeded: false } });
+  if (check.data.session?.sessionId !== session.sessionId || check.data.session.projectId !== session.projectId ||
+      check.data.session.instanceId !== session.instanceId || check.data.revision !== expectedRevision ||
+      target?.shotId !== shotId || target.frameIndex !== frameIndex || probe?.status !== 'candidate' ||
+      scope?.shotId !== shotId || scope.expressionEventId !== expressionEventId || scope.originalSha256 !== originalSha256)
+    return pending(probe?.reason ?? 'no-verified-original');
+  const run = action => send('rehearsal', { session, action: { ...action, expectedRevision } });
+  const opened = await run({ kind: 'repair-start', scope: { ...scope, allowVerifiedRestore } });
+  if (!opened.ok) return opened;
+  const { setId, source, durableBudget } = opened.data;
+  receiptIds.setId = setId;
+  if (opened.data.status !== 'repair-ready' || !setId || source?.markerId !== expressionEventId ||
+      source.shotId !== shotId || source.originalSha256 !== originalSha256 || !durableBudget ||
+      durableBudget.stopped || durableBudget.consumed + 1 !== probe.round || probe.round > 2)
+    return pending('scope-or-budget-changed');
+  const trial = await run({ kind: 'repair-derive', setId, attemptId, attempt: { cause: 'restore-original-face' } });
+  if (!trial.ok) return trial;
+  if (trial.data.status !== 'repair-candidate') return { ...trial, data: { ...receiptIds, ...trial.data, allSucceeded: false } };
+  const { faceComparison, candidate } = trial.data;
+  Object.assign(receiptIds, { setId, candidateId: candidate?.id, jobId: faceComparison?.jobId });
+  if (faceComparison?.kind !== 'observe' || faceComparison.setId !== setId ||
+      faceComparison.shotId !== shotId || !candidate?.id || !faceComparison.jobId) return pending('no-bound-comparison');
+  const admitted = await run(faceComparison);
+  if (!admitted.ok) return admitted;
+  const jobId = faceComparison.jobId;
+  if (admitted.data.jobId !== jobId) return pending('comparison-changed');
+  const deadline = performance.now() + scope.maxElapsedMs;
+  while (performance.now() < deadline) {
+    const receipt = await send('job.status', { jobId });
+    if (!receipt.ok) return receipt;
+    if (receipt.data.jobId !== jobId || receipt.data.revision !== expectedRevision ||
+        receipt.data.setId !== setId || receipt.data.shotId !== shotId) break;
+    // Main independently checks actual neighboring PNGs and the synchronized
+    // soundtrack for this exact pair before one normal, undoable adoption.
+    if (receipt.data.status === 'completed') {
+      const result = await run({ kind: 'confirm', setId, candidateId: candidate.id,
+        repairApproval: true, faceComparisonJobId: jobId });
+      if (!result.ok) return result;
+      return { ...result, data: { ...receiptIds, ...result.data,
+        allSucceeded: result.data.status === 'confirmed' && result.data.changed === true } };
+    }
+    if (receipt.data.status !== 'running') break;
+    await new Promise(resolve => setTimeout(resolve, 300));
+  }
+  return pending('comparison-unconfirmed');
+}
+
+// Normalize before the 64 KiB decision, including for persistent streams.
+// Only the existing compilation transport may stage large V2 manifests.
+function normalizeEpisode(command) {
+  const { name, mode, sheet, action } = command;
+  if (name !== 'episode.build' && name !== 'episode.patch') return command;
+  const build = name === 'episode.build';
+  if (build && mode === undefined) return { ...command, name: 'episode.produce' };
+  if (build && mode === 'create' && (['status', 'cancel'].includes(action?.kind) ||
+      (action?.kind === 'submit' && action.sheet?.version === 2 && action.sheet.operation === 'create')))
+    return { ...command, name: 'episode.compile' };
+  if ((mode === 'plan' || (!build && mode === 'apply')) && sheet?.version === 2 &&
+      sheet.operation === (build ? 'create' : 'update')) return { ...command, name: 'episode.compile' };
+  throw new Error('Use episode.build for creation and episode.patch plan/apply for V2 updates.');
+}
+
 function isEpisodeSubmission(command) {
   return command.name === 'episode.compile' && ((command.mode === 'create' && command.action?.kind === 'submit') ||
     ((command.mode === 'plan' || command.mode === 'apply') && command.sheet?.version === 2));
@@ -870,7 +960,7 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode, qaByShot:{shotId:{reviewedKeys?,exceptions?}}. Supply only keys already reviewed from a prior manifest. Matching Shots skip capture; this is not a delivery check. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
+  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode, qaByShot:{shotId:{reviewedKeys?,review?:{key,verdict,notes?},exceptions?}}. Use eventOverview:true for one ranked event per Shot; repeat the whole request at the current revision, passing only actual reviews. Supply only keys already reviewed from a prior manifest. Matching Shots skip capture; this is not a delivery check. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -946,7 +1036,7 @@ async function runStoryboard(descriptor, input, folder) {
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
   const validIds = ids => Array.isArray(ids) && ids.length <= storyboardHelp.limit &&
     new Set(ids).size === ids.length && ids.every(id => typeof id === 'string' && uuid.test(id));
-  if (!folder || !session || typeof session.sessionId !== 'string' || !uuid.test(session.sessionId) ||
+  if (!session || typeof session.sessionId !== 'string' || !uuid.test(session.sessionId) ||
       typeof session.projectId !== 'string' || !uuid.test(session.projectId) || !Number.isSafeInteger(session.instanceId) ||
       !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 12 ||
       !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot)) {
@@ -989,17 +1079,66 @@ async function runStoryboard(descriptor, input, folder) {
       indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
     throw new Error('Invalid exact frames for the requested Shot page.');
   }
+  // Dispatch a single authorized request for the whole ordered sheet. The CLI
+  // never reopens a caller-supplied manifest or trusts a caller's image paths.
+  let batch;
+  if (shotIds.length > 1 && shotIds.every(id => frameIndexesByShot[id]?.length === 1 ||
+      ((!folder || input.eventOverview === true) && !frameIndexesByShot[id]))) {
+    const [first, ...storyboard] = shotIds.map(shotId => ({ shotId, frameIndex: frameIndexesByShot[shotId]?.[0],
+      qa: qaByShot?.[shotId] }));
+    const response = await command(descriptor, 'observe.frames', {
+      session, expectedRevision, jobId: randomUUID(), shotId: first.shotId, qa: first.qa, storyboard,
+      samples: first.frameIndex === undefined ? { kind: 'milestones', limit: 2 } : { kind: 'frames', frameIndexes: [first.frameIndex] },
+      output, region, cameraMode,
+    }, 93_000);
+    if (!response.ok) {
+      if (!folder || response.code !== 'UNAVAILABLE' || response.message !== 'Batch storyboard unavailable.') return response;
+    } else {
+      batch = response.data;
+      if (batch.kind !== 'storyboard' || batch.session?.sessionId !== session.sessionId ||
+          batch.session.projectId !== session.projectId || batch.session.instanceId !== session.instanceId ||
+          batch.revision !== expectedRevision || batch.shots?.length !== shotIds.length ||
+          !batch.shots.every((row, i) => row.shotId === shotIds[i] && Number.isSafeInteger(row.frameIndex) &&
+            row.frameIndex >= 0 && (!frameIndexesByShot[row.shotId] || frameIndexesByShot[row.shotId][0] === row.frameIndex))) {
+        throw new Error('No same-version batch storyboard receipt.');
+      }
+      if (!folder) {
+        const missing = batch.shots.filter(row => row.status === 'pending')
+          .map(({ shotId, frameIndex, message }) => ({ shotId, frameIndex, message }));
+        // Keep the complete slot order for the existing delta cache, pinning
+        // event-selected frames to their original position on a retry.
+        const retry = missing.length || !batch.overviewPngBase64 ? { session, expectedRevision, shotIds, qaByShot, output, region, cameraMode,
+          frameIndexesByShot: Object.fromEntries(batch.shots.map(row => [row.shotId, [row.frameIndex]])) } : undefined;
+        const data = { ...batch, allSucceeded: !!batch.overviewPngBase64 && !missing.length, missing, retry,
+          shots: batch.shots.map(row => ({
+            shotId: row.shotId, name: row.name, index: row.index, frameIndex: row.frameIndex, reasons: row.reasons,
+            jobId: row.jobId, snapshotId: row.snapshotId, status: row.status, qa: row.qa,
+            message: row.message, capturedRevision: row.capturedRevision,
+          })) };
+        return batch.overviewPngBase64 ? { ok: true, data } : { ok: false, code: 'UNAVAILABLE', data,
+          message: 'Inline composition unavailable; retry with --image-dir for original frames.' };
+      }
+    }
+  }
+  if (!folder) throw new Error('Inline storyboard requires 2–12 shots with one exact frame or ranked event each.');
   const dir = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-storyboard-'));
   const shots = [];
   let count = 0;
   for (const shotId of shotIds) {
-    const jobId = randomUUID();
-    const frameIndexes = Object.hasOwn(frameIndexesByShot, shotId) ? frameIndexesByShot[shotId] : undefined;
+    const slot = batch?.shots[shots.length];
+    const jobId = slot?.jobId ?? randomUUID();
+    const frameIndexes = slot ? [slot.frameIndex] : Object.hasOwn(frameIndexesByShot, shotId) ? frameIndexesByShot[shotId] : undefined;
     const samples = frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'milestones', limit: sampleLimit };
     const record = { shotId, ...shotDetails?.get(shotId), jobId, status: 'failed', samples, frames: [] };
     shots.push(record);
     try {
-      let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
+      if (slot) {
+        Object.assign(record, { index: slot.index, name: slot.name, qa: slot.qa, capturedRevision: slot.capturedRevision,
+          reused: slot.status === 'reused' });
+        if (slot.status === 'pending') throw new Error(slot.message || 'Frame pending');
+      }
+      let current = slot ? { ok: true, data: { ...slot, status: 'completed', projectId: session.projectId,
+        instanceId: session.instanceId, revision: expectedRevision } } : await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
         ...(qaByShot && Object.hasOwn(qaByShot, shotId) ? { qa: qaByShot[shotId] } : {}),
         samples, ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
@@ -1022,7 +1161,7 @@ async function runStoryboard(descriptor, input, folder) {
       const data = current.data;
       if (data.status === 'completed' && data.jobId === jobId && data.shotId === shotId &&
           data.projectId === session.projectId && data.instanceId === session.instanceId && data.revision === expectedRevision &&
-          data.qa && qaByShot && Object.hasOwn(qaByShot, shotId)) {
+          !slot && data.qa && qaByShot && Object.hasOwn(qaByShot, shotId)) {
         record.qa = data.qa;
         if (data.delivery === 'review-reuse' && data.qa.pendingCount === 0) {
           record.status = 'review-reuse';
@@ -1049,7 +1188,7 @@ async function runStoryboard(descriptor, input, folder) {
         count++;
         record.frames.push({ file, shotTimeMs: frame.shotTimeMs, frameIndex: frame.frameIndex, state: frame.state,
           width: frame.width, height: frame.height,
-          reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
+          reasons: slot?.reasons ?? data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
       }
       if (data.renderSettings) record.renderSettings = data.renderSettings;
       if (data.captureRegion) record.captureRegion = data.captureRegion;
@@ -1067,8 +1206,8 @@ async function runStoryboard(descriptor, input, folder) {
   if (page && shots.some(shot => ['REVISION_CONFLICT', 'STALE_SESSION'].includes(shot.code))) {
     page = { ...page, nextOffset: null, interrupted: true };
   }
-  const reusedShots = shots.filter(shot => shot.status === 'review-reuse').length;
-  const exactOverview = !reusedShots && shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
+  const reusedShots = shots.filter(shot => shot.reused || shot.status === 'review-reuse').length;
+  const exactOverview = (batch || !reusedShots) && shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
   const cells = exactOverview ? shots.map(shot => {
     const frameIndex = shot.samples.frameIndexes[0];
     const frame = shot.frames.find(item => item.frameIndex === frameIndex);
@@ -1081,16 +1220,22 @@ async function runStoryboard(descriptor, input, folder) {
         !shot.frames.some(frame => frame.frameIndex === index))
       .map(frameIndex => ({ shotId: shot.shotId, frameIndex })) : []);
   const retryShots = [...new Set(missing.map(item => item.shotId))];
-  const retry = missing.length ? { session, expectedRevision, shotIds: retryShots,
+  const retry = missing.length && batch ? { session, expectedRevision, shotIds, frameIndexesByShot:
+    Object.fromEntries(shots.map(shot => [shot.shotId, shot.samples.frameIndexes])), qaByShot, output, region, cameraMode }
+    : missing.length ? { session, expectedRevision, shotIds: retryShots,
     frameIndexesByShot: Object.fromEntries(retryShots.map(shotId =>
       [shotId, missing.filter(item => item.shotId === shotId).map(item => item.frameIndex)])),
     ...(qaByShot && { qaByShot: Object.fromEntries(retryShots.filter(id => Object.hasOwn(qaByShot, id))
       .map(id => [id, qaByShot[id]])) }),
     ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}) } : undefined;
-  const overview = cells ? { ...await composeStoryboardOverview(dir, cells), cells } : undefined;
+  let overview;
+  if (cells && batch?.overviewPngBase64 && missing.length === batch.pendingCount) {
+    await fs.writeFile(path.join(dir, 'overview.png'), Buffer.from(batch.overviewPngBase64, 'base64'), { flag: 'wx' });
+    overview = { status: 'completed', file: 'overview.png', columns: Math.min(3, cells.length), rows: Math.ceil(cells.length / 3), cells };
+  } else if (cells) overview = { ...await composeStoryboardOverview(dir, cells), cells };
   const allSucceeded = shots.every(shot => shot.status === 'completed' || shot.status === 'review-reuse') && (!overview || overview.status === 'completed');
   const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
-    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots, ...(overview ? { overview } : {}), ...(retry ? { retry, retryGuidance: 'Retry only while the exact session and revision remain current. Otherwise start a new overview; never merge different revisions.' } : {}) };
+    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), ...(batch && { qaByShot }), shots, ...(overview ? { overview } : {}), ...(retry ? { retry, retryGuidance: 'Retry only while the exact session and revision remain current. Otherwise start a new overview; never merge different revisions.' } : {}) };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
   const markup = shots.map((shot, index) => `<section><h2>Shot ${(shot.index ?? index) + 1} · ${htmlEscape(shot.name ?? shot.shotId)}</h2>
     ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}
@@ -1100,12 +1245,19 @@ async function runStoryboard(descriptor, input, folder) {
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
     `<h1>Storyboard · revision ${expectedRevision}</h1>${overview?.file ? '<p><a href="overview.png">Overview PNG</a></p>' : overview ? '<p>' + htmlEscape(overview.message) + '</p>' : ''}${retry ? '<p>Missing exact frames: see manifest.json retry receipt. Retry at this same revision only.</p>' : ''}${markup}`, { flag: 'wx' });
+  const reviewParamsPath = batch && path.join(dir, 'review.json');
+  if (reviewParamsPath) await fs.writeFile(reviewParamsPath, JSON.stringify({ session, expectedRevision, shotIds,
+    frameIndexesByShot, eventOverview: input.eventOverview, output, region, cameraMode, qaByShot },
+  null, 2), { flag: 'wx' });
   const capturedQa = shots.filter(shot => shot.status === 'completed' && qaByShot && Object.hasOwn(qaByShot, shot.shotId));
   const repeatFetchCount = capturedQa.every(shot => Number.isInteger(shot.qa?.repeatFetchCount))
     ? capturedQa.reduce((sum, shot) => sum + shot.qa.repeatFetchCount, 0) : null;
   return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count,
-    ...(qaByShot ? { reusedShots, repeatFetchCount, overviewReadyMs: Math.round(performance.now() - started), fullReviewMs: null,
-      aiObservationCount: 0, pendingShots: shots.filter(shot => shot.status !== 'review-reuse').map(shot => shot.shotId) } : {}),
+    ...(batch || qaByShot ? { reusedShots, repeatFetchCount: batch?.repeatFetchCount ?? repeatFetchCount,
+      ...(batch && { capturedCount: batch.capturedCount, engineOverviewMs: batch.overviewReadyMs, reviewParamsPath }),
+      overviewReadyMs: batch ? batch.overviewReadyMs : Math.round(performance.now() - started),
+      fullReviewMs: batch?.fullReviewMs ?? null, aiObservationCount: batch?.aiObservationCount ?? 0,
+      pendingShots: shots.filter(shot => shot.status !== 'review-reuse' && (!batch || shot.status !== 'completed' || shot.qa?.pendingCount)).map(shot => shot.shotId) } : {}),
     allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
 }
 
@@ -1717,7 +1869,7 @@ function tryDesktopStartupGate() {
   });
 }
 
-async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
+async function awaitPackagedStreamSession(startEditor, acquireStartupGate, production = false) {
   const expiry = performance.now() + 15_000;
   const discoverSessions = async () => (await Promise.all(defaultSessionDirs().map(dir => discover(dir, expiry)))).flat();
   let gate, pid, selectedId;
@@ -1731,8 +1883,8 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
         selectedId ??= session.info.sessionId;
         if (session.info.sessionId !== selectedId) return { ok: false, code: 'STALE_SESSION',
           message: 'The desktop session changed while starting. Select the intended editor explicitly; no command was sent.' };
-        if (session.editorReady !== false) return { ok: true, session };
-      } else if (session?.processId === pid && session?.editorReady === true) {
+        if (production || session.editorReady !== false) return { ok: true, session };
+      } else if (session && session.processId === pid && (production || session.editorReady === true)) {
         return { ok: true, session, startedEditor: true };
       }
       if (!session && !gate && !selectedId) {
@@ -1740,7 +1892,7 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
         if (gate) {
           // A concurrent launcher may have created the session before we got the gate.
           live = await discoverSessions();
-          if (!live.length && performance.now() < expiry) pid = await startEditor();
+          if (!live.length && performance.now() < expiry) pid = production ? await startEditor('episode-worker') : await startEditor();
           else continue;
         }
       }
@@ -1754,6 +1906,142 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
     return { ok: false, code: 'SESSION_REQUIRED',
       message: 'An editor did not answer in time. Check sessions and select the intended editor explicitly; no command was sent.' };
   } finally { if (gate) gate.close(); }
+}
+
+// MCP is only a stdio adapter. Keep grants, project guards and actual command
+// validation in Main; never let a tool select the socket, files or another name.
+const mcpFields = {
+  session: { type: 'object' }, expected: { type: ['object', 'null'] }, expectedRevision: { type: 'integer', minimum: 0 },
+  action: { type: 'object' }, sheet: { type: 'object' }, target: { type: 'object' }, snapshot: { type: 'object' },
+  shotIds: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 12 },
+  frameIndexesByShot: { type: 'object' }, qaByShot: { type: 'object' },
+};
+const mcpTools = [
+  ['session.info', 'Read the selected local session ID or check wireRequestId.', '', 'wireRequestId'],
+  ['help', 'Read installed command parameters before issuing a production request.', 'command'],
+  ['query', 'Read project identity, revision or production context.', 'target', 'snapshot'],
+  ['episode.build', 'V2 create: mode=create, sessionId, operationId, action (submit/status/cancel). Preview: mode=plan, session, expectedRevision, sheet. Omit mode only for legacy episode.produce.', '', 'mode sessionId operationId action session expectedRevision sheet'],
+  ['episode.patch', 'V2 update sheet. Plan before apply; use the exact active project and revision.', 'mode session expectedRevision sheet'],
+  ['project.open', 'Open an authorized project. Never discard unsaved work.', 'sessionId expected projectRoot'],
+  ['project.save', 'Save the exact authorized project revision.', 'sessionId expected'],
+  ['observe.storyboard', 'Inline PNG contact sheet for selected shotIds at the exact revision.', 'session expectedRevision shotIds', 'frameIndexesByShot qaByShot'],
+  ['export.prepare', 'Prepare a local export to an authorized destination.', 'session expectedRevision jobId outputPath target'],
+  ['export.start', 'Start the prepared export only after checking the plan.', 'session jobId'],
+  ['job.status', 'Inspect the original job receipt.', 'jobId'],
+].map(([name, description, fields, optional]) => {
+  const keys = [fields, optional].filter(Boolean).join(' ').split(' ');
+  return { name, description, inputSchema: {
+    type: 'object', properties: Object.fromEntries(keys.map(key => [key, mcpFields[key] ?? { type: 'string' }])),
+    ...(fields && { required: fields.split(' ') }), additionalProperties: true,
+  } };
+});
+
+function mcpResult(result) {
+  const content = [];
+  if (result.ok && result.data?.overviewPngBase64) {
+    const { overviewPngBase64, ...data } = result.data;
+    content.push({ type: 'image', mimeType: 'image/png', data: overviewPngBase64 });
+    result = { ...result, data };
+  }
+  content.unshift({ type: 'text', text: JSON.stringify(result) });
+  return { content, isError: !result.ok || result.data?.allSucceeded === false };
+}
+
+async function runMcp(input, output, select) {
+  const object = value => value && typeof value === 'object' && !Array.isArray(value);
+  let descriptor, transport, initialized = false, ready = false;
+  async function handle(line) {
+    let id = null;
+    const error = (code, message) => ({ id, error: { code, message } });
+    let request;
+    try { request = JSON.parse(line); } catch { return error(-32700, 'Parse error'); }
+    if (request?.jsonrpc !== '2.0' || typeof request.method !== 'string') return error(-32600, 'Invalid request');
+    if (request.id === undefined) {
+      if (initialized && request.method === 'notifications/initialized') ready = true;
+      return;
+    }
+    if (typeof request.id !== 'string' && !Number.isSafeInteger(request.id)) return error(-32600, 'Invalid request ID');
+    id = request.id;
+    const { method, params = {} } = request;
+    if (!object(params)) return error(-32602, 'Invalid parameters');
+    if (method === 'ping') return { id, result: {} };
+    if (method === 'initialize' && !initialized) {
+      if (typeof params.protocolVersion !== 'string' || !object(params.clientInfo) || !object(params.capabilities))
+        return error(-32602, 'Missing client information');
+      initialized = true;
+      const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+      return { id, result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
+        capabilities: { tools: {} }, serverInfo: { name: 'panda-stage', version: '1.0.0' } } };
+    }
+    if (!ready) return error(-32600, 'Initialize the MCP session first');
+    if (method === 'tools/list') return { id, result: { tools: mcpTools } };
+    if (method !== 'tools/call') return error(-32601, 'Method not found');
+    const { name, arguments: args = {} } = params;
+    const tool = mcpTools.find(entry => entry.name === name);
+    if (!tool || !object(args) || Object.hasOwn(args, 'name') || tool.inputSchema.required?.some(key => !Object.hasOwn(args, key)) ||
+        (name === 'project.open' && args.onDirty !== undefined && args.onDirty !== 'cancel'))
+      return error(-32602, 'Unknown tool or invalid arguments');
+    let command, prepared;
+    try {
+      command = normalizeEpisode({ ...args, name });
+      if (isEpisodeSubmission(command)) prepared = prepareEpisodeCompilation(command);
+      else if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT) throw new Error('Request too large.');
+    } catch (reason) { return error(-32602, reason.message); }
+    if (!descriptor) {
+      // initialize/list never opens the product. Pin the first chosen session;
+      // a disconnect must not switch a production write to another project.
+      try {
+        const selected = await select();
+        if (!selected.descriptor) return { id, result: mcpResult(selected) };
+        descriptor = selected.descriptor;
+        transport = streamTransport(descriptor);
+      } catch { return error(-32603, 'Cannot select a local Panda Stage session'); }
+    }
+    try {
+      const result = name === 'observe.storyboard' ? await runStoryboard(descriptor, args)
+        : prepared ? (await submitProductionWith((name, value) => transport.send({ ...value, name }), prepared)).result
+          : (await transport.send(command)).result;
+      return { id, result: mcpResult(result) };
+    } catch (reason) {
+      return { id, result: mcpResult({ ok: false, code: 'UNAVAILABLE',
+        ...(reason.sent && { outcomeUnknown: true, wireRequestId: reason.wireRequestId }),
+        message: 'No receipt. Inspect the original session and operation before retrying.' }) };
+    }
+  }
+  try {
+    for await (const line of streamLines(input)) {
+      const reply = await handle(line);
+      if (reply) await writeResult(output, { jsonrpc: '2.0', ...reply });
+    }
+    return 0;
+  } catch {
+    await writeResult(output, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid or oversized MCP input' } });
+    return 1;
+  } finally { transport?.close(); }
+}
+
+async function selectDesktop(name, options, startEditor, acquireStartupGate) {
+  const production = name === 'mcp' || name === 'episode.build';
+  let descriptor, startedEditor;
+  if (options['--session-file'] && name !== 'sessions') {
+    descriptor = await readDescriptor(options['--session-file']);
+  } else if ((name === 'stream' || production) && startEditor && !options['--session-dir'] && !options['--session']) {
+    const ready = await awaitPackagedStreamSession(startEditor, acquireStartupGate, production);
+    if (!ready.ok) return ready;
+    descriptor = ready.session.descriptor;
+    startedEditor = ready.startedEditor;
+  } else {
+    const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
+    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
+    if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
+    const chosen = options['--session']
+      ? sessions.find(session => session.info.sessionId === options['--session'])
+      : sessions.length === 1 ? sessions[0] : undefined;
+    if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
+      ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
+    descriptor = chosen.descriptor;
+  }
+  return { descriptor, startedEditor };
 }
 
 async function main(args, output, input, startEditor, acquireStartupGate) {
@@ -1773,26 +2061,15 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'stream' && (rawParams || options['--image-dir'])) {
     throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
   }
-  const discoveryStarted = performance.now();
-  let descriptor, startedEditor;
-  if (options['--session-file'] && name !== 'sessions') {
-    descriptor = await readDescriptor(options['--session-file']);
-  } else if (name === 'stream' && startEditor && !options['--session-dir'] && !options['--session']) {
-    const ready = await awaitPackagedStreamSession(startEditor, acquireStartupGate);
-    if (!ready.ok) return ready;
-    descriptor = ready.session.descriptor;
-    startedEditor = ready.startedEditor;
-  } else {
-    const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
-    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
-    if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
-    const chosen = options['--session']
-      ? sessions.find(session => session.info.sessionId === options['--session'])
-      : sessions.length === 1 ? sessions[0] : undefined;
-    if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
-      ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
-    descriptor = chosen.descriptor;
+  const select = () => selectDesktop(name, options, startEditor, acquireStartupGate);
+  if (name === 'mcp') {
+    if (rawParams !== undefined || options['--image-dir']) throw new Error('mcp uses stdio without file output or command parameters.');
+    return runMcp(input, output, select);
   }
+  const discoveryStarted = performance.now();
+  const selected = await select();
+  if (!selected.descriptor) return selected;
+  const { descriptor, startedEditor } = selected;
   if (name === 'stream') {
     return runStream(descriptor, () => findLiveSessions(options), input, output, {
       discoveryMs: performance.now() - discoveryStarted, startupToReadyMs: process.uptime() * 1000,
@@ -1800,7 +2077,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
     });
   }
   let params = {};
-  const largeInput = name === 'production.submit' || name === 'episode.compile';
+  const largeInput = ['production.submit', 'episode.compile', 'episode.build', 'episode.patch'].includes(name);
   const paramsLimit = largeInput ? LOCAL_PRODUCTION_REQUEST_LIMIT : LOCAL_SHORT_REQUEST_LIMIT;
   const boardCheckpointFile = name === 'library.board' && rawParams === '--params-file' &&
     path.basename(fileParam) === 'remaining.json' && path.basename(path.dirname(path.resolve(fileParam))).startsWith('panda-board-');
@@ -1837,11 +2114,13 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'help' && params.command === 'observe.storyboard') return { ok: true, data: storyboardHelp };
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
+  if (name === 'storyboard.repair') return repairStoryboard(descriptor, params);
   if (name === 'library.place') return placeLibrarySymbol(descriptor, params);
-  const episodeInput = isEpisodeSubmission({ ...params, name });
-  if (name === 'episode.compile' && !episodeInput && Buffer.byteLength(JSON.stringify(params)) > LOCAL_SHORT_REQUEST_LIMIT)
+  const request = normalizeEpisode({ ...params, name });
+  const episodeInput = isEpisodeSubmission(request);
+  if ((request.name === 'episode.compile' || name === 'episode.build') && !episodeInput && Buffer.byteLength(JSON.stringify(params)) > LOCAL_SHORT_REQUEST_LIMIT)
     throw new Error('Only episode.compile create submit or V2 plan/apply may exceed the ordinary request limit.');
-  const result = name === 'production.submit' || episodeInput ? await submitProduction(descriptor, params, name) : await command(descriptor, name, params);
+  const result = name === 'production.submit' || episodeInput ? await submitProduction(descriptor, params, request.name) : await command(descriptor, request.name, params);
   const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
   if (fullCapabilities && result.ok) {
     result.data.cliFlaBatch = flaBatch;
@@ -1871,12 +2150,12 @@ async function runDesktopAutomationCli(args, output = process.stdout, input = pr
 
 // The Windows launcher uses Electron's Node runtime for reliable stdin pipes.
 // Start the GUI with the same executable but without Node mode or CLI arguments.
-function startPackagedEditor() {
+function startPackagedEditor(mode) {
   return new Promise((resolve, reject) => {
     const { spawn } = require('node:child_process');
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(process.execPath, [], { detached: true, stdio: 'ignore', env });
+    const child = spawn(process.execPath, mode === 'episode-worker' ? ['--episode-worker'] : [], { detached: true, stdio: 'ignore', env });
     child.once('error', reject);
     child.once('spawn', () => { child.unref(); resolve(child.pid); });
   });

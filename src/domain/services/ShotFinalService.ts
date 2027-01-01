@@ -17,7 +17,7 @@ function withoutReviewInk(shot: Shot | undefined) {
 
 // Capture only the referenced catalogue, including media that cannot be
 // copied between projects. This is a record of authored inputs, not a file audit.
-export function captureShotInputs(project: Project, shot: Shot) {
+export function captureShotInputs(project: Project, shot: Shot, observeAsset?: (asset: Project['assets'][number]) => void) {
   const assets: Project['assets'] = [];
   const dependencies = collectProjectResourceClosure(project, [{ kind: 'whole-shot', id: shot.id }],
     asset => assets.push(asset));
@@ -29,6 +29,7 @@ export function captureShotInputs(project: Project, shot: Shot) {
     return [content, definition?.width, definition?.height, definition?.crop,
       inner.characters, inner.animations, inner.voiceProfiles, inner.subtitleStyles];
   });
+  if (observeAsset) assets.forEach(observeAsset);
   const scene = shot.sharedSceneLink?.sharedSceneId;
   return {
     shotId: shot.id,

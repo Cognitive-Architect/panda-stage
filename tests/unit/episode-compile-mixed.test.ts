@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
-import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
+import { DesktopAutomationRendererRequestSchema, DesktopAutomationSocketCommandSchema, DesktopAutomationSocketRequestSchema } from '../../src/shared/desktop-automation-api';
 import { EpisodeCompileMixedSheetSchema } from '../../src/shared/episode-compile-sheet';
 import { planScriptPerformance } from '../../src/domain/scene/scriptPerformancePlanner';
 import * as mixedEpisode from '../../src/domain/scene/mixedEpisodeCompile';
@@ -935,4 +935,216 @@ it('does not apply a changed recorded line through the local metadata-only lane'
   expect(run(request, 'apply')).toMatchObject({ ok: false });
   expect(store.getSnapshot()).toBe(before);
   expect(before.project.shots[0]!.dialogues[0]!.audioClipId).toBeTruthy();
+});
+
+it('isolates ambiguous director requirements and their dependents in a draft with one editor undo', () => {
+  const original = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    ['甲', '乙', '丙'].map(name => '镜头：' + name + '\n时长：2000ms').join('\n---\n')))!;
+  const { run, sheet, before } = setup(original);
+  const request = { ...sheet, operation: 'update', expectedSourceOperationId: null, deliveryChecks: [],
+    update: { sourceId: original.genesisScriptSources![0]!.id }, shots: original.shots.map((shot, i) => ({
+      targetShotId: shot.id, key: 'k' + i, script: '镜头：新' + shot.name + '\n时长：2000ms', fidelity: 'director',
+      ...(i === 1 ? { dependsOn: ['k0'] } : { requirements: i === 0
+        ? [{ key: 'unbound', kind: 'action', detail: '同名动作待选', required: true }]
+        : [{ key: 'still', kind: 'camera', detail: '固定', required: true, edit: { mode: 'static' } }] }),
+    })) };
+  const response = run(request);
+  if (!response.ok) throw Error(response.message);
+  const digest = (response.data.shots as { currentShotDigest: string }[])[2]!.currentShotDigest;
+  const confirmed = { ...request, shots: request.shots.map((shot, i) => i === 2 ? { ...shot, expectedShotDigest: digest } : shot) };
+  expect(run(confirmed, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+  const draft = { ...confirmed, productionMode: 'draft' };
+  expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', complete: false,
+    changedShotIds: [original.shots[2]!.id], catalogSummary: { blockedShotKeys: ['k0', 'k1'] } } });
+  const next = ProjectSchema.parse(store.getSnapshot()!.project);
+  expect(next.shots.slice(0, 2)).toEqual(original.shots.slice(0, 2));
+  expect(next.shots[2]).toMatchObject({ name: '新丙', camera: { mode: 'static' } });
+  expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'reused' } });
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('routes authenticated build/patch to the original grants, disallowing mismatched operations', () => {
+  const { sheet, state } = setup();
+  const parse = (command: unknown) => DesktopAutomationSocketRequestSchema.safeParse({
+    protocol: 1, credential: 'a'.repeat(64), command });
+  const editor = { session: state.session, expectedRevision: 0, mode: 'plan', sheet };
+  expect(parse({ ...editor, name: 'episode.build' }).data?.command.name).toBe('episode.compile');
+  expect(parse({ ...editor, name: 'episode.patch' }).success).toBe(false);
+  const update = { ...sheet, operation: 'update', expectedSourceOperationId: null, update: { sourceId: crypto.randomUUID() },
+    shots: [{ ...sheet.shots[0], targetShotId: crypto.randomUUID() }] };
+  expect(parse({ ...editor, name: 'episode.patch', sheet: update }).data?.command.name).toBe('episode.compile');
+  expect(parse({ ...editor, name: 'episode.build', sheet: update }).success).toBe(false);
+  const status = { name: 'episode.build', sessionId, operationId: crypto.randomUUID(), action: { kind: 'status' } };
+  expect(parse(status).data?.command.name).toBe('episode.produce');
+  expect(parse({ ...status, mode: 'create' }).data?.command.name).toBe('episode.compile');
+});
+
+it('binds the seven shot-eight fields to editable native data and rejects an ambiguous action', () => {
+  const base = buildProjectWithAnimation();
+  const action = { id: crypto.randomUUID(), name: '转头A', animationId: IDS.animation, placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+  const sha256 = 'f'.repeat(64);
+  const prop = { ...base.assets.find(asset => asset.id === IDS.assetBg)!, id: crypto.randomUUID(), name: '箱子', relativePath: 'box.png' };
+  const source = ProjectSchema.parse({ ...base, shots: [], assets: [...base.assets, prop, {
+    id: crypto.randomUUID(), kind: 'audio', name: '拟音', relativePath: 'assets/sfx.wav', durationMs: 1200, sha256, mimeType: 'audio/wav' }],
+    characters: base.characters.map(actor => ({ ...actor, actions: [action, { ...action, name: '转头Ａ', id: crypto.randomUUID() }] })) });
+  const layer = { cast: 0 };
+  const sheet = (ref: unknown) => EpisodeCompileMixedSheetSchema.parse({
+    version: 2, source: { key: 'episode', version: '1' }, operation: 'create', productionMode: 'strict',
+    authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'eight', fidelity: 'director',
+      script: '镜头：第八镜\n时长：3000ms\n背景：背景\n出场：熊猫\n道具：箱子\n对白：\n旁白：出发。',
+      scene: { cast: { 0: { characterId: IDS.character } }, props: { 0: { kind: 'image', assetId: prop.id } } },
+      requirements: Object.entries({
+        camera: { mode: 'static' }, timing: { durationMs: 3000 }, action: { layer, action: ref, startMs: 0, endMs: 500 },
+        subtitle: { line: { ordinal: 1 }, hidden: true }, sound: { sha256, startMs: 0, endMs: 500, volume: 1 },
+        exception: { preserveLayer: { prop: 0 } }, lock: { layer, locked: true },
+      }).map(([kind, edit]) => ({ key: kind, kind, required: true, detail: kind, edit })) }] });
+  const failed = mixedEpisode.planMixedEpisodeSheet(source, sheet({ name: '转头A' }), {});
+  expect(failed.receipt.strictReady).toBe(false);
+  expect(failed.receipt.shots[0]!.requirements[2]).toMatchObject({ status: 'conflict', message: expect.stringContaining('同名'),
+    candidates: source.characters[0]!.actions!.map(a => a.id) });
+  expect(failed.creation?.project.shots[0]!.camera).toBeUndefined();
+  const result = mixedEpisode.planMixedEpisodeSheet(source, sheet(action.id), {});
+  expect(result.receipt.shots[0]!.requirements.map(r => [r.status, r.message])).toEqual(Array(7).fill(['candidate-bound', undefined]));
+  const shot = ProjectSchema.parse(JSON.parse(JSON.stringify(result.creation!.project))).shots[0]!;
+  expect(shot).toMatchObject({ durationMs: 3000, camera: { mode: 'static' }, dialogues: [{ subtitleHidden: true }] });
+  expect(shot.audioClips).toContainEqual(expect.objectContaining({ role: 'sfx', startMs: 0, endMs: 500 }));
+  expect(shot.timelineEvents).toContainEqual(expect.objectContaining({ type: 'character-action', actionId: action.id }));
+  expect(shot.layers.find(l => l.source.kind === 'character')?.locked).toBe(true);
+});
+
+it('never treats a replayed null target as a fresh director edit', () => {
+  const { run, request } = structuralUpdate();
+  expect(run(request, 'apply')).toMatchObject({ ok: true });
+  const saved = store.getSnapshot()!;
+  const retry = { ...request, update: { sourceId: request.update.sourceId },
+    expectedSourceOperationId: saved.project.genesisScriptSources![0]!.lastOperationId,
+    shots: [request.shots[0], { ...request.shots[1], requirements: [
+      { key: 'camera', kind: 'camera', detail: '固定', required: true, edit: { mode: 'static' } }] }] };
+  expect(run(retry)).toMatchObject({ ok: true, data: { shots: [{}, { nativeUpdateStatus: 'noop', requirements: [{ status: 'conflict' }] }] } });
+  expect(run(retry, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(saved);
+});
+
+it('rejects moving a single cut with a shared director edit, while retaining independent draft changes', () => {
+  const { run, input, before } = repeatedShotUpdate();
+  const row = { ...input.shots[0], requirements: [
+    { key: 'camera', kind: 'camera', detail: '固定', required: true, edit: { mode: 'static' } }] };
+  const plan = run({ ...input, shots: [row, input.shots[1]] });
+  if (!plan.ok) throw Error(plan.message);
+  const expectedShotDigest = (plan.data.shots as { currentShotDigest: string }[])[0]!.currentShotDigest;
+  const edit = { ...input, shots: [{ ...row, expectedShotDigest }, { ...input.shots[1], script: '镜头：乙改\n时长：2000ms' }] };
+  expect(run(edit, 'apply')).toMatchObject({ ok: false });
+  expect(run({ ...edit, productionMode: 'draft' }, 'apply')).toMatchObject({ ok: true, data: { occurrenceMove: { status: 'conflict' } } });
+  const saved = store.getSnapshot()!.project;
+  expect(saved.editorialSequences).toEqual(before.project.editorialSequences);
+  expect(saved.shots[0]).toEqual(before.project.shots[0]);
+  expect(saved.shots[1]!.name).toBe('乙改');
+});
+
+it('settles out-of-order expression switches and both voice context and profile on the same line', () => {
+  const layer = { cast: 0 }, line = { ordinal: 1 };
+  const sheet = EpisodeCompileMixedSheetSchema.parse({
+    version: 2, source: { key: 'episode', version: '1' }, operation: 'create', productionMode: 'strict',
+    authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'eight', fidelity: 'director',
+      script: '镜头：近景\n时长：3000ms\n出场：熊猫\n对白：\n熊猫：出发。',
+      scene: { cast: { 0: { characterId: IDS.character } } },
+      requirements: Object.entries({
+        reaction: { layer, expressionId: IDS.expressionNormal, timeMs: 1000 },
+        expression: { layer, expressionId: IDS.expressionAngry, timeMs: 500 },
+        thought: { line }, voice: { line, voiceProfileId: IDS.voiceProfile },
+      }).map(([kind, edit]) => ({ key: kind, kind, required: true, detail: kind, edit })) }] });
+  const result = mixedEpisode.planMixedEpisodeSheet({ ...buildProject(), shots: [] }, sheet, {});
+  expect(result.receipt.shots[0]!.requirements.map(r => [r.status, r.message])).toEqual(Array(4).fill(['candidate-bound', undefined]));
+  const shot = result.creation!.project.shots[0]!;
+  expect(shot.dialogues[0]).toMatchObject({ voiceContext: 'thought', voiceProfileId: IDS.voiceProfile });
+  expect(shot.timelineEvents).toContainEqual(expect.objectContaining({ startMs: 1000, expressionId: IDS.expressionNormal }));
+});
+
+it('withholds only a conflicted shot with valid cast and appearance identity, not an independent rename', () => {
+  const raw = '镜头：甲\n时长：2000ms\n出场：熊猫';
+  const original = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    raw + '\n---\n镜头：乙\n时长：2000ms'))!;
+  const first = original.shots[0]!;
+  const layer = first.layers.find(l => l.source.kind === 'character')!;
+  const { run, sheet } = setup(original);
+  const request = { ...sheet, operation: 'update', expectedSourceOperationId: null, deliveryChecks: [], productionMode: 'draft',
+    update: { sourceId: original.genesisScriptSources![0]!.id }, shots: [
+      { key: 'left', fidelity: 'director', script: raw, targetShotId: first.id,
+        references: [{ key: 'face', kind: 'appearance', id: layer.id, shotId: first.id }],
+        scene: { cast: { 0: { characterId: IDS.character } } },
+        requirements: [{ key: 'ambiguous', kind: 'action', required: true, detail: '同名动作待选' }] },
+      { key: 'right', fidelity: 'director', script: '镜头：改乙\n时长：2000ms', targetShotId: original.shots[1]!.id },
+    ] };
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { changedShotIds: [original.shots[1]!.id] } });
+  expect(store.getSnapshot()!.project.shots[0]).toEqual(first);
+});
+
+it('withholds dependent draft edits when a resolved occurrence has stale ordering', () => {
+  const { before, run, input, middle, first, last } = repeatedShotUpdate(false, true);
+  const third = before.project.shots[2]!;
+  const draft = { ...input, productionMode: 'draft',
+    moveOccurrence: { ...input.moveOccurrence, expectedOrder: [middle.id, first.id, last.id] },
+    shots: [input.shots[0], { ...input.shots[1], dependsOn: ['a'], script: '镜头：乙改\n时长：2000ms' },
+      { key: 'c', fidelity: 'script-cast', targetShotId: third.id, script: '镜头：丙改\n时长：2000ms' }] };
+  expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { changedShotIds: [third.id],
+    shots: [{ held: true }, { held: true, pendingDependencies: ['a'] }, {}] } });
+  const saved = store.getSnapshot()!.project;
+  expect(saved.editorialSequences).toEqual(before.project.editorialSequences);
+  expect(saved.shots[1]).toEqual(before.project.shots[1]);
+  expect(saved.shots[2]!.name).toBe('丙改');
+});
+
+it.each(['field', 'overflow', 'inline'])('isolates held camera work before capturing draft and source (%s)', mode => {
+  const row = (key: string) => ({ key, fidelity: 'director', script: '镜头：' + key + '\n时长：3000ms', performance: { camera: 'push' } });
+  const sheet = EpisodeCompileMixedSheetSchema.parse({ version: 2, source: { key: 'episode', version: '1' },
+    operation: 'create', productionMode: 'draft', authorizationRefs: [], deliveryChecks: [],
+    shots: [mode === 'overflow' ? { ...row('a'), performance: { camera: 'push', durationMs: 10000 } } :
+      { ...row('a'), requirements: [{ key: 'missing', kind: 'action', detail: '待选', required: true }] },
+      { ...row('b'), dependsOn: ['a'], ...(mode === 'inline' && { performance: undefined,
+        script: '镜头：b\n时长：3000ms\n表演：\n镜头时间=500ms｜运镜｜预设=推近｜时长=600ms' }) }, row('c')] });
+  const base = { ...buildProject(), shots: [] };
+  const plan = mixedEpisode.planMixedEpisodeSheet(base, sheet, {});
+  expect(plan.receipt).toMatchObject({ catalogSummary: { readyShotKeys: ['c'], blockedShotKeys: ['a', 'b'] },
+    shots: [{ held: true }, { held: true, pendingDependencies: ['a'] }, {}] });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.creation!.project)));
+  const preview = mixedEpisode.planMixedEpisodeSheet(base, { ...sheet, previewShotKey: 'b' }).preview;
+  expect(preview?.project.shots[1]?.id).toBe(preview!.shotId);
+  expect(preview!.project.shots[1]!.camera).toBeUndefined();
+  if (mode === 'inline') expect(plan.receipt.shots[1]!.performances).toMatchObject([{ status: 'skipped' }]);
+  expect(reopened.shots.map(s => s.camera?.keys.length)).toEqual([undefined, undefined, 2]);
+  expect(reopened.genesisScriptSources![0]!.shots.map(s => {
+    if (!s.snapshot) throw new Error('Missing draft source snapshot');
+    return JSON.parse(s.snapshot).camera?.keys.length;
+  })).toEqual([undefined, undefined, 2]);
+  expect(mixedEpisode.planMixedEpisodeSheet(base, { ...sheet, productionMode: 'strict' }, {}).receipt.strictReady).toBe(false);
+});
+
+it.each(['speech', 'thought', 'dedicated-thought'])('keeps matching recorded %s and profile; refuses incompatible retakes', mode => {
+  const context = mode === 'speech' ? 'speech' : 'thought';
+  const voiceId = mode === 'dedicated-thought' ? crypto.randomUUID() : IDS.voiceProfile;
+  const audioId = crypto.randomUUID();
+  const project = buildProject();
+  if (mode === 'dedicated-thought') project.voiceProfiles.push({
+    ...project.voiceProfiles[0]!, id: voiceId, name: '心声', thoughtDefault: true,
+  });
+  const base = ProjectSchema.parse({ ...project, shots: [], assets: [...project.assets, {
+    id: audioId, kind: 'audio', name: '录音', relativePath: 'assets/recording.wav', sha256: 'e'.repeat(64),
+    mimeType: 'audio/wav', durationMs: 1200 }] });
+  const line = { ordinal: 1 };
+  const plan = (kind: string, profile: string) => mixedEpisode.planMixedEpisodeSheet(base, EpisodeCompileMixedSheetSchema.parse({
+    version: 2, source: { key: 'episode', version: '1' }, operation: 'create', productionMode: 'strict',
+    authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'a', fidelity: 'director',
+      script: '镜头：正说\n时长：3000ms\n出场：熊猫\n对白：\n熊猫：你好。',
+      scene: { cast: { 0: { characterId: IDS.character } } }, ...(context === 'thought' && { performance: { mode: 'thought' } }),
+      requirements: [{ kind, key: 'context', required: true, detail: kind, edit: { line } },
+        { kind: 'voice', key: 'voice', required: true, detail: '声线', edit: { line, voiceProfileId: profile } }] }] }), { 1: audioId });
+  const matched = plan(context, voiceId);
+  expect(matched.receipt.strictReady, JSON.stringify(matched.receipt.shots[0]?.requirements)).toBe(true);
+  expect(matched.creation!.project.shots[0]!.audioClips[0]).toMatchObject({ assetId: audioId, endMs: 1200 });
+  const mismatch = plan(context, mode === 'dedicated-thought' ? IDS.voiceProfile : crypto.randomUUID());
+  expect(mismatch.receipt.shots[0]!.requirements[1]).toMatchObject({ status: 'conflict', message: expect.stringContaining('声线') });
+  expect(mismatch.creation!.project.shots[0]!.audioClips[0]!.assetId).toBe(audioId);
+  if (context === 'speech') expect(plan('thought', IDS.voiceProfile).receipt.strictReady).toBe(false);
 });

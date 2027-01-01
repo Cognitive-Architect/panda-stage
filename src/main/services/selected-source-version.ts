@@ -106,8 +106,8 @@ async function withScopedSelectedSource(source: string, assertSourceAccess: (sou
       guard();
     };
     await assertOpened();
-    const chunk = Buffer.allocUnsafe(1024 * 1024);
     const size = Number(selected.size);
+    const chunk = Buffer.allocUnsafe(Math.min(size, 1024 * 1024));
     for (let offset = 0; offset < size;) {
       await assertSelected();
       await assertOpened();
@@ -135,7 +135,7 @@ async function withScopedSelectedSource(source: string, assertSourceAccess: (sou
 /** The formal importer subsequently hashes/inspects only the owned copy. */
 export async function copyScopedSelectedSource(source: string, destination: string,
   assertSourceAccess: (source: string, lexicalOnly: boolean) => void, assertDestination?: () => void,
-  proof?: { expectedSha256?: string; onOwnedFile?: (file: string, identity: OwnedFileIdentity) => void; onUnverifiedFile?: (file: string) => void }): Promise<string> {
+  proof?: { retainDigest?: boolean; expectedSha256?: string; onOwnedFile?: (file: string, identity: OwnedFileIdentity) => void; onUnverifiedFile?: (file: string) => void }): Promise<string> {
   assertDestination?.();
   const output = await open(destination, 'wx', 0o600);
   let complete = false;
@@ -199,7 +199,7 @@ export async function copyScopedSelectedSource(source: string, destination: stri
     assertDestination();
     if (verify.digest('hex') !== expectedDestinationDigest || !matchesSelectedSourceSync(destination, version))
       throw new SelectedSourceChangedError();
-    return version;
+    return proof?.retainDigest && expectedDestinationDigest ? withSelectedSourceDigest(version, expectedDestinationDigest) : version;
   } catch (error) {
     // The writer closed, but these bytes cannot be attributed to our job.
     // Never let a later ledger cleanup unlink an unverified same-inode leaf.

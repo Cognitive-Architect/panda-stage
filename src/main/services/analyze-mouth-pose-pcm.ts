@@ -3,6 +3,27 @@ import { MOUTH_POSE_SAMPLE_RATE, type MouthPoseAnalysisResponse, type MouthPoseA
 
 type Segment = NonNullable<MouthPoseAnalysisResponse>[number];
 const FRAME_MS = 40;
+const silenceThreshold = (peak: number) => Math.max(0.003, peak * 0.045);
+
+/** Same time grid and rest threshold as mouth analysis. Measure stereo
+ * power, not L+R, so opposite-polarity channels don't erase speech. */
+export function dialogueEnergy(clip: import('./audio-incremental-mix').DecodedStereoClip, durationMs: number) {
+  const window = clip.sampleRate * FRAME_MS / 1000 * 2;
+  const levels: { timeMs: number; level: number }[] = [];
+  let peak = 0;
+  for (let t = 0, start = 0; t < durationMs; t += FRAME_MS, start += window) {
+    const end = Math.min(start + window, clip.stereo.length);
+    let sum = 0;
+    for (let i = start; i < end; ++i) sum += clip.stereo[i]! ** 2;
+    const level = Math.sqrt(sum / Math.max(1, end - start));
+    if (!Number.isFinite(level)) return [];
+    peak = Math.max(level, peak);
+    levels.push({ timeMs: t, level });
+  }
+  const silence = silenceThreshold(peak);
+  for (const sample of levels) sample.level = sample.level <= silence ? 0 : sample.level / peak;
+  return levels;
+}
 const FRAME_SAMPLES = MOUTH_POSE_SAMPLE_RATE * FRAME_MS / 1_000;
 const F1 = [260, 340, 420, 500, 580, 660, 740, 820];
 const F2 = [900, 1_100, 1_300, 1_500, 1_700, 1_900, 2_100, 2_300, 2_500];
@@ -48,7 +69,7 @@ export async function analyzeMouthPosePcm(
     levels[frame] = Math.sqrt(sum / FRAME_SAMPLES);
     peak = Math.max(peak, levels[frame]!);
   }
-  const silence = Math.max(0.003, peak * 0.045);
+  const silence = silenceThreshold(peak);
   const scratch = new Float32Array(FRAME_SAMPLES);
   const states: Segment['category'][] = [];
   for (let frame = 0; frame < frameCount; frame += 1) {

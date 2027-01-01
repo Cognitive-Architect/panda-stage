@@ -8,7 +8,9 @@ import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice
 import { AudioClipService } from '../../domain/services/AudioClipService';
 import { upsertCharacterActionEvent } from '../../domain/services/CharacterActionEventService';
 import { estimateUnvoicedDialogueDurationMs } from '../../domain/services/AutoSubtitleAudioService';
-import { DialogueService } from '../../domain/services/DialogueService';
+import { prepareRecordingSteps } from '../features/dialogue/recordingSpeechSteps';
+import { occurrenceTakeSource } from '../../domain/services/EditorialOccurrenceTake';
+import { DialogueService, type RecordingSteps } from '../../domain/services/DialogueService';
 import { LayerMotionService } from '../../domain/services/LayerMotionService';
 import { prepareShotCamera, setShotCameraKey } from '../../domain/shot-camera';
 import { frameIndexForTimeMs, resolveTimelineFrameTime } from '../../domain/timeline/frame-grid';
@@ -21,8 +23,8 @@ type LegacyCompile = Compile & { shotId: string; sheet: Extract<Compile['sheet']
 /** Read one recording at a time through the same verified bridge used by voice auditions.
  * Decoder padding on MP3 files is not spoken time. Do not accept durations from the wire. */
 export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequest, command: Compile |
-  Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.retake' }>,
-  canCommit: () => boolean, run: (lengths: ReadonlyMap<string, number>) => DesktopAutomationResult): Promise<DesktopAutomationResult> {
+  Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.retake' | 'dialogue.edit' | 'dialogue.schedule.plan' | 'dialogue.schedule.apply' }>,
+  canCommit: () => boolean, run: (lengths: ReadonlyMap<string, number>, steps: ReadonlyMap<string, RecordingSteps>) => DesktopAutomationResult): Promise<DesktopAutomationResult> {
   const snapshot = editorProjectStore.getSnapshot();
   const live = () => canCommit() && Date.now() < request.deadlineMs && editorProjectStore.getSnapshot() === snapshot &&
     snapshot?.project.id === command.session.projectId && snapshot.revision === command.expectedRevision &&
@@ -33,6 +35,31 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   if (!snapshot || !live()) return changed();
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
+  const steps = new Map<string, RecordingSteps>();
+  if (command.name !== 'episode.compile') {
+    const lines = command.name === 'episode.retake' ? command.lines
+      : command.name === 'dialogue.edit' ? (command.edit.kind === 'voice.bind'
+        ? [{ shotId: command.shotId, dialogueId: command.dialogueId, assetId: command.edit.source.assetId, target: undefined }] : [])
+      : command.rows.flatMap(row => row.existingDialogueId && row.manualAudioAssetId
+        ? [{ shotId: command.shotId, dialogueId: row.existingDialogueId, assetId: row.manualAudioAssetId, target: undefined }] : []);
+    for (const { shotId, dialogueId, assetId, target } of lines) {
+      try {
+        if (steps.has(assetId)) continue;
+        const shot = target?.kind === 'occurrence' ? occurrenceTakeSource(snapshot.project, shotId, target).span.shot
+          : snapshot.project.shots.find(s => s.id === shotId);
+        if ('recordingFit' in command && shot?.dialogues.some(d => d.id === dialogueId && d.audioClipId)) continue;
+        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
+        if (!analysis) continue;
+        steps.set(assetId, await analysis);
+      } catch (error) {
+        // Gap fitting reports unusable rows individually and applies the selection atomically.
+        if (command.name !== 'dialogue.schedule.plan' && command.name !== 'dialogue.schedule.apply')
+          return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '新录音分析失败。' };
+      }
+      if (!live()) return changed();
+    }
+    if (command.name !== 'episode.retake') return live() ? run(lengths, steps) : changed();
+  }
   const sources = command.name === 'episode.retake' ? command.lines : command.sheet.version === 1
     ? [...command.sheet.lines, ...(command.sheet.sounds ?? [])] : undefined;
   if (!sources) return { ok: false, code: 'INVALID_REQUEST', message: '整集计划不读取或解码录音。' };
@@ -58,7 +85,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
       lengths.set(assetId, Math.min(ms, asset.durationMs));
     } catch { return unavailable(); }
   }
-  return live() ? run(lengths) : changed();
+  return live() ? run(lengths, steps) : changed();
 }
 
 /** One prepared shot. Both planning and applying use the same immutable candidate.

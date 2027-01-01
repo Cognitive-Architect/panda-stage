@@ -3,7 +3,10 @@ import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
 import { liveJobReceipt } from './desktop-automation-jobs';
 import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
 import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkService';
-import { planStoryboardQa } from '../services/storyboard-qa';
+import { selectRankedQaTimes } from '../../domain/services/localQaPreflight';
+import { storyboardOverview } from '../services/storyboard-overview';
+import { DeltaVisualQaService, buildDeltaQaFrameKey, type CapturedQaFrame, type QaFrameTarget, type QaFrameVerdict } from '../services/DeltaVisualQaService';
+import { captureStoryboardInputs, planStoryboardQa, storyboardInputFingerprint } from '../services/storyboard-qa';
 import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
@@ -19,7 +22,10 @@ import { ExportVisualCache, isFrozenStill, isStillImageBytes } from '../services
 import { unchangedOffsetFrames, editorialCaptionReuseKey, editorialShotPoseProof, observationMotionProof, observationShotProof, flatMotionProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import { clipObservationPcmPrefix, measureObservationPcm16, readWaveMetadata } from '../../shared/wave-audio-metadata';
-import { compareFaceRepairFrames } from '../services/FaceRepairMediaProof';
+import { evaluateAutonomousRepairEligibility, MAX_AUTONOMOUS_REPAIR_ROUNDS } from '../../domain/services/autonomousRepairGate';
+import type { FaceRepairScope } from '../../shared/rehearsal-repair-api';
+import { faceRepairCaptureRange, faceRepairTargetsAt } from '../../domain/services/RehearsalFaceRepairPolicy';
+import { compareFaceRepairFrames, verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditJointPoints, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
@@ -56,7 +62,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOut
 import type { ExportPreparationIssue, ExportPreparationMediaManifestEntry } from '../../shared/export-preparation-types';
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
 import { assertFrozenOutputUnchanged, type FrozenExportInput, ExportPreparationService, MainProjectAssetReader, type ExportPreparationMediaReader } from '../services/ExportPreparationService';
-import { resolveProjectAssetPath } from '../services/project-asset-path';
+import { resolveMissingProjectAssetWatchPath, resolveProjectAssetPath } from '../services/project-asset-path';
 import { NodeExportPreparationFileStore } from '../services/ExportPreparationFileStore';
 import type { ExportService, ForegroundRenderPriority } from '../services/ExportService';
 
@@ -407,8 +413,9 @@ type Job = {
   segment?: Job; segmentOffset?: number;
   timing?: { reusedFrames?: number; queuedMs?: number; elapsedMs?: number; prepareMs?: number; acquireMs?: number; pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
-  qa?: Omit<ReturnType<typeof planStoryboardQa>, 'captureKeys'> & { repeatFetchCount: number };
+  qa?: Omit<ReturnType<typeof planStoryboardQa>, 'captureKeys' | 'targets'> & { repeatFetchCount: number };
   qaCaptureKeys?: string[];
+  storyboard?: { picture: string; key: string; verdict?: QaFrameVerdict };
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   silhouetteStageSize?: { width: number; height: number };
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam']; jointContinuity?: RehearsalObservationAudit['jointContinuity'];
@@ -848,6 +855,53 @@ async function observationSourceFile(root: string, relativePath: string): Promis
     const stat = source ? localStat(source) : null;
     if (source && stat?.isFile()) return { requestedPath: path.resolve(root, relativePath), path: source, stat };
   } catch { /* unverified source */ }
+}
+
+async function storyboardBasis(root: string, project: Project, shot: Shot,
+  cmd: Pick<ObservationCommand, 'output' | 'cameraMode' | 'region'>, jobId: string,
+  sources: Map<string, ObservationSourceFile | undefined>) {
+  const media = new Set<string>();
+  const inputs = captureStoryboardInputs(project, shot, asset => media.add(asset.relativePath));
+  for (const file of media) if (!sources.has(file)) sources.set(file, await observationSourceFile(root, file));
+  const witnesses = [];
+  let missing = false, unverified = false;
+  for (const file of media) {
+    const stat = sources.get(file)?.stat;
+    if (stat) {
+      witnesses.push([stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String));
+      continue;
+    }
+    const leaf = await resolveMissingProjectAssetWatchPath(root, file);
+    const absent = leaf && await lstat(leaf).then(() => false, error => error?.code === 'ENOENT');
+    if (!absent) unverified = true;
+    missing = true;
+    witnesses.push(['missing', file]);
+  }
+  // A director may protect this exact missing expression across thumbnail sizes.
+  // A missing file never permits picture/verdict reuse, even with a stable exception.
+  const scope = JSON.stringify([project.id, missing ? 'missing-source' : cmd.output, cmd.cameraMode ?? 'static', cmd.region,
+    witnesses, unverified ? jobId : null]);
+  return { scope, inputs, missing, unverified };
+}
+
+export async function faceRepairHasException(root: string, project: Project,
+  focus: Pick<FaceRepairScope, 'shotId' | 'layerId'>, fingerprint?: string) {
+  const shot = project.shots.find(row => row.id === focus.shotId);
+  if (!shot) return true;
+  const source = shot.layers.find(layer => layer.id === focus.layerId)?.source;
+  const targets = (project.storyboardExceptions ?? []).flatMap(item => {
+    if (item.scope === 'series' && item.seriesId !== project.seriesTemplate?.spec.seriesId) return [];
+    if (item.scope === 'character' && (source?.kind !== 'character' || source.characterId !== item.characterId)) return [];
+    return item.targets.filter(row => row.shotId === shot.id);
+  });
+  if (!targets.length) return false;
+  if (!fingerprint) {
+    // Recheck against the formal storyboard.repair observation, never a caller-supplied digest.
+    const basis = await storyboardBasis(root, project, shot, {}, randomUUID(), new Map());
+    if (basis.unverified) return true;
+    fingerprint = storyboardInputFingerprint(project, basis.scope, basis.inputs);
+  }
+  return targets.some(row => row.inputFingerprint === fingerprint);
 }
 
 function sameDirectoryIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
@@ -2495,6 +2549,245 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     (!job.authorization || await job.authorization.isCurrent().catch(() => false)) &&
     jobs.get(job.id) === job;
 
+  /** One authorization and one live baseline. The ordinary observation owner retains all
+   * files and handles, including those reused after an unrelated edit. */
+  async function requestStoryboard(cmd: ObservationCommand, root: string, connected = () => true,
+    reauthorize?: () => Promise<DesktopAutomationResult | undefined>,
+    readFaceBudget?: (scope: FaceRepairScope) => Promise<{ consumed: number; stopped?: string }>): Promise<DesktopAutomationResult> {
+    const started = performance.now();
+    const baseline = getSnapshot(root);
+    if (!baseline || baseline.openInstanceId !== cmd.session.instanceId || baseline.project.id !== cmd.session.projectId)
+      return fail('STALE_SESSION', 'Open the requested storyboard project.');
+    const epoch = readVisualEpoch?.();
+    const current = () => connected() && !disposed && cmd.expectedRevision === baseline.revision &&
+      sameSnapshot(getIdentity(root), baseline) && getSnapshot(root)?.project === baseline.project && epoch === readVisualEpoch?.();
+    const conflict = () => fail('REVISION_CONFLICT', 'Storyboard inputs changed. Read the current session and restart the overview.');
+    if (!current()) return conflict();
+    const project = baseline.project;
+    const rows = [{ shotId: cmd.shotId, frameIndex: cmd.samples.kind === 'frames' ? cmd.samples.frameIndexes[0] : undefined,
+      qa: cmd.qa }, ...cmd.storyboard ?? []];
+    const delta = new DeltaVisualQaService();
+    const owners = new Map<string, Job>();
+    const held = new Set<Job>();
+    const hold = (job: Job) => {
+      held.add(job);
+      comparisonUses.set(job, (comparisonUses.get(job) ?? 0) + 1);
+      owners.set(job.shotId, job);
+    };
+    const sources = new Map<string, ObservationSourceFile | undefined>();
+    const valid = (job: Job) => job.status === 'completed' && !job.consumerCancelled && !comparisonExpired.has(job) &&
+      jobs.get(job.id) === job && job.frames?.length === 1 && !!verifiedFrameReader(job)(job.frames[0]!.path);
+    const frameOf = (job: Job) => {
+      const { path: thumbnailPath, width, height } = job.frames![0]!;
+      return { thumbnailPath, width, height };
+    };
+    try {
+      const slots: Array<{ target: QaFrameTarget; key: string;
+        child: ObservationCommand; index: number; frameIndex: number; plan?: ReturnType<typeof planStoryboardQa>; unverified?: boolean;
+        qa: ObservationCommand['qa']; reasons: string[] }> = [];
+      for (const row of rows) {
+        const index = project.shots.findIndex(shot => shot.id === row.shotId);
+        const shot = project.shots[index];
+        if (!shot) return fail('NOT_FOUND', 'A selected storyboard shot is absent.');
+        const event = row.frameIndex === undefined ? selectRankedQaTimes(shot, 1)[0] : undefined;
+        let frameIndex = row.frameIndex ?? frameIndexForTimeMs(event![0], project.fps);
+        if (event && frameIndex > 0 && frameTimeMs(frameIndex, project.fps) >= shot.durationMs) frameIndex--;
+        const samples = { kind: 'frames' as const, frameIndexes: [frameIndex] };
+        const child = { ...cmd, shotId: row.shotId, jobId: randomUUID(), samples, storyboard: undefined, qa: undefined };
+        const time = frameTimeMs(frameIndex, project.fps);
+        if (!Number.isSafeInteger(time) || time >= shot.durationMs) {
+          // An exact frame can disappear after retiming. Do not clamp it onto a
+          // different image or poison the remaining slots in this observation.
+          slots.push({ child, index, frameIndex, qa: undefined, reasons: [], key: '', target: {
+            slotId: shot.id, shotId: shot.id, shotName: shot.name, shotTimeMs: time, visualFingerprint: child.jobId } });
+          continue;
+        }
+        const { scope, inputs, missing, unverified } = await storyboardBasis(root, project, shot, cmd, child.jobId, sources);
+        if (!current()) return conflict();
+        const plan = planStoryboardQa(project, { ...child, qa: row.qa }, [time], scope, inputs);
+        const target = { ...plan.targets[0]!, slotId: row.shotId,
+          visualFingerprint: createHash('sha256').update(JSON.stringify([plan.inputFingerprint, plan.targets[0]!.visualFingerprint,
+            cmd.session, missing ? child.jobId : epoch ?? child.jobId])).digest('hex') };
+        const key = buildDeltaQaFrameKey(target);
+        const retained = [...jobs.values()].find(job => job.storyboard?.picture === target.visualFingerprint && valid(job));
+        if (retained) {
+          hold(retained);
+          const review = row.qa?.review;
+          const verdict = retained.storyboard?.key !== key ? undefined :
+            review?.key === key ? { verdict: review.verdict, notes: review.notes } : retained.storyboard.verdict;
+          delta.retain(target, frameOf(retained), verdict);
+        }
+        slots.push({ target, key, child, index, frameIndex, plan, unverified, qa: row.qa, reasons: event ? [...event[1]] : [] });
+      }
+      let overviewPngBase64: string | undefined;
+      const failures = new Map<string, string>();
+      const originals = new Map<string, { jobId: string; sha256: string }>();
+      const localReviewSlots = new Set(rows.filter(row => row.qa?.verifyOriginal).map(row => row.shotId));
+      const setupMs = performance.now() - started;
+      const report = await delta.runBatch({
+        localReviewSlots,
+        reviewCaptured: async candidates => {
+          for (const { target } of candidates) {
+            const slot = slots.find(item => item.target.slotId === target.slotId)!;
+            if (!current()) break;
+            // The batch overview is never evidence for an edit. Retain the actual
+            // original frame under the native owner for a direct visual check.
+            let owner = owners.get(target.slotId);
+            if (!owner || owner.frames?.[0]?.width !== project.width || owner.frames[0].height !== project.height || cmd.region) {
+              const original = { ...slot.child, jobId: randomUUID(), region: undefined,
+                output: { width: project.width, height: project.height, transparent: cmd.output?.transparent } };
+              const result = request(original, root);
+              owner = result.ok ? jobs.get(original.jobId) : undefined;
+              if (!owner) continue;
+              await owner.completion;
+              if (!valid(owner)) continue;
+              held.add(owner);
+              comparisonUses.set(owner, (comparisonUses.get(owner) ?? 0) + 1);
+            }
+            const frame = owner.frames?.[0];
+            if (!frame || frame.width !== project.width || frame.height !== project.height) continue;
+            const size = owner.owned?.files.get(frame.path)?.size;
+            if (!size || size > 32n * 1024n * 1024n) continue;
+            const bytes = await readCapturedFrame(owner, frame.path, undefined, { offset: 0, length: Number(size) });
+            if (bytes) originals.set(target.slotId, { jobId: owner.id, sha256: createHash('sha256').update(bytes).digest('hex') });
+          }
+          return new Map<string, QaFrameVerdict>(); // Evidence only; no fabricated verdict.
+        },
+        title: 'Storyboard', targets: slots.map(slot => slot.target),
+        captureBatch: async targets => {
+          const captured = new Map<string, CapturedQaFrame>();
+          for (const { slotId } of targets) {
+            if (!current()) break;
+            const { child, plan } = slots.find(slot => slot.target.slotId === slotId)!;
+            if (!plan) {
+              failures.set(slotId, 'Requested frame outside the current Shot duration.');
+              continue;
+            }
+            const result = request(child, root);
+            const job = result.ok && jobs.get(child.jobId);
+            if (job) {
+              await job.completion;
+              if (valid(job)) {
+                hold(job);
+                captured.set(slotId, frameOf(job));
+                continue;
+              }
+            }
+            failures.set(slotId, !result.ok ? result.message : job && job.error || 'Frame unavailable');
+          }
+          return captured;
+        },
+        publishOverview: async entries => {
+          if (!current()) return;
+          overviewPngBase64 = await storyboardOverview(entries.map(({ slotId }, i) => ({
+            shotNumber: slots[i]!.index + 1, frameIndex: slots[i]!.frameIndex,
+            read: async () => {
+              const owner = owners.get(slotId);
+              if (!owner) return;
+              const file = owner.frames![0]!.path, size = owner.owned?.files.get(file)?.size;
+              if (!size || size > 32n * 1024n * 1024n) throw Error('Storyboard image exceeds the inline budget.');
+              const bytes = await readCapturedFrame(owner, file, undefined, { offset: 0, length: Number(size) });
+              if (!bytes) throw Error('Storyboard frame changed.');
+              return bytes;
+            },
+          }))).catch(() => undefined); // Original files and the existing CLI compositor remain available.
+        },
+      });
+      if (!current()) return conflict();
+      // Missing media can preclude a thumbnail. Only the formal bounded
+      // expression policy may propose an original; no write in observe.frames.
+      const checks = new Map<string, object>();
+      for (const { target, qa, plan, unverified } of slots) {
+        const probe = qa?.faceProbe;
+        if (!probe || !plan || !current()) continue;
+        if (unverified) {
+          checks.set(target.shotId, { status: 'pending', reason: 'source-or-protection-unverified' });
+          continue;
+        }
+        const shot = project.shots.find(item => item.id === target.shotId)!;
+        const candidates = faceRepairTargetsAt(project, shot.id, target.shotTimeMs);
+        const candidate = candidates.length === 1 ? candidates[0] : undefined;
+        const focus = candidate?.scope;
+        if (!focus || focus.expressionEventId !== probe.expressionEventId || focus.originalSha256 !== probe.originalSha256) {
+          checks.set(shot.id, { status: 'pending', reason: candidates.length > 1 ? 'ambiguous-fix' : 'no-deterministic-fix' });
+          continue;
+        }
+        const occurrence = candidate?.choices[0];
+        const scope = { ...focus, maxAttempts: MAX_AUTONOMOUS_REPAIR_ROUNDS, protectedRanges: probe.protectedRanges,
+          ...(occurrence && { occurrence: { sequenceId: occurrence.sequenceId, occurrenceId: occurrence.occurrenceId } }) };
+        try {
+          if (!faceRepairCaptureRange(project, scope)) {
+            checks.set(shot.id, { status: 'pending', reason: 'no-bound-comparison' });
+            continue;
+          }
+          const budget = await readFaceBudget?.(scope);
+          if (!budget || budget.stopped) {
+            checks.set(shot.id, { status: 'pending', reason: budget?.stopped ?? 'budget-unverified' });
+            continue;
+          }
+          const eligible = evaluateAutonomousRepairEligibility({
+            issueId: probe.expressionEventId, authorized: probe.allowVerifiedRestore === true,
+            candidateFixCount: Math.max(1, candidate?.choices.length ?? 0),
+            isFinalized: project.shotFinals?.some(row => row.shotId === shot.id),
+            isManualEdited: shot.preservePerformance, hasActiveCreativeException: plan.issues.some(issue => !!issue.exceptionId) ||
+              await faceRepairHasException(root, project, scope, plan.inputFingerprint),
+            consecutiveRoundsUsed: budget.consumed,
+          });
+          if (!eligible.allowed) {
+            checks.set(shot.id, { status: 'pending', reason: eligible.reason });
+            continue;
+          }
+          await verifyFaceRepairMedia(root, project, scope);
+          checks.set(shot.id, { status: 'candidate', scope, round: eligible.nextRound, requires: ['paired-frames-and-sound'] });
+        } catch { checks.set(shot.id, { status: 'pending', reason: 'source-or-protection-unverified' }); }
+      }
+      const denied = await reauthorize?.();
+      if (denied) return denied;
+      if (!current() || [...held].some(owner => !valid(owner)) || [...sources.values()].some(source => source &&
+        (!sameFileIdentity(localStat(source.path), source.stat) || !sameFileIdentity(localStat(source.requestedPath), source.stat)))) return conflict();
+      const shots = report.entries.map((entry, i) => {
+        const { child, target, key, index, frameIndex, plan, qa, reasons } = slots[i]!;
+        const owner = owners.get(entry.slotId);
+        const reviewed = entry.status === 'reused' && owner?.storyboard?.key === key &&
+          (entry.verdict || qa?.reviewedKeys?.includes(key));
+        if (owner) owner.storyboard = { picture: target.visualFingerprint, key, verdict: entry.verdict };
+        const frame = owner?.frames?.[0];
+        const needsContext = frame && (entry.verdict && entry.verdict.verdict !== 'pass' ||
+          plan?.issues.some(issue => !issue.exceptionId));
+        // Only ordinary source-shot clocks map directly to a project clip. Never
+        // guess which occurrence is intended in a retimed editorial sequence.
+        const span = needsContext && !project.activeEditorialSequenceId
+          ? resolveExportScope(project, { kind: 'shot', shotId: entry.shotId }) : undefined;
+        const scope = { session: cmd.session, expectedRevision: cmd.expectedRevision, cameraMode: cmd.cameraMode };
+        return { shotId: entry.shotId, name: entry.shotName, index, frameIndex, reasons, jobId: owner?.id ?? child.jobId,
+          snapshotId: owner?.snapshotId, capturedRevision: owner?.revision, status: entry.status,
+          message: failures.get(entry.slotId), outputPath: owner?.outputPath, frames: frame ? [frame] : [],
+          qa: { keys: frame ? [key] : [], inputFingerprint: plan?.inputFingerprint, issues: plan?.issues ?? [],
+            preflightMs: plan?.preflightMs, pendingCount: reviewed && !needsContext ? 0 : 1, verdict: entry.verdict,
+            ...(qa?.verifyOriginal && { originalEvidence: originals.get(entry.slotId) ?? null }),
+            ...(qa?.faceProbe && { faceCheck: checks.get(entry.slotId) ?? { status: 'pending' } }),
+            ...(needsContext && { followUp: {
+              frameIndex, shotTimeMs: entry.shotTimeMs, required: ['original-picture', 'adjacent-sequence', 'synchronized-audio'],
+              original: { ...scope, name: 'observe.frames', jobId: randomUUID(), shotId: entry.shotId, samples: child.samples,
+                output: { width: project.width, height: project.height, transparent: cmd.output?.transparent } },
+              ...(span && { adjacentWithAudio: { ...scope, name: 'observe.clip', jobId: randomUUID(),
+                range: { startMs: Math.max(span.startMs, span.startMs + entry.shotTimeMs - 500),
+                  endMs: Math.min(span.endMs, span.startMs + entry.shotTimeMs + 500) } }, requiresOutputPath: true }),
+              repair: checks.get(entry.slotId) ?? { status: 'pending', reason: 'not-authorized' },
+              automaticEdit: false } }) } };
+      });
+      return ok({ kind: 'storyboard', session: cmd.session, revision: baseline.revision, shots, overviewPngBase64,
+        capturedCount: report.capturedCount, pendingCount: report.pendingCount, reusedCount: report.reusedCount,
+        repeatFetchCount: report.repeatFetchCount, aiObservationCount: report.aiObservationCount,
+        overviewReadyMs: overviewPngBase64 ? Math.round(setupMs + report.overviewReadyMs) : null,
+        fullReviewMs: localReviewSlots.size && originals.size === localReviewSlots.size ? Math.round(setupMs + report.fullReviewMs) : null });
+    } catch (error) {
+      return current() ? fail('INVALID_REQUEST', error instanceof Error ? error.message : 'Invalid storyboard.') : conflict();
+    } finally {
+      for (const owner of held) releaseComparisonSource(owner);
+    }
+  }
+
   function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation): DesktopAutomationResult {
     const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion, saved?.authorization?.key, saved?.approvedEndMs, saved?.soundScope]);
     const existing = jobs.get(cmd.jobId);
@@ -2588,7 +2881,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     };
     if (cmd.qa) {
       try {
-        const { captureKeys, ...qa } = planStoryboardQa(snapshot.project, cmd, times, captureScope());
+        const { captureKeys, targets: _targets, ...qa } = planStoryboardQa(snapshot.project, cmd, times, captureScope());
+        void _targets;
         job.qa = { ...qa, repeatFetchCount: 0 };
         job.qaCaptureKeys = captureKeys;
       } catch { return fail('COMMAND_FAILED', 'Storyboard preflight failed. Retry the requested frames without qa.'); }
@@ -5062,7 +5356,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     },
     subscribe: (listener: () => void) => exporter.subscribe?.(listener),
     whenSettled(jobId: string): Promise<void> | undefined { return jobs.get(jobId)?.completion ?? accessibleBatch(jobId)?.completion; },
-    request,
+    request, requestStoryboard,
     requestRehearsal,
     /** Main only: caller has revalidated a specific saved source and frame. */
     requestSaved(input: { jobId: string; root: string; sourceVersion: string; project: Project;
