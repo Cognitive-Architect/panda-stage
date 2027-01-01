@@ -100,6 +100,7 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
     stableReceiptJson(row.grant.brief) === stableReceiptJson(current?.brief));
   const unit = offer?.currency === 'USD' ? '美分' : '分';
   const simulation = offer?.provider === 'simulation';
+  const credit = status?.account.giftOnly ? '只扣赠额' : '尚未确认仅扣赠额，核实后才能制作';
   const approve = async () => {
     if (!current || !offer || disabled || busy || !active() || minutes < 1 || minutes > 525600) return;
     const batchId = grant?.batchId ?? (batch.trim() || crypto.randomUUID());
@@ -112,11 +113,11 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
         title: '允许助手按此图文外发制作？', confirmLabel: '确认实发授权',
         description: <>
           <p>{supplementPurpose[current.brief.purpose]} · {current.brief.must}</p>
-          <p>OpenAI Images · {offer.model} · {offer.organization} / {offer.project} · 只扣赠额</p>
+          <p>OpenAI Images · {offer.model} · {offer.organization} / {offer.project} · {credit}</p>
           <p>批次 {batchId} · {summary(budget)}</p>
           {allowance.episodeLimits && <p>本集 {episodeId} · {summary(allowance.episodeLimits)}</p>}
           {grant && <p>修改上限会同步调整同批其他授权{allowance.episodeLimits && '，本集上限跨批次共享'}。</p>}
-          <p>本单至 {clock(allowance.expiresAt)} 有效。确认时不发送素材，之后可在额度内制作。</p>
+          <p>本单至 {clock(allowance.expiresAt)} 有效。确认时不发送素材。</p>
         </>,
       });
       if (!ok || serial.current !== before || approvalScope.current !== target) return;
@@ -136,7 +137,7 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
         <strong>{simulation ? '本机模拟 · 无真实扣费' : 'OpenAI Images'} · {offer.model}</strong>
         <details><summary>Pro 赠额 · {micros(status.account.availableMicros)} {offer.currency}</summary>
           <p>{offer.organization} / {offer.project} · {offer.benefit}</p>
-          <p>到期 {clock(status.account.expiresAt)} · {status.account.giftOnly ? '只扣赠额' : '未确认仅扣赠额'}</p>
+          <p>到期 {clock(status.account.expiresAt)} · {credit}</p>
           <p>并发 {micros(status.account.concurrentMicros)} · 未决 {micros(status.account.pendingMicros)} {offer.currency}</p>
           <p>1024 × 1024 · 中等质量 · PNG</p>
           <p>单张上界 {micros(offer.perImageMicros)} {offer.currency} · {offer.rateDate}</p>

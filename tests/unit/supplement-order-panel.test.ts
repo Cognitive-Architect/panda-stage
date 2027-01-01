@@ -5,7 +5,6 @@ import { expect, it, vi } from 'vitest';
 import { SupplementOrdersPanel } from '../../src/renderer/features/properties/SupplementOrdersPanel';
 import { simulationAccount } from '../../src/main/services/supplement-quota';
 import type { SupplementOrders } from '../../src/shared/supplement-order-api';
-import type { SupplementShelfRequest } from '../../src/shared/genesis-visual-api';
 import { buildProject, IDS } from './domain/testProject';
 
 it('requires a new explicit approval when the same preview switches service or price', async () => {
@@ -20,7 +19,8 @@ it('requires a new explicit approval when the same preview switches service or p
     grants:[{grantId,version:1,offer:offered,batchId:crypto.randomUUID(),brief,reviewId,limits,
       expiresAt:'2099-01-01T00:00:00.000Z',revoked:false}],balances:[{grantId,available:limits}],
   };
-  const submit = vi.fn(async (_request: SupplementShelfRequest) => ({ok:true,orders:structuredClone(orders)}));
+  const submit = vi.fn<typeof window.pandaStage.assets.supplementShelf>(async () =>
+    ({ok:true as const,orders:structuredClone(orders)}));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
   vi.stubGlobal('pandaStage',{assets:{supplementShelf:submit}});
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
@@ -77,9 +77,13 @@ it('requires a new explicit approval when the same preview switches service or p
     await refresh();
     expect(host.textContent).toContain('确认制作');
     orders.offers[0] = {...orders.offers[0]!,perImageMicros:42000};
+    orders.account.giftOnly = false;
     await refresh();
     expect(host.textContent).toContain('确认授权此图文');
     expect(host.textContent).not.toContain('确认制作');
+    await approve();
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('尚未确认仅扣赠额，核实后才能制作');
+    await answer('取消');
     orders.offers = [];
     await refresh();
     expect(host.textContent).toContain('撤回授权');
