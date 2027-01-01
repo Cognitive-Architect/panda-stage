@@ -70,12 +70,24 @@ function tintSurface(ctx: DirectCanvas2D, color: string, width: number, height: 
  * and PinWarp triangle flattening. Eliminates per-frame canvas allocations and avoids
  * recomputing expensive blur/glow/outline when only outer position, opacity, or camera changes.
  */
+const MAX_LOCAL_CACHE_EDGE = 4_096;
+const MAX_LOCAL_CACHE_PIXELS = 4_194_304;
+const DEFAULT_EFFECTS_POOL_MAX_BYTES = 48 * 1024 * 1024;
+
 export class DirectEffectsResourcePool {
-  private readonly lru = new Map<string, CachedEffectBitmap>();
+  private readonly lru = new Map<string, { readonly bitmap: CachedEffectBitmap; readonly bytes: number }>();
   private readonly scratchSlots: Array<{ canvas: DirectCanvasSurface; ctx: DirectCanvas2D }> = [];
   private pinWarpScratch: { canvas: DirectCanvasSurface; ctx: DirectCanvas2D } | null = null;
+  private totalBytes = 0;
 
-  constructor(private readonly maxEntries = 64) {}
+  constructor(
+    private readonly maxEntries = 64,
+    private readonly maxBytes = DEFAULT_EFFECTS_POOL_MAX_BYTES,
+  ) {}
+
+  getByteSize(): number {
+    return this.totalBytes;
+  }
 
   get(key: string): CachedEffectBitmap | undefined {
     const hit = this.lru.get(key);
@@ -83,16 +95,28 @@ export class DirectEffectsResourcePool {
     // Promote to most-recently used
     this.lru.delete(key);
     this.lru.set(key, hit);
-    return hit;
+    return hit.bitmap;
   }
 
   set(key: string, entry: CachedEffectBitmap): void {
-    if (this.lru.has(key)) this.lru.delete(key);
-    else if (this.lru.size >= this.maxEntries) {
-      const oldest = this.lru.keys().next().value;
-      if (oldest !== undefined) this.lru.delete(oldest);
+    const existing = this.lru.get(key);
+    if (existing) {
+      this.lru.delete(key);
+      this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
     }
-    this.lru.set(key, entry);
+    const bytes = Math.max(0, entry.canvas.width * entry.canvas.height * 4);
+    if (bytes > this.maxBytes) return;
+    while (
+      this.lru.size > 0 &&
+      (this.lru.size >= this.maxEntries || this.totalBytes + bytes > this.maxBytes)
+    ) {
+      const oldest = this.lru.entries().next().value;
+      if (!oldest) break;
+      this.lru.delete(oldest[0]);
+      this.totalBytes = Math.max(0, this.totalBytes - oldest[1].bytes);
+    }
+    this.lru.set(key, { bitmap: entry, bytes });
+    this.totalBytes += bytes;
   }
 
   private borrowScratch(slotIndex: number, width: number, height: number): {
@@ -142,6 +166,7 @@ export class DirectEffectsResourcePool {
     bounds: VisualLocalRect,
     effects: LayerVisualEffects | undefined,
     drawLocal: (ctx: DirectCanvas2D) => void,
+    scale = 1,
   ): CachedEffectBitmap | null {
     const existing = this.get(key);
     if (existing) return existing;
@@ -154,9 +179,20 @@ export class DirectEffectsResourcePool {
     if (width <= 0 || height <= 0) return null;
 
     const spatial = hasSpatialVisualEffects(effects);
-    const out = createDirectSurface(width, height);
     if (!spatial || !effects) {
+      const requestedScale = Number.isFinite(scale) && scale > 0 ? Math.min(4, Math.max(0.25, scale)) : 1;
+      const safeScale = Math.min(
+        requestedScale,
+        MAX_LOCAL_CACHE_EDGE / width,
+        MAX_LOCAL_CACHE_EDGE / height,
+        Math.sqrt(MAX_LOCAL_CACHE_PIXELS / Math.max(1, width * height)),
+      );
+      if (!Number.isFinite(safeScale) || safeScale <= 0) return null;
+      const pixelW = Math.max(1, Math.ceil(width * safeScale));
+      const pixelH = Math.max(1, Math.ceil(height * safeScale));
+      const out = createDirectSurface(pixelW, pixelH);
       out.ctx.save();
+      if (safeScale !== 1) out.ctx.scale(pixelW / width, pixelH / height);
       out.ctx.translate(-offsetX, -offsetY);
       drawLocal(out.ctx);
       out.ctx.restore();
@@ -164,6 +200,8 @@ export class DirectEffectsResourcePool {
       this.set(key, entry);
       return entry;
     }
+
+    const out = createDirectSurface(width, height);
 
     const subject = this.borrowScratch(0, width, height);
     subject.ctx.save();
@@ -221,6 +259,7 @@ export class DirectEffectsResourcePool {
 
   clear(): void {
     this.lru.clear();
+    this.totalBytes = 0;
     this.scratchSlots.length = 0;
     this.pinWarpScratch = null;
   }
