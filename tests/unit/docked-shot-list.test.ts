@@ -59,7 +59,7 @@ describe('#1554 actual docked Shot consumer', () => {
     });
     try {
       const render = (revision: number) => root.render(createElement(ShotManager, {
-        snapshot: { project: { ...project }, projectRoot: 'D:/issue2659', dirty: false, revision },
+        snapshot: { project: { ...project }, projectRoot: 'D:/shot-row-visibility', dirty: false, revision },
       }));
       await act(async () => render(0));
       const row = host.querySelector('.shot-list-item')!;

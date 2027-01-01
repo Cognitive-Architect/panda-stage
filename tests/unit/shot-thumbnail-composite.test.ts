@@ -982,7 +982,7 @@ describe('Shot thumbnail composite rendering (Issue #608)', () => {
     const shot = project.shots[0]!;
     const canvases = installBrowser(async (assetId: string) => readyThumbnail(assetId));
     const render = (offset: number) => requestShotThumbnail({
-      projectRoot: 'D:/issue2659-revisions', project,
+      projectRoot: 'D:/shot-thumbnail-revisions', project,
       shot: { ...shot, layers: shot.layers.map(layer => ({ ...layer, x: layer.x + offset })) },
     });
     for (let i = 0; i < 65; i++) expect((await render(i)).status).toBe('ready');
