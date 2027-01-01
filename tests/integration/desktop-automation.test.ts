@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -1040,15 +1042,18 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     }));
     expect(delta.data).toMatchObject({ frameCount: 1, reusedShots: 1, fullReviewMs: null, pendingShots: [shotIds[1]] });
     const png = (await readFile(pngPath)).toString('base64');
+    let shortened = false;
     const requestStoryboard = vi.fn(async (cmd: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand,
       _root: string, _connected: () => boolean, reauthorize: () => Promise<unknown>) => {
       expect(await reauthorize()).toBeUndefined();
       expect(cmd.storyboard?.map(row => row.shotId)).toEqual(sixShotIds.slice(1));
-      return { ok: true, data: { kind: 'storyboard', session, revision: 10, pendingCount: 0, capturedCount: 1,
+      return { ok: true, data: { kind: 'storyboard', session, revision: 10, pendingCount: shortened ? 1 : 0, capturedCount: 1,
         overviewPngBase64: png, repeatFetchCount: 0, shots: sixShotIds.map((shotId, index) => ({
           shotId, jobId: randomUUID(), index, frameIndex: index === 1 ? 11 : 12, outputPath: dir,
-          status: index === 2 ? 'captured' : 'reused', qa: { pendingCount: index === 2 ? 1 : 0 },
-          frames: [{ path: pngPath, frameIndex: index === 1 ? 11 : 12, shotTimeMs: 500 }],
+          capturedRevision: index === 2 ? 10 : 9,
+          ...(shortened && index === 1 ? { status: 'pending', message: 'outside shot', frames: [] } :
+            { status: index === 2 ? 'captured' : 'reused', frames: [{ path: pngPath, frameIndex: index === 1 ? 11 : 12, shotTimeMs: 500 }] }),
+          qa: { pendingCount: index === 2 ? 1 : 0 },
         })) } };
     });
     Object.assign(frameObservation, { requestStoryboard });
@@ -1060,5 +1065,34 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
       pendingShots: [sixShotIds[2]], overviewStatus: 'completed' });
     expect(JSON.parse(await readFile(full.data.manifestPath, 'utf8')).overview.cells).toHaveLength(6);
     expect(requestStoryboard).toHaveBeenCalledTimes(2);
+
+    shortened = true;
+    const { runDesktopAutomationCli } = createRequire(import.meta.url)(cli);
+    const invoke = async (args: string[], stdin = '') => {
+      const output = new PassThrough();
+      const input = new PassThrough();
+      let result = '';
+      output.on('data', chunk => { result += chunk.toString(); });
+      input.end(stdin);
+      const code = await runDesktopAutomationCli(['--session-dir', dir, ...args], output, input);
+      return { code, reply: JSON.parse(result.trim().split('\n').at(-1)!) };
+    };
+    const { code, reply: hole } = await invoke(['observe.storyboard', JSON.stringify(exactInputs)]);
+    expect(code).toBe(1);
+    expect(hole.data).toMatchObject({ allSucceeded: false, overviewPngBase64: png, retry: exactInputs });
+    expect(hole.data.shots[0]).toMatchObject({ capturedRevision: 9 });
+    expect(hole.data.shots[1]).toMatchObject({ message: 'outside shot', status: 'pending' });
+    expect(JSON.stringify(hole)).not.toContain(dir);
+    const rpc = await invoke(['mcp'], [
+      { id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
+      { method: 'notifications/initialized' },
+      { id: 1, method: 'tools/call', params: { name: 'observe.storyboard', arguments: exactInputs } },
+    ].map(msg => JSON.stringify({ jsonrpc: '2.0', ...msg })).join('\n') + '\n');
+    const reply = rpc.reply.result;
+    expect(reply.isError).toBe(true);
+    expect(reply.content[1].data).toBe(png);
+    expect(JSON.parse(reply.content[0].text).data.retry).toEqual(hole.data.retry);
+    shortened = false;
+    expect(await invoke(['observe.storyboard', JSON.stringify(hole.data.retry)])).toMatchObject({ code: 0, reply: { data: { allSucceeded: true } } });
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });

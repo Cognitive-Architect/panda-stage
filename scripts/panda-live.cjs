@@ -1029,10 +1029,20 @@ async function runStoryboard(descriptor, input, folder) {
       }
       if (!folder && !batch.overviewPngBase64) return { ok: false, code: 'UNAVAILABLE',
         message: 'Inline composition unavailable; retry with --image-dir for original frames.' };
-      if (!folder) return { ok: true, data: { ...batch, shots: batch.shots.map(row => ({
-        shotId: row.shotId, name: row.name, index: row.index, frameIndex: row.frameIndex, reasons: row.reasons,
-        jobId: row.jobId, snapshotId: row.snapshotId, status: row.status, qa: row.qa,
-      })) } };
+      if (!folder) {
+        const missing = batch.shots.filter(row => row.status === 'pending')
+          .map(({ shotId, frameIndex, message }) => ({ shotId, frameIndex, message }));
+        // Keep the complete slot order for the existing delta cache, pinning
+        // event-selected frames to their original position on a retry.
+        const retry = missing.length ? { session, expectedRevision, shotIds, qaByShot, output, region, cameraMode,
+          frameIndexesByShot: Object.fromEntries(batch.shots.map(row => [row.shotId, [row.frameIndex]])) } : undefined;
+        return { ok: true, data: { ...batch, allSucceeded: !missing.length, missing, retry,
+          shots: batch.shots.map(row => ({
+            shotId: row.shotId, name: row.name, index: row.index, frameIndex: row.frameIndex, reasons: row.reasons,
+            jobId: row.jobId, snapshotId: row.snapshotId, status: row.status, qa: row.qa,
+            message: row.message, capturedRevision: row.capturedRevision,
+          })) } };
+      }
     }
   }
   if (!folder) throw new Error('Inline storyboard requires 2–12 shots with one exact frame or ranked event each.');
@@ -1858,7 +1868,7 @@ function mcpResult(result) {
     result = { ...result, data };
   }
   content.unshift({ type: 'text', text: JSON.stringify(result) });
-  return { content, isError: !result.ok };
+  return { content, isError: !result.ok || result.data?.allSucceeded === false };
 }
 
 async function runMcp(input, output, select) {
