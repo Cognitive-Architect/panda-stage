@@ -10,6 +10,7 @@ import {
 
 type ExportAudioMixPlanClip = ExportAudioMixPlan['clips'][number];
 
+const normalClipKey = (base: string, pitch: boolean) => `${base}@r=1@p=${pitch ? 1 : 0}`;
 const TARGET_SAMPLE_RATE = 48_000 as const;
 const DEFAULT_WINDOW_MS = 10_000;
 const DEFAULT_MAX_CLIP_CACHE_BYTES = 128 * 1024 * 1024;
@@ -346,6 +347,22 @@ export class IncrementalAudioMixCache {
     return this.decodeNonWav(sourcePath, opts, signal);
   }
 
+  /** Prime the normal-speed production mix entry after rechecking
+   * the private recording that supplied these samples. Never cache a trim. */
+  async prepareVoice(source: string, sha256: string, assertCurrent: () => void, signal?: AbortSignal) {
+    const key = normalClipKey(sha256, false);
+    const cached = this.clipCache.get(key) ?? await this.persistentClips?.get(key).catch(() => null);
+    assertCurrent();
+    if (cached) return cached;
+    const clip = await this.decodeClip(source, { playbackRate: 1, preservePitch: false }, signal);
+    assertCurrent();
+    if (clip) {
+      this.clipCache.set(key, clip, clip.stereo.byteLength);
+      await this.persistentClips?.set(key, clip).catch(() => undefined);
+    }
+    return clip;
+  }
+
   async mixPlan(
     plan: ExportAudioMixPlan,
     options: MixPlanIncrementallyOptions = {},
@@ -433,7 +450,7 @@ export class IncrementalAudioMixCache {
           };
         }
         return {
-          key: `${base}@r=1@p=${pitch ? 1 : 0}`,
+          key: normalClipKey(base, pitch),
           decodeOptions: { playbackRate: 1, preservePitch: pitch },
         };
       };

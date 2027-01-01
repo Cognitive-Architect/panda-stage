@@ -17,10 +17,11 @@ import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import * as localSpeech from '../../src/main/services/episode-local-voice';
 import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { EpisodeCompileCreateCommand } from '../../src/shared/episode-production';
-import { OwnedTreeLedger } from '../../src/main/services/owned-directory';
+import { OwnedTreeLedger, pinOwnedDirectory } from '../../src/main/services/owned-directory';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -291,6 +292,12 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
     const outputMutateRoot = path.join(output, outputMutateName + '.pandastage');
     let modifiedAsset: string | undefined, modifiedBytes: Buffer | undefined;
     const { open: actualOpen } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    // Keep this writer-race regression on the cross-volume fallback.
+    const { link: actualLinkAsset } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const crossDevice = vi.spyOn(fsPromises, 'link').mockImplementation(async (from, to) => {
+      if (path.basename(path.dirname(String(to))) === 'assets') throw Object.assign(Error('cross-volume'), { code: 'EXDEV' });
+      await actualLinkAsset(from, to);
+    });
     const outputMutateProbe = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
       const handle = await actualOpen(...args);
       if (args[1] === 'wx' && typeof args[0] === 'string' &&
@@ -316,7 +323,7 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
       expect(await run('episode.compile', { ...outputMutateOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
       expect(await readFile(modifiedAsset!)).toEqual(modifiedBytes);
       expect(await readdir(outputMutateRoot)).not.toContain('project.json');
-    } finally { outputMutateProbe.mockRestore(); await rm(outputMutateRoot, { recursive: true, force: true }); }
+    } finally { crossDevice.mockRestore(); outputMutateProbe.mockRestore(); await rm(outputMutateRoot, { recursive: true, force: true }); }
 
     // A receipt is a formal recovery contract, not merely an owned inode.
     // Same-inode edits after its writer closes invalidate publication.
@@ -1566,4 +1573,99 @@ it('does not accept a cancellation after the native publication phase begins', a
       expect(await readdir(output)).toEqual(['第一次.pandastage']);
     } finally { release(); await settle(id).catch(() => undefined); probe.mockRestore(); }
   });
+});
+
+it('moves only owned episode inputs into assembly and delivery while retaining separate names and bindings', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, source, wave }) => {
+    const other = path.join(source, '另一个名字.wav');
+    await writeFile(other, wave);
+    const links: string[][] = [];
+    const { link } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (from, to) => {
+      links.push([String(from), String(to)]);
+      await link(from, to);
+    });
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, media: { ...action.media, alternate: other } });
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      const [, original, alternate] = receipt.media;
+      expect(alternate).toMatchObject({ sourceName: '另一个名字.wav', key: 'alternate', assetId: original.assetId, sha256: original.sha256 });
+      expect(original).toMatchObject({ sourceName: '旁白.wav', recordingOrdinals: [1] });
+      expect(links.filter(([from]) => from!.startsWith(source))).toHaveLength(0);
+      expect(links.filter(([from]) => path.basename(path.dirname(from!)).startsWith('.input-'))).toHaveLength(2);
+      expect(links.filter(([, to]) => to!.startsWith(path.join(result.projectRoot, 'assets')))).toHaveLength(2);
+      expect(await readFile(other)).toEqual(wave);
+      const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      const voice = project.assets.find(row => row.id === original.assetId)!;
+      expect((await fsPromises.stat(path.join(result.projectRoot, voice.relativePath))).nlink).toBe(1);
+    } finally { probe.mockRestore(); }
+  });
+});
+
+it('fills only authorized missing readings, coalesces repeated speech and shares actual recording analysis', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, wave }) => {
+    const voiced = Buffer.from(wave);
+    for (let i = 44 + 1600; i < 44 + 4800; i += 2) voiced.writeInt16LE((i % 4 ? 1 : -1) * 10000, i);
+    const analyze = vi.spyOn(FFmpegAdapter.prototype, 'prepareDialogueAudio');
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+      expect(lines).toEqual([{ text: '读法', rate: 0, pitch: 0 }]);
+      await accept(0, voiced);
+      expect(analyze).toHaveBeenCalledOnce();
+    });
+    const voiceBatch = { provider: 'windows-sapi' as const, voice: '本机', lines: [1, 2, 3].map(ordinal => ({
+      ordinal, text: '开始了。', speaker: '旁白', spokenText: ordinal === 1 ? '不使用' : '读法', voice: { rate: 0, pitch: 0 },
+    })) };
+    const request = { ...action, voiceBatch, sheet: { ...action.sheet, shots: ['a', 'b', 'c'].map(key => ({
+      ...action.sheet.shots[0]!, key, script: action.sheet.shots[0]!.script.replace('开场', '开场' + key),
+    })) } };
+    try {
+      const id = randomUUID();
+      await submit(id, request);
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
+      expect(render).toHaveBeenCalledOnce();
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      expect(receipt.voiceBatch).toMatchObject({ lines: 2, distinct: 1, cacheMisses: 1, completedOrdinals: [2, 3], externalCalls: 0 });
+      expect(receipt.audioPreparation).toMatchObject({ analyzedRecordings: 2, lines: [
+        { ordinal: 1, silent: 13 }, { ordinal: 2, windows: 13 }, { ordinal: 3, windows: 13 },
+      ] });
+      expect(receipt.audioPreparation.lines[1].emphasized).toBeGreaterThan(0);
+      expect(receipt.audioPreparation.lines[1].silent).toBeGreaterThan(0);
+      expect(receipt.dialogues[0].audioAssetId).not.toBe(receipt.dialogues[1].audioAssetId);
+      expect(receipt.dialogues[2].audioAssetId).toBe(receipt.dialogues[1].audioAssetId);
+      const stale = randomUUID();
+      await submit(stale, { ...request, name: '旧文', voiceBatch: { ...voiceBatch, lines: [{ ...voiceBatch.lines[1]!, text: '旧文' }] } });
+      expect(await settle(stale)).toMatchObject({ status: 'failed' });
+      expect(render).toHaveBeenCalledOnce();
+    } finally { render.mockRestore(); analyze.mockRestore(); }
+  });
+});
+
+it.each(['unlink-failed', 'revoked-after-unlink'])('preserves unverified shared bytes on %s', async failure => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-episode-ownership-'));
+  const from = path.join(root, 'assembly'), to = path.join(root, 'final');
+  const { unlink } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+  const source = path.join(from, 'line.wav'), target = path.join(to, 'line.wav');
+  await mkdir(from); await mkdir(to); await writeFile(source, 'original');
+  const stage = new OwnedTreeLedger(from), delivery = new OwnedTreeLedger(to);
+  stage.trackDirectory(from, pinOwnedDirectory(from)); delivery.trackDirectory(to, pinOwnedDirectory(to));
+  stage.trackFile(source, await fsPromises.stat(source, { bigint: true }));
+  let revoked = false;
+  const remove = vi.spyOn(fsPromises, 'unlink').mockImplementationOnce(async file => {
+    if (failure === 'revoked-after-unlink') await unlink(file);
+    await writeFile(target, 'modified');
+    if (failure === 'unlink-failed') throw Error('denied');
+    revoked = true;
+  });
+  try {
+    await expect(stage.transferFile(source, target, delivery, () => { if (revoked) throw Error('denied'); })).rejects.toThrow('denied');
+    expect(delivery.cleanupPending).toBe(true);
+    expect(await delivery.cleanupWithin()).toBe(false);
+    await stage.cleanupWithin();
+    expect(await readFile(target, 'utf8')).toBe('modified');
+    if (!revoked) expect(await readFile(source, 'utf8')).toBe('modified');
+  } finally { remove.mockRestore(); await rm(root, { recursive: true, force: true }); }
 });

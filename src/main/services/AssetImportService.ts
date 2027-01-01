@@ -32,7 +32,7 @@ import {
   type AssetCopyFileIdentity,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
-import { matchesSelectedSource, selectedSourceVersion, SelectedSourceChangedError } from './selected-source-version';
+import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion, SelectedSourceChangedError } from './selected-source-version';
 import {
   MediaInspectionError,
   MediaInspectionService,
@@ -79,6 +79,8 @@ export interface AssetImportServiceOptions {
   ) => AssetImportRevisionSnapshot | null;
   fileSystem?: AssetImportFileSystemService;
   hashService?: HashService;
+  /** Main-only: consume a private, already synced input, never a user's original. */
+  transferPrepared?: (source: string, target: string, sha256: string) => Promise<boolean>;
   inspectionService?: MediaInspectionService;
   audioProbe?: AudioMetadataProbe;
   /** Native preparation receipts only, after matching the freshly copied bytes. */
@@ -170,6 +172,7 @@ export class AssetImportService {
     projectRoot: string,
   ) => AssetImportRevisionSnapshot | null;
   private readonly fileSystem: AssetImportFileSystemService;
+  private readonly transferPrepared?: AssetImportServiceOptions['transferPrepared'];
   private readonly hashService: HashService;
   private readonly inspectionService: MediaInspectionService;
   private readonly audioProbe: AudioMetadataProbe | undefined;
@@ -185,6 +188,7 @@ export class AssetImportService {
       options.getCurrentProjectSnapshot;
     this.fileSystem =
       options.fileSystem ?? new AssetImportFileSystemService();
+    this.transferPrepared = options.transferPrepared;
     this.hashService = options.hashService ?? new HashService();
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
@@ -498,9 +502,14 @@ export class AssetImportService {
                 occupiedNames,
               );
               let targetPath: string;
+              let transferred = false;
               try {
-                targetPath =
-                  await this.fileSystem.copyIntoAssetsAtomically(
+                const target = !completion && this.transferPrepared && !tempDerivedPngPath
+                  ? this.fileSystem.assetPath(transaction.projectRoot, targetFileName) : undefined;
+                if (target && this.transferPrepared && await this.transferPrepared(effectiveSourcePath, target, sha256)) {
+                  transferred = true;
+                  targetPath = target;
+                } else targetPath = await this.fileSystem.copyIntoAssetsAtomically(
                     transaction.projectRoot,
                     effectiveSourcePath,
                     targetFileName,
@@ -549,7 +558,7 @@ export class AssetImportService {
               let video: FlaNativeVideoProbe | undefined;
               try {
                 await this.faults.afterFileRegistered?.(pending);
-                if (!(await matchesSelection())) throw new SelectedSourceChangedError();
+                if (!transferred && !(await matchesSelection())) throw new SelectedSourceChangedError();
                 copiedMedia = await this.inspectionService.inspect(
                   targetPath,
                   inspected.mimeType,
@@ -799,7 +808,10 @@ export class AssetImportService {
     if (candidate.referenceRange && inspected.kind !== 'video') return { failure: this.inspectionFailure(sourceName,
       new MediaInspectionError('ASSET_IMPORT_UNSUPPORTED_TYPE', '仅视频与 GIF 支持参考选段。')) };
     try {
-      const { hex: sha256 } = await this.hashService.hashFile(canonicalPath, undefined, version);
+      // Main's private compile lane already verified this staged digest on
+      // close. Both the installed copy and duplicate adoption verify again.
+      const preparedDigest = this.transferPrepared && expected ? splitSelectedSourceVersion(expected).digest : undefined;
+      const sha256 = preparedDigest ?? (await this.hashService.hashFile(canonicalPath, undefined, version)).hex;
       if (!await current()) throw new SelectedSourceChangedError();
       const recheckDigest = async () => {
         if (!await current() ||
