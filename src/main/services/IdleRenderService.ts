@@ -544,7 +544,8 @@ export class IdleRenderService {
   private cancelTask() {
     this.interrupt();
     this.task = undefined;
-    void Promise.resolve(idleRendererDisposers.get(this.render)?.()).catch(() => undefined);
+    // An in-flight reader owns its snapshot until render() has drained.
+    if (!this.running) void Promise.resolve(idleRendererDisposers.get(this.render)?.()).catch(() => undefined);
   }
 
   private interrupt() {
@@ -740,6 +741,7 @@ export class IdleRenderService {
           task.timing.skippedOrFailedMs += elapsedMs;
         }
       }
+      if (this.task !== task) await Promise.resolve(idleRendererDisposers.get(this.render)?.()).catch(() => undefined);
       this.running = undefined;
       await this.reclaimAfterDrain(task);
       this.arm();

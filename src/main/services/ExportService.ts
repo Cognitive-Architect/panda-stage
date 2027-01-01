@@ -2340,7 +2340,8 @@ export class ExportService {
         const full = () => probeMp4(file, digest, frames => { decodedFrames = frames; });
         let packets: string[] | undefined;
         let result: VideoProbeResult;
-        if (!usesPersistedProof && (uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
+        if (!usesPersistedProof && !copied && !revision?.decoded && !revision?.probe &&
+            (uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
           const [checked, table] = await Promise.allSettled([
             full(), adapter.mp4PictureTable(file, record.totalFrames, signal),
           ]);

@@ -1712,7 +1712,7 @@ export class FFmpegAdapter {
    * response or unfamiliar stream cannot qualify for a shortened check. */
   async mp4PictureTable(file: string, frames: number, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (frames >= 1) {
+    if (!this.customRunner && frames >= 1) {
       try {
         const info = await lstat(file);
         if (info.isFile() && !info.isSymbolicLink() && info.size > 0 && info.size <= 256 * 1024 * 1024) {

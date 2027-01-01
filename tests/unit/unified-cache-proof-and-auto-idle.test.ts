@@ -167,6 +167,15 @@ describe('#2722: unified production cache, persisted decode proofs & auto-idle s
     expect(videoHit.hit).toBe(true);
     expect(actorHit.hit).toBe(true);
     expect(evictedPreview.hit).toBe(false);
+    // No amount of evicting existing previews can accommodate this preview.
+    await expect(manager.put({
+      key: 'preview:large', category: 'fla-raster', projectId: 'ep-1', authorizationScope: 'local',
+      deliverySpecHash: 'preview', dependencyHash: 'dep-p3', pipelineVersion: 'v1', isPreview: true,
+    }, Buffer.alloc(400 * 1024))).rejects.toThrow(/space/);
+    expect((await manager.get({
+      key: 'ep1:video-track', projectId: 'ep-1', authorizationScope: 'local',
+      deliverySpecHash: '1080p', dependencyHash: 'dep-v', pipelineVersion: 'v1',
+    })).hit).toBe(true);
   });
 
   it('computes exact ffprobe-compatible in-process MP4 picture table and persists DPAPI edition proofs across reopen with tamper rejection', async () => {

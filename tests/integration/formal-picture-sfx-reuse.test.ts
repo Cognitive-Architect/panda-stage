@@ -217,7 +217,9 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
       expect(reads).toHaveBeenCalledTimes(2);
       expect(reads.mock.calls[1]![0]).not.toEqual(reads.mock.calls[0]![0]);
       reads.mockRestore();
-      expect(protection.encryptStringAsync).toHaveBeenCalledOnce();
+      // One source receipt plus a distinct receipt for each of the two published editions.
+      expect(protection.encryptStringAsync).toHaveBeenCalledTimes(3);
+      expect(new Set(protection.encryptStringAsync.mock.calls.map(([digest]) => digest)).size).toBe(3);
       expect(await checkTrack(changed.outputPath, 'v:0')).toEqual(await checkTrack(first.outputPath, 'v:0'));
       expect(await checkTrack(changed.outputPath, 'a:0')).not.toEqual(await checkTrack(first.outputPath, 'a:0'));
       const swap = vi.spyOn(adapter, 'getProbeIdentity').mockResolvedValue('new binary');
@@ -268,12 +270,14 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
         sameSession = createService();
       };
       await dropCache();
+      protection.encryptStringAsync.mockClear();
       const commit = vi.spyOn(fs, 'commitFormalOutputNoReplace').mockRejectedValueOnce(new Error('Cannot publish'));
       await expect(deliver('rejected', project, impact1)).rejects.toThrow();
       commit.mockRestore();
-      expect(protection.encryptStringAsync).toHaveBeenCalledOnce();
+      expect(protection.encryptStringAsync).not.toHaveBeenCalled();
       await cold('after-failure', impact2);
       await dropCache();
+      protection.encryptStringAsync.mockClear();
       const originalProbe = FFmpegAdapter.prototype.probeVideo.bind(adapter);
       probes.mockImplementationOnce(async (...args) => {
         const checked = await originalProbe(...args);
@@ -281,7 +285,7 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
         return checked;
       });
       await expect(deliver('cancelled', project, impact1)).rejects.toThrow();
-      expect(protection.encryptStringAsync).toHaveBeenCalledOnce();
+      expect(protection.encryptStringAsync).not.toHaveBeenCalled();
       await cold('after-cancel', impact2);
       return;
     }

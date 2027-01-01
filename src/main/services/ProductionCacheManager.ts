@@ -331,11 +331,12 @@ export class ProductionCacheManager {
     if (!await cacheDirectory(this.rootDir, path.dirname(fullPath), true)) throw Error('Unsafe cache bucket');
 
     const previous = this.entries.get(descriptor.key);
+    if (descriptor.isPreview && previous && !previous.isPreview) throw Error('Production cache space is occupied');
     const tmp = `${fullPath}.${randomUUID()}.tmp`;
     try {
       await writeFile(tmp, payload);
       const growth = payload.byteLength - (previous?.sizeBytes ?? 0);
-      if (!await this.enforceBudget(descriptor.key, growth)) throw Error('Production cache space is occupied');
+      if (!await this.enforceBudget(descriptor.key, growth, descriptor.isPreview)) throw Error('Production cache space is occupied');
       if (previous && previous.relativePath !== relativePath) await this.removeObject(previous);
       await rename(tmp, fullPath);
     } catch (error) {
@@ -487,7 +488,7 @@ export class ProductionCacheManager {
     return removed;
   }
 
-  private async enforceBudget(protectedKey?: string, growth = 0): Promise<boolean> {
+  private async enforceBudget(protectedKey?: string, growth = 0, previewOnly = false): Promise<boolean> {
     let total = growth;
     for (const rec of this.entries.values()) total += rec.sizeBytes;
     if (total <= this.maxBytes) return true;
@@ -496,7 +497,7 @@ export class ProductionCacheManager {
     // Weighted LRU + category value + recompute-cost eviction (#2722 Q18):
     // Disposable short previews always evict before high-value formal production outputs.
     const candidates = [...this.entries.values()]
-      .filter((rec) => rec.key !== protectedKey)
+      .filter((rec) => rec.key !== protectedKey && (!previewOnly || rec.isPreview))
       .sort((a, b) => {
         if (Boolean(a.isPreview) !== Boolean(b.isPreview)) {
           return a.isPreview ? -1 : 1;
@@ -510,6 +511,7 @@ export class ProductionCacheManager {
         return valueA - valueB || a.lastAccessedAtMs - b.lastAccessedAtMs;
       });
 
+    if (previewOnly && total - candidates.reduce((sum, rec) => sum + rec.sizeBytes, 0) > this.maxBytes) return false;
     for (const victim of candidates) {
       if (total <= this.maxBytes) break;
       try { this.evictedBytes += await this.removeObject(victim); } catch { continue; }
