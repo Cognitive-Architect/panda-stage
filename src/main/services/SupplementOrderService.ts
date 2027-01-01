@@ -118,6 +118,10 @@ export class SupplementOrderService {
 
   private async manage(scope: SupplementShelfRequest, owner: string,
     action: Extract<SupplementOrderCommand, {kind:'authorize'|'revise'|'revoke'}>, live: () => void) {
+    const confirmMaterials = ({ pins }: Awaited<ReturnType<typeof reviewed>>) => {
+      live();
+      if (!pins.every(pin => pin.stillCurrent())) refusal('素材已变，请重新核对。');
+    };
     await this.transact(async (journal, save) => {
       live();
       const desktop = scope.action.kind === 'order' && scope.action.desktopApproval;
@@ -140,9 +144,7 @@ export class SupplementOrderService {
               other.offer.provider !== offer.provider || !same(other.limits, limits))
             refusal('请沿用同一批次的项目、币种和已核对上限。');
         }
-        const { pins } = await reviewed(scope, grant);
-        live();
-        if (!pins.every(pin => pin.stillCurrent())) refusal('素材已变，请重新核对。');
+        confirmMaterials(await reviewed(scope, grant));
         journal.grants.push({ owner, grant });
       } else {
         const grant = checkedGrant(journal, owner, action);
@@ -155,11 +157,9 @@ export class SupplementOrderService {
             refusal('请在桌面确认延长授权或提高上限。');
           verifyScope(scope, { ...grant, expiresAt, episodeLimits }, await this.gateway.account());
           if (liveOffer && desktop && !grant.desktopApproved) {
-            const { pins } = await reviewed(scope, grant);
-            if (!pins.every(pin => pin.stillCurrent())) refusal('素材已变，请重新核对。');
+            confirmMaterials(await reviewed(scope, grant));
             grant.desktopApproved = true;
-          }
-          live();
+          } else live();
           grant.expiresAt = expiresAt;
           for (const { grant: row } of journal.grants) {
             const batch = row.batchId === grant.batchId && !same(row.limits, limits);

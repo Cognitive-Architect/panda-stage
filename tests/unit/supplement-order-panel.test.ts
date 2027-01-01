@@ -27,10 +27,11 @@ it('requires a new explicit approval when the same preview switches service or p
   const refresh = async () => act(async () => {
     [...host.querySelectorAll('button')].find(node => node.textContent === '刷新原单')!.click();
   });
+  let active = true;
   try {
     await act(async () => root.render(createElement(SupplementOrdersPanel,{
       shotId:IDS.shot,scope:{project:buildProject(),projectRoot:'test',openInstanceId:1,baseRevision:0},
-      active:()=>true,restore:vi.fn(),current:{brief,data:{called:false,reviewId,prompt:'白瓷碗',images:[],additions:[],alternatives:[]}},
+      active:()=>active,restore:vi.fn(),current:{brief,data:{called:false,reviewId,prompt:'白瓷碗',images:[],additions:[],alternatives:[]}},
     })));
     await refresh();
     expect(host.textContent).toContain('确认授权此图文');
@@ -39,7 +40,21 @@ it('requires a new explicit approval when the same preview switches service or p
     const approve = () => act(async () => {
       [...host.querySelectorAll('button')].find(node => node.textContent === '确认授权此图文')!.click();
     });
+    const answer = (label: string) => act(async () => {
+      [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(node => node.textContent === label)!.click();
+    });
     await approve();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('白瓷碗');
+    await answer('取消');
+    expect(submit).toHaveBeenCalledTimes(1);
+    await approve();
+    active = false;
+    await answer('确认实发授权');
+    expect(submit).toHaveBeenCalledTimes(1);
+    active = true;
+    await approve();
+    await answer('确认实发授权');
     expect(submit.mock.calls.at(-1)?.[0].action).toMatchObject({ kind: 'order', desktopApproval: true, command: { kind: 'authorize' } });
     orders.grants[0]!.offer = orders.offers[0]!;
     orders.balances[0]!.available = { requests: 0, images: 0, minor: 1 };
@@ -48,6 +63,14 @@ it('requires a new explicit approval when the same preview switches service or p
     expect(host.textContent).toContain('确认授权此图文');
     expect(host.textContent).not.toContain('确认制作');
     await approve();
+    const dialog = document.querySelector('[role="dialog"]')?.textContent;
+    expect(dialog).toContain(orders.grants[0]!.batchId);
+    expect(dialog).toContain('同批其他授权');
+    expect(dialog).toContain('1 次 · 1 张 · 4 美分');
+    await answer('取消');
+    expect(submit.mock.calls.at(-1)?.[0].action).toEqual({ kind: 'order', command: { kind: 'history' } });
+    await approve();
+    await answer('确认实发授权');
     expect(submit.mock.calls.at(-1)?.[0].action).toMatchObject({ kind: 'order', desktopApproval: true, command: { kind: 'revise', grantId } });
     orders.grants[0]!.desktopApproved = true;
     orders.balances[0]!.available = limits;

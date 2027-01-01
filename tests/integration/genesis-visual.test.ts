@@ -1730,7 +1730,8 @@ it('keeps legacy Images records readable but requires desktop confirmation befor
     account: () => ({ ...w.account, offers: [offer] }), sendOnce,
   } });
   const approval = { ...w.authority, offer };
-  expect((await w.approve(approval, service())).ok).toBe(true);
+  expect(await w.approve(approval, service())).toMatchObject({ ok: true,
+    orders: { grants: [{ grantId: approval.grantId, desktopApproved: true }] } });
   // The previous file format had no distinction between an assistant's
   // confirmed flag and a button click in the properties panel.
   const file = path.join(w.options.userData!, 'part-supplements', 'orders.json');
@@ -1966,7 +1967,8 @@ it('posts exactly one credential-free Images edit to a memory transport, with on
   const reviewId=material.reviewId;
   const approved={...authority,offer,brief:reviewBrief,reviewId};
   expect((await w.approve({...approved,offer:{...offer,model:'other-model'}},service)).ok).toBe(false);
-  expect((await w.approve(approved,service)).ok).toBe(true);
+  expect(await w.approve(approved,service)).toMatchObject({ ok: true,
+    orders: { grants: [{ grantId: approved.grantId, desktopApproved: true }] } });
   expect((await send({...run,reviewId,scenario:'ok'},service)).ok).toBe(false);
   expect((await send({...run,reviewId,images:2},service)).ok).toBe(false);
   expect(memory).not.toHaveBeenCalled();
@@ -2104,7 +2106,8 @@ it('keeps generation text-only through the memory transport and never auto-retri
   const offer={...w.authority.offer,provider:'images' as const,model:'authorized-prop',perImageMicros:31549};
   const service=new GenesisVisualService({...w.options,imagesBroker:{
     account:()=>({...w.account,offers:[offer]}),sendOnce:memory}});
-  expect((await w.approve({...w.authority,offer},service)).ok).toBe(true);
+  expect(await w.approve({...w.authority,offer},service)).toMatchObject({ ok: true,
+    orders: { grants: [{ grantId: w.authority.grantId, desktopApproved: true }] } });
   const response=await w.order(w.run,service);
   expect(response.jobs[0]).toMatchObject({state:'unknown',reason:expect.stringContaining('额度'),estimateMicros:31549});
   expect(await w.order(w.run,service)).toEqual(response);
