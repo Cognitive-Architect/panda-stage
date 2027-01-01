@@ -208,7 +208,7 @@ it('replaces the complete source grid at first binding and same-length retake, u
   const base = buildProject();
   base.characters[0]!.mouthOpenAssetId = IDS.assetChar2;
   const project = new DialogueService().createManyTimed(ProjectSchema.parse({ ...base, assets: [...base.assets, ...audio] }),
-    { shotId: IDS.shot, lines: [{ characterId: IDS.character, text: '原词', startMs: 0, endMs: 1000 }] }).project;
+    { shotId: IDS.shot, lines: [{ characterId: IDS.character, text: '原词', startMs: 0, endMs: 1000, durationMode: 'auto' }] }).project;
   const line = project.shots[0]!.dialogues[0]!;
   line.speechSteps = { kind: 'temporary' };
   const target = { shotId: IDS.shot, dialogueId: line.id };
@@ -218,7 +218,8 @@ it('replaces the complete source grid at first binding and same-length retake, u
   const run = (command: object) => {
     const request = DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId: session.sessionId,
       appVersion: 'test', deadlineMs: Date.now() + 5000, command: { session, expectedRevision: snapshot().revision, ...command } });
-    if (request.command.name !== 'dialogue.edit' && request.command.name !== 'episode.retake') throw Error();
+    if (request.command.name !== 'dialogue.edit' && request.command.name !== 'episode.retake' &&
+      request.command.name !== 'dialogue.schedule.plan' && request.command.name !== 'dialogue.schedule.apply') throw Error();
     return prepareEpisodeAudio(request, request.command, () => true, (episodeAudioMs, recordingSteps) =>
       executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, () => false));
   };
@@ -247,6 +248,16 @@ it('replaces the complete source grid at first binding and same-length retake, u
     analyzeMouthPoses.mockResolvedValueOnce([]);
     expect(await run(bind)).toMatchObject({ ok: false, message: expect.stringMatching(/口型/) });
     expect(snapshot()).toBe(original);
+    const fit = { shotId: IDS.shot, recordingFit: 'existing-gaps', startMs: 0, rows: [{
+      ordinal: 1, text: '原词', speakerName: '熊猫', speakerType: 'character', characterId: IDS.character,
+      speakerLayerId: IDS.layerChar, existingDialogueId: line.id, manualAudioAssetId: audio[0]!.id,
+    }] };
+    expect(await run({ ...fit, name: 'dialogue.schedule.plan' })).toMatchObject({ ok: true, data: { canApply: true } });
+    expect(snapshot()).toBe(original);
+    expect(await run({ ...fit, name: 'dialogue.schedule.apply' })).toMatchObject({ ok: true });
+    expect(openings(snapshot().project)).toEqual(first);
+    store.undo();
+    expect(snapshot().project.shots).toEqual(project.shots);
     expect(await run(bind)).toMatchObject({ ok: true });
     expect(openings(snapshot().project)).toEqual(first);
     store.undo();
@@ -259,5 +270,16 @@ it('replaces the complete source grid at first binding and same-length retake, u
     expect(openings(snapshot().project)).toEqual(first);
     store.redo();
     expect(openings(await saveAndReopenProject(snapshot().project))).toEqual(second);
+    store.editProject(value => {
+      const locked = structuredClone(value);
+      locked.shots[0]!.layers.find(l => l.id === IDS.layerChar)!.locked = true;
+      return locked;
+    }, '锁定演员');
+    const locked = snapshot();
+    for (const edit of [{ kind: 'voice.edit', startMs: 0, sourceStartMs: 120, sourceEndMs: 1000 },
+      { kind: 'voice.unbind' }]) {
+      expect(await run({ ...bind, edit })).toMatchObject({ ok: false, message: expect.stringMatching(/锁定/) });
+      expect(snapshot()).toBe(locked);
+    }
   } finally { vi.unstubAllGlobals(); }
 });

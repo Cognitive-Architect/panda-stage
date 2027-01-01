@@ -23,7 +23,7 @@ type LegacyCompile = Compile & { shotId: string; sheet: Extract<Compile['sheet']
 /** Read one recording at a time through the same verified bridge used by voice auditions.
  * Decoder padding on MP3 files is not spoken time. Do not accept durations from the wire. */
 export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequest, command: Compile |
-  Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.retake' | 'dialogue.edit' }>,
+  Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.retake' | 'dialogue.edit' | 'dialogue.schedule.plan' | 'dialogue.schedule.apply' }>,
   canCommit: () => boolean, run: (lengths: ReadonlyMap<string, number>, steps: ReadonlyMap<string, RecordingSteps>) => DesktopAutomationResult): Promise<DesktopAutomationResult> {
   const snapshot = editorProjectStore.getSnapshot();
   const live = () => canCommit() && Date.now() < request.deadlineMs && editorProjectStore.getSnapshot() === snapshot &&
@@ -36,14 +36,18 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
   const steps = new Map<string, RecordingSteps>();
-  if (command.name === 'episode.retake' || command.name === 'dialogue.edit') {
-    const lines = command.name === 'episode.retake' ? command.lines : command.edit.kind === 'voice.bind'
-      ? [{ shotId: command.shotId, dialogueId: command.dialogueId, assetId: command.edit.source.assetId, target: undefined }] : [];
+  if (command.name !== 'episode.compile') {
+    const lines = command.name === 'episode.retake' ? command.lines
+      : command.name === 'dialogue.edit' ? (command.edit.kind === 'voice.bind'
+        ? [{ shotId: command.shotId, dialogueId: command.dialogueId, assetId: command.edit.source.assetId, target: undefined }] : [])
+      : command.rows.flatMap(row => row.existingDialogueId && row.manualAudioAssetId
+        ? [{ shotId: command.shotId, dialogueId: row.existingDialogueId, assetId: row.manualAudioAssetId, target: undefined }] : []);
     try {
       for (const { shotId, dialogueId, assetId, target } of lines) {
         if (steps.has(assetId)) continue;
         const shot = target?.kind === 'occurrence' ? occurrenceTakeSource(snapshot.project, shotId, target).span.shot
           : snapshot.project.shots.find(s => s.id === shotId);
+        if ('recordingFit' in command && shot?.dialogues.some(d => d.id === dialogueId && d.audioClipId)) continue;
         const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
         if (!analysis) continue;
         steps.set(assetId, await analysis);
@@ -52,7 +56,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
     } catch (error) {
       return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '新录音分析失败。' };
     }
-    if (command.name === 'dialogue.edit') return live() ? run(lengths, steps) : changed();
+    if (command.name !== 'episode.retake') return live() ? run(lengths, steps) : changed();
   }
   const sources = command.name === 'episode.retake' ? command.lines : command.sheet.version === 1
     ? [...command.sheet.lines, ...(command.sheet.sounds ?? [])] : undefined;

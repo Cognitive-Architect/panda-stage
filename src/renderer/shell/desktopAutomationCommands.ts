@@ -1268,7 +1268,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       return { ok: true, data: { revision: current.revision, ...inspectDialogueAlignment(current.project, command) } };
     }
     if (command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') {
-      const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id));
+      const prepared = prepareDialogueSchedule(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.recordingSteps);
       if (!prepared.project) return { ok: true, data: { revision: current.revision, ...prepared.receipt } };
       const project = prepared.project;
       editorProjectStore.editProject(() => project, '对白配音排程');

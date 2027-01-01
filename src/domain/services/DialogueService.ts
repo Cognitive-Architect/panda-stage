@@ -339,6 +339,11 @@ export function canTrimBoundAudioEdges(shot: Shot, dialogueId: string): boolean 
 }
 
 /** A single original recording, not a shared bound clip or one part of a splice. */
+function assertRecordingEditable(shot: Shot, dialogue: Dialogue) {
+  if (dialogue.speechSteps && resolveDialogueSpeakerLayer(shot, dialogue)?.locked)
+    throw Error('说话实例已锁定，保留原口型和配音。');
+}
+
 function independentRecordingClip(shot: Shot, dialogue: Dialogue): AudioClip | undefined {
   const clip = shot.audioClips.find(row => row.id === dialogue.audioClipId && row.role === 'dialogue');
   return !clip || dialogue.voiceSplice || shot.dialogues.some(row => row.id !== dialogue.id &&
@@ -989,8 +994,7 @@ export class DialogueService {
     // Preserve an independently trimmed clip when the same asset is selected.
     const crop = input.sourceStartMs !== undefined || input.sourceEndMs !== undefined
       ? this.prepareSource(project, input) : undefined;
-    if (dialogue.speechSteps && resolveDialogueSpeakerLayer(shot, dialogue)?.locked && (!sameAsset || crop))
-      throw Error('说话实例已锁定，保留原口型和配音。');
+    if (!sameAsset) assertRecordingEditable(shot, dialogue);
     if (existingClip && sameAsset) {
       return crop ? this.editBoundAudio(project, {
         shotId: shot.id, dialogueId: dialogue.id, startMs: input.recordingStartMs ?? existingClip.startMs,
@@ -1570,6 +1574,7 @@ export class DialogueService {
       throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '配音超出镜头范围，请调整播放起点、裁切范围或延长镜头。');
     }
     if (startMs === clip.startMs && endMs === clip.endMs && source.sourceStartMs === clip.offsetMs) return project;
+    assertRecordingEditable(shot, dialogue);
 
     const shared = shot.dialogues.some((other) => other.id !== dialogue.id && other.audioClipId === clip.id);
     const clipId = shared ? this.nextId(this.collectIds(project)) : clip.id;
@@ -1593,6 +1598,7 @@ export class DialogueService {
     const dialogue = this.dialogue(shot, dialogueId);
     if (dialogue.voiceSplice) throw new Error('请先撤回局部换录，再解除这条对白的录音。');
     if (!dialogue.audioClipId) return shot;
+    assertRecordingEditable(shot, dialogue);
 
     const clipId = dialogue.audioClipId;
     const dialogues: Dialogue[] = shot.dialogues.map((candidate) => {

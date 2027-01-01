@@ -1,3 +1,4 @@
+import type { RecordingSteps } from '../../domain/services/DialogueService';
 import type { Project } from '../../domain';
 import { editorialClock } from '../../domain/selectors/editorialClock';
 import { AutoSubtitleAudioService, canScheduleUnvoicedDialogue, matchDialogueAudioRows } from '../../domain/services/AutoSubtitleAudioService';
@@ -6,11 +7,12 @@ import { prepareEstimatedRecordingFit } from './desktopAutomationRecordingFit';
 
 type Schedule = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.schedule.plan' | 'dialogue.schedule.apply' }>;
 
-export function prepareDialogueSchedule(project: Project, command: Schedule, assertAvailable: (id: string) => void) {
+export function prepareDialogueSchedule(project: Project, command: Schedule, assertAvailable: (id: string) => void,
+  steps?: ReadonlyMap<string, RecordingSteps>) {
   if (command.rows.some(row => row.presentation !== undefined && (!row.episodeRange || command.recordingFit))) {
     throw new Error('对白表演选项须附整集绝对时间，不能与按原间隙补录合用。');
   }
-  if (command.recordingFit) return prepareEstimatedRecordingFit(project, command, assertAvailable);
+  if (command.recordingFit) return prepareEstimatedRecordingFit(project, command, assertAvailable, steps);
   const { shotId, startMs, gapMs, speechPace, overlap } = command;
   const episode = command.rows.some(row => row.episodeRange !== undefined);
   const span = episode && !project.activeEditorialSequenceId

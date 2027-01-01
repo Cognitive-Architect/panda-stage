@@ -6,7 +6,7 @@ import { resolveEditorialAudioMix, type EditorialMixClip } from '../../domain/se
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { matchDialogueAudioRows } from '../../domain/services/AutoSubtitleAudioService';
-import { DialogueService } from '../../domain/services/DialogueService';
+import { DialogueService, type RecordingSteps } from '../../domain/services/DialogueService';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -130,7 +130,8 @@ function incompleteEditorialRecordings(project: Project, shotId: string, recordi
   return blocked;
 }
 
-export function prepareEstimatedRecordingFit(project: Project, command: Schedule, assertAvailable: (id: string) => void) {
+export function prepareEstimatedRecordingFit(project: Project, command: Schedule, assertAvailable: (id: string) => void,
+  steps?: ReadonlyMap<string, RecordingSteps>) {
   const { shotId } = command;
   const original = project.shots.find(shot => shot.id === shotId);
   if (!original || command.startMs !== 0 ||
@@ -223,6 +224,7 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
     try {
       assertAvailable(row.manualAudioAssetId);
       const candidate = service.bindAudio(next, { shotId, dialogueId: line.id, assetId: row.manualAudioAssetId,
+        recordingSteps: line.speechSteps ? steps?.get(row.manualAudioAssetId) : undefined,
         sourceStartMs: match.sourceStartMs, sourceEndMs: match.sourceEndMs });
       const clipId = candidate.shots.find(shot => shot.id === shotId)?.dialogues.find(dialogue => dialogue.id === line.id)?.audioClipId;
       if (!clipId) return review('找不到本次补录的正式音轨。');
