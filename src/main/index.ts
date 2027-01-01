@@ -489,6 +489,7 @@ async function initialize(): Promise<void> {
       throw new Error('Formal export is unavailable.');
     }
     recordForegroundInteraction();
+    const submittedAt = performance.now();
     const owner = mainWindow;
     const service = exportService;
     const releasePreparationHold = arsenalForeground.holdExportPreparation();
@@ -504,13 +505,14 @@ async function initialize(): Promise<void> {
       if (quitting || owner !== mainWindow || owner?.isDestroyed()) closed.abort();
       else owner?.once('closed', onClosed);
       signal.throwIfAborted();
-      recordForegroundInteraction();
+      // Interrupt idle work again without masking input during snapshot preparation.
+      idleRendering?.activity();
       await service.interruptIdle();
       await frameObservationJobs?.discardPreparedFrame();
       const assertTarget = () => preparation.assertOutputTargetUnchanged(request.snapshotId);
       handle = await service.startAfterForeground(() => input.candidate.pngSequence
         ? service.startPngSequenceExport(input, assertTarget)
-        : service.startFormalExport(input, assertTarget), signal);
+        : service.startFormalExport(input, assertTarget, undefined, submittedAt), signal);
     } catch (error) {
       formalOutputNameSeries.discardOutput(
         input.candidate.outputIntent.targetPath,

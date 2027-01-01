@@ -982,7 +982,7 @@ describe('ExportService', () => {
     }
   });
 
-  it.each(['submit', 'edit', 'playback'] as const)('serves an awaited frame, then shares direct workers after %s', async activity => {
+  it.each(['submit', 'edit', 'playback', 'queued'] as const)('serves an awaited frame, then shares direct workers after %s', async activity => {
     let workers: number | undefined;
     const requests: string[] = [];
     const renderer = Object.assign(new MemoryRenderer(), {
@@ -993,10 +993,12 @@ describe('ExportService', () => {
       }) satisfies NonNullable<FrameRenderer['encodeDirectVideoBatch']>,
     });
     const fs = new MemoryFileSystem();
-    const submitted = performance.now();
+    // The export waited for its frozen snapshot. An edit during that wait must still count.
+    const submitted = performance.now() - 100;
+    const lastInput = activity === 'edit' || activity === 'queued' ? submitted + 50 : submitted;
     const service = new ExportService(renderer, fs, new MemoryMediaAdapter(fs),
       undefined, undefined, undefined, undefined, undefined, (since = -Infinity) => {
-        if (submitted > since || activity === 'edit') return 'editing';
+        if (lastInput > since) return 'editing';
         return activity === 'playback' ? 'playback' : undefined;
       });
     const input = { candidate: {
@@ -1004,7 +1006,8 @@ describe('ExportService', () => {
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false }, 'mp4'),
       outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
     }, media: [] } as unknown as FrozenExportInput;
-    const job = service.startFormalExport(input, async () => undefined);
+    const job = service.startFormalExport(input, async () => undefined, undefined,
+      activity === 'queued' ? undefined : submitted);
     const outcome = job.completion.catch(() => undefined);
     let release: (() => void) | undefined;
     try {
@@ -1015,7 +1018,7 @@ describe('ExportService', () => {
       release = await service.acquireForegroundRenderer(new AbortController().signal);
       expect(requests).toEqual([job.jobId]);
       if (activity === 'submit') expect(workers).toBeGreaterThan(1); // Low memory can cap balanced at two.
-      else expect(workers).toBe(activity === 'edit' ? 1 : 2);
+      else expect(workers).toBe(activity === 'playback' ? 2 : 1);
       expect(renderer.requests.length).toBeGreaterThan(0);
     } finally {
       service.cancelJob(job.jobId);
