@@ -1092,6 +1092,10 @@ export class FFmpegAdapter {
     signal?: AbortSignal, exactStereo = false, timing?: SoundtrackTiming,
     preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
   ): Promise<Omit<MuxAudioMixResult, 'videoPath'>> {
+    const waitForFallback = async () => {
+      if (signal && timing?.waitForTurn && timing.canStartEncoders?.() === false) await timing.waitForTurn(signal);
+      signal?.throwIfAborted();
+    };
     const inputsStarted = performance.now();
     const outputPath = path.resolve(request.outputPath);
     if (videoPath) await this.assertReadableInput(videoPath, 'video');
@@ -1200,7 +1204,7 @@ export class FFmpegAdapter {
         const mixed = hashComplete
           ? await this.incrementalAudioCache
               .mixPlan(plan, {
-                contentKeys, preservePitchDefault: false, signal,
+                contentKeys, preservePitchDefault: false, signal, isPreview: timing?.isPreview,
                 batch: {
                   accepts: file => {
                     const probe = audioProbes.get(path.resolve(file));
@@ -1270,6 +1274,7 @@ export class FFmpegAdapter {
                       encoder,
                       segments: this.encodedAudio,
                       persistent: this.persistentAacSegments,
+                      isPreview: timing.isPreview,
                       parallel: timing.parallel,
                     }
                   : undefined,
@@ -1282,6 +1287,7 @@ export class FFmpegAdapter {
               }
             }
             if (!handled && canMixAac && this.aacEncoder) {
+              await waitForFallback();
               const encoded = await this.aacEncoder(mixed, 192_000, signal);
               if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
               if (encoded) {
@@ -1294,6 +1300,7 @@ export class FFmpegAdapter {
               }
             }
             if (!handled && canMixAac && outputExt === '.m4a' && mixed.interleaved.byteLength <= 256 * 1024 * 1024) {
+              await waitForFallback();
               // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
               // (bypasses opening N source files and constructing a multi-input filter_complex graph).
               const pcmTemp = `${tempPath}.f32`;
@@ -1414,6 +1421,7 @@ export class FFmpegAdapter {
         await writeFile(temporaryOutputPath, segmented, { flag: 'wx', signal });
         result = { code: 0, signal: null, stdout: '', stderr: '' };
       } else {
+        await waitForFallback();
         const fullStart = performance.now();
         result = await this.runProcess(this.ffmpegPath, args, { signal });
         if (timing) timing.intervals.wholeMixEncodeMs = Math.round(performance.now() - fullStart);

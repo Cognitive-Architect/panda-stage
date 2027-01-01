@@ -174,7 +174,7 @@ export class EncodedExportCheckpoint {
   // A cache marker alone never certifies a decode. Bind the staged bytes
   // to the published movie's complete packet table and the tool that decoded
   // it. Only the protected digest is stored, in the existing expiring marker.
-  private publication(tool: string, rows: string[]) {
+  publication(tool: string, rows: string[]) {
     return createHash('sha256').update(JSON.stringify([
       'published-mp4-v1', this.owner, this.identity, this.checkedDigest, tool, rows,
     ])).digest('hex');
@@ -192,6 +192,7 @@ export class EncodedExportCheckpoint {
       if (!entry || !protection.isEncryptionAvailable()) return;
       const proof = (await protection.encryptStringAsync(this.publication(tool, rows))).toString('base64');
       await this.updateMarker(entry.digest, entry.size, entry.markerInfo.ino, proof);
+      return proof;
     } catch { /* A published movie never depends on retaining a cache proof. */ }
   }
 

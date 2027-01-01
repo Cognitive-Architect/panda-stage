@@ -402,6 +402,8 @@ export class DirectBatchCoordinator {
                 segmentIndex: msg.segmentIndex,
                 reason: msg.fallbackReason,
               });
+              // Finish just the in-flight prefix. Main yields before any serial repair.
+              if (accept) yielding = true;
               dispatchNext(worker);
               return;
             }

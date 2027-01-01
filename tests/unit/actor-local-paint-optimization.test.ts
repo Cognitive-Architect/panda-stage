@@ -35,7 +35,7 @@ class SoftwarePixelContext {
     matrix: [number, number, number, number, number, number];
   }> = [];
   readonly drawCalls: Array<{
-    image: unknown;
+    image: SoftwarePixelCanvas | SoftwareSprite;
     dx: number;
     dy: number;
     dw?: number;

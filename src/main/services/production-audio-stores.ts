@@ -12,12 +12,12 @@ export function createProductionAudioStores(cache: ProductionCacheManager): {
 } {
   return {
     clips: {
-      async get(key: string): Promise<DecodedStereoClip | null> {
+      async get(key: string, isPreview = false): Promise<DecodedStereoClip | null> {
         const hit = await cache
           .get({
             key: `audio-clip:${key}`,
             projectId: 'machine-audio',
-            authorizationScope: 'local-audio',
+            authorizationScope: 'local-audio', isPreview,
             deliverySpecHash: 'pcm-f32le-48k-stereo',
             dependencyHash: key,
             pipelineVersion: 'audio-clip-v1',
@@ -35,7 +35,7 @@ export function createProductionAudioStores(cache: ProductionCacheManager): {
           stereo: new Float32Array(copy),
         };
       },
-      async set(key: string, clip: DecodedStereoClip): Promise<void> {
+      async set(key: string, clip: DecodedStereoClip, isPreview = false): Promise<void> {
         const pcmBytes = new Uint8Array(
           clip.stereo.buffer,
           clip.stereo.byteOffset,
@@ -50,7 +50,7 @@ export function createProductionAudioStores(cache: ProductionCacheManager): {
               key: `audio-clip:${key}`,
               category: 'audio-pcm',
               projectId: 'machine-audio',
-              authorizationScope: 'local-audio',
+              authorizationScope: 'local-audio', isPreview,
               deliverySpecHash: 'pcm-f32le-48k-stereo',
               dependencyHash: key,
               pipelineVersion: 'audio-clip-v1',
@@ -64,12 +64,12 @@ export function createProductionAudioStores(cache: ProductionCacheManager): {
       },
     },
     aacSegments: {
-      async get(key: string): Promise<Buffer | undefined> {
+      async get(key: string, isPreview = false): Promise<Buffer | undefined> {
         const hit = await cache
           .get({
             key: `aac-seg:${key}`,
             projectId: 'machine-audio',
-            authorizationScope: 'local-audio',
+            authorizationScope: 'local-audio', isPreview,
             deliverySpecHash: 'aac-m4a-48k',
             dependencyHash: key,
             pipelineVersion: 'aac-seg-v1',
@@ -80,11 +80,11 @@ export function createProductionAudioStores(cache: ProductionCacheManager): {
       async set(key, bytes) {
         await this.setMany!([{ key, bytes }]);
       },
-      async setMany(entries) {
+      async setMany(entries, isPreview = false) {
         await cache.putMany(entries.map(({ key, bytes }) => ({
           descriptor: {
             key: `aac-seg:${key}`, category: 'edition-mix', projectId: 'machine-audio',
-            authorizationScope: 'local-audio', deliverySpecHash: 'aac-m4a-48k',
+            authorizationScope: 'local-audio', isPreview, deliverySpecHash: 'aac-m4a-48k',
             dependencyHash: key, pipelineVersion: 'aac-seg-v1', recomputeCostMs: 600,
             allowCrossEpisodeReuse: true, extension: 'm4a',
           },

@@ -62,10 +62,6 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
   const editionProofObj = { key: 'edition-proof:' + owner + ':' + key, category: 'video-track' as const, projectId: owner,
     authorizationScope: owner, dependencyHash: key, deliverySpecHash: 'proof', pipelineVersion: 'edition-proof-v1',
     recomputeCostMs: isPreview ? 500 : 15_000, isPreview, allowCrossEpisodeReuse: false, extension: 'json' };
-  const publicationHash = (verifiedDigest: string, tool: string, rows: string[]) =>
-    createHash('sha256').update(JSON.stringify([
-      'published-mp4-v1', owner, key, verifiedDigest, tool, rows,
-    ])).digest('hex');
 
   return {
     key,
@@ -95,11 +91,11 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
       return entry.restoreBytes(output, cached.bytes, cached.record.contentSha256, signal);
     },
     async rememberPublishedPicture(protection: PictureProtection, tool: string, rows: string[]) {
-      await entry.rememberPublishedPicture(protection, tool, rows);
+      const markerProof = await entry.rememberPublishedPicture(protection, tool, rows);
       const verifiedDigest = entry.verifiedDigest;
       if (!verifiedDigest || !productionCache || !protection.isEncryptionAvailable()) return;
       try {
-        const proof = (await protection.encryptStringAsync(publicationHash(verifiedDigest, tool, rows))).toString('base64');
+        const proof = markerProof ?? (await protection.encryptStringAsync(entry.publication(tool, rows))).toString('base64');
         const body = Buffer.from(JSON.stringify({ digest: verifiedDigest, proof }), 'utf8');
         await productionCache.put(editionProofObj, body).catch(() => undefined);
       } catch { /* A published movie never depends on retaining a cache proof. */ }
@@ -122,7 +118,7 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
         const { result, shouldReEncrypt } = await protection.decryptStringAsync(Buffer.from(parsed.proof, 'base64'));
         if (shouldReEncrypt || !VALID_SHA256.test(result)) return false;
         const rows = await readPacketsOnce();
-        return !!rows && publicationHash(verifiedDigest, tool, rows) === result;
+        return !!rows && entry.publication(tool, rows) === result;
       } catch {
         return false;
       }

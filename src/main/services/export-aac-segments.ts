@@ -104,6 +104,7 @@ async function mixSeparateWindows(windows: PcmWindow[], root: string, total: num
 }
 
 export interface SoundtrackTiming {
+  isPreview?: boolean;
   parallel: boolean;
   canStartEncoders?: () => boolean;
   waitForTurn?: (signal: AbortSignal) => Promise<void>;
@@ -116,9 +117,9 @@ export interface FastAacSegmentEncoder {
 }
 
 export interface PersistentAacSegmentStore {
-  get(key: string): Promise<Buffer | undefined>;
+  get(key: string, isPreview?: boolean): Promise<Buffer | undefined>;
   set(key: string, bytes: Buffer): Promise<void>;
-  setMany?(entries: readonly { key: string; bytes: Buffer }[]): Promise<void>;
+  setMany?(entries: readonly { key: string; bytes: Buffer }[], isPreview?: boolean): Promise<void>;
 }
 
 function stripFaststartFlags(codecArgs: readonly string[]): string[] {
@@ -177,6 +178,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     encoder?: string;
     segments: { get(key: string): Buffer | undefined; set(key: string, bytes: Buffer, size: number): void };
     persistent?: PersistentAacSegmentStore;
+    isPreview?: boolean;
     parallel: boolean;
   },
   fastEncode?: FastAacSegmentEncoder,
@@ -267,7 +269,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
             }
           }
           if (!bytes && reuse.persistent) {
-            const diskHit = await reuse.persistent.get(key).catch(() => undefined);
+            const diskHit = await reuse.persistent.get(key, reuse.isPreview).catch(() => undefined);
             if (diskHit) {
               const check = validateSegmentTrack(diskHit, channels, length, allowedEditMedia);
               if (check) {
@@ -378,6 +380,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
 
     const fastResult = fastEncode && channels === 2 ? await runEncodingPass(true) : undefined;
     if (fastResult?.abortedByForeground) return;
+    if (!fastResult && fastEncode && channels === 2 && !await takeTurn()) return;
     const result = fastResult ?? await runEncodingPass(false);
     if (!result || result.abortedByForeground) return;
 
@@ -403,7 +406,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     }
     if (pending.length && reuse?.persistent) {
       const store = reuse.persistent;
-      if (store.setMany) await store.setMany(pending).catch(() => undefined);
+      if (store.setMany) await store.setMany(pending, reuse.isPreview).catch(() => undefined);
       else for (const { key, bytes } of pending) await store.set(key, bytes).catch(() => undefined);
     }
     intervals.aacSegmentJoinMs = Math.round(performance.now() - encoded);

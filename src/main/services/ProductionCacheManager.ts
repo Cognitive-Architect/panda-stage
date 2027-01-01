@@ -399,6 +399,7 @@ export class ProductionCacheManager {
   }
 
   async get(query: {
+    readonly isPreview?: boolean;
     readonly key: string;
     readonly projectId: string;
     readonly authorizationScope: string;
@@ -459,12 +460,15 @@ export class ProductionCacheManager {
         this.misses += 1;
         return { hit: false, reason: 'missing' };
       }
+      const promote = current.isPreview && query.isPreview === false;
       const updated: ProductionCacheRecord = {
         ...current,
+        ...(promote && { isPreview: false }),
         lastAccessedAtMs: Date.now(),
         hitCount: current.hitCount + 1,
       };
       this.entries.set(query.key, updated);
+      if (promote) await this.serializeMutation(() => this.persistIndex()).catch(() => undefined);
       this.hits += 1;
       const crossEpisode = record.projectId !== query.projectId;
       if (crossEpisode) this.crossEpisodeHits += 1;

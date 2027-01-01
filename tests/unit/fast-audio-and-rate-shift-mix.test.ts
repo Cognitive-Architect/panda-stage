@@ -294,12 +294,14 @@ describe('#2721 fast audio encoding and incremental rate-shift mix', () => {
       const seenArgs: string[][] = [];
       let sawStdinBytes = 0;
 
+      let foreground = false;
       const failingFast: FastAacSegmentEncoder = {
         encoderId: 'webcodecs-aac-mft:192000:2:48000',
-        encode: async () => null,
+        encode: async () => { foreground = true; return null; },
       };
 
       const run = async (args: string[], stdin?: Buffer) => {
+        expect(foreground).toBe(false);
         seenArgs.push(args);
         if (stdin) sawStdinBytes += stdin.byteLength;
         const outFile = args.at(-1)!;
@@ -319,11 +321,12 @@ describe('#2721 fast audio encoding and incremental rate-shift mix', () => {
         new AbortController().signal,
         {},
         run,
-        () => true,
+        () => !foreground,
         undefined,
         buffer,
         undefined,
         failingFast,
+        async () => { foreground = false; },
       );
 
       expect(joined).toBeDefined();

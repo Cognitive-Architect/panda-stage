@@ -167,6 +167,11 @@ describe('#2722: unified production cache, persisted decode proofs & auto-idle s
     expect(videoHit.hit).toBe(true);
     expect(actorHit.hit).toBe(true);
     expect(evictedPreview.hit).toBe(false);
+    const promoted = await manager.get({
+      key: 'preview:short-2', projectId: 'ep-1', authorizationScope: 'local',
+      deliverySpecHash: 'preview', dependencyHash: 'dep-p2', pipelineVersion: 'v1', isPreview: false,
+    });
+    expect(promoted).toMatchObject({ hit: true, record: { isPreview: false } });
     // No amount of evicting existing previews can accommodate this preview.
     await expect(manager.put({
       key: 'preview:large', category: 'fla-raster', projectId: 'ep-1', authorizationScope: 'local',
@@ -347,6 +352,13 @@ describe('#2722: unified production cache, persisted decode proofs & auto-idle s
 
     const segBuf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
     await stores.aacSegments.set('seg-1', segBuf);
+    cache.shareExportBudget(async () => ({
+      policy: { profile: 'balanced' }, reservedBytes: DEFAULT_PRODUCTION_CACHE_BYTES - 64,
+    }));
+    await cache.setPolicy({ profile: 'balanced' });
+    await stores.aacSegments.setMany!([{ key: 'preview', bytes: Buffer.alloc(60) }], true);
+    expect(await stores.aacSegments.get('preview', true)).toBeUndefined();
+    expect(await stores.clips.get('clip-1')).not.toBeNull();
     const restoredSeg = await stores.aacSegments.get('seg-1');
     expect(Buffer.isBuffer(restoredSeg)).toBe(true);
     expect(restoredSeg?.equals(segBuf)).toBe(true);

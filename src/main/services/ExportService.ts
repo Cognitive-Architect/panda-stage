@@ -419,7 +419,7 @@ export class ExportService {
   private readonly directDrawingKeysByOwner = new Map<string, Map<string, string>>();
   private readonly loadedDrawingKeyOwners = new Set<string>();
   private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
-  private lastDecodedSegments?: DecodedMp4Segments;
+  private lastDecodedSegments?: { tool: string; segments: DecodedMp4Segments };
   private cacheChange?: Promise<unknown>;
 
 
@@ -2332,10 +2332,11 @@ export class ExportService {
         if (copied === false) throw pictureMismatch;
         const uncached = digest && digest !== this.lastMp4?.edition && digest !== this.previousMp4?.edition;
         const preparingProof = Boolean(protection && (retainingPicture || currentEdition()));
-        const before = (closedStarts || uncached || preparingProof) && currentEdition() && adapter.getProbeIdentity
+        const before = (closedStarts || ((uncached || preparingProof) && currentEdition())) && adapter.getProbeIdentity
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
-          closedStarts, this.lastDecodedSegments, signal,
+          closedStarts, before?.[0] && this.lastDecodedSegments?.tool === before[0]
+            ? this.lastDecodedSegments.segments : undefined, signal,
           !idle && record.drawing?.mode !== 'quiet' && !this.foregroundRequest && !this.foregroundOwnsRenderer &&
           !this.foregroundWork?.() && availableParallelism() >= 6);
         const usesPersistedProof = Boolean(
@@ -2457,6 +2458,7 @@ export class ExportService {
         mixing = (async () => {
           try {
             await adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, mixSignal, {
+              isPreview: Boolean(input.candidate.scope && input.candidate.scope.kind !== 'project'),
               parallel: deferRenderer === true && availableParallelism() >= 6 && record.drawing?.mode !== 'quiet',
               canStartEncoders: () => !this.foregroundOwnsRenderer && !this.foregroundWork?.(active.submittedAt),
               // A queued observation can itself need the video lane to drain. Only wait
@@ -3459,7 +3461,11 @@ export class ExportService {
       // never displace the current cut when switching back to a prior one.
       const verified = record.publishedFileIdentity && stagedIdentity === inspectedEdition?.file ? decoded : undefined;
       if ((!restoredEdition || verified) && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
-        if (inspectedSegments) this.lastDecodedSegments = inspectedSegments;
+        if (inspectedSegments) {
+          this.lastDecodedSegments = inspectedEdition && stagedIdentity === inspectedEdition.file &&
+            (verified || await probeIdentity() === inspectedEdition.tool)
+            ? { tool: inspectedEdition.tool, segments: inspectedSegments } : undefined;
+        }
         this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey: edition ? shortKey : undefined,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };
         const rows = inspectedSegments?.rows ?? verified?.packets;

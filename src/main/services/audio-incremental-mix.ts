@@ -58,8 +58,8 @@ export type NonWavAudioDecoder = (
 ) => Promise<DecodedStereoClip | null>;
 
 export interface PersistentAudioClipStore {
-  get(key: string): Promise<DecodedStereoClip | null>;
-  set(key: string, clip: DecodedStereoClip): Promise<void>;
+  get(key: string, isPreview?: boolean): Promise<DecodedStereoClip | null>;
+  set(key: string, clip: DecodedStereoClip, isPreview?: boolean): Promise<void>;
 }
 
 export interface IncrementalAudioMixCacheOptions {
@@ -71,6 +71,7 @@ export interface IncrementalAudioMixCacheOptions {
 }
 
 export interface MixPlanIncrementallyOptions {
+  readonly isPreview?: boolean;
   /** Optional content-hash map keyed by `clip.sourcePath` (e.g., frozen SHA-256). */
   readonly contentKeys?: ReadonlyMap<string, string>;
   readonly batch?: {
@@ -467,7 +468,7 @@ export class IncrementalAudioMixCache {
       for (const entry of missingAfterRam) {
         signal?.throwIfAborted();
         const persisted = this.persistentClips
-          ? await this.persistentClips.get(entry[0]).catch(() => null)
+          ? await this.persistentClips.get(entry[0], options.isPreview).catch(() => null)
           : null;
         if (persisted) decodedByKey.set(entry[0], persisted);
         else missing.push(entry);
@@ -527,7 +528,7 @@ export class IncrementalAudioMixCache {
       if (this.persistentClips && newlyDecoded.length > 0) {
         for (const [key, clip] of newlyDecoded) {
           if (signal?.aborted) break;
-          await this.persistentClips.set(key, clip).catch(() => undefined);
+          await this.persistentClips.set(key, clip, options.isPreview).catch(() => undefined);
         }
       }
 

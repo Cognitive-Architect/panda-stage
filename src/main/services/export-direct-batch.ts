@@ -452,7 +452,7 @@ export async function runDirectWebCodecsBatch(options: {
   // Match existing segment cache slots + detect same-job identical segments.
   const records = privateCache ? await readSegmentSlots(cacheRoot!) : [];
   const shared = cacheOwner && options.productionCache
-    ? await options.productionCache.open().then(() => options.productionCache, () => undefined) : undefined;
+    ? await options.productionCache.open().then(() => options.productionCache!.budgetBytes > 0 ? options.productionCache : undefined, () => undefined) : undefined;
   const descriptor = (plan: DirectBatchSegmentPlan) => ({
     key: directSegmentKey(cacheOwner!, plan.cacheKey), projectId: cacheOwner!, authorizationScope: cacheOwner!,
     category: 'video-segment' as const, dependencyHash: plan.cacheKey, pipelineVersion: 'direct-segment-v1',
@@ -736,13 +736,30 @@ export async function runDirectWebCodecsBatch(options: {
     const activeDispatchIntervals: Array<{ start: number; end: number }> = [];
     const activeSaveIntervals: Array<{ start: number; end: number }> = [];
 
+    const buffered: Array<{
+      descriptor: ReturnType<typeof descriptor>; payload: Uint8Array;
+      stage: () => Promise<void>; complete: (digest?: string) => void;
+    }> = [];
+    let bufferedBytes = 0;
+    const flushShared = () => {
+      if (!shared || !buffered.length) return;
+      const group = buffered.splice(0);
+      enqueueSaveTask(bufferedBytes, async () => {
+        for (const item of group) await item.stage();
+        const written = await shared.putMany(group).catch(() => []);
+        for (const [i, item] of group.entries()) item.complete(written[i]?.contentSha256);
+      });
+      bufferedBytes = 0;
+    };
     const waitForSaveBudget = async (incomingBytes: number) => {
+      flushShared();
       while (pendingSaveTasks.length > 0 && pendingSaveBytes + incomingBytes > maxPendingSaveBytes) {
         await pendingSaveTasks[0]!.promise;
       }
       if (pendingSaveError !== undefined) throw pendingSaveError;
     };
     const drainPendingSaves = async () => {
+      flushShared();
       while (pendingSaveTasks.length > 0) {
         await pendingSaveTasks[0]!.promise;
       }
@@ -833,31 +850,19 @@ export async function runDirectWebCodecsBatch(options: {
         else remainingWrites--;
       }
       if (!keptInMem || shouldRetain) {
-        if (pendingSaveBytes + segMp4.byteLength > maxPendingSaveBytes) {
+        if (pendingSaveBytes + bufferedBytes + segMp4.byteLength > maxPendingSaveBytes) {
           await waitForSaveBudget(segMp4.byteLength);
         }
         const needsDiskStaging = !keptInMem;
         const slotIndex = item.slot;
         const plan = item.plan;
-        enqueueSaveTask(segMp4.byteLength, async () => {
-          if (needsDiskStaging) {
-            signal.throwIfAborted();
-            await writeFile(segPath, segMp4);
-            writtenSegmentPaths.add(segPath);
-          }
-          if (!shouldRetain) return;
-          let digest: string | undefined;
-          if (shared) {
-            if (signal.aborted) return;
-            const stored = await shared.put(descriptor(plan), segMp4).catch(() => undefined);
-            digest = stored?.contentSha256;
-          } else if (privateCache) {
-            const slotDir = path.join(privateCache, String(slotIndex));
-            if (await ownedFolder(slotDir)) {
-              const checkpoint = new EncodedExportCheckpoint(slotDir, plan.cacheKey, SEGMENT_CACHE_BYTES, cacheOwner, plan.priority);
-              if (await checkpoint.retainBytes(segMp4, signal).catch(() => false)) digest = checkpoint.verifiedDigest;
-            }
-          }
+        const stage = async () => {
+          if (!needsDiskStaging) return;
+          signal.throwIfAborted();
+          await writeFile(segPath, segMp4);
+          writtenSegmentPaths.add(segPath);
+        };
+        const complete = (digest?: string) => {
           row.retention = digest ? 'retained-written' : 'write-failed';
           if (digest) options.verifiedSlot?.({
             shotId: plan.shotId, key: plan.cacheKey, digest,
@@ -869,7 +874,21 @@ export async function runDirectWebCodecsBatch(options: {
               endFrameExclusive: plan.from + plan.count, source: 'retained',
             });
           }
-        });
+        };
+        if (shouldRetain && shared) {
+          buffered.push({ descriptor: descriptor(plan), payload: segMp4, stage, complete });
+          bufferedBytes += segMp4.byteLength;
+          if (idle || buffered.length >= 4 || pendingSaveBytes + bufferedBytes >= maxPendingSaveBytes) flushShared();
+        } else {
+          enqueueSaveTask(segMp4.byteLength, async () => {
+            await stage();
+            if (!shouldRetain || !privateCache) return;
+            const slotDir = path.join(privateCache, String(slotIndex));
+            if (!await ownedFolder(slotDir)) return complete();
+            const checkpoint = new EncodedExportCheckpoint(slotDir, plan.cacheKey, SEGMENT_CACHE_BYTES, cacheOwner, plan.priority);
+            complete(await checkpoint.retainBytes(segMp4, signal).catch(() => false) ? checkpoint.verifiedDigest : undefined);
+          });
+        }
       }
     };
 
@@ -908,8 +927,11 @@ export async function runDirectWebCodecsBatch(options: {
           failure = await stageSegment(segment, cap ?? maxWorkers ?? 1);
           streamed.add(segment.segmentIndex);
           if (pendingSaveBytes >= maxPendingSaveBytes) await waitForSaveBudget(1);
-          yielding ||= Boolean(options.shouldYield?.()) || mode !== options.drawingMode?.() ||
-            (mode === 'balanced' && balancedLimit > 2 && freemem() < 4 * 1024 ** 3);
+          if (mode === 'balanced' && balancedLimit > 2 && freemem() < 4 * 1024 ** 3) {
+            balancedLimit = 2;
+            yielding = true;
+          }
+          yielding ||= Boolean(options.shouldYield?.()) || mode !== options.drawingMode?.();
         }).catch(error => { deliveryError = error; });
         await deliveries;
         return !failure && !deliveryError && !signal.aborted && !yielding;
@@ -947,7 +969,9 @@ export async function runDirectWebCodecsBatch(options: {
       if (deliveryError) throw deliveryError;
       if (batchResult.ok) {
         const count = streamed.size + batchResult.segments.length + (batchResult.unsupportedSegments?.length ?? 0);
-        if (yielding && count > 0 && count < sliceSpecs.length) sliceSpecs.length = count;
+        if ((yielding || (streaming && batchResult.unsupportedSegments?.length)) && count > 0 && count < sliceSpecs.length) {
+          sliceSpecs.length = count;
+        }
         if ((batchResult.streamedCount ?? 0) !== streamed.size || count !== sliceSpecs.length ||
             (streamed.size > 0 && sliceSpecs.filter(spec => streamed.has(spec.segmentIndex)).length !== streamed.size)) failure ??= 'missing-batch-segment';
       }
@@ -1031,6 +1055,13 @@ export async function runDirectWebCodecsBatch(options: {
               await drainPendingSaves();
               await cleanupWrittenSegments();
               return { status: 'fallback', reason: unsupportedReason };
+            }
+            await beforeBatch?.();
+            signal.throwIfAborted();
+            if (!verifyRoute()) {
+              await drainPendingSaves();
+              await cleanupWrittenSegments();
+              return { status: 'fallback', reason: 'route-changed' };
             }
             const fallbackStarted = performance.now();
             const fallbackSeg = await options.renderFallbackSegment(
