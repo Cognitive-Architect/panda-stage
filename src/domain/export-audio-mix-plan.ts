@@ -62,6 +62,7 @@ export function buildFormalExportAudioMixPlan(
     volume: audioClipGain(clip.volume),
     ...(clip.gainEnvelope ? { gainEnvelope: clip.gainEnvelope } : {}),
     ...(clip.playbackRate ? { playbackRate: clip.playbackRate } : {}),
+    ...(clip.preservePitch ? { preservePitch: clip.preservePitch } : {}),
     ...(clip.reverse ? { reverse: clip.reverse } : {}),
     ...(clip.sourceEndMs !== undefined ? { sourceEndMs: clip.sourceEndMs } : {}),
   }));

@@ -1,7 +1,9 @@
-import type { CameraView, EvaluatedPinWarpMesh } from '../../../domain';
+import type { CameraView, EvaluatedPinWarpMesh, VisualLocalRect } from '../../../domain';
+import type { CharacterPropOcclusionSplit } from '../../../domain/selectors/propOcclusionSplit';
 import { rasterizeSvg } from './rasterizeSvg';
 import { resolveLayerCameraTransform } from '../../../domain/shot-camera';
 import { visualHeadGroupRenderTransform } from '../../../domain/selectors/visualParts';
+import { renderFlaGraphicSurface } from '../../features/canvas/flaGraphicCanvasRenderer';
 import type { ActiveSubtitleCaption } from '../../../shared/preview/dialogue-subtitle';
 import type { CaptionArea } from '../../../shared/preview/subtitle-layout';
 import type { DirectExportViewport } from '../../../shared/stage/direct-export-viewport';
@@ -11,7 +13,7 @@ import {
   pinWarpMeshDrawBounds,
   resolvePinWarpDrawPlan,
 } from '../pinWarpCanvas';
-import { buildLocalEffectsCacheKey } from './canDirectPaint';
+import { buildFlaGraphicSignature, buildLocalEffectsCacheKey } from './canDirectPaint';
 import {
   DIRECT_BLEND_MODES,
   DirectEffectsResourcePool,
@@ -23,6 +25,7 @@ import { CachedSubtitlePainter, textBaselineOffset } from './subtitleDirectCanva
 export interface DirectPaintFrameOptions {
   readonly camera?: CameraView | null;
   readonly solidClear?: boolean;
+  readonly cacheBackground?: boolean;
   readonly backgroundColor?: string;
   readonly pixelRatio?: number;
   readonly showStageLabel?: boolean;
@@ -30,6 +33,7 @@ export interface DirectPaintFrameOptions {
   readonly captions?: readonly ActiveSubtitleCaption[];
   readonly captionArea?: CaptionArea;
   readonly defaultAnchorY?: number;
+  readonly occlusionSplit?: CharacterPropOcclusionSplit | null;
 }
 
 interface KonvaTransformLike {
@@ -43,6 +47,76 @@ interface KonvaTransformLike {
   readonly skewY?: number;
   readonly offsetX?: number;
   readonly offsetY?: number;
+}
+
+function transformPointByKonva(
+  x: number,
+  y: number,
+  t: KonvaTransformLike,
+): { readonly x: number; readonly y: number } {
+  let px = x - (t.offsetX ?? 0);
+  let py = y - (t.offsetY ?? 0);
+  px *= t.scaleX ?? 1;
+  py *= t.scaleY ?? 1;
+  if (t.skewX || t.skewY) {
+    const sx = t.skewX ?? 0;
+    const sy = t.skewY ?? 0;
+    const nx = px + sx * py;
+    const ny = sy * px + py;
+    px = nx;
+    py = ny;
+  }
+  const deg = t.rotationDeg ?? t.rotation ?? 0;
+  if (deg) {
+    const rad = (deg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const nx = px * cos - py * sin;
+    const ny = px * sin + py * cos;
+    px = nx;
+    py = ny;
+  }
+  return { x: px + (t.x ?? 0), y: py + (t.y ?? 0) };
+}
+
+function applyLayerTransform(ctx: DirectCanvas2D, projection: KonvaTransformLike, layer: StageRenderLayer) {
+  const { render } = layer;
+  applyKonvaTransform(ctx, projection);
+  if (layer.parentSpace) {
+    const { a, b, c, d, tx, ty } = layer.parentSpace;
+    ctx.transform(a, b, c, d, tx, ty);
+  }
+  // A background uses the layer bounds. Other bitmaps are parts in group space.
+  if ((render.isBackground && layer.visual?.kind !== 'fla-graphic') || !layer.visual) {
+    applyKonvaTransform(ctx, render);
+  } else {
+    const { x, y, rotationDeg, scaleX, scaleY } = render;
+    applyKonvaTransform(ctx, { x, y, rotationDeg, scaleX, scaleY });
+  }
+}
+
+function buildSinglePartRunKey(part: StageRenderPart): string {
+  return JSON.stringify([
+    part.id,
+    part.asset.id,
+    part.asset.sha256 ?? part.sourceUrl,
+    part.drawOrder,
+    part.render.zIndex,
+    part.render.x,
+    part.render.y,
+    part.render.width,
+    part.render.height,
+    part.render.offsetX,
+    part.render.offsetY,
+    part.render.scaleX,
+    part.render.scaleY,
+    part.render.rotationDeg,
+    part.render.skewX ?? 0,
+    part.render.skewY ?? 0,
+    part.render.opacity,
+    part.bitmapSkin ?? null,
+    buildFlaGraphicSignature(part.flaGraphic),
+  ]);
 }
 
 function applyKonvaTransform(ctx: DirectCanvas2D, t: KonvaTransformLike): void {
@@ -277,11 +351,14 @@ class WebGL2PinWarpAccelerator {
  */
 export class DirectStagePainter {
   private mediaGeneration = 0;
+  private background?: { image: CanvasImageSource; key: string; surface?: OffscreenCanvas };
   private readonly imagesByAssetId = new Map<string,
     | { image: ImageBitmap; owned: true; url?: string }
     | { image: CanvasImageSource; owned: false; url?: undefined }
   >();
-  private readonly effectsPool = new DirectEffectsResourcePool(64);
+  private readonly imageSourceMap = new Map<string, CanvasImageSource>();
+  private readonly prevPartKeysByLayerId = new Map<string, Map<string, string>>();
+  private readonly effectsPool = new DirectEffectsResourcePool(128);
   private readonly subtitles = new CachedSubtitlePainter(32);
   private readonly webglPinWarp = new WebGL2PinWarpAccelerator();
 
@@ -289,6 +366,7 @@ export class DirectStagePainter {
     if (this.imagesByAssetId.get(assetId)?.image === source) return;
     this.releaseAsset(assetId);
     this.imagesByAssetId.set(assetId, { image: source, owned: false });
+    this.imageSourceMap.set(assetId, source);
   }
 
   /**
@@ -305,6 +383,7 @@ export class DirectStagePainter {
       if (this.imagesByAssetId.get(id)?.image !== source) {
         this.releaseAsset(id);
         this.imagesByAssetId.set(id, { image: source, owned: false });
+        this.imageSourceMap.set(id, source);
       }
     }
   }
@@ -312,14 +391,24 @@ export class DirectStagePainter {
   private releaseAsset(assetId: string): void {
     const asset = this.imagesByAssetId.get(assetId);
     if (!asset) return;
+    if (this.background?.image === asset.image) this.background = undefined;
     this.imagesByAssetId.delete(assetId);
+    this.imageSourceMap.delete(assetId);
     this.webglPinWarp.releaseTexture(asset.image);
     if (asset.owned) asset.image.close();
     this.effectsPool.clear();
+    this.prevPartKeysByLayerId.clear();
   }
 
   hasAsset(assetId: string): boolean {
     return this.imagesByAssetId.has(assetId);
+  }
+
+  hasPartAssets(part: StageRenderPart): boolean {
+    if (part.flaGraphic) {
+      return part.flaGraphic.resourceAssetIds.every((id) => this.imagesByAssetId.has(id));
+    }
+    return this.imagesByAssetId.has(part.asset.id);
   }
 
   private async decodeAsset(assetId: string, data: Blob | Promise<Blob>, url?: string): Promise<void> {
@@ -333,6 +422,7 @@ export class DirectStagePainter {
         return;
       }
       this.imagesByAssetId.set(assetId, { image, owned: true, url });
+      this.imageSourceMap.set(assetId, image);
     } catch (error) {
       if (generation === this.mediaGeneration) throw error;
     }
@@ -371,6 +461,51 @@ export class DirectStagePainter {
         await this.decodeAsset(assetId, fetch(url).then((response) => response.blob()), url);
       }),
     );
+  }
+
+  /** Feed plain bitmap layers to the software encoder in existing stage order.
+   * Return false for the entire frame if any layer needs normal canvas drawing. */
+  tryPaintBitmaps(
+    ctx: OffscreenCanvasRenderingContext2D, model: StageRenderModel, options: DirectPaintFrameOptions,
+    target: { draw(image: CanvasImageSource, x: number, y: number, width: number, height: number, background: boolean): boolean },
+  ): boolean {
+    const view = options.directOutput;
+    const split = options.occlusionSplit;
+    if (!view || view.x || view.y || view.fill || options.showStageLabel || options.pixelRatio ||
+        split?.frontOverlaysAfterPropId.size || split?.hiddenPartIdsByCharacterId.size ||
+        Math.abs(view.scale * model.width - view.width) > 1e-6 ||
+        Math.abs(view.scale * model.height - view.height) > 1e-6) return false;
+
+    // A rotated or layered foreground needs the full canvas. Resolve the
+    // whole stack before spending any time rasterizing its background.
+    const images: Parameters<typeof target.draw>[] = [];
+    for (const layer of model.layers) {
+      const { render, parts, visual } = layer;
+      if (!render.visible || render.opacity <= 0) continue;
+      const part = parts[0];
+      const first = images.length === 0;
+      if (render.opacity !== 1 || render.isBackground !== first || visual?.kind !== 'ordinary-image' ||
+          layer.coverageMask || layer.visualEffects || visual.compositionCrop || visual.headGroup ||
+          !part || parts.length !== 1 || !part.render.visible || part.render.opacity !== 1 ||
+          part.bitmapSkin || part.flaGraphic ||
+          resolvePinWarpDrawPlan(layer, visual, { isBackground: first }).kind !== 'plain') return false;
+      const image = this.imagesByAssetId.get(part.asset.id)?.image;
+      const projection = resolveLayerCameraTransform(layer, options.camera ?? undefined, model.width, model.height);
+      if (!image || !projection) return false;
+      ctx.setTransform(view.scale, 0, 0, view.scale, 0, 0);
+      applyLayerTransform(ctx, projection, layer);
+      if (!first) applyKonvaTransform(ctx, part.render);
+      const { a, b, c, d, e, f } = ctx.getTransform();
+      const bounds = first ? render : part.render;
+      if (b || c || a <= 0 || d <= 0) return false;
+      images.push([image, e, f, a * bounds.width, d * bounds.height, first]);
+    }
+    if (!images.length) return false;
+    for (const image of images) if (!target.draw(...image)) return false;
+    const subtitle = options.captions?.length && this.subtitles.overlay(
+      model.width, model.height, options.captions, options.captionArea, options.defaultAnchorY, view.scale);
+    return !subtitle || target.draw(subtitle.canvas, subtitle.offsetX * view.scale, subtitle.offsetY * view.scale,
+      subtitle.width * view.scale, subtitle.height * view.scale, false);
   }
 
   /** Paint one complete StageRenderModel frame directly onto the target surface in a single pass. */
@@ -429,8 +564,32 @@ export class DirectStagePainter {
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, model.width, model.height);
     }
+    const occlusionSplit = options.occlusionSplit ?? null;
+    const layerById = occlusionSplit && occlusionSplit.frontOverlaysAfterPropId.size > 0
+      ? new Map(model.layers.map((item) => [item.id, item]))
+      : null;
     for (const layer of model.layers) {
-      this.paintLayer(ctx, layer, model, options.camera ?? null);
+      const hiddenPartIds = occlusionSplit?.hiddenPartIdsByCharacterId.get(layer.id);
+      this.paintLayer(ctx, layer, model, options.camera ?? null, hiddenPartIds, undefined, options.cacheBackground);
+      const frontOverlays = occlusionSplit?.frontOverlaysAfterPropId.get(layer.id);
+      if (frontOverlays && layerById) {
+        for (const overlay of frontOverlays) {
+          const charLayer = layerById.get(overlay.characterLayerId);
+          if (!charLayer?.visual || !charLayer.render.visible) continue;
+          const overlayParts = charLayer.parts.filter(
+            (part) => Boolean(part.characterPartId && overlay.characterPartIds.has(part.characterPartId)),
+          );
+          if (overlayParts.length === 0) continue;
+          this.paintLayer(
+            ctx,
+            { ...charLayer, parts: overlayParts },
+            model,
+            options.camera ?? null,
+            undefined,
+            `${charLayer.id}:thumb-front:${layer.id}`,
+          );
+        }
+      }
     }
     ctx.restore();
 
@@ -463,17 +622,48 @@ export class DirectStagePainter {
     }
   }
 
+  // The output clip stays on the destination. Cache only the projected
+  // image, never a composite containing actors, captions or other layers.
+  private paintBackground(ctx: DirectCanvas2D, image: CanvasImageSource, width: number, height: number): boolean {
+    const { a, b, c, d, e, f } = ctx.getTransform();
+    const { width: w, height: h } = ctx.canvas;
+    const key = [w, h, width, height, a, b, c, d, e, f].join(',');
+    const prior = this.background;
+    if (!prior || prior.image !== image || prior.key !== key) {
+      this.background = { image, key };
+      return false;
+    }
+    // A moving camera pays no extra rasterization. Only the second
+    // identical projection creates a single output-sized backing store.
+    if (!prior.surface) {
+      try {
+        const surface = new OffscreenCanvas(w, h);
+        const local = surface.getContext('2d');
+        if (!local) return false;
+        local.setTransform(a, b, c, d, e, f);
+        local.drawImage(image, 0, 0, width, height);
+        prior.surface = surface;
+      } catch { return false; }
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(prior.surface, 0, 0);
+    return true;
+  }
+
   private paintLayer(
     ctx: DirectCanvas2D,
     layer: StageRenderLayer,
     model: StageRenderModel,
     camera: CameraView | null,
+    hiddenPartIds?: ReadonlySet<string>,
+    cacheLayerIdOverride?: string,
+    cacheBackground = false,
   ): void {
     const render = layer.render;
     if (!render.visible || render.opacity <= 0) return;
     if (layer.coverageMask?.role === 'mask-layer') return;
     const primaryPart = layer.parts[0];
-    if (!primaryPart) return;
+    if (!primaryPart && !layer.visual?.flaGraphic) return;
     const projection = resolveLayerCameraTransform(layer, camera ?? undefined, model.width, model.height);
     if (!projection) return;
 
@@ -483,31 +673,22 @@ export class DirectStagePainter {
     const pinWarp = pinWarpPlan.kind === 'pin-warp' ? pinWarpPlan.mesh : null;
 
     ctx.save();
-    applyKonvaTransform(ctx, projection);
-    if (layer.parentSpace) {
-      const { a, b, c, d, tx, ty } = layer.parentSpace;
-      ctx.transform(a, b, c, d, tx, ty);
-    }
+    applyLayerTransform(ctx, projection, layer);
 
-    if (render.isBackground || !layer.visual) {
-      const img = this.imagesByAssetId.get(primaryPart.asset.id)?.image;
+    if ((render.isBackground && layer.visual?.kind !== 'fla-graphic') || !layer.visual) {
+      const img = primaryPart ? this.imagesByAssetId.get(primaryPart.asset.id)?.image : undefined;
       if (img) {
-        applyKonvaTransform(ctx, render);
         ctx.globalAlpha *= render.opacity;
-        ctx.drawImage(img, 0, 0, render.width, render.height);
+        if (!(cacheBackground && render.isBackground && ctx.globalAlpha === 1 &&
+            this.paintBackground(ctx, img, render.width, render.height))) {
+          ctx.drawImage(img, 0, 0, render.width, render.height);
+        }
       }
       ctx.restore();
       return;
     }
 
-    // Layer group transform (x, y, rotation, scale) — parts live in local coordinates.
-    applyKonvaTransform(ctx, {
-      x: render.x,
-      y: render.y,
-      rotationDeg: render.rotationDeg,
-      scaleX: render.scaleX,
-      scaleY: render.scaleY,
-    });
+
     if (layer.visual.explicitCompositionCrop && layer.visual.compositionCrop) {
       const crop = layer.visual.compositionCrop;
       ctx.beginPath();
@@ -515,7 +696,68 @@ export class DirectStagePainter {
       ctx.clip();
     }
 
-    const visibleParts = layer.parts
+    const structuredVisual = layer.visual.flaGraphic;
+    if (structuredVisual) {
+      const fx = layer.visualEffects;
+      const rendered = renderFlaGraphicSurface(structuredVisual, this.imageSourceMap);
+      if (rendered) {
+        const sourceClip =
+          layer.visual.compositionCrop && !layer.visual.explicitCompositionCrop
+            ? layer.visual.compositionCrop
+            : null;
+        if (sourceClip) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(sourceClip.x, sourceClip.y, sourceClip.width, sourceClip.height);
+          ctx.clip();
+        }
+        try {
+          if (fx) {
+            if (!structuredVisual.resourceAssetIds.every((id) => this.hasAsset(id))) {
+              ctx.restore();
+              return;
+            }
+            const cacheKey = buildLocalEffectsCacheKey(layer, null);
+            const cached = this.effectsPool.renderAndCacheLocal(cacheKey, rendered.rect, fx, (localCtx) => {
+              localCtx.drawImage(
+                rendered.canvas,
+                rendered.rect.x,
+                rendered.rect.y,
+                rendered.rect.width,
+                rendered.rect.height,
+              );
+            });
+            if (cached) {
+              ctx.globalAlpha *= render.opacity;
+              if (fx.blend && fx.blend !== 'normal') {
+                ctx.globalCompositeOperation = DIRECT_BLEND_MODES[fx.blend];
+              }
+              ctx.drawImage(cached.canvas, cached.offsetX, cached.offsetY);
+            }
+          } else {
+            ctx.globalAlpha *= render.opacity;
+            ctx.drawImage(
+              rendered.canvas,
+              rendered.rect.x,
+              rendered.rect.y,
+              rendered.rect.width,
+              rendered.rect.height,
+            );
+          }
+        } finally {
+          if (sourceClip) ctx.restore();
+        }
+        ctx.restore();
+        return;
+      }
+      // Baked FLA Graphic frames without structureFrame/instanceColor return null
+      // from renderFlaGraphicSurface and fall through to orderedParts (matching StageRenderer).
+    }
+
+    const sourceParts = hiddenPartIds
+      ? layer.parts.filter((part) => !(part.characterPartId && hiddenPartIds.has(part.characterPartId)))
+      : layer.parts;
+    const visibleParts = sourceParts
       .filter((p) => p.render.visible && p.render.opacity > 0)
       .sort((a, b) => (a.render.zIndex - b.render.zIndex) || (a.drawOrder - b.drawOrder));
     if (visibleParts.length === 0) {
@@ -527,17 +769,20 @@ export class DirectStagePainter {
     const needsLocalCache =
       Boolean(fx) ||
       (visibleParts.length > 1 && render.opacity < 1);
+    const cacheLayerId = cacheLayerIdOverride ?? layer.id;
 
     if (needsLocalCache) {
       // A first decode does not replace an existing bitmap. Never cache a partial composite.
-      if (visibleParts.some(part => !this.hasAsset(part.asset.id))) {
+      if (visibleParts.some((part) => !this.hasPartAssets(part))) {
         ctx.restore();
         return;
       }
       const bounds = pinWarp ? pinWarpMeshDrawBounds(pinWarp) : layer.visual.combinedLocalBounds;
-      const cacheKey = buildLocalEffectsCacheKey(layer, pinWarp);
+      const cacheKey = cacheLayerIdOverride
+        ? `${cacheLayerIdOverride}:${buildLocalEffectsCacheKey({ ...layer, parts: visibleParts }, pinWarp)}`
+        : buildLocalEffectsCacheKey({ ...layer, parts: visibleParts }, pinWarp);
       const cached = this.effectsPool.renderAndCacheLocal(cacheKey, bounds, fx, (localCtx) => {
-        this.paintPartsLocal(localCtx, layer, visibleParts, pinWarp);
+        this.paintPartsLocal(localCtx, layer, visibleParts, pinWarp, cacheLayerId, false);
       });
       if (cached) {
         ctx.globalAlpha *= render.opacity;
@@ -548,9 +793,140 @@ export class DirectStagePainter {
       }
     } else {
       ctx.globalAlpha *= render.opacity;
-      this.paintPartsLocal(ctx, layer, visibleParts, pinWarp);
+      // Avoid 1x local pre-composite blur when outer transform (camera zoom / layer scale) upscales significantly.
+      const effectiveScale = Math.max(
+        Math.abs(projection.scaleX ?? 1) * Math.abs(render.scaleX),
+        Math.abs(projection.scaleY ?? 1) * Math.abs(render.scaleY),
+      );
+      const allowStaticRun = render.opacity === 1 && effectiveScale <= 1.05;
+      this.paintPartsLocal(ctx, layer, visibleParts, pinWarp, cacheLayerId, allowStaticRun);
     }
     ctx.restore();
+  }
+
+  private computePartLocalBounds(part: StageRenderPart): VisualLocalRect | null {
+    let rect: VisualLocalRect;
+    if (part.flaGraphic) {
+      const rendered = renderFlaGraphicSurface(part.flaGraphic, this.imageSourceMap);
+      if (!rendered) return null;
+      rect = {
+        x: rendered.rect.x + part.flaGraphic.canvas.width / 2,
+        y: rendered.rect.y + part.flaGraphic.canvas.height / 2,
+        width: rendered.rect.width,
+        height: rendered.rect.height,
+      };
+    } else if (part.bitmapSkin) {
+      return pinWarpMeshDrawBounds(part.bitmapSkin);
+    } else {
+      rect = { x: 0, y: 0, width: part.render.width, height: part.render.height };
+    }
+    const corners = [
+      transformPointByKonva(rect.x, rect.y, part.render),
+      transformPointByKonva(rect.x + rect.width, rect.y, part.render),
+      transformPointByKonva(rect.x, rect.y + rect.height, part.render),
+      transformPointByKonva(rect.x + rect.width, rect.y + rect.height, part.render),
+    ];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const pt of corners) {
+      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return null;
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const width = maxX - minX;
+    const height = maxY - minY;
+    if (!(width > 0 && height > 0 && width <= 4096 && height <= 4096)) return null;
+    return { x: minX, y: minY, width, height };
+  }
+
+  private paintPartsWithStaticRunCache(
+    ctx: DirectCanvas2D,
+    cacheLayerId: string,
+    orderedParts: readonly StageRenderPart[],
+  ): void {
+    const prevKeys = this.prevPartKeysByLayerId.get(cacheLayerId);
+    const nextKeys = new Map<string, string>();
+    const partKeys: string[] = [];
+    for (const part of orderedParts) {
+      const key = buildSinglePartRunKey(part);
+      partKeys.push(key);
+      nextKeys.set(part.id, key);
+    }
+    this.prevPartKeysByLayerId.set(cacheLayerId, nextKeys);
+
+    if (!prevKeys || orderedParts.length < 3) {
+      for (const part of orderedParts) {
+        this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
+      }
+      return;
+    }
+
+    let i = 0;
+    while (i < orderedParts.length) {
+      const part = orderedParts[i]!;
+      const isStable = prevKeys.get(part.id) === partKeys[i] && this.hasPartAssets(part);
+      if (!isStable) {
+        this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
+        i++;
+        continue;
+      }
+      let j = i + 1;
+      while (
+        j < orderedParts.length &&
+        prevKeys.get(orderedParts[j]!.id) === partKeys[j] &&
+        this.hasPartAssets(orderedParts[j]!)
+      ) {
+        j++;
+      }
+      const runLen = j - i;
+      if (runLen >= 2) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        let validBounds = true;
+        for (let k = i; k < j; k++) {
+          const b = this.computePartLocalBounds(orderedParts[k]!);
+          if (!b) {
+            validBounds = false;
+            break;
+          }
+          if (b.x < minX) minX = b.x;
+          if (b.y < minY) minY = b.y;
+          if (b.x + b.width > maxX) maxX = b.x + b.width;
+          if (b.y + b.height > maxY) maxY = b.y + b.height;
+        }
+        const width = maxX - minX;
+        const height = maxY - minY;
+        if (validBounds && width > 0 && height > 0 && width <= 4096 && height <= 4096) {
+          const runKey = `static-run:${cacheLayerId}:${partKeys.slice(i, j).join('|')}`;
+          const runParts = orderedParts.slice(i, j);
+          const cached = this.effectsPool.renderAndCacheLocal(
+            runKey,
+            { x: minX, y: minY, width, height },
+            undefined,
+            (localCtx) => {
+              for (const p of runParts) {
+                this.paintSinglePart(localCtx, p, p.bitmapSkin ?? null);
+              }
+            },
+          );
+          if (cached) {
+            ctx.drawImage(cached.canvas, cached.offsetX, cached.offsetY);
+            i = j;
+            continue;
+          }
+        }
+      }
+      for (let k = i; k < j; k++) {
+        this.paintSinglePart(ctx, orderedParts[k]!, orderedParts[k]!.bitmapSkin ?? null);
+      }
+      i = j;
+    }
   }
 
   private paintPartsLocal(
@@ -558,6 +934,8 @@ export class DirectStagePainter {
     layer: StageRenderLayer,
     orderedParts: readonly StageRenderPart[],
     pinWarp: EvaluatedPinWarpMesh | null,
+    cacheLayerId: string,
+    allowStaticRunCache: boolean,
   ): void {
     // Non-explicit compositionCrop clips source pixels before spatial effects (matching StageRenderer sourceClip).
     const sourceClip =
@@ -574,15 +952,26 @@ export class DirectStagePainter {
       const headGroup = layer.visual?.headGroup ?? null;
       if (headGroup && headGroup.partIds.length > 0 && !pinWarp) {
         const headSet = new Set(headGroup.partIds);
-        for (const part of orderedParts) {
-          if (!headSet.has(part.id)) this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
+        const bodyParts = orderedParts.filter((part) => !headSet.has(part.id));
+        const headParts = orderedParts.filter((part) => headSet.has(part.id));
+        if (allowStaticRunCache) {
+          this.paintPartsWithStaticRunCache(ctx, `${cacheLayerId}:body`, bodyParts);
+        } else {
+          for (const part of bodyParts) this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
         }
         ctx.save();
         applyKonvaTransform(ctx, visualHeadGroupRenderTransform(headGroup));
-        for (const part of orderedParts) {
-          if (headSet.has(part.id)) this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
+        if (allowStaticRunCache) {
+          this.paintPartsWithStaticRunCache(ctx, `${cacheLayerId}:head`, headParts);
+        } else {
+          for (const part of headParts) this.paintSinglePart(ctx, part, part.bitmapSkin ?? null);
         }
         ctx.restore();
+        return;
+      }
+
+      if (allowStaticRunCache && !pinWarp) {
+        this.paintPartsWithStaticRunCache(ctx, cacheLayerId, orderedParts);
         return;
       }
 
@@ -599,6 +988,22 @@ export class DirectStagePainter {
     part: StageRenderPart,
     mesh: EvaluatedPinWarpMesh | null,
   ): void {
+    if (part.flaGraphic) {
+      const partCanvas = renderFlaGraphicSurface(part.flaGraphic, this.imageSourceMap);
+      if (!partCanvas) return;
+      ctx.save();
+      ctx.globalAlpha *= part.render.opacity;
+      applyKonvaTransform(ctx, part.render);
+      ctx.drawImage(
+        partCanvas.canvas,
+        partCanvas.rect.x + part.flaGraphic.canvas.width / 2,
+        partCanvas.rect.y + part.flaGraphic.canvas.height / 2,
+        partCanvas.rect.width,
+        partCanvas.rect.height,
+      );
+      ctx.restore();
+      return;
+    }
     const img = this.imagesByAssetId.get(part.asset.id)?.image;
     if (!img) return;
     ctx.save();
@@ -619,8 +1024,16 @@ export class DirectStagePainter {
     ctx.restore();
   }
 
+  clearBackground(): void {
+    this.background = undefined;
+  }
+
   clearCaches(retainEffects = false): void {
-    if (!retainEffects) this.effectsPool.clear();
+    this.clearBackground();
+    if (!retainEffects) {
+      this.effectsPool.clear();
+      this.prevPartKeysByLayerId.clear();
+    }
     this.subtitles.clear();
   }
 

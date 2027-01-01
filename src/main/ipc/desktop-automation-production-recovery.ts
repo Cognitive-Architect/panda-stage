@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { MAX_EPISODE_PREPARATION_ITEMS } from '../../shared/episode-production';
 import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionRecoveryBlocker, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import type { DirectorUnitRevision } from '../../shared/desktop-automation-revision-api';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
@@ -87,7 +88,7 @@ const rejectedPreparation = z.strictObject({
   preparedMedia: z.array(z.strictObject({
     key: z.string().max(64), kind: z.enum(['image', 'audio', 'video']), sha256: z.hash('sha256'),
     durationMs: z.int().positive().optional(),
-  })).max(100),
+  })).max(MAX_EPISODE_PREPARATION_ITEMS),
   gaps: z.strictObject({
     missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string().max(64)),
     unverifiedAuthorizationRefs: z.array(z.int().min(1).max(128)).max(128).optional(),

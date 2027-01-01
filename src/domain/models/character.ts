@@ -1,3 +1,4 @@
+import { ActorFaceCalibrationProfileSchema } from './face-calibration';
 import { ActionReferenceSourceSchema } from './actionReference';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import {
@@ -1360,6 +1361,9 @@ function validateCharacterBitmapSkins(
 }
 
 const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safeExtend({
+  faceCalibration: ActorFaceCalibrationProfileSchema.extend({
+    installedPose: z.string().min(1).max(128).optional(),
+  }).optional(),
   riglessAppearance: RiglessCharacterAppearanceSchema.optional(),
   borrowedRig: BorrowedRigSchema.optional(),
   bodyPoses: bodyPoseLibrary(CharacterBodyPoseSchema),

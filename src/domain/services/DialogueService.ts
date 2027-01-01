@@ -1,3 +1,4 @@
+import { isValidatedBatchSnapshot, markValidatedBatchSnapshot } from '../editor-project-edit';
 import { assertShotEditable } from '../models/shotFinal';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { isAutomaticSpeechDisabled, SpeechArrangementSchema, SpeechPerformanceSchema, type SpeechArrangement } from '../models/speechPerformance';
@@ -1862,8 +1863,13 @@ export class DialogueService {
       updatedAt: this.now().toISOString(),
       createdAt: project.createdAt,
     };
-    const local = this.ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
-    return local ?? ProjectSchema.parse(proposed);
+    const inBatch = isValidatedBatchSnapshot(project);
+    const local = (this.ownsValidatedSnapshot?.(project) || inBatch)
+      ? tryParseProjectShotEdit(project, proposed)
+      : null;
+    const validated = local ?? ProjectSchema.parse(proposed);
+    if (inBatch) markValidatedBatchSnapshot(validated);
+    return validated;
   }
 
   private shot(project: Project, shotId: string): Shot {

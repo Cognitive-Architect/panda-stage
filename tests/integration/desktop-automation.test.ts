@@ -925,6 +925,7 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     request: vi.fn((request: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand) => ({
       ok: true as const, data: { status: 'completed', jobId: request.jobId, shotId: request.shotId, snapshotId: 'frozen',
         projectId, instanceId: 3, revision: 10, outputPath: dir,
+        ...(request.qa?.reviewedKeys?.length && { delivery: 'review-reuse', qa: { pendingCount: 0 } }),
         frames: [{ path: pngPath, frameIndex: 12, shotTimeMs: 500, state: { camera: null } }],
         milestones: [{ timeMs: 500, reasons: ['dialogue-start'] }],
       },
@@ -942,6 +943,7 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     expect(storyboard).toMatchObject({ ok: true, data: { frameCount: 2, allSucceeded: true } });
     expect(frameObservation.request.mock.calls.map(([request]) => [request.shotId, request.expectedRevision, request.samples]))
       .toEqual(shotIds.map(id => [id, 10, { kind: 'milestones', limit: 4 }]));
+
     expect(await readFile(storyboard.data.indexPath, 'utf8')).toContain('dialogue-start');
     const manifest = JSON.parse(await readFile(storyboard.data.manifestPath, 'utf8'));
     expect(manifest.shots).toMatchObject(shotIds.map(shotId => ({
@@ -1016,5 +1018,9 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     expect(await readFile(path.join(path.dirname(partial.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
     expect(await readFile(partial.data.indexPath, 'utf8')).toContain('href="frame-1.png"');
 
+    const delta = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+      session, expectedRevision: 10, shotIds, qaByShot: { [shotIds[0]!]: { reviewedKeys: ['a'.repeat(64)] } },
+    }));
+    expect(delta.data).toMatchObject({ frameCount: 1, reusedShots: 1, fullReviewMs: null, pendingShots: [shotIds[1]] });
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });

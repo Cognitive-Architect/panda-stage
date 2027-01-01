@@ -839,6 +839,89 @@ it.each([false, true])('assembles only ordered RGB parts and forgets cancelled o
   }
 });
 
+it('keeps only a short direct retake window and gives it up under memory pressure', async () => {
+  vi.useFakeTimers();
+  let enough = true;
+  const manager = new HiddenWindowManager({ formalReuseIdleMs: 600_000, canKeepRetake: () => enough });
+  const project = buildProject();
+  const frames = [{ frameIndex: 0, shotId: project.shots[0]!.id, timeMs: 0, shotLocalTimeMs: 0 }];
+  const deliver = async (retain: boolean) => {
+    const jobId = randomUUID();
+    const ready = manager.prepareJob('formal');
+    manager.markReady(42);
+    await ready;
+    const batch = manager.encodeDirectVideoBatch({ project, cameraMode: 'static', renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+      media: [], jobId, bitrateKbps: 4800, segments: [{ segmentIndex: 0, frames }] });
+    await Promise.resolve();
+    const request = FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)![1];
+    expect(request).toMatchObject({ project, media: [], jobId });
+    const codec = 'avc1.42001F';
+    manager.markVideoBatchEncoded(42, {
+      jobId, requestId: request.requestId, ok: true, workerCount: 1, hardwareAccelerated: false, codec,
+      paintMs: 1, encodeMs: 1, segments: [{ segmentIndex: 0, avcC: new Uint8Array(11), hardwareAccelerated: false,
+        codec, totalFrames: 1, uniqueFrames: 1, paintedFrames: 1, chunks: new Uint8Array(1),
+        chunkSizes: [1], chunkFlags: [1], chunkRepeatCounts: [1] }],
+    });
+    await batch;
+    manager.releaseJob(jobId, retain);
+  };
+  try {
+    await deliver(true);
+    await vi.advanceTimersByTimeAsync(8_000);
+    const warm = manager.getWindow();
+    expect(warm).not.toBeNull();
+    await deliver(true);
+    expect(manager.getWindow()).toBe(warm);
+    enough = false;
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(manager.getWindow()).toBeNull();
+    const queued = manager.beginBoundedFormalReuse();
+    await deliver(true);
+    queued();
+    expect(manager.getWindow()).toBeNull();
+    enough = true;
+    await deliver(true);
+    const borrowed = manager.beginBoundedFormalReuse();
+    await manager.prepareJob('formal');
+    const jobId = randomUUID();
+    const load = manager.loadFormal({ jobId, cameraMode: 'static', project, media: [] });
+    manager.markFormalLoaded(42, { jobId, acknowledged: true });
+    await load;
+    manager.releaseJob(jobId);
+    borrowed();
+    expect(manager.getWindow()).toBeNull();
+    await deliver(true);
+    await vi.advanceTimersByTimeAsync(14_000);
+    const observation = manager.beginBoundedFormalReuse();
+    observation.touch();
+    observation();
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(manager.getWindow()).toBeNull();
+    await deliver(false);
+    expect(manager.getWindow()).toBeNull();
+
+    await deliver(true);
+    await vi.advanceTimersByTimeAsync(14_000);
+    const audio = manager.encodeAacAudio(new Uint8Array(8), 48_000, 2, 192_000);
+    const { requestId } = FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)![1];
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(manager.getWindow()).not.toBeNull();
+    manager.markAacEncoded(42, { requestId, ok: true, sampleRate: 48_000, channels: 2,
+      audioSpecificConfig: new Uint8Array([17, 144]), sampleDurations: [1024], sampleSizes: [1], payload: new Uint8Array(1) });
+    expect(await audio).toMatchObject({ ok: true });
+    expect(manager.getWindow()).toBeNull();
+
+    await deliver(true);
+    const cancellation = new AbortController();
+    const aborted = manager.encodeAacAudio(new Uint8Array(8), 48_000, 2, 192_000, cancellation.signal);
+    enough = false;
+    await vi.advanceTimersByTimeAsync(1_001);
+    cancellation.abort();
+    expect(await aborted).toBeNull();
+    expect(manager.getWindow()).toBeNull();
+  } finally { manager.close(); vi.useRealTimers(); }
+});
+
 it('retains the warm formal window for a configured formalReuseIdleMs duration', async () => {
   vi.useFakeTimers();
   const manager = new HiddenWindowManager({ formalReuseIdleMs: 60_000 });

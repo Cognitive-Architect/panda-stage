@@ -773,6 +773,28 @@ it.each(['downgrade', 'project-only', 'retarget'])('rechecks a prepared source a
   });
 });
 
+it('recovers a full 512-source preparation at the same limit used for submission', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, output }) => {
+    const operationId = randomUUID(), hash = 'a'.repeat(64);
+    const preparedMedia = Array.from({ length: 512 }, (_, i) => ({
+      key: 'voice' + i, kind: 'audio' as const, sha256: createHash('sha256').update(String(i)).digest('hex'), durationMs: 1000 + i,
+    }));
+    const media = Object.fromEntries(preparedMedia.map(item => [item.key, action.media.voice!]));
+    const recordings = Object.fromEntries(preparedMedia.map((item, i) => [i + 1, item.key]));
+    const command = { name: 'episode.compile', mode: 'create', sessionId: randomUUID(), operationId,
+      action: { ...action, media, recordings, castSource: { projectRoot: root, projectId: randomUUID(), sha256: hash },
+        reusePreparationOperationId: randomUUID() } };
+    expect(EpisodeCompileCreateCommand.safeParse(command).success).toBe(true);
+    expect(EpisodeCompileCreateCommand.safeParse({ ...command, action: { ...command.action,
+      media: { ...media, extra: action.media.voice } } }).success).toBe(false);
+    const store = createProductionRecoveryStore(root).episodeCompile;
+    await store.reserve({ version: 1, operationId, hash, destination: output, kind: 'compile' });
+    await store.retainRejected(operationId, hash, output, { preparedMedia, gaps: { missingRecordings: [], shotKeys: ['first'] } });
+    const reopened = await createProductionRecoveryStore(root).episodeCompile.read(operationId);
+    expect(reopened?.rejected?.preparedMedia).toEqual(preparedMedia);
+  });
+});
+
 it('recalls a strict rejection and reuses only measured recordings of the exact version after restart', async () => {
   await withCompileRecoveryFixture(async ({ source, action, submit, settle, restart, status, output }) => {
     const voice = path.join(source, '旁白.mp3'), bytes = await readFile('tests/fixtures/assets/熊猫 声音.mp3');

@@ -1,4 +1,5 @@
 import { EpisodeProductionService } from './services/EpisodeProductionService';
+import { ProductionCacheManager } from './services/ProductionCacheManager';
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem, tmpdir } from 'node:os';
@@ -112,6 +113,7 @@ import { FlaSoundService } from './services/FlaSoundService';
 import { registerFlaImportIpcHandlers } from './ipc/register-fla-import-ipc-handlers';
 import { FlaAssetCommitService } from './services/FlaAssetCommitService';
 import { FlaStaticSnapshotRenderSession } from './services/fla-static-snapshot-render-session';
+import { createResvgFlaRasterizer } from './services/fla-resvg-rasterizer';
 import { FlaStaticSnapshotWindowManager } from './services/fla-static-snapshot-window-manager';
 import { FlaStaticSnapshotCommitService } from './services/FlaStaticSnapshotCommitService';
 import { registerFlaStaticSnapshotIpcHandlers } from './ipc/register-fla-static-snapshot-ipc-handlers';
@@ -130,7 +132,13 @@ import { ExportPreparationService, type ExportPreparationServiceOptions } from '
 import { deliveryProcessor, derivativeExtension } from './services/delivery-processor';
 import { claimQueueProfile, ExportQueue, exportQueueForegroundBlocked } from './services/ExportQueue';
 import { ExportQueueStore } from './services/ExportQueueStore';
-import { idleRenderer, IdleRenderService, LOW_IDLE_DISK_BYTES } from './services/IdleRenderService';
+import {
+  ADAPTIVE_IDLE_MEMORY_PAUSE_BYTES,
+  ADAPTIVE_IDLE_MEMORY_START_BYTES,
+  idleRenderer,
+  IdleRenderService,
+  LOW_IDLE_DISK_BYTES,
+} from './services/IdleRenderService';
 import { ArsenalForegroundActivity, bindArsenalForegroundWindowActivity } from './services/ArsenalForegroundActivity';
 import { buildRenderableTargetCatalog } from './services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-snapshot-media-resolver';
@@ -139,6 +147,7 @@ let mainWindow: BrowserWindow | null = null;
 let quitting = false;
 const hiddenWindowManager = new HiddenWindowManager({
   formalReuseIdleMs: 10 * 60_000,
+  canKeepRetake: () => freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
 });
 const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.
@@ -440,6 +449,11 @@ async function initialize(): Promise<void> {
   // The observation service leases the same formal renderer. Share only its
   // bounded, proven raster cache, never either service's job/output state.
   const publishedVisuals = new ExportVisualCache();
+  // Temporary/sandboxed profiles can still work without persistent reuse.
+  let productionCache: ProductionCacheManager | undefined;
+  try {
+    productionCache = new ProductionCacheManager({ rootDir: path.join(app.getPath('userData'), 'production-cache') });
+  } catch { /* unavailable local cache */ }
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
     (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, (project, slot) => {
       const limit = Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS);
@@ -448,7 +462,7 @@ async function initialize(): Promise<void> {
         asset.kind === 'image' ? sum + asset.width * asset.height * 4 : sum, 0);
       // Allow for each media set, its upload and the window itself.
       return freemem() > slot * (512 * 1024 * 1024 + 2 * decoded) ? drawingHelpers[slot - 1] : undefined;
-    }, event => idleRendering?.predictionSlot(event), since => arsenalForeground.foregroundWork(since), safeStorage);
+    }, event => idleRendering?.predictionSlot(event), since => arsenalForeground.foregroundWork(since), safeStorage, productionCache);
   frameObservationJobs = createDesktopFrameObservationJobs(
     new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, undefined, undefined, publishedVisuals),
     projectRoot => autosaveService?.borrowValidatedSnapshot(projectRoot) ?? null,
@@ -758,7 +772,12 @@ async function initialize(): Promise<void> {
       const cacheBytes = volume && volume.bavail * volume.bsize < LOW_IDLE_DISK_BYTES
         ? await exportService?.reclaimIdlePixels(canContinue) ?? 0 : 0;
       return { expiredCandidates, cacheBytes };
-    }, visualReuse);
+    }, visualReuse, {
+      lowMemoryBytes: ADAPTIVE_IDLE_MEMORY_PAUSE_BYTES,
+      recoverMemoryBytes: ADAPTIVE_IDLE_MEMORY_START_BYTES,
+      defaultEnabled: true,
+      maxConsecutiveFailures: 2,
+    });
   }
   const queueReady = openQueue(projectService, exportService, exportFileSystem);
   async function openQueue(projectService: ProjectService, exporter: ExportService, files: FileSystemService) {
@@ -1232,15 +1251,16 @@ async function initialize(): Promise<void> {
       };
     },
   };
+  const flaRasterizer = createResvgFlaRasterizer({ fallback: flaSnapshotWindowManager });
   const flaSnapshotSession = new FlaStaticSnapshotRenderSession({
-    rasterizer: flaSnapshotWindowManager,
+    rasterizer: flaRasterizer,
     sourceLookup: flaSessionSourceLookup,
   });
   flaSnapshotRenderSession = flaSnapshotSession;
   flaPartPreviewService = new FlaPartPreviewService({
     flaImportService,
     renderSession: flaSnapshotSession,
-    rasterizer: flaSnapshotWindowManager,
+    rasterizer: flaRasterizer,
   });
   removeFlaPartPreviewIpcHandlers = registerFlaPartPreviewIpcHandlers({
     getMainWindow: () => mainWindow,
@@ -1291,7 +1311,7 @@ async function initialize(): Promise<void> {
   // rasterizer for every per-frame raster and the R1 source bytes
   // already retained by FlaImportService for the inspection session.
   flaFrameSequenceService = new FlaFrameSequenceService({
-    rasterizer: flaSnapshotWindowManager,
+    rasterizer: flaRasterizer,
   });
   // R2-B (Corrective B): forward typed per-frame progress to the
   // renderer over the dedicated narrow channel. Progress can never
@@ -1537,8 +1557,8 @@ async function initialize(): Promise<void> {
       },
       episodeProduction: new EpisodeProductionService({ flaImportService,
         partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
-          rasterizer: flaSnapshotWindowManager, wallTimeMs: 110000 }),
-        rasterizer: flaSnapshotWindowManager, audioProbe: ffmpegAdapter }),
+          rasterizer: flaRasterizer, wallTimeMs: 110000 }),
+        rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache }),
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,

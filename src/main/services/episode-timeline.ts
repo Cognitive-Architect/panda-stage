@@ -1,4 +1,5 @@
 import { contextualVoiceProfileId, newRecordingVoiceProfileHash } from '../../domain/selectors/dialogueVoiceProfile';
+import { planAutoSpeedupForLine } from '../../domain/services/incrementalVoicePolicy';
 import { randomUUID } from 'node:crypto';
 import { ShotSchema, type Project, type Shot } from '../../domain';
 import { frameTimeMs } from '../../domain/timeline/frame-grid';
@@ -24,8 +25,13 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
     const voice = assets.get(voices[index] ?? '');
     if (voice?.kind !== 'audio' || !voice.durationMs) throw Error(row.id + ' 缺少实测音长');
     const startMs = 125;
-    const endMs = startMs + voice.durationMs;
-    const frames = Math.ceil((endMs + Math.max(250, row.pauseMs)) * project.fps / 1000);
+    const timing = planAutoSpeedupForLine({
+      naturalDurationMs: voice.durationMs, slotBudgetMs: row.slotBudgetMs ?? voice.durationMs,
+      availableSlackMs: Math.max(0, row.pauseMs - 250), isThought: row.thought, isPunchline: row.isPunchline,
+      autoSpeedupDisabled: row.autoSpeedupDisabled || row.voice.rate !== 0,
+    });
+    const endMs = startMs + ('effectiveDurationMs' in timing ? timing.effectiveDurationMs : voice.durationMs);
+    const frames = Math.ceil((endMs + Math.max(250, row.pauseMs - timing.usedSlackMs)) * project.fps / 1000);
     const durationMs = frameTimeMs(frames, project.fps);
     const layers: Shot['layers'] = [];
     const timelineEvents: Shot['timelineEvents'] = [];
@@ -75,6 +81,7 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
     }
     const audioClipId = randomUUID();
     const audioClips: Shot['audioClips'] = [{ id: audioClipId, assetId: voice.id, name: row.id,
+      ...(timing.playbackRate !== 1 && { playbackRate: timing.playbackRate, preservePitch: timing.preservePitch }),
       startMs, endMs, volume: 1, offsetMs: 0, role: 'dialogue' }];
     function sound(key: string, role: 'sfx' | 'bgm', tail = false) {
       const asset = assets.get(media.get(key) ?? '');
@@ -104,6 +111,8 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
       backgroundLayerId, audioClips, defaultSubtitleStyleId: style.id, camera: { mode: 'manual', keys },
       dialogues: [{ id: randomUUID(), audioClipId, startMs, endMs,
         text: row.thought ? '（心声）' + row.text : row.text, subtitleStyleId: style.id,
+        ...(row.spokenText && { spokenText: row.spokenText }),
+        ...(row.autoSpeedupDisabled && { autoSpeedupDisabled: true }), ...(row.isPunchline && { isPunchline: true }),
         subtitleStyleInherits: true, audioDurationMode: 'auto', autoSpeechDisabled: !!row.thought,
         ...(character ? { characterId: character.id, voiceProfileId, voiceProfileInherits: true, speakerLayerId,
           ...(row.thought ? { voiceContext: 'thought', voiceContextSuppressedSpeech: true } : {}),

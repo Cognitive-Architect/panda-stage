@@ -1100,6 +1100,13 @@ export function StageRenderer({
           borrowed.urls.set(part.asset.id, part.sourceUrl);
         }
       }
+      for (const resource of layer.resources ?? []) {
+        const img = imageState.images.get(resource.id);
+        if (img) {
+          borrowed.images.set(resource.asset.id, img);
+          borrowed.urls.set(resource.asset.id, resource.sourceUrl);
+        }
+      }
     }
     painter.syncBorrowedAssets(borrowed.images);
     const baseRatio = directOutput ? 1 : PREVIEW_CANVAS_PIXEL_RATIO * previewDiagnosticScenePixelRatio();
@@ -1118,6 +1125,7 @@ export function StageRenderer({
       captionArea,
       defaultAnchorY: subtitleViewport?.subtitleAnchorY,
       showStageLabel,
+      occlusionSplit: occlusionSplit ?? null,
     });
     recordPreviewDuration('direct-stage-paint', paintStartedAt, {
       timeMs: displayModel.timeMs,

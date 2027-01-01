@@ -63,6 +63,7 @@ import {
   type Shot,
   type TimelineEvent,
 } from '../models';
+import { isValidatedBatchSnapshot, markValidatedBatchSnapshot } from '../editor-project-edit';
 import { invertAffineMatrix, multiplyAffineMatrices, projectAffinePoint, type AffineMatrix2D } from '../../shared/affine-matrix';
 import { NameSchema } from '../models/common';
 import { LayerCoverageMaskTargetsSchema } from '../models/layerCoverageMask';
@@ -6217,8 +6218,11 @@ export class LayerService {
       ),
       updatedAt: this.now().toISOString(),
     };
-    const local = this.ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
-    return reconcileSharedSceneLocalOverrides(project, local ?? ProjectSchema.parse(proposed));
+    const inBatch = isValidatedBatchSnapshot(project);
+    const local = (this.ownsValidatedSnapshot?.(project) || inBatch) ? tryParseProjectShotEdit(project, proposed) : null;
+    const validated = reconcileSharedSceneLocalOverrides(project, local ?? ProjectSchema.parse(proposed));
+    if (inBatch) markValidatedBatchSnapshot(validated);
+    return validated;
   }
 
   /** Same reservation rule as native placement for private rehearsal replay. */

@@ -225,8 +225,14 @@ export class DirectFormalSession {
     // Verify every needed image bitmap is present in the resident pool.
     for (const layer of model.layers) {
       if (!layer.render.visible) continue;
+      if (layer.visual?.flaGraphic) {
+        if (!layer.visual.flaGraphic.resourceAssetIds.every((id) => this.painter.hasAsset(id))) {
+          return null;
+        }
+        continue;
+      }
       for (const part of layer.parts) {
-        if (part.render.visible && part.asset.id && !this.painter.hasAsset(part.asset.id)) {
+        if (part.render.visible && !this.painter.hasPartAssets(part)) {
           return null;
         }
       }
@@ -248,6 +254,7 @@ export class DirectFormalSession {
     this.painter.paintFrame(this.canvas, model, {
       camera,
       solidClear: Boolean(request.solidClear),
+      occlusionSplit,
       directOutput,
       captions,
       captionArea,

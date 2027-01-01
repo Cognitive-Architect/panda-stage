@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { runLocalQaPreflight } from '../../../src/domain/services/localQaPreflight';
 import {
   evaluateFlaGraphicVisual,
   FlaGraphicDefinitionSchema,
@@ -177,6 +178,10 @@ describe('evaluateFlaGraphicVisual', () => {
     const edited = service.updateFlaGraphicInstanceText(project, shot.id, layer.id, 0, ['text'], '替换');
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(edited)));
     const reopenedSource = FlaGraphicDefinitionSchema.parse(reopened.animations[0]);
+    const visualKey = (input: typeof project) => runLocalQaPreflight(input, {
+      shotIds: [shot.id], timesByShot: new Map([[shot.id, [0]]]),
+    }).samples[0]!.visualFingerprint;
+    expect(visualKey(reopened)).not.toBe(visualKey(project));
     const [first, second] = reopened.shots[0]!.layers;
     const firstVisual = evaluateFlaGraphicVisual({
       definition: reopenedSource, frameOrdinal: 0, mode: 'instance',

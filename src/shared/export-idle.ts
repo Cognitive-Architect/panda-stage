@@ -20,7 +20,10 @@ export const IdleRenderActionSchema = z.discriminatedUnion('kind', [
     dialogueSilence: DialogueSilenceSchema.optional(), edition: DeliveryOptionsSchema.optional(),
     hints: Hints.optional(), scope: ExportScopeSchema, output: ExportOutputConfigurationSchema.optional(), cameraMode: ExportPreparationCameraModeSchema.optional() }),
   z.strictObject({ kind: z.literal('focus'), focus: Focus }),
-  z.strictObject({ kind: z.literal('status') }),
+  z.strictObject({ kind: z.literal('status'), comparison: z.strictObject({
+    baselineExportMs: z.number().positive(), actualExportMs: z.number().nonnegative(),
+  }).optional() }),
+  z.strictObject({ kind: z.literal('set-enabled'), enabled: z.boolean() }),
   z.strictObject({ kind: z.literal('pause') }),
   z.strictObject({ kind: z.literal('resume') }),
   z.strictObject({ kind: z.literal('cancel') }),

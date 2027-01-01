@@ -20,6 +20,7 @@ export const ExportAudioClipInputSchema = z
     volume: GainSchema,
     gainEnvelope: AudioGainEnvelopeSchema.optional(),
     playbackRate: z.number().finite().positive().optional(),
+    preservePitch: z.boolean().optional(),
     reverse: z.literal(true).optional(),
     sourceEndMs: MillisecondsSchema.optional(),
   })
@@ -49,6 +50,7 @@ export const ExportAudioMixPlanClipSchema = z
     volume: GainSchema,
     gainEnvelope: AudioGainEnvelopeSchema.optional(),
     playbackRate: z.number().finite().positive().optional(),
+    preservePitch: z.boolean().optional(),
     reverse: z.literal(true).optional(),
     sourceEndMs: MillisecondsSchema.optional(),
   })

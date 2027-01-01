@@ -20,6 +20,7 @@ import {
   layerRootMotionClip,
   syncLayerAnimationClipBasis,
 } from '../layer-animation';
+import { isValidatedBatchSnapshot, markValidatedBatchSnapshot } from '../editor-project-edit';
 import {
   ProjectSchema,
   tryParseProjectShotEdit,
@@ -376,8 +377,11 @@ export class PositionProjectService {
       ),
       updatedAt: this.now().toISOString(),
     };
-    const local = this.ownsValidatedSnapshot?.(project) ? tryParseProjectShotEdit(project, proposed) : null;
-    return local ?? ProjectSchema.parse(proposed);
+    const inBatch = isValidatedBatchSnapshot(project);
+    const local = (this.ownsValidatedSnapshot?.(project) || inBatch) ? tryParseProjectShotEdit(project, proposed) : null;
+    const validated = local ?? ProjectSchema.parse(proposed);
+    if (inBatch) markValidatedBatchSnapshot(validated);
+    return validated;
   }
 }
 

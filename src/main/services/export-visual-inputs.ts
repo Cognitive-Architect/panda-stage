@@ -65,23 +65,17 @@ function visualCatalog(project: Project) {
 
 /** Per-shot visual dependencies for independent segments so an unrelated shot's
  * image, dialogue, or silence map in another scope cannot invalidate this shot. */
-export function shotVisualCommon(
+export function shotVisualInputs(
   candidate: FrozenExportInput['candidate'],
   visual: Extract<ReturnType<typeof visualManifest>, { common: string }>,
   shot: Shot,
-): string | undefined {
+) {
   const { project } = candidate;
   if (editorialSequence(project)) return undefined;
-  // collectExportPreparationMedia omits skin mouthOpen overrides and silent
-  // audioDurationMode talking-animation frames; stay conservative in those cases.
+  // Collect skin image assets explicitly for characters used in this shot so
+  // skinned/layered characters keep shot-scoped segment cache keys instead of
+  // falling back to whole-project invalidation.
   const charactersById = new Map(project.characters.map(character => [character.id, character]));
-  if (shot.layers.some(layer => {
-    if (layer.source.kind !== 'character') return false;
-    const character = charactersById.get(layer.source.characterId);
-    return Boolean(character && 'skins' in character && character.skins?.length);
-  })) {
-    return undefined;
-  }
   if (shot.dialogues.some(dialogue => !dialogue.audioClipId && Boolean(dialogue.audioDurationMode) && !dialogue.autoSpeechDisabled)) {
     return undefined;
   }
@@ -95,17 +89,61 @@ export function shotVisualCommon(
     }
     shotImageIds.add(entry.asset.id);
   }
+  // Collect image assets for skins actually active in this shot so skinned/layered
+  // characters keep shot-scoped segment cache keys without cross-shot over-invalidation.
+  for (const layer of shot.layers) {
+    if (layer.source.kind !== 'character') continue;
+    const character = charactersById.get(layer.source.characterId);
+    const skins = character && 'skins' in character ? character.skins : undefined;
+    if (!character || !skins?.length) continue;
+    const activeSkinIds = new Set<string>();
+    const defaultSkinId = 'defaultSkinId' in character ? character.defaultSkinId : undefined;
+    if (typeof defaultSkinId === 'string' && defaultSkinId) activeSkinIds.add(defaultSkinId);
+    if (layer.characterAppearance?.skinId) activeSkinIds.add(layer.characterAppearance.skinId);
+    for (const ev of shot.timelineEvents ?? []) {
+      if (ev.type === 'character-skin' && ev.layerId === layer.id && ev.skinId) {
+        activeSkinIds.add(ev.skinId);
+      }
+    }
+    const activeSkins = skins.filter((skin) => activeSkinIds.has(skin.id));
+    const addSkinAsset = (entry: string | { readonly assetId?: string } | undefined, optional = false) => {
+      const assetId = typeof entry === 'string' ? entry : entry?.assetId;
+      if (!assetId) return true;
+      if (!visual.images.has(assetId)) return optional;
+      shotImageIds.add(assetId);
+      return true;
+    };
+    const shotHasDialogue = shot.dialogues.some((d) => d.characterId === character.id);
+    for (const skin of activeSkins) {
+      if (!addSkinAsset(skin.whole?.assetId, false)) return undefined;
+      if (!addSkinAsset(skin.mouthOpenAssetId, !shotHasDialogue)) return undefined;
+      for (const entry of Object.values(skin.partImages ?? {})) {
+        if (!addSkinAsset(entry, false)) return undefined;
+      }
+      for (const entry of Object.values(skin.expressionImages ?? {})) {
+        if (!addSkinAsset(entry, true)) return undefined;
+      }
+      for (const entry of Object.values(skin.poseImages ?? {})) {
+        if (!addSkinAsset(entry, true)) return undefined;
+      }
+    }
+  }
   const sortedIds = [...shotImageIds].sort((a, b) => a.localeCompare(b));
   const assetsById = new Map(project.assets.map(asset => [asset.id, asset]));
   const shotAssets = sortedIds.map(id => assetsById.get(id)).filter(Boolean);
   const shotImages = sortedIds.map(id => [id, visual.images.get(id)!] as const);
   const hasDialogue = shot.dialogues.length > 0;
-  return digest([
+  const common = digest([
     'shot-visual-inputs-v1', visualCatalog(project), candidate.cameraMode,
     hasDialogue ? visual.fontSession : null,
     shotAssets,
     shotImages,
   ]);
+  return { common, imageIds: sortedIds };
+}
+
+export function shotVisualCommon(...args: Parameters<typeof shotVisualInputs>) {
+  return shotVisualInputs(...args)?.common;
 }
 
 /** Metadata alone suffices for an estimate. Formal restoration always goes

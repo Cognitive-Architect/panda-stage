@@ -40,6 +40,7 @@ import { AssetPreviewAudioReadResponseSchema } from '../../shared/asset-preview-
 import { screeningObservationUnstarted, RetainedBatchScreeningSchema, BatchScreeningCheckpointSchema, ScreeningObservationEvidenceSchema, type ScreeningObservationJournal, MAX_REHEARSAL_DRAFT_BYTES, type RetainedBatchScreening, RehearsalAdoptionProofSchema, RehearsalAdoptionTargetSchema, RehearsalDeferredBeatsSchema, RehearsalDraftSchema, RehearsalPendingAdoptionSchema, RehearsalObservationControlSchema, RehearsalObservationSourceSchema,
   faceRepairComparison, RetainedRehearsalImageRequestSchema, retainedAdoptionRequirements, retainedRehearsalCoverage, type RehearsalDraft } from '../../shared/desktop-automation-rehearsal-api';
 import { createRepairBudgetStore, type LocalRepairReservation } from './desktop-automation-repair-budget';
+import { evaluateAutonomousRepairEligibility, MAX_AUTONOMOUS_REPAIR_ROUNDS } from '../../domain/services/autonomousRepairGate';
 import { verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
 import { RepairCurveFingerprintSchema, type FaceRepairScope, type MainRepairBudget } from '../../shared/rehearsal-repair-api';
 import { faceRepairCaptureRange } from '../../domain/services/RehearsalFaceRepairPolicy';
@@ -5259,7 +5260,7 @@ export async function startDesktopAutomation(options: {
                 if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
                 const status = await repairBudget.read(directory);
                 if (unconfirmedRepairStops.has(directory)) { reply(unconfirmedRepairStop()); return; }
-                const limit = Math.min(3, maxAttempts);
+                const limit = Math.min(MAX_AUTONOMOUS_REPAIR_ROUNDS, maxAttempts);
                 // Continuous is the agent-driven scope. Older callers that omit
                 // the flag must not opt out of accounting for the same suspicion.
                 const trackedStart = { ...command, action: { ...starting,
@@ -5356,6 +5357,17 @@ export async function startDesktopAutomation(options: {
                   catch { reply(failure('REVISION_CONFLICT', '原脸、换件缺件或授权已变化，保留原版。')); return; }
                 } else if (follow.attempt.cause === 'restore-original-face') {
                   reply(failure('INVALID_REQUEST', '脚步试修不接受脸部换件。')); return;
+                }
+                if (tracked.faceScope) {
+                  // Only the exact, verified original face is a deterministic restore. Keep
+                  // already-recorded attempts queryable even when new rounds are exhausted.
+                  const status = await repairBudget.read(directory);
+                  const decision = evaluateAutonomousRepairEligibility({
+                    issueId: tracked.markerId, authorized: tracked.faceScope.tier === 'continuous',
+                    candidateFixCount: follow.attempt.cause === 'restore-original-face' ? 1 : 0,
+                    consecutiveRoundsUsed: status.consumed,
+                  });
+                  if (!decision.allowed) { reply(stop(status)); return; }
                 }
                 const reservation = await repairBudget.reserve(directory, tracked.limit, request);
                 if (!reservation && await prior()) return;

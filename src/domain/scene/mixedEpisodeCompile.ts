@@ -343,10 +343,33 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     row.materialAuthorization.some(item => item.authorization === 'restricted') ||
     row.sceneBindings.some(item => 'authorization' in item && item.authorization === 'restricted') ||
     row.references.some(ref => ref.status === 'restricted');
-  const unresolved = shots.some(row => !['add-candidate', 'update-candidate', 'no-change'].includes(row.proposed) ||
-    hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
+  const isShotBlocked = (row: typeof shots[number]) =>
+    !['add-candidate', 'update-candidate', 'no-change'].includes(row.proposed) ||
+    hasRestriction(row) ||
+    row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
     row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
-    row.requirements.some(requirement => requirement.required)) ||
+    row.requirements.some(requirement => requirement.required);
+  const readyShotKeys = shots.filter(row => !isShotBlocked(row)).map(row => row.key);
+  const blockedShotKeys = shots.filter(row => isShotBlocked(row)).map(row => row.key);
+  const catalogSummary = {
+    availableCharacters: project.characters.map(c => ({
+      id: c.id,
+      name: c.name,
+      mode: c.mode,
+      expressionCount: c.expressions?.length ?? 0,
+    })),
+    availableImageAssetsCount: project.assets.filter(a => a.kind === 'image').length,
+    availableAudioAssetsCount: project.assets.filter(a => a.kind === 'audio').length,
+    readyShotKeys,
+    blockedShotKeys,
+    missingOrConflictShots: shots
+      .filter(row => ('missingOrConflicts' in row && row.missingOrConflicts && row.missingOrConflicts.length > 0))
+      .map(row => ({
+        shotKey: row.key,
+        issueCount: 'missingOrConflicts' in row && row.missingOrConflicts ? row.missingOrConflicts.length : 0,
+      })),
+  };
+  const unresolved = blockedShotKeys.length > 0 ||
     !!updatePlan?.rows.some(row => row.status === 'retained' || row.status === 'remove-candidate');
   const complete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
     (!update || !!updatePlan && !updatePlan.hasIssues) && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
@@ -361,7 +384,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   return {
     receipt: { status: 'planned', version: 2, source: sheet.source, operation: sheet.operation,
       productionMode: sheet.productionMode, executionSupported: !!localUpdate, complete, strictReady: sheet.productionMode === 'strict' && complete,
-      shots, problems, ...(updateRows ? { updateRows } : {}),
+      shots, problems, catalogSummary, ...(updateRows ? { updateRows } : {}),
       ...(previewBlocked ? { previewBlockedReason: 'restricted-material' } : {}),
       authorization: sheet.authorizationRefs.map(reference => ({ reference, status: 'unverified' })),
       deliveryChecks: sheet.deliveryChecks.map(check => ({ check, status: 'not-run' })),

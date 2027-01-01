@@ -55,6 +55,8 @@ const READY_TIMEOUT_MS = 10_000;
 const LOAD_TIMEOUT_MS = 10_000;
 const FRAME_TIMEOUT_MS = 15_000;
 const FORMAL_REUSE_IDLE_MS = 2_000;
+// A quick retake includes the prior file's verification and publication.
+const DIRECT_RETAKE_IDLE_MS = 15_000;
 
 interface PendingRequest<TRequest, TResponse> {
   request: TRequest;
@@ -85,6 +87,7 @@ export class HiddenWindowManager {
     drawMode: ExportDrawMode;
     pngMode: ExportPngMode;
     kind: 'probe' | 'formal';
+    borrowedRetake: boolean;
   } | null = null;
   private windowDrawMode: ExportDrawMode | null = null;
   private windowPngMode: ExportPngMode | null = null;
@@ -111,6 +114,8 @@ export class HiddenWindowManager {
   private formalReuseScopes = 0;
   private readonly formalReuseIdleMs: number;
   private formalReuseIdle: NodeJS.Timeout | null = null;
+  private readonly canKeepRetake?: () => boolean;
+  private retakePressure?: NodeJS.Timeout;
   private canRetainLoadedWindow = false;
   private canRetainDirectBatchWindow = false;
   private formalLoadVisualGeneration = '0';
@@ -134,6 +139,13 @@ export class HiddenWindowManager {
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
   }>();
+  private lastVideoBatchLineage?: {
+    window: BrowserWindow;
+    jobId: string;
+    requestId: string;
+    project: unknown;
+    media: ExportEncodeVideoBatchRequest['media'];
+  };
   private closeAfterPendingWork = false;
 
   constructor(
@@ -142,8 +154,10 @@ export class HiddenWindowManager {
       formalPngMode?: ExportPngMode;
       frameTiming?: boolean;
       formalReuseIdleMs?: number;
+      canKeepRetake?: () => boolean;
     } = {},
   ) {
+    this.canKeepRetake = options.canKeepRetake;
     this.frameTiming = options.frameTiming ?? (process.env.PANDA_STAGE_EXPORT_FRAME_TIMING === '1');
     this.formalReuseIdleMs = Math.max(0, Math.floor(options.formalReuseIdleMs ?? FORMAL_REUSE_IDLE_MS));
     this.nextFormalDrawMode =
@@ -202,21 +216,27 @@ export class HiddenWindowManager {
   beginBoundedFormalReuse(): (() => void) & { touch(): void } {
     // A fully borrowed comparison loads no new job, but is still review
     // activity. Refresh only an already retired window, never its frame lease.
-    this.formalReuseIdle?.refresh();
     this.formalReuseScopes++;
     let released = false;
     const touch = () => {
-      if (!released) this.formalReuseIdle?.refresh();
+      if (!released && !this.retakePressure) this.formalReuseIdle?.refresh();
     };
+    touch();
     return Object.assign(() => {
       if (released) return;
+      touch();
       released = true;
       this.formalReuseScopes--;
-      this.formalReuseIdle?.refresh();
     }, { touch });
   }
 
+  private retakeFits(): boolean {
+    try { return this.canKeepRetake?.() === true; } catch { return false; }
+  }
+
   private clearFormalReuseIdle(): void {
+    if (this.retakePressure) clearInterval(this.retakePressure);
+    this.retakePressure = undefined;
     if (this.formalReuseIdle) clearTimeout(this.formalReuseIdle);
     this.formalReuseIdle = null;
   }
@@ -229,10 +249,11 @@ export class HiddenWindowManager {
     }
     // Do not change the legacy probe's window/handshake lifecycle.
     if ((kind === 'probe' && this.formalReuseIdle) || this.getWindow()?.webContents.isCrashed?.()) this.close();
+    const borrowedRetake = !!this.retakePressure || this.closeAfterPendingWork;
     this.clearFormalReuseIdle();
     this.closeAfterPendingWork = false;
     this.canRetainDirectBatchWindow = false;
-    const jobModeLock = { drawMode, pngMode, kind };
+    const jobModeLock = { drawMode, pngMode, kind, borrowedRetake };
     this.jobModeLock = jobModeLock;
     try {
       await this.create(drawMode, pngMode);
@@ -242,24 +263,25 @@ export class HiddenWindowManager {
     }
   }
 
-  releaseJob(jobId?: string): void {
+  releaseJob(jobId?: string, allowRetake = false): void {
     const ownedJobId = this.loadedJobId ?? this.pendingFormalLoad?.request.jobId ?? this.pendingLoad?.request.jobId;
     if (jobId && ownedJobId && jobId !== ownedJobId) return;
     this.rawFrameBase = undefined;
     const lock = this.jobModeLock;
     this.jobModeLock = null;
     const window = this.getWindow();
-    const retain = this.formalReuseScopes > 0 && lock?.kind === 'formal' && window &&
+    const retake = allowRetake && !!jobId && this.canRetainDirectBatchWindow &&
+      this.lastVideoBatchLineage?.jobId === jobId && this.retakeFits();
+    // A queued observation may borrow the workers, but cannot extend their
+    // lifetime to the much longer observation timeout.
+    const mayStay = allowRetake || lock?.borrowedRetake ? retake : this.formalReuseScopes > 0;
+    const retain = mayStay && lock?.kind === 'formal' && window &&
       !window.webContents.isCrashed?.() &&
       ((this.canRetainLoadedWindow && Boolean(this.loadedJobId)) || this.canRetainDirectBatchWindow) &&
       !this.pendingLoad && !this.pendingFormalLoad && !this.pendingFrame && !this.hasPendingAsyncWork();
     this.canRetainDirectBatchWindow = false;
     if (!retain) {
-      if (this.hasPendingAsyncWork()) {
-        this.closeAfterPendingWork = true;
-        return;
-      }
-      this.close();
+      this.retireWhenQuiet();
       return;
     }
     this.retiredWindowJobId = this.loadedJobId;
@@ -267,9 +289,20 @@ export class HiddenWindowManager {
     this.canRetainLoadedWindow = false; // a fresh formal load must acknowledge
     this.cancelledJobIds.clear();
     this.clearFormalReuseIdle();
-    this.formalReuseIdle = setTimeout(() => {
-      if (!this.jobModeLock && this.getWindow() === window) this.close();
-    }, this.formalReuseIdleMs);
+    const expire = () => {
+      if (!this.jobModeLock && this.getWindow() === window) this.retireWhenQuiet();
+    };
+    if (retake) {
+      // Keep the window and workers only. A different export must provide
+      // its own frozen inputs, even if the same job id is submitted again.
+      this.lastVideoBatchLineage = undefined;
+      this.previousFormalMedia = undefined;
+      this.retakePressure = setInterval(() => {
+        if (!this.retakeFits()) expire();
+      }, 1_000).unref();
+    }
+    const delay = retake ? Math.min(this.formalReuseIdleMs, DIRECT_RETAKE_IDLE_MS) : this.formalReuseIdleMs;
+    this.formalReuseIdle = setTimeout(expire, delay);
     this.formalReuseIdle.unref();
   }
 
@@ -344,6 +377,7 @@ export class HiddenWindowManager {
     window.once('closed', () => {
       if (this.window !== window) return;
       this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
       this.window = null;
       this.windowDrawMode = null;
       this.windowPngMode = null;
@@ -352,6 +386,7 @@ export class HiddenWindowManager {
       this.canRetainLoadedWindow = false;
       this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
+      this.lastVideoBatchLineage = undefined;
       this.clearFormalReuseIdle();
       this.rejectReady(new Error('Hidden window closed before ready.'));
       this.rejectPendingRequests(
@@ -804,6 +839,7 @@ export class HiddenWindowManager {
       this.canRetainLoadedWindow = false;
       this.canRetainDirectBatchWindow = false;
       this.previousFormalMedia = undefined;
+      this.lastVideoBatchLineage = undefined;
     }
     this.cancelledJobIds.add(jobId);
 
@@ -870,6 +906,7 @@ export class HiddenWindowManager {
     this.cancelledJobIds.clear();
     const window = this.getWindow();
     this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
     this.window = null;
     if (window) {
       window.destroy();
@@ -964,7 +1001,10 @@ export class HiddenWindowManager {
         }
       }
     }).catch(() => null);
-    if (!response || !response.ok) return null;
+    if (!response || !response.ok) {
+      this.maybeCloseAfterPendingWork();
+      return null;
+    }
     return response;
   }
 
@@ -1000,16 +1040,35 @@ export class HiddenWindowManager {
       };
     }
     const requestId = randomUUID();
-    const request = ExportEncodeVideoBatchRequestSchema.parse({
-      ...rawRequest,
-      requestId,
-    });
+    const lineage = this.lastVideoBatchLineage;
+    const canElideWirePayload =
+      !rawRequest.rawSegment &&
+      rawRequest.previousRequestId !== undefined &&
+      lineage !== undefined &&
+      lineage.window === window &&
+      lineage.jobId === rawRequest.jobId &&
+      lineage.requestId === rawRequest.previousRequestId &&
+      lineage.project === rawRequest.project &&
+      lineage.media === rawRequest.media;
+    const wireRequest = canElideWirePayload
+      ? {
+          ...rawRequest,
+          project: undefined,
+          media: undefined,
+          requestId,
+        }
+      : {
+          ...rawRequest,
+          requestId,
+        };
+    const request = ExportEncodeVideoBatchRequestSchema.parse(wireRequest);
     const timeoutMs = Math.max(60_000, rawRequest.segments.length * 15_000);
     return new Promise<ExportEncodeVideoBatchResult>((resolve, reject) => {
       const cleanup = () => {
         signal?.removeEventListener('abort', onAbort);
       };
       const sendCancel = () => {
+        this.lastVideoBatchLineage = undefined;
         try {
           if (!window.isDestroyed()) {
             window.webContents.send(IPC_CHANNELS.EXPORT_CANCEL_RENDER, { jobId: rawRequest.jobId });
@@ -1038,8 +1097,26 @@ export class HiddenWindowManager {
       timeout.unref();
       this.pendingVideoBatches.set(requestId, {
         jobId: rawRequest.jobId,
-        resolve: (value) => { cleanup(); resolve(value); },
-        reject: (err) => { cleanup(); reject(err); },
+        resolve: (value) => {
+          cleanup();
+          if (value.ok && !rawRequest.rawSegment && rawRequest.project !== undefined && rawRequest.media !== undefined) {
+            this.lastVideoBatchLineage = {
+              window,
+              jobId: rawRequest.jobId,
+              requestId: value.requestId,
+              project: rawRequest.project,
+              media: rawRequest.media,
+            };
+          } else if (!value.ok) {
+            this.lastVideoBatchLineage = undefined;
+          }
+          resolve(value);
+        },
+        reject: (err) => {
+          cleanup();
+          this.lastVideoBatchLineage = undefined;
+          reject(err);
+        },
         timeout,
       });
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -1047,6 +1124,7 @@ export class HiddenWindowManager {
         // Direct video takes over the PNG workers even when the encoder
         // subsequently declines. The next observation needs a full input.
         this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
         window.webContents.send(IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH, request);
       } catch (error) {
         const entry = this.pendingVideoBatches.get(requestId);
@@ -1107,6 +1185,7 @@ export class HiddenWindowManager {
     const requestId = randomUUID();
     const previous = this.lastStill;
     this.lastStill = undefined;
+    this.lastVideoBatchLineage = undefined;
     const continuation: PngOffsetRequest | undefined =
       observationRepair && previous && rawRequest.frames.length === 1
         ? extractPngOffsetContinuation(previous, rawRequest, requestId, Buffer.compare)
@@ -1202,6 +1281,12 @@ export class HiddenWindowManager {
       this.pendingVideoBatches.size > 0 ||
       this.pendingPngBatches.size > 0
     );
+  }
+
+  private retireWhenQuiet(): void {
+    this.clearFormalReuseIdle();
+    this.closeAfterPendingWork = true;
+    this.maybeCloseAfterPendingWork();
   }
 
   private maybeCloseAfterPendingWork(): void {

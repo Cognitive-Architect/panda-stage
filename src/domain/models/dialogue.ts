@@ -188,6 +188,12 @@ export const DialogueV22Schema = z
     preparedAudio: PreparedDialogueAudioSchema.optional(),
     voiceSplice: DialogueVoiceSpliceSchema.optional(),
     audioDurationMode: z.enum(['auto', 'manual']).optional(),
+    /** Optional spoken TTS text decoupled from subtitle display `text` so subtitle-only edits reuse audio (#2709). */
+    spokenText: NonEmptyTextSchema.optional(),
+    /** Opt-out of automatic pitch-preserving <=5% speedup for this line (#2709). */
+    autoSpeedupDisabled: z.boolean().optional(),
+    /** Marks comedic punchline / beat line protected from automatic timing speedup (#2709). */
+    isPunchline: z.boolean().optional(),
     subtitleWindow: z.object({ startMs: MillisecondsSchema, endMs: MillisecondsSchema }).strict()
       .refine(({ startMs, endMs }) => endMs > startMs, 'Subtitle window must have positive duration.').optional(),
   })

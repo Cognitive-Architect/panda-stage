@@ -1179,8 +1179,11 @@ function matchesEvidenceBoundLinearStroke(
 // parseLinearGradientPaint, including the held color after the last stop.
 function isSimpleFixedWidthGradientStroke(solidStrokeXml: string, gradientBlock: string): boolean {
   const ink = xmlAttributes(solidStrokeXml.match(/<SolidStroke\b[^>]*>/u)?.[0]);
-  if (!ink || !hasExactAttributeNames(ink, ['scaleMode', 'weight']) ||
-      ink.scaleMode !== 'normal' || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
+  if (!ink || !Number.isFinite(Number(ink.weight)) || Number(ink.weight) <= 0) return false;
+  const normal = hasExactAttributeNames(ink, ['scaleMode', 'weight']) && ink.scaleMode === 'normal';
+  const rounded = hasExactAttributeNames(ink, ['weight', 'caps', 'joints']) &&
+    ink.caps === 'round' && ink.joints === 'round';
+  if (!normal && !rounded) return false;
   if (!hasExactAttributeNames(xmlAttributes(gradientBlock.match(/<LinearGradient\b[^>]*>/u)?.[0]), [])) return false;
   const matrix = xmlAttributes(gradientBlock.match(/<Matrix\b[^>]*>/u)?.[0]);
   if (!hasExactAttributeNames(matrix, ['a', 'd', 'tx', 'ty']) &&
@@ -1950,16 +1953,16 @@ function parseSolidStrokeStyle(
       gradientBlock,
       variableWidth.block,
     );
+    const matrixBlocks = extractBalancedBlocks(gradientBlock, 'matrix');
+    const matrixTags = matrixBlocks.length === 1
+      ? (matrixBlocks[0] as string).match(/<Matrix\b[^>]*\/?\s*>/gu) ?? []
+      : [];
+    const rawStopCount = (gradientBlock.match(/<GradientEntry\b/gu) ?? []).length;
+    const stopTags = extractSelfClosingTags(gradientBlock, 'GradientEntry');
+    const hasCompletePaintStructure = (gradientBlock.match(/<matrix\b/gu) ?? []).length === 1 &&
+      matrixBlocks.length === 1 && matrixTags.length === 1 &&
+      rawStopCount >= 2 && stopTags.length === rawStopCount;
     if (!closedStructure || (!matchesEvidence && !supportedPaint)) {
-      const matrixBlocks = extractBalancedBlocks(gradientBlock, 'matrix');
-      const matrixTags = matrixBlocks.length === 1
-        ? (matrixBlocks[0] as string).match(/<Matrix\b[^>]*\/?\s*>/gu) ?? []
-        : [];
-      const rawStopCount = (gradientBlock.match(/<GradientEntry\b/gu) ?? []).length;
-      const stopTags = extractSelfClosingTags(gradientBlock, 'GradientEntry');
-      const hasCompletePaintStructure = (gradientBlock.match(/<matrix\b/gu) ?? []).length === 1 &&
-        matrixBlocks.length === 1 && matrixTags.length === 1 &&
-        rawStopCount >= 2 && stopTags.length === rawStopCount;
       if (hasCompletePaintStructure) {
         const validation = parseLinearGradientPaint(
           style, shapeId, renderTargetId, frameIndex, 'StrokeStyle',

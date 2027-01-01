@@ -383,24 +383,94 @@ export const ExportVideoBatchSegmentSpecSchema = z
   })
   .strict();
 
+export const ExportRawFallbackSegmentSchema = z
+  .object({
+    segmentIndex: z.number().int().nonnegative(),
+    width: z.number().int().min(2).max(8192),
+    height: z.number().int().min(2).max(8192),
+    encoding: z.enum(['rgba', 'png']),
+    frames: z.array(z.instanceof(Uint8Array)).min(1).max(300),
+  })
+  .strict()
+  .superRefine((seg, context) => {
+    let totalBytes = 0;
+    for (let i = 0; i < seg.frames.length; i++) {
+      const f = seg.frames[i]!;
+      totalBytes += f.byteLength;
+      if (seg.encoding === 'rgba' && f.byteLength !== seg.width * seg.height * 4) {
+        context.addIssue({
+          code: 'custom',
+          message: 'Raw RGBA fallback frame byteLength does not match width*height*4.',
+          path: ['frames', i],
+        });
+        break;
+      }
+      if (seg.encoding === 'png' && f.byteLength <= 8) {
+        context.addIssue({
+          code: 'custom',
+          message: 'PNG fallback frame payload is empty.',
+          path: ['frames', i],
+        });
+        break;
+      }
+    }
+    if (totalBytes > 256 * 1024 * 1024) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Raw fallback segment exceeds 256 MiB byte budget.',
+        path: ['frames'],
+      });
+    }
+  });
+
 export const ExportEncodeVideoBatchRequestSchema = z
   .object({
     requestId: JobIdSchema,
     previousRequestId: JobIdSchema.optional(),
     jobId: JobIdSchema,
-    project: z.unknown(),
+    project: z.unknown().optional(),
     cameraMode: ExportPreparationCameraModeSchema,
     renderSettings: ExportRenderSettingsSchema,
     dialogueSilence: DialogueSilenceSchema.optional(),
     solidClear: z.literal(true).optional(),
     bitrateKbps: z.number().int().min(200).max(120_000),
     maxWorkers: z.number().int().min(1).max(8).optional(),
-    media: z.array(ExportLoadFormalMediaSchema).max(2_048),
+    media: z.array(ExportLoadFormalMediaSchema).max(2_048).optional(),
     segments: z.array(ExportVideoBatchSegmentSpecSchema).min(1).max(2_048),
+    rawSegment: ExportRawFallbackSegmentSchema.optional(),
   })
   .strict()
   .superRefine((request, context) => {
-    const totalBytes = request.media.reduce((total, entry) => total + entry.bytes.byteLength, 0);
+    if (request.rawSegment) {
+      if (request.segments.length !== 1 || request.segments[0]!.segmentIndex !== request.rawSegment.segmentIndex) {
+        context.addIssue({
+          code: 'custom',
+          message: 'rawSegment must match a single segment spec with the same segmentIndex.',
+          path: ['rawSegment'],
+        });
+      } else if (request.rawSegment.frames.length !== request.segments[0]!.frames.length) {
+        context.addIssue({
+          code: 'custom',
+          message: 'rawSegment frame count must match segment spec frame count.',
+          path: ['rawSegment', 'frames'],
+        });
+      }
+      if (request.rawSegment.width !== request.renderSettings.width ||
+          request.rawSegment.height !== request.renderSettings.height) {
+        context.addIssue({
+          code: 'custom',
+          message: 'rawSegment dimensions must match renderSettings.',
+          path: ['rawSegment', 'width'],
+        });
+      }
+    } else if (!request.previousRequestId && (request.project === undefined || request.media === undefined)) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Initial video batch request must supply project and media.',
+        path: ['project'],
+      });
+    }
+    const totalBytes = (request.media ?? []).reduce((total, entry) => total + entry.bytes.byteLength, 0);
     if (totalBytes > 256 * 1024 * 1024) {
       context.addIssue({
         code: 'custom',
@@ -467,6 +537,13 @@ export const ExportEncodedVideoBatchSegmentSchema = z
     }
   });
 
+export const ExportUnsupportedBatchSegmentSchema = z
+  .object({
+    segmentIndex: z.number().int().nonnegative(),
+    reason: z.string().min(1).max(128),
+  })
+  .strict();
+
 export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
   z
     .object({
@@ -478,9 +555,14 @@ export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
       codec: z.string().min(1).max(64),
       paintMs: z.number().nonnegative(),
       encodeMs: z.number().nonnegative(),
-      segments: z.array(ExportEncodedVideoBatchSegmentSchema).min(1),
+      segments: z.array(ExportEncodedVideoBatchSegmentSchema),
+      unsupportedSegments: z.array(ExportUnsupportedBatchSegmentSchema).optional(),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (res) => res.segments.length > 0 || (res.unsupportedSegments?.length ?? 0) > 0,
+      'Successful batch result must return at least one encoded or unsupported segment.',
+    ),
   z
     .object({
       requestId: JobIdSchema,
@@ -497,7 +579,7 @@ export type ExportEncodeVideoBatchRequest = Omit<
   z.infer<typeof ExportEncodeVideoBatchRequestSchema>,
   'project'
 > & {
-  project: Project;
+  project?: Project;
 };
 export type ExportEncodedVideoBatchSegment = z.infer<typeof ExportEncodedVideoBatchSegmentSchema>;
 export type ExportEncodeVideoBatchResult = z.infer<typeof ExportEncodeVideoBatchResultSchema>;

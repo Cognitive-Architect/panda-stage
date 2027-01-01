@@ -8,6 +8,7 @@ import { expect, it } from 'vitest';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { FileSystemService } from '../../src/main/services/FileSystemService';
 import { parseMp4VideoFile } from '../../src/main/services/mp4-inspector';
@@ -106,12 +107,21 @@ it('reports failed P-Skip work separately from the three accepted CFR slots in a
     shot.layers = [];
     shot.backgroundLayerId = null;
     shot.durationMs = 125;
+    let ready = false, route = 'initial';
     const renderer: FrameRenderer = {
+      supportsRawRgba: true,
+      get visualCacheIdentity() { return route; },
+      async prepareJob() {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        ready = true;
+      },
+      releaseJob() { ready = false; },
       loadProbe: async () => { throw Error('formal only'); },
       loadFormal: async request => ({ jobId: request.jobId, acknowledged: true }),
       renderFrame: async () => { throw Error('unexpected ordinary renderer fallback'); },
       cancelJob: () => false,
       encodeDirectVideoBatch: async request => {
+        expect(ready).toBe(true);
         expect(request.segments).toHaveLength(1);
         expect(request.segments[0]!.frames).toHaveLength(3);
         return ExportEncodeVideoBatchResultSchema.parse({
@@ -128,22 +138,28 @@ it('reports failed P-Skip work separately from the three accepted CFR slots in a
         });
       },
     };
-    const targetPath = path.join(root, 'final.mp4');
     const service = new ExportService(renderer, new FileSystemService(path.join(root, 'work'), {
       inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }),
-    }), new FFmpegAdapter({ ffmpegPath, ffprobePath }));
-    const result = await service.startFormalExport({
+    }), new FFmpegAdapter({ ffmpegPath, ffprobePath }), new ExportVisualIntermediate(path.join(root, 'cache'), 'packaged'));
+    const render = (targetPath: string) => service.startFormalExport({
       media: [],
-      candidate: { project, projectRoot: root, projectId: project.id, cameraMode: 'static',
+      candidate: { project, projectRoot: root, projectId: project.id, cameraMode: 'static', dirtyAtCapture: false, mediaManifest: [],
         renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 32,
           height: 32, fps: 24, audio: false }, 'mp4'),
         outputIntent: { targetPath, overwriteApproved: false } },
     } as unknown as FrozenExportInput, async () => {}).completion;
+    const result = await render(path.join(root, 'final.mp4'));
     expect(result.probe.frameCount).toBe(3);
     expect(result.exportStats).toMatchObject({ renderedFrames: 2, discardedCaptures: 2, visualReuseFrames: 1,
       encodedReuseFrames: 0, repeatedSegmentFrames: 0, encoderInputFrames: 3,
       intervals: { directWorkerPaintSumMs: 8, directWorkerEncodeSumMs: 25,
         directDiscardedPaintSumMs: 4, directDiscardedEncodeSumMs: 11 },
     });
+    // Reuse the prior decode proof but force a fresh drawing route.
+    route = 'retake';
+    const retake = await render(path.join(root, 'retake.mp4'));
+    expect(retake.exportStats?.intervals?.directOpenMs).toBeGreaterThanOrEqual(0);
+    expect(retake.exportStats?.renderedFrames).toBe(2);
+    expect(ready).toBe(false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

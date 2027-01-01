@@ -111,7 +111,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     const manual = await start(first, { ...scope, tier: 'trial', durableLocalBudget: undefined, maxAttempts: 3 });
     expect(await derive(first, manual.setId)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
     const tracked = await start(first);
-    expect(tracked).toMatchObject({ durableBudget: { consumed: 0, known: 0, limit: 3 } });
+    expect(tracked).toMatchObject({ durableBudget: { consumed: 0, known: 0, limit: 2 } });
     await expect(first.call({ kind: 'repair-batch', items: [{ setId: tracked.setId, attempt }] })).rejects.toThrow('不通过批量');
     const rawRequest = DesktopAutomationRendererRequestSchema.parse({ sessionId: first.session.sessionId, requestId: randomUUID(),
       deadlineMs: Date.now() + 5_000, appVersion: 'test', command: { name: 'rehearsal', session: first.session,
@@ -132,7 +132,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
 
     const second = await connect();
     const reopened = await start(second);
-    expect(reopened).toMatchObject({ durableBudget: { consumed: 1, known: 1, limit: 3 } });
+    expect(reopened).toMatchObject({ durableBudget: { consumed: 1, known: 1, limit: 2 } });
     expect(reopened.setId).not.toBe(tracked.setId);
     await expect(second.socket('rehearsal', { session: first.session, action: { kind: 'repair-derive',
       setId: tracked.setId, attempt, expectedRevision: first.expectedRevision } })).rejects.toThrow();
@@ -144,19 +144,19 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
 
     let third = await connect();
     const remaining = await start(third);
-    expect(remaining).toMatchObject({ durableBudget: { consumed: 2, known: 1, limit: 3 } });
+    expect(remaining).toMatchObject({ durableBudget: { consumed: 2, known: 1, limit: 2 } });
     expect(await derive(third, remaining.setId, 12, unknownId)).toMatchObject({
       status: 'repair-attempt-recorded', outcome: 'unknown', durableBudget: { consumed: 2, known: 1 } });
     await expect(derive(third, remaining.setId, 13, unknownId)).rejects.toThrow();
-    expect(await derive(third, remaining.setId, 12)).toMatchObject({ status: 'repair-candidate' });
+    expect(await derive(third, remaining.setId, 12)).toMatchObject({ status: 'repair-stopped', reason: 'attempt-cap' });
     expect(await derive(third, remaining.setId)).toMatchObject({ status: 'repair-stopped', reason: 'attempt-cap' });
-    expect(await start(third)).toMatchObject({ durableBudget: { consumed: 3, known: 2, limit: 3 } });
+    expect(await start(third)).toMatchObject({ durableBudget: { consumed: 2, known: 1, limit: 2 } });
     const oldCaller = await start(third, { ...scope, durableLocalBudget: undefined });
-    expect(oldCaller).toMatchObject({ durableBudget: { consumed: 3, known: 2, limit: 3 } });
+    expect(oldCaller).toMatchObject({ durableBudget: { consumed: 2, known: 1, limit: 2 } });
     expect(await derive(third, oldCaller.setId)).toMatchObject({ status: 'repair-stopped', reason: 'attempt-cap' });
     await expect(third.call({ kind: 'repair-batch', items: [{ setId: oldCaller.setId, attempt }] })).rejects.toThrow('不通过批量');
     const other = await start(third, { ...scope, markerId: marks[2]!.id });
-    expect(other).toMatchObject({ durableBudget: { consumed: 0, known: 0, limit: 3 } });
+    expect(other).toMatchObject({ durableBudget: { consumed: 0, known: 0, limit: 2 } });
     expect(await derive(third, other.setId)).toMatchObject({ durableBudget: { consumed: 1, known: 1 } });
     const scopeAt = (index: number) => ({ ...scope, markerId: marks[index * 2]!.id });
     const reviewed = await start(third, scopeAt(2));
@@ -171,7 +171,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     expect(executeDesktopAutomation(unverifiedReview, () => false)).toMatchObject({ ok: false, code: 'UNAVAILABLE' });
     expect(await verdict(third, reviewed.setId, candidate.candidate.id, 'no-gain')).toMatchObject({
       status: 'repair-stopped', role: 'director-judgment', reason: 'no-gain',
-      durableBudget: { consumed: 1, known: 1, limit: 3, stopped: 'no-gain' },
+      durableBudget: { consumed: 1, known: 1, limit: 2, stopped: 'no-gain' },
     });
     const repeated = await start(third, scopeAt(3));
     const repeatCandidate = await derive(third, repeated.setId);
@@ -191,7 +191,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     await expect(verdict(third, uncertain.setId, randomUUID(), 'uncertain')).rejects.toThrow('尚未得到本地确认');
     expect(await verdict(third, uncertain.setId, uncertainCandidate.candidate.id, 'uncertain')).toMatchObject({
       status: 'repair-stopped', reason: 'uncertain', role: 'director-judgment',
-      durableBudget: { consumed: 1, known: 1, stopped: 'uncertain', limit: 3 },
+      durableBudget: { consumed: 1, known: 1, stopped: 'uncertain', limit: 2 },
     });
 
     const durable = createRepairBudgetStore(dir);
@@ -262,7 +262,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     } finally { refusedWrite.mockRestore(); }
 
     const fourth = await connect();
-    expect((await start(fourth, failingScope)).durableBudget).toEqual({ consumed: 2, known: 2, limit: 3 });
+    expect((await start(fourth, failingScope)).durableBudget).toEqual({ consumed: 2, known: 2, limit: 2 });
     const reopenedReview = await start(fourth, scopeAt(2)), reopenedRepeat = await start(fourth, scopeAt(3));
     expect(reopenedReview.durableBudget).toMatchObject({ consumed: 1, known: 1, stopped: 'no-gain' });
     expect(reopenedRepeat.durableBudget).toMatchObject({ consumed: 2, known: 2, stopped: 'oscillation' });
@@ -277,7 +277,7 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     ]);
     expect(nativeDerives).toBe(previousDispatches);
     const retryUncertain = await start(fourth, scopeAt(4));
-    expect(retryUncertain.durableBudget).toMatchObject({ consumed: 1, known: 1, stopped: 'uncertain', limit: 3 });
+    expect(retryUncertain.durableBudget).toMatchObject({ consumed: 1, known: 1, stopped: 'uncertain', limit: 2 });
     const beforeUncertain = nativeDerives;
     expect(await derive(fourth, retryUncertain.setId, 12)).toMatchObject({ status: 'repair-stopped',
       reason: 'uncertain', durableBudget: { consumed: 1, known: 1 } });
@@ -290,8 +290,8 @@ it('keeps one same-root heel suspicion capped across actual desktop socket resta
     expect(await derive(fourth, manualUncertain.setId, 12)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
     expect((await start(fourth, scopeAt(4))).durableBudget).toMatchObject({ consumed: 1, stopped: 'uncertain' });
     const independent = await start(fourth, scopeAt(1));
-    expect(await derive(fourth, independent.setId, 14)).toMatchObject({ status: 'repair-candidate',
-      durableBudget: { consumed: 3, known: 3 } });
+    expect(await derive(fourth, independent.setId, 14)).toMatchObject({ status: 'repair-stopped', reason: 'attempt-cap',
+      durableBudget: { consumed: 2, known: 2 } });
     const manualAfterStop = await start(fourth, { ...scopeAt(2), tier: 'trial', durableLocalBudget: undefined });
     expect(await derive(fourth, manualAfterStop.setId)).toMatchObject({ status: 'repair-candidate', attempts: 1 });
     expect((await start(fourth, scopeAt(2))).durableBudget).toMatchObject({ consumed: 1, stopped: 'no-gain' });

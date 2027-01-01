@@ -35,7 +35,7 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     targetShotId: z.uuid().nullable().optional(),
     references: z.array(reference).max(128).refine(distinct, 'Duplicate reference key.').optional(),
     requirements: z.array(requirement).max(128).refine(distinct, 'Duplicate requirement key.').optional(),
-  })).min(1).max(64).refine(distinct, 'Duplicate shot key.'),
+  })).min(1).max(128).refine(distinct, 'Duplicate shot key.'),
   previewShotKey: key.optional(),
 }).superRefine((sheet, ctx) => {
   if (sheet.operation === 'update' && (!sheet.update || sheet.expectedSourceOperationId === undefined))
@@ -47,8 +47,8 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     if (row.targetShotId === undefined)
       ctx.addIssue({ code: 'custom', path: ['shots', index, 'targetShotId'], message: 'Choose exact saved Shot ID or null for new.' });
   });
-  if (sheet.shots.reduce((length, row) => length + row.script.length + 5, 0) > 32_000)
-    ctx.addIssue({ code: 'custom', path: ['shots'], message: 'Combined script exceeds existing 32,000-character limit.' });
+  if (sheet.shots.reduce((length, row) => length + row.script.length + 5, 0) > 96_000)
+    ctx.addIssue({ code: 'custom', path: ['shots'], message: 'Combined script exceeds 96,000-character limit.' });
   if (sheet.previewShotKey && !sheet.shots.some(row => row.key === sheet.previewShotKey))
     ctx.addIssue({ code: 'custom', path: ['previewShotKey'], message: 'Unknown shot key.' });
 });

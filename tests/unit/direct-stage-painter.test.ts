@@ -44,7 +44,7 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
     const { model } = buildSampleModel();
     expect(canDirectPaintModel(model, { hasTransition: true }).supported).toBe(false);
     expect(canDirectPaintModel(model, { hasCoverageMasks: true }).supported).toBe(false);
-    expect(canDirectPaintModel(model, { hasOcclusionSplits: true }).supported).toBe(false);
+    expect(canDirectPaintModel(model, { hasOcclusionSplits: true }).supported).toBe(true);
 
     // Layer with effectStack falls back to Konva
     const withStack = structuredClone(model);

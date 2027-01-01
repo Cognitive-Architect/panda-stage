@@ -28,9 +28,11 @@ import {
 } from './mp4-muxer';
 import {
   encodeStereoPcm16Wav,
-  mixWavAudioPlanToStereoFloat32,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
+import { ByteBoundedLru, IncrementalAudioMixCache, type DecodedStereoClip } from './audio-incremental-mix';
+import { HashService } from './HashService';
+import { probeMp3Bytes } from './mp3-header';
 import {
   decodeWavMouthPosePcm,
   detectWavSilences,
@@ -80,6 +82,8 @@ interface SegmentJoin {
 export interface PreparedMixProbe {
   stamp: string;
   probe: AudioProbeResult;
+  /** Verified by the frozen input reader and pinned to this private file stamp. */
+  sha256?: string;
 }
 export async function frozenMixFileStamp(file: string): Promise<string | undefined> {
   const info = await lstat(file, { bigint: true }).catch(() => undefined);
@@ -383,6 +387,24 @@ function planMixLanes(inputs: readonly { clip: { startMs: number; endMs: number 
   return { lanes, spans };
 }
 
+/** Merge contiguous changed closed-GOP segments into minimal ffprobe verification ranges. */
+export function coalesceChangedSegmentRanges(
+  changed: ReadonlyArray<{ readonly from: number; readonly count: number }>,
+): Array<{ readonly from: number; readonly count: number }> {
+  if (changed.length <= 1) return changed.map((c) => ({ from: c.from, count: c.count }));
+  const sorted = [...changed].sort((a, b) => a.from - b.from);
+  const merged: Array<{ from: number; count: number }> = [];
+  for (const item of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.from + prev.count === item.from) {
+      prev.count += item.count;
+    } else {
+      merged.push({ from: item.from, count: item.count });
+    }
+  }
+  return merged;
+}
+
 export class FFmpegAdapter {
   processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
     return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
@@ -392,6 +414,8 @@ export class FFmpegAdapter {
   readonly ffprobePath: string;
   private readonly runner: ProcessRunner;
   private readonly customRunner: boolean;
+  private readonly incrementalAudioCache: IncrementalAudioMixCache;
+  private readonly encodedAudio = new ByteBoundedLru<Buffer>(16 * 1024 * 1024);
   private aacEncoder?: (
     pcm: MixedStereoPcm,
     bitrateBps: number,
@@ -417,6 +441,81 @@ export class FFmpegAdapter {
     );
     this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? new NodeProcessRunner();
+    this.incrementalAudioCache = new IncrementalAudioMixCache({
+      decodeNonWavToStereo48k: async (sourcePath, opts, signal) =>
+        (await this.decodeAudioClipsToStereo48k([sourcePath], opts, signal))?.[0] ?? null,
+    });
+  }
+
+  clearAudioMixCache(): void {
+    this.incrementalAudioCache.clear();
+    this.encodedAudio.clear();
+  }
+
+  private async decodeAudioClipsToStereo48k(
+    sourcePaths: string[],
+    opts: { readonly playbackRate: number; readonly preservePitch: boolean },
+    signal?: AbortSignal,
+  ): Promise<DecodedStereoClip[] | null> {
+    if (this.customRunner) return null;
+    const rate = opts.playbackRate;
+    if (!Number.isFinite(rate) || rate <= 0) return null;
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-adec-'));
+    const files = sourcePaths.map((_, i) => path.join(dir, i + '.f32'));
+    try {
+      const filters: string[] = [];
+      if (rate !== 1) {
+        if (opts.preservePitch) {
+          let remaining = rate;
+          while (remaining > 2.0) {
+            filters.push('atempo=2.0');
+            remaining /= 2.0;
+          }
+          while (remaining < 0.5) {
+            filters.push('atempo=0.5');
+            remaining /= 0.5;
+          }
+          if (Math.abs(remaining - 1) > 1e-6) {
+            filters.push(`atempo=${remaining.toFixed(6)}`);
+          }
+        } else {
+          // Match canonical buildMuxAudioMixArguments: normalize to 48 kHz BEFORE asetrate
+          // so non-48 kHz sources (24 kHz / 44.1 kHz) never compound sample-rate drift.
+          filters.push('aresample=48000', `asetrate=${Math.round(48_000 * rate)}`);
+        }
+      }
+      filters.push('aresample=48000');
+      const args = [
+        '-y', '-v', 'error',
+        ...sourcePaths.flatMap(file => ['-i', file]),
+        ...files.flatMap((outFile, i) => [
+          ...(files.length > 1 ? ['-map', i + ':a:0'] : []),
+          '-af', filters.join(','), '-ar', '48000', '-ac', '2', '-c:a', 'pcm_f32le', '-f', 'f32le', outFile,
+        ]),
+      ];
+      const res = await this.runProcess(this.ffmpegPath, args, { signal });
+      signal?.throwIfAborted();
+      // A successful sibling can mask a damaged stream in FFmpeg's
+      // aggregate error rate. Fall back to the original individual reads.
+      if (res.code !== 0 || (files.length > 1 && res.stderr.trim())) return null;
+      const decoded: DecodedStereoClip[] = [];
+      for (const file of files) {
+        const info = await lstat(file);
+        if (!info.isFile() || info.size > 128 * 1024 ** 2) return null;
+        const raw = await readFile(file, { signal });
+        if (raw.byteLength < 8 || raw.byteLength % 8 !== 0) return null;
+        const stereo = raw.byteOffset % 4 === 0
+          ? new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4)
+          : new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+        decoded.push({ sampleRate: 48_000, frameCount: stereo.length / 2, stereo });
+      }
+      return decoded;
+    } catch {
+      if (signal?.aborted) throw signal.reason;
+      return null;
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   setAacEncoder(
@@ -1034,19 +1133,63 @@ export class FFmpegAdapter {
     const outputExt = path.extname(outputPath).toLowerCase();
     if (!this.customRunner && process.env.PANDA_STAGE_EXPORT_INPROCESS_AUDIO !== '0') {
       const startedInProcess = performance.now();
-      // The in-process writer is stereo-only. Observation WAVs must retain
-      // the mono channel layout and gain of an all-mono dialogue mix.
-      const canMixWav = !videoPath && outputExt === '.wav' &&
-        (exactStereo || audioInputs.some(input => input.channels !== 1));
-      const canMixAac = Boolean(this.aacEncoder) && audioInputs.length > 0 &&
-        (outputExt === '.m4a' || (outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4'))));
-      if (canMixWav || canMixAac) {
+      // The in-process mixer is stereo-only. Preserve all-mono layouts & unity gain
+      // whenever exactStereo is false and every input clip is mono.
+      const isStereoTarget = exactStereo || audioInputs.some(input => input.channels !== 1);
+      const canMixWav = !videoPath && outputExt === '.wav' && isStereoTarget;
+      const canMixAac = isStereoTarget && audioInputs.length > 0 && (
+        outputExt === '.m4a' ||
+        (Boolean(this.aacEncoder) && outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4')))
+      );
+      // Rate-shifted editorial clips fall back to canonical FFmpeg graph unless pitch preservation is opted in.
+      const hasRateShift = request.audioMixPlan.clips.some(clip => (clip.playbackRate ?? 1) !== 1);
+      const segmentedRequested = timing && outputExt === '.m4a' && !videoPath &&
+        request.audioMixPlan.preserveSilentTail && request.audioMixPlan.durationMs >= 60_000;
+      // For oversized inputs use FFmpeg's streaming graph before allocating decoded PCM.
+      const decodedBytes = [...audioProbes.values()].reduce((sum, probe) => sum + Math.ceil(probe.durationSeconds * 48_000) * 8, 0);
+      if ((canMixWav || canMixAac) && !hasRateShift && decodedBytes <= 256 * 1024 ** 2) {
         const plan = {
           ...request.audioMixPlan,
           preserveSilentTail: request.audioMixPlan.preserveSilentTail === true || exactStereo,
         };
-        const mixed = await mixWavAudioPlanToStereoFloat32(plan, signal).catch(() => null);
-        signal?.throwIfAborted();
+        const contentKeys = new Map<string, string>();
+        const uniquePaths = [...new Set(plan.clips.map((c) => c.sourcePath))];
+        let hashComplete = true;
+        try {
+          const hasher = new HashService();
+          for (const srcPath of uniquePaths) {
+            const prepared = preparedProbes?.get(path.resolve(srcPath));
+            const key = prepared?.sha256 ?? (await hasher.hashFile(srcPath, signal)).hex;
+            contentKeys.set(srcPath, key);
+          }
+        } catch {
+          if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+          hashComplete = false;
+        }
+        const mixed = hashComplete
+          ? await this.incrementalAudioCache
+              .mixPlan(plan, {
+                contentKeys, preservePitchDefault: false, signal,
+                batch: {
+                  accepts: file => {
+                    const probe = audioProbes.get(path.resolve(file));
+                    // Six 48-second stereo float outputs fit below the existing
+                    // 128 MiB single-decode limit. Keep long beds independent.
+                    if (!probe || !(probe.durationSeconds > 0 && probe.durationSeconds <= 48)) return false;
+                    const raw = probe.raw;
+                    if (!raw || typeof raw !== 'object') return false;
+                    return ('inProcessMp3' in raw && raw.inProcessMp3 === true) ||
+                      (probe.codecName === 'pcm_s16le' && probe.sampleRate !== 48000 &&
+                        (('inProcessWavHeader' in raw && raw.inProcessWavHeader === true) ||
+                          ('canonicalPcmChunks' in raw && raw.canonicalPcmChunks === true)));
+                  },
+                  decode: (files, childSignal) => this.decodeAudioClipsToStereo48k(
+                    files, { playbackRate: 1, preservePitch: false }, childSignal),
+                },
+              })
+              .catch(() => null)
+          : null;
+        if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
         if (mixed) {
           const tempPath = createTemporaryOutputPath(outputPath);
           const syntheticResult: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };
@@ -1055,9 +1198,27 @@ export class FFmpegAdapter {
             if (canMixWav) {
               await writeFile(tempPath, encodeStereoPcm16Wav(mixed.interleaved, mixed.sampleRate));
               handled = true;
-            } else if (canMixAac && this.aacEncoder) {
+            } else if (segmentedRequested && signal && timing) {
+              const pcm = Buffer.from(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength);
+              timing.intervals.incrementalMixMs = Math.round(performance.now() - startedInProcess);
+              const encoder = await this.getResumeEncoderIdentity();
+              // The cold pass has video workers running. Seed the same cache with
+              // one encoder at a time and honour foreground demand between parts.
+              const segments = (encoder || timing.parallel) && await trySegmentedSoundtrack(
+                ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempPath],
+                plan.durationMs, 2, signal, timing.intervals, async args => {
+                  const result = await this.runProcess(this.ffmpegPath, args, { signal });
+                  return result.code === 0 && !result.stderr.trim();
+                }, timing.canStartEncoders, undefined, pcm,
+                encoder ? { encoder, segments: this.encodedAudio, parallel: timing.parallel } : undefined);
+              if (segments) {
+                await writeFile(tempPath, segments, { flag: 'wx', signal });
+                handled = true;
+              }
+            }
+            if (!handled && canMixAac && this.aacEncoder) {
               const encoded = await this.aacEncoder(mixed, 192_000, signal);
-              signal?.throwIfAborted();
+              if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
               if (encoded) {
                 if (outputExt === '.m4a') {
                   await writeFile(tempPath, buildFaststartAudioM4a(encoded));
@@ -1065,6 +1226,32 @@ export class FFmpegAdapter {
                   await muxMp4VideoAndAudioTrack({ videoPath, audio: encoded, outputPath: tempPath, overwrite: true }, signal);
                 }
                 handled = true;
+              }
+            }
+            if (!handled && canMixAac && outputExt === '.m4a' && mixed.interleaved.byteLength <= 256 * 1024 * 1024) {
+              // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
+              // (bypasses opening N source files and constructing a multi-input filter_complex graph).
+              const pcmTemp = `${tempPath}.f32`;
+              try {
+                await writeFile(
+                  pcmTemp,
+                  new Uint8Array(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength),
+                  { flag: 'wx', signal },
+                );
+                const encRes = await this.runProcess(
+                  this.ffmpegPath,
+                  [
+                    '-y', '-v', 'error',
+                    '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', pcmTemp,
+                    '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+                    tempPath,
+                  ],
+                  { signal },
+                );
+                if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+                if (encRes.code === 0) handled = true;
+              } finally {
+                await rm(pcmTemp, { force: true }).catch(() => undefined);
               }
             }
             if (handled) {
@@ -1078,6 +1265,7 @@ export class FFmpegAdapter {
                 stderr: '',
               };
             }
+            await rm(tempPath, { force: true }).catch(() => undefined);
           } catch (error) {
             await this.cleanupTemporaryOutput(tempPath, error);
             if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
@@ -1123,9 +1311,10 @@ export class FFmpegAdapter {
         args.splice(filterIndex, 2, '-filter_complex_script', filterScript);
       }
       let segmented: Uint8Array | undefined;
-      const channels = audioInputs[0]?.channels;
+      const channels = exactStereo ? 2 : audioInputs[0]?.channels;
       if (timing?.parallel && signal && !this.customRunner && outputExt === '.m4a' && !videoPath &&
-          request.audioMixPlan.preserveSilentTail && channels && audioInputs.every(input => input.channels === channels)) {
+          request.audioMixPlan.preserveSilentTail && channels &&
+          (exactStereo || audioInputs.every(input => input.channels === channels))) {
         const pcmArgs = [...args];
         pcmArgs[pcmArgs.indexOf('-loglevel') + 1] = 'error';
         segmented = await trySegmentedSoundtrack(pcmArgs, request.audioMixPlan.durationMs, channels, signal,
@@ -1549,22 +1738,51 @@ export class FFmpegAdapter {
         const to = starts[i + 1] ?? frames;
         return rows.slice(from, to).some((row, j) => row !== previous.rows[from + j]) ? [{ from, count: to - from }] : [];
       });
+      const ranges = coalesceChangedSegmentRanges(changed);
       // For broad edits a single sequential pass is cheaper than many seeks.
-      if (changed.length > 8 || changed.reduce((sum, edit) => sum + edit.count, 0) * 2 >= frames) {
+      if (ranges.length > 16 || changed.reduce((sum, edit) => sum + edit.count, 0) * 2 >= frames) {
         return { decoded: false, candidate };
       }
-      for (const { from, count } of changed) {
-        signal.throwIfAborted();
-        const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
-          '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
-          '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
-          'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal });
-        signal.throwIfAborted();
-        if (result.code !== 0 || result.stderr.trim()) return { decoded: false };
-        const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
-        if (decoded?.length !== count || decoded[0]?.key_frame !== 1 ||
-            decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) return { decoded: false };
+      const rangeConcurrency = Math.min(4, Math.max(1, ranges.length));
+      const localAbort = new AbortController();
+      const onParentAbort = () => localAbort.abort(signal.reason);
+      signal.addEventListener('abort', onParentAbort, { once: true });
+      let rangeCursor = 0;
+      let rangeValid = true;
+      try {
+        await Promise.all(
+          Array.from({ length: rangeConcurrency }, async () => {
+            while (rangeCursor < ranges.length && rangeValid && !localAbort.signal.aborted) {
+              const idx = rangeCursor++;
+              const { from, count } = ranges[idx]!;
+              const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
+                '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-threads:v', String(Math.min(4, availableParallelism())),
+                '-read_intervals', ((from + 0.25) / fps).toFixed(6) + '%+#' + count, '-show_entries',
+                'frame=key_frame,best_effort_timestamp', '-of', 'json', file], { signal: localAbort.signal });
+              if (localAbort.signal.aborted) return;
+              if (result.code !== 0 || result.stderr.trim()) {
+                rangeValid = false;
+                localAbort.abort();
+                return;
+              }
+              const decoded = JSON.parse(result.stdout).frames as { key_frame: number; best_effort_timestamp: number }[];
+              // Verify EVERY closed-GOP start inside this coalesced range decoded as key_frame === 1.
+              const interiorStarts = starts.filter((s) => s >= from && s < from + count);
+              if (decoded?.length !== count ||
+                  interiorStarts.some((s) => decoded[s - from]?.key_frame !== 1) ||
+                  decoded.some((frame, j) => frame.best_effort_timestamp !== (from + j) * 1000)) {
+                rangeValid = false;
+                localAbort.abort();
+                return;
+              }
+            }
+          }),
+        );
+      } finally {
+        signal.removeEventListener('abort', onParentAbort);
       }
+      signal.throwIfAborted();
+      if (!rangeValid) return { decoded: false, candidate };
       return { decoded: true, candidate };
     } catch {
       signal.throwIfAborted();
@@ -1836,6 +2054,23 @@ export class FFmpegAdapter {
             durationSeconds: info.timescale > 0 ? effectiveTs / info.timescale : Number.NaN,
             raw: { inProcessM4a: true },
           };
+        } catch {
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+        }
+      } else if (ext === '.mp3') {
+        try {
+          const rawBytes = await readFile(resolvedAudioPath);
+          if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
+          const info = probeMp3Bytes(new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
+          if (info && Number.isFinite(info.durationSeconds) && info.durationSeconds > 0) {
+            return {
+              codecName: 'mp3',
+              sampleRate: info.sampleRate,
+              channels: info.channels,
+              durationSeconds: info.durationSeconds,
+              raw: { inProcessMp3: true, frameCount: info.frameCount, isVbr: info.isVbr },
+            };
+          }
         } catch {
           if (signal?.aborted) throw this.cancelledError(this.ffprobePath, args, null, 'SIGTERM');
         }
@@ -2970,7 +3205,27 @@ export class FFmpegAdapter {
         const rate = clip.playbackRate ?? 1;
         const sampleRate = Math.round(rate * 48000);
         if (sampleRate < 1 || sampleRate > 2_147_483_647) throw new Error('Composition audio rate exceeds the device range.');
-        const rateFilter = rate === 1 ? '' : `,aresample=48000,asetrate=${sampleRate},aresample=48000`;
+        let rateFilter = '';
+        if (rate !== 1) {
+          if (clip.preservePitch) {
+            const chain: string[] = [];
+            let remaining = rate;
+            while (remaining > 2.0) {
+              chain.push('atempo=2.0');
+              remaining /= 2.0;
+            }
+            while (remaining < 0.5) {
+              chain.push('atempo=0.5');
+              remaining /= 0.5;
+            }
+            if (Math.abs(remaining - 1) > 1e-6) {
+              chain.push(`atempo=${remaining.toFixed(6)}`);
+            }
+            rateFilter = chain.length > 0 ? `,aresample=48000,${chain.join(',')}` : '';
+          } else {
+            rateFilter = `,aresample=48000,asetrate=${sampleRate},aresample=48000`;
+          }
+        }
         const duration = clip.sourceEndMs === undefined ? clipDurationMs * (clip.playbackRate ?? 1)
           : clip.sourceEndMs - clip.sourceOffsetMs;
         return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(duration)},asetpts=PTS-STARTPTS`
