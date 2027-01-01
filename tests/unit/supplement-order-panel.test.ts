@@ -20,7 +20,7 @@ it('requires a new explicit approval when the same preview switches service or p
       expiresAt:'2099-01-01T00:00:00.000Z',revoked:false}],balances:[{grantId,available:limits}],
   };
   const submit = vi.fn<typeof window.pandaStage.assets.supplementShelf>(async () =>
-    ({ok:true as const,orders:structuredClone(orders)}));
+    ({ ok: true as const, candidates: [], orders: structuredClone(orders) }));
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);
   vi.stubGlobal('pandaStage',{assets:{supplementShelf:submit}});
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
