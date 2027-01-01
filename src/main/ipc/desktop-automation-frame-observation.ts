@@ -3,11 +3,10 @@ import { verifyEditorialMissMedia } from './desktop-automation-miss-media';
 import { liveJobReceipt } from './desktop-automation-jobs';
 import { readRigidOcclusionContour } from './desktop-automation-occlusion-contour';
 import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkService';
-import { captureShotInputs } from '../../domain/services/ShotFinalService';
 import { selectRankedQaTimes } from '../../domain/services/localQaPreflight';
 import { storyboardOverview } from '../services/storyboard-overview';
 import { DeltaVisualQaService, buildDeltaQaFrameKey, type CapturedQaFrame, type QaFrameTarget, type QaFrameVerdict } from '../services/DeltaVisualQaService';
-import { planStoryboardQa } from '../services/storyboard-qa';
+import { captureStoryboardInputs, planStoryboardQa } from '../services/storyboard-qa';
 import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
@@ -2553,7 +2552,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           continue;
         }
         const media = new Set<string>();
-        const inputs = captureShotInputs(project, shot, asset => media.add(asset.relativePath));
+        const inputs = captureStoryboardInputs(project, shot, asset => media.add(asset.relativePath));
         for (const file of media) if (!sources.has(file)) sources.set(file, await observationSourceFile(root, file));
         if (!current()) return conflict();
         const witnesses = [...media].map(file => {

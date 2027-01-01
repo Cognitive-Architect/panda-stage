@@ -9,6 +9,7 @@ import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { planStoryboardQa } from '../../src/main/services/storyboard-qa';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -347,6 +348,28 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, project, false, () => epoch);
   });
 
+  it('invalidates just the reviewed recording slot when only project-use permission changes', async () => {
+    await fixture(async ({ request, observation, root, readProject, replaceSnapshot }) => {
+      const project = readProject(), asset = project.assets[0]!;
+      const allowed = recordPartSourceEvidence(project, asset.id, asset.sha256!,
+        { use: 'project-use', decision: 'allowed', basis: 'test' });
+      replaceSnapshot(allowed);
+      const run = async (expectedRevision: number, key?: string) => data(await observation.requestStoryboard({
+        ...request, layerIds: undefined, shotId: secondShotId, expectedRevision,
+        qa: key ? { review: { key, verdict: 'pass' } } : {}, samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: [{ shotId: IDS.shot, frameIndex: 1 }],
+      }, root));
+      const first = await run(9);
+      const key = (first.shots as { qa: { keys: string[] } }[])[0]!.qa.keys[0]!;
+      expect((await run(9, key)).shots).toMatchObject([{ qa: { verdict: { verdict: 'pass' } } }, {}]);
+      replaceSnapshot(recordPartSourceEvidence(allowed, asset.id, asset.sha256!,
+        { use: 'project-use', decision: 'restricted', basis: 'revoked' }));
+      expect(await run(10, key)).toMatchObject({ reusedCount: 1, shots: [
+        { qa: { pendingCount: 1, verdict: undefined } }, { status: 'reused' },
+      ] });
+    }, false, false, undefined, undefined, undefined, true, () => 'renderer-1');
+  });
+
   it('invalidates a storyboard exception after a physical asset swap with unchanged project metadata', async () => {
     const base = buildProject();
     const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
@@ -357,22 +380,30 @@ describe('formal desktop frame observation', () => {
       timelineEvents: [], dialogues: [], audioClips: [] };
     const project = ProjectSchema.parse({ ...base, assets: [asset], characters: [], voiceProfiles: [],
       shots: [shot, { ...shot, id: IDS.shot, layers: [], backgroundLayerId: null }] });
-    await fixture(async ({ observation, request, root }) => {
+    await fixture(async ({ observation, request, root, replaceSnapshot }) => {
       await mkdir(path.join(root, 'assets'));
       const file = path.join(root, 'assets', 'still.png');
       await writeFile(file, png);
-      const run = async (qa?: DesktopFrameObservationCommand['qa']) => {
-        const batch = data(await observation.requestStoryboard({ ...request, layerIds: undefined, qa,
+      const run = async (qa?: DesktopFrameObservationCommand['qa'], expectedRevision = 8) => {
+        const batch = data(await observation.requestStoryboard({ ...request, layerIds: undefined, qa, expectedRevision,
           samples: { kind: 'frames', frameIndexes: [1] }, storyboard: [{ shotId: IDS.shot, frameIndex: 1 }] }, root));
         return (batch.shots as { qa: { inputFingerprint: string; issues: { exceptionId?: string }[] } }[])[0]!.qa;
       };
-      const { inputFingerprint } = await run();
+      const allowed = recordPartSourceEvidence(project, asset.id, asset.sha256,
+        { use: 'project-use', decision: 'allowed', basis: 'author' });
+      replaceSnapshot(allowed);
+      const { inputFingerprint } = await run(undefined, 9);
       const exception = { id: randomUUID(), issueCode: 'background-edge-gap', directorApproved: true as const,
         shotId: secondShotId, reason: 'Intentional border', inputFingerprint };
       const qa = { exceptions: [exception] };
-      expect((await run(qa)).issues.some(issue => issue.exceptionId === exception.id)).toBe(true);
+      expect((await run(qa, 9)).issues.some(issue => issue.exceptionId === exception.id)).toBe(true);
+      replaceSnapshot(recordPartSourceEvidence(allowed, asset.id, asset.sha256,
+        { use: 'project-use', decision: 'restricted', basis: 'revoked' }));
+      expect((await run(qa, 10)).issues.every(issue => !issue.exceptionId)).toBe(true);
+      replaceSnapshot(allowed);
+      expect((await run(qa, 11)).issues.some(issue => issue.exceptionId === exception.id)).toBe(true);
       await writeFile(file, encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(50) }));
-      const changed = await run(qa);
+      const changed = await run(qa, 11);
       expect(changed.inputFingerprint).not.toBe(inputFingerprint);
       expect(changed.issues).toContainEqual(expect.objectContaining({ code: 'background-edge-gap' }));
       expect(changed.issues.every(issue => !issue.exceptionId)).toBe(true);
