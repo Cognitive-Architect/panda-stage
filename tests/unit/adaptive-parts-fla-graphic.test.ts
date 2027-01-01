@@ -121,6 +121,7 @@ function makeStructuredGraphic(id = GRAPHIC_DEF_ID, name = '头部-愣住-静'):
                   fallbackAssetId: GRAPHIC_OPAQUE_ASSET_ID,
                   fallbackViewBox: { x: 20, y: 18, width: 80, height: 80 },
                   localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 20, ty: 18 },
+                  coveragePathData: ['M0 0 ' + 'L10 10 '.repeat(2_000) + 'Z'],
                   reason: 'shape',
                 },
               ],
@@ -428,6 +429,7 @@ describe('Adaptive Parts with structured FLA Graphic visual source (Issue #1100)
 
     // Thumbnail fingerprint tracks visibility & overrides on the Graphic part.
     const fpVisible = shotThumbnailFingerprint(withLayer, shot);
+    expect(fpVisible).not.toContain('L10 10 '.repeat(100));
     const hiddenChar = new CharacterService().updateAdaptivePart(withLayer, characterId, headPartId, {
       visible: false,
     });

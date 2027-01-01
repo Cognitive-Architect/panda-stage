@@ -475,6 +475,8 @@ describe('Shot thumbnail composite rendering (Issue #608)', () => {
     const graphicLayer = model.layers.find(({ visual }) => visual.kind === 'fla-graphic')!;
     expect(graphicLayer.visual.flaGraphic?.frameOrdinal).toBe(0);
     const baseline = shotThumbnailFingerprint(project, shot);
+    expect(baseline).not.toContain('Library/bitmap.png');
+    expect(shotThumbnailFingerprint(project, { ...shot, name: 'Renamed' })).toBe(baseline);
     const readThumbnail = vi.fn(async (assetId: string) => readyThumbnail(assetId));
     const canvases = installBrowser(readThumbnail);
 

@@ -42,6 +42,35 @@ describe('#1554 actual docked Shot consumer', () => {
     }
   });
 
+  it('waits until a shot row enters view before evaluating its composition', async () => {
+    const project = migrateProject(exampleProject);
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const reveal = new Map<Element, () => void>();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly notify: (entries: { isIntersecting: boolean }[]) => void) {}
+      observe(row: Element) {
+        reveal.set(row, () => this.notify([{ isIntersecting: true }]));
+      }
+      disconnect() {}
+    });
+    try {
+      await act(async () => root.render(createElement(ShotManager, {
+        snapshot: { project, projectRoot: 'D:/issue2659', dirty: false, revision: 0 },
+      })));
+      const row = host.querySelector('.shot-list-item')!;
+      const hasKey = () => row.querySelector('[data-thumbnail-fingerprint]') !== null;
+      expect(hasKey()).toBe(false);
+      await act(async () => reveal.get(row)!());
+      expect(hasKey()).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps one row and reserved action slot per formal shot including a long name and an empty preview', () => {
     let project = migrateProject(exampleProject);
     const service = new ShotService();

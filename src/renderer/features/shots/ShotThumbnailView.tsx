@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Project, Shot } from '../../../domain';
 import {
   isShotThumbnailRequestCurrent,
@@ -36,16 +36,12 @@ export type ShotThumbnailState =
 
 function initialState(
   projectRoot: string | undefined,
-  project: Project | null | undefined,
+  fingerprint: string | null,
   shot: Shot,
 ): ShotThumbnailState {
-  const fingerprint = project ? shotThumbnailFingerprint(project, shot) : null;
   if (shot.layers.length === 0) return { status: 'empty', fingerprint };
-  if (!project || !projectRoot) return { status: 'missing', fingerprint };
-  return {
-    status: 'loading',
-    fingerprint: shotThumbnailFingerprint(project, shot),
-  };
+  if (!fingerprint || !projectRoot) return { status: 'missing', fingerprint };
+  return { status: 'loading', fingerprint };
 }
 
 function placeholderMessage(
@@ -64,7 +60,10 @@ export function useShotThumbnail(
   project: Project | null | undefined,
   shot: Shot,
 ): ShotThumbnailState {
-  const fingerprint = project ? shotThumbnailFingerprint(project, shot) : null;
+  const fingerprint = useMemo(
+    () => project ? shotThumbnailFingerprint(project, shot) : null,
+    [project, shot],
+  );
   const requestRef = useRef<
     (ShotThumbnailRequestIdentity & { request: ShotThumbnailRequest }) | null
   >(null);
@@ -77,13 +76,13 @@ export function useShotThumbnail(
         }
       : null;
   const [state, setState] = useState<ShotThumbnailState>(() =>
-    initialState(projectRoot, project, shot),
+    initialState(projectRoot, fingerprint, shot),
   );
 
   useEffect(() => {
     const currentRequest = requestRef.current;
     if (!currentRequest) {
-      setState(initialState(projectRoot, project, shot));
+      setState(initialState(projectRoot, fingerprint, shot));
       return undefined;
     }
     let active = true;

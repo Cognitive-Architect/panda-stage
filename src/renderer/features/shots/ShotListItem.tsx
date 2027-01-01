@@ -1,12 +1,14 @@
 import {
   useEffect,
   useRef,
+  useState,
   type DragEvent,
   type KeyboardEvent,
 } from 'react';
 import type { Project, Shot } from '../../../domain';
 import { isImeComposingEvent } from '../../ui/keyboard';
 import { ShotObjectContextMenu, ShotObjectMenuTrigger } from './ShotObjectMenu';
+import { ShotThumbnailPlaceholder } from './ShotThumbnailPlaceholder';
 import { ShotThumbnail } from './ShotThumbnailView';
 import type {
   ShotObjectCommand,
@@ -298,6 +300,17 @@ export function ShotListItem({
   const rowElement = useRef<HTMLLIElement>(null);
   const focusableRowRef = useRef<HTMLDivElement>(null);
   const dragStartBlockedRef = useRef(false);
+  const [seen, setSeen] = useState(() => typeof IntersectionObserver !== 'function');
+
+  useEffect(() => {
+    const row = rowElement.current;
+    if (seen || !row) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setSeen(true);
+    });
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [seen]);
 
   const isEditing = inlineEditDraft !== null;
   const inlineError = isEditing ? inlineEditDraft.error : null;
@@ -385,14 +398,24 @@ export function ShotListItem({
         <span className="shot-list-item-order" aria-label={`序号 ${index + 1}`}>
           {String(index + 1).padStart(2, '0')}
         </span>
-        <ShotThumbnail
-          showIndex={false}
-          index={index}
-          name={shot.name}
-          project={project}
-          projectRoot={projectRoot}
-          shot={shot}
-        />
+        {seen || !shot.layers.length || !project || !projectRoot ? (
+          <ShotThumbnail
+            showIndex={false}
+            index={index}
+            name={shot.name}
+            project={project}
+            projectRoot={projectRoot}
+            shot={shot}
+          />
+        ) : (
+          <ShotThumbnailPlaceholder
+            showIndex={false}
+            index={index}
+            name={shot.name}
+            shotId={shot.id}
+            status="loading"
+          />
+        )}
         <span
           className="shot-list-item-details"
           data-shot-name-edit-zone="true"

@@ -5,6 +5,7 @@ import {
   type Project,
   type Shot,
 } from '../../../domain';
+import { buildFlaGraphicSignature } from '../../../shared/stage/fla-graphic-signature';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 
 const SHOT_THUMBNAIL_MAX_EDGE = 256;
@@ -169,6 +170,8 @@ function unresolvedFingerprint(project: Project, shot: Shot): string {
  * The thumbnail key intentionally excludes shot name, duration, dialogue,
  * subtitle, and audio fields. Only inputs that change the base composition
  * participate, so unrelated editor revisions do not rebuild every thumbnail.
+ * These keys live only in this renderer. Share immutable FLA source nodes
+ * across poses instead of copying their vector paths into every row.
  */
 export function shotThumbnailFingerprint(
   project: Project,
@@ -177,7 +180,7 @@ export function shotThumbnailFingerprint(
   try {
     const model = buildEditorStageRenderModel(project, shot);
     return JSON.stringify({
-      version: 4,
+      version: 5,
       stage: { width: model.width, height: model.height },
       backgroundLayerId: model.backgroundLayerId,
       layers: model.layers.map(({ evaluated, render, visual }) => ({
@@ -196,7 +199,7 @@ export function shotThumbnailFingerprint(
             ? {
                 mode: part.flaGraphic.mode,
                 frameOrdinal: part.flaGraphic.frameOrdinal,
-                layers: part.flaGraphic.layers,
+                drawing: buildFlaGraphicSignature(part.flaGraphic) ?? part.flaGraphic.layers,
                 resources: part.flaGraphic.resourceAssetIds.map((assetId) =>
                   assetContentFingerprint(project, assetId),
                 ),
@@ -214,7 +217,7 @@ export function shotThumbnailFingerprint(
               mode: visual.flaGraphic.mode,
               frameOrdinal: visual.flaGraphic.frameOrdinal,
               instanceColor: visual.flaGraphic.instanceColor,
-              layers: visual.flaGraphic.layers,
+              drawing: buildFlaGraphicSignature(visual.flaGraphic) ?? visual.flaGraphic.layers,
               resources: visual.flaGraphic.resourceAssetIds.map((assetId) =>
                 assetContentFingerprint(project, assetId),
               ),
