@@ -889,6 +889,7 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
   const cli = path.resolve('scripts/panda-live.cjs');
   const projectId = IDS.project;
   const shotIds = [IDS.shot, 'e778b11d-8746-4075-84dc-a77d2a8af64a'];
+  let availableFrame = 12;
   const pngPath = path.join(dir, 'verified.png');
   await writeFile(pngPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAFUlEQVR4nGNgYPhHIhrVMKph2GoAAAvM/gFuVngMAAAAAElFTkSuQmCC', 'base64'));
   const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
@@ -925,8 +926,11 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     request: vi.fn((request: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand) => ({
       ok: true as const, data: { status: 'completed', jobId: request.jobId, shotId: request.shotId, snapshotId: 'frozen',
         projectId, instanceId: 3, revision: 10, outputPath: dir,
-        ...(request.qa?.reviewedKeys?.length && { delivery: 'review-reuse', qa: { pendingCount: 0 } }),
-        frames: [{ path: pngPath, frameIndex: 12, shotTimeMs: 500, state: { camera: null } }],
+        ...(request.qa && { qa: { pendingCount: 1, repeatFetchCount: 1 } }),
+        ...(request.qa?.reviewedKeys?.includes('a'.repeat(64)) && {
+          delivery: 'review-reuse', qa: { pendingCount: 0, repeatFetchCount: 0 },
+        }),
+        frames: [{ path: pngPath, frameIndex: availableFrame, shotTimeMs: Math.round(availableFrame * 1000 / 24), state: { camera: null } }],
         milestones: [{ timeMs: 500, reasons: ['dialogue-start'] }],
       },
     })),
@@ -1000,13 +1004,26 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     expect(frameObservation.request).toHaveBeenCalledTimes(6);
 
     const sixShotIds = [...shotIds, ...Array.from({ length: 4 }, () => randomUUID())];
+    const pendingQa = { reviewedKeys: ['c'.repeat(64)], exceptions: [{ id: randomUUID(), shotId: shotIds[1]!,
+      issueCode: 'overlap', directorApproved: true, reason: '保留遮挡', inputFingerprint: 'b'.repeat(64) }] };
     const exactInputs = { session, expectedRevision: 10, shotIds: sixShotIds,
+      qaByShot: { [shotIds[0]!]: {}, [shotIds[1]!]: pendingQa },
       frameIndexesByShot: Object.fromEntries(sixShotIds.map(id => [id, [id === shotIds[1] ? 11 : 12]])) };
     const partial = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(exactInputs))
       .catch(error => JSON.parse(error.stdout));
     expect(partial).toMatchObject({ ok: true, data: { allSucceeded: false, frameCount: 5, overviewStatus: 'completed',
       retry: { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [11] } } } });
     const partialManifest = JSON.parse(await readFile(partial.data.manifestPath, 'utf8'));
+    expect(partial.data.retry.qaByShot).toEqual({ [shotIds[1]!]: pendingQa });
+    expect(partialManifest.retry).toEqual(partial.data.retry);
+    expect(partial.data.repeatFetchCount).toBe(1);
+    availableFrame = 11;
+    const repaired = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(partial.data.retry));
+    expect(repaired.data).toMatchObject({ allSucceeded: true, frameCount: 1 });
+    expect(repaired.data.retry).toBeUndefined();
+    expect(frameObservation.request).toHaveBeenLastCalledWith(expect.objectContaining({
+      shotId: shotIds[1], qa: pendingQa, samples: { kind: 'frames', frameIndexes: [11] },
+    }), expect.any(String));
     expect(partialManifest.overview).toMatchObject({ columns: 3, rows: 2, file: 'overview.png', cells: [
       { shotId: shotIds[0], frameIndex: 12, status: 'completed', file: 'frame-1.png', snapshotId: 'frozen' },
       { shotId: shotIds[1], frameIndex: 11, status: 'missing' },

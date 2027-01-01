@@ -1080,9 +1080,12 @@ async function runStoryboard(descriptor, input, folder) {
     ? shot.samples.frameIndexes.filter(index => !shot.qa?.reusedFrameIndexes?.includes(index) &&
         !shot.frames.some(frame => frame.frameIndex === index))
       .map(frameIndex => ({ shotId: shot.shotId, frameIndex })) : []);
-  const retry = missing.length ? { session, expectedRevision, shotIds: [...new Set(missing.map(item => item.shotId))],
-    frameIndexesByShot: Object.fromEntries([...new Set(missing.map(item => item.shotId))].map(shotId =>
+  const retryShots = [...new Set(missing.map(item => item.shotId))];
+  const retry = missing.length ? { session, expectedRevision, shotIds: retryShots,
+    frameIndexesByShot: Object.fromEntries(retryShots.map(shotId =>
       [shotId, missing.filter(item => item.shotId === shotId).map(item => item.frameIndex)])),
+    ...(qaByShot && { qaByShot: Object.fromEntries(retryShots.filter(id => Object.hasOwn(qaByShot, id))
+      .map(id => [id, qaByShot[id]])) }),
     ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}) } : undefined;
   const overview = cells ? { ...await composeStoryboardOverview(dir, cells), cells } : undefined;
   const allSucceeded = shots.every(shot => shot.status === 'completed' || shot.status === 'review-reuse') && (!overview || overview.status === 'completed');
@@ -1097,8 +1100,11 @@ async function runStoryboard(descriptor, input, folder) {
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
     `<h1>Storyboard · revision ${expectedRevision}</h1>${overview?.file ? '<p><a href="overview.png">Overview PNG</a></p>' : overview ? '<p>' + htmlEscape(overview.message) + '</p>' : ''}${retry ? '<p>Missing exact frames: see manifest.json retry receipt. Retry at this same revision only.</p>' : ''}${markup}`, { flag: 'wx' });
+  const capturedQa = shots.filter(shot => shot.status === 'completed' && qaByShot && Object.hasOwn(qaByShot, shot.shotId));
+  const repeatFetchCount = capturedQa.every(shot => Number.isInteger(shot.qa?.repeatFetchCount))
+    ? capturedQa.reduce((sum, shot) => sum + shot.qa.repeatFetchCount, 0) : null;
   return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count,
-    ...(qaByShot ? { reusedShots, overviewReadyMs: Math.round(performance.now() - started), fullReviewMs: null,
+    ...(qaByShot ? { reusedShots, repeatFetchCount, overviewReadyMs: Math.round(performance.now() - started), fullReviewMs: null,
       aiObservationCount: 0, pendingShots: shots.filter(shot => shot.status !== 'review-reuse').map(shot => shot.shotId) } : {}),
     allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
 }

@@ -282,19 +282,19 @@ describe('formal desktop frame observation', () => {
     await fixture(async ({ observation, request, root, result, renders, moveControl }) => {
       expect(observation.request({ ...request, qa: {} }, root).ok).toBe(true);
       const first = await result();
-      expect(first).toMatchObject({ status: 'completed', qa: { pendingCount: 2 } });
+      expect(first).toMatchObject({ status: 'completed', qa: { pendingCount: 2, repeatFetchCount: 0 } });
       const reviewedKeys = (first.qa as { keys: string[] }).keys;
       expect(reviewedKeys).toHaveLength(2);
       const count = renders.length;
       const retry = { ...request, jobId: randomUUID(), qa: { reviewedKeys } };
       expect(data(observation.request(retry, root))).toMatchObject({
-        status: 'completed', delivery: 'review-reuse', qa: { pendingCount: 0 },
+        status: 'completed', delivery: 'review-reuse', qa: { pendingCount: 0, repeatFetchCount: 0 },
       });
       expect(renders).toHaveLength(count);
       const partial = { ...request, jobId: randomUUID(), qa: { reviewedKeys: reviewedKeys.slice(0, 1) } };
       expect(observation.request(partial, root).ok).toBe(true);
       expect(await result(partial.jobId)).toMatchObject({ status: 'completed', totalFrames: 1,
-        frames: [{ shotTimeMs: 1251 }], qa: { pendingCount: 1 } });
+        frames: [{ shotTimeMs: 1251 }], qa: { pendingCount: 1, repeatFetchCount: 1 } });
       moveControl(205);
       expect(data(observation.request({ ...retry, jobId: randomUUID(), expectedRevision: request.expectedRevision + 1 }, root)))
         .toMatchObject({ status: 'running' });

@@ -407,7 +407,8 @@ type Job = {
   segment?: Job; segmentOffset?: number;
   timing?: { reusedFrames?: number; queuedMs?: number; elapsedMs?: number; prepareMs?: number; acquireMs?: number; pictureFreezeMs?: number; pictureCaptureMs?: number; pictureVerifyMs?: number; frozenInput?: 'built' | 'reused' };
   outputPath?: string; frames?: ObservedFrame[];
-  qa?: ReturnType<typeof planStoryboardQa>;
+  qa?: ReturnType<typeof planStoryboardQa> & { repeatFetchCount: number };
+  qaCaptureKeys?: string[];
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   silhouetteStageSize?: { width: number; height: number };
   samples?: ReturnType<typeof evaluateSample>[]; fixedSupport?: RehearsalObservationAudit['fixedSupport']; loopSeam?: RehearsalObservationAudit['loopSeam']; jointContinuity?: RehearsalObservationAudit['jointContinuity'];
@@ -2460,6 +2461,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           await workspace.finalizeCandidateExport(job.snapshotId).catch(() => undefined);
         }
       } else if (selectionId) await workspace.discard(selectionId).catch(() => false);
+      if (terminal === 'completed' && job.qa && job.qaCaptureKeys && job.frames?.length === job.qaCaptureKeys.length) {
+        // Compare actual captures in retained receipts. A reviewed skip has no new pixels.
+        const previous = new Set<string>();
+        for (const other of jobs.values()) {
+          if (other.status !== 'completed' || other.consumerCancelled || !other.qaCaptureKeys ||
+              other.frames?.length !== other.qaCaptureKeys.length || other.projectId !== job.projectId ||
+              other.instanceId !== job.instanceId || other.shotId !== job.shotId) continue;
+          for (const key of other.qaCaptureKeys) previous.add(key);
+        }
+        job.qa.repeatFetchCount = job.qaCaptureKeys.filter(key => previous.has(key)).length;
+      }
       job.status = terminal;
       delete job.saved;
       delete job.rehearsal;
@@ -2573,8 +2585,10 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       region: cmd.region, renderSettings, saved, savedVersion: saved?.sourceVersion, authorization: saved?.authorization, protectedWindow: saved?.protectedWindow, soundScope: saved?.soundScope,
     };
     if (cmd.qa) {
-      try { job.qa = planStoryboardQa(snapshot.project, cmd, times, comparisonKey); }
-      catch { return fail('COMMAND_FAILED', 'Storyboard preflight failed. Retry the requested frames without qa.'); }
+      try {
+        job.qa = { ...planStoryboardQa(snapshot.project, cmd, times, comparisonKey), repeatFetchCount: 0 };
+        job.qaCaptureKeys = job.qa.keys.filter(key => !cmd.qa?.reviewedKeys?.includes(key));
+      } catch { return fail('COMMAND_FAILED', 'Storyboard preflight failed. Retry the requested frames without qa.'); }
       if (job.qa.pendingCount > 0 && job.qa.pendingCount < times.length) {
         times = times.filter(time => job.qa!.pendingTimesMs.includes(time));
         job.count = times.length;
