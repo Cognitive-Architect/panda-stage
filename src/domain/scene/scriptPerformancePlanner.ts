@@ -264,6 +264,8 @@ export interface ScriptPerformancePlan {
   /** Preview draftRowId -> formal Dialogue.id mapping in candidateProject. */
   readonly dialogueIdByDraftRowId: Readonly<Record<string, string>>;
   readonly candidateProject: Project | null;
+  /** Draft-only references to the scheduled shots before any script performance. */
+  readonly scheduledShots?: Project['shots'];
   readonly createdShotIds: readonly string[];
   readonly applicableBlockCount: number;
   readonly scheduledDialogueCount: number;
@@ -1018,6 +1020,7 @@ function planScriptPerformanceStyle(
   // Sort plannedDialogues back into script ordinal order.
   plannedDialogues.sort((a, b) => a.ordinal - b.ordinal);
 
+  const scheduledShots = overrides.pendingUnvoiced ? candidate?.shots : undefined;
   // Step 5: Performance directives (8 basic presets + character actions + action recipes)
   const excludedSet = new Set(overrides.excludedDirectiveIds ?? []);
   const plannedPerformances: PlannedPerformanceRow[] = [];
@@ -2124,6 +2127,7 @@ function planScriptPerformanceStyle(
     performances: plannedPerformances,
     dialogueIdByDraftRowId,
     candidateProject: finalCandidate,
+    ...(scheduledShots && { scheduledShots }),
     createdShotIds: scenePlan.createdShotIds,
     applicableBlockCount: scenePlan.applicableCount,
     scheduledDialogueCount,

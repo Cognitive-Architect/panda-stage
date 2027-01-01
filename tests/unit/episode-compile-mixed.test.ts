@@ -1096,18 +1096,20 @@ it('withholds dependent draft edits when a resolved occurrence has stale orderin
   expect(saved.shots[2]!.name).toBe('丙改');
 });
 
-it.each([false, true])('isolates held camera work before capturing draft and source (invalid duration: %s)', invalid => {
+it.each(['field', 'overflow', 'inline'])('isolates held camera work before capturing draft and source (%s)', mode => {
   const row = (key: string) => ({ key, fidelity: 'director', script: '镜头：' + key + '\n时长：3000ms', performance: { camera: 'push' } });
   const sheet = EpisodeCompileMixedSheetSchema.parse({ version: 2, source: { key: 'episode', version: '1' },
     operation: 'create', productionMode: 'draft', authorizationRefs: [], deliveryChecks: [],
-    shots: [invalid ? { ...row('a'), performance: { camera: 'push', durationMs: 10000 } } :
+    shots: [mode === 'overflow' ? { ...row('a'), performance: { camera: 'push', durationMs: 10000 } } :
       { ...row('a'), requirements: [{ key: 'missing', kind: 'action', detail: '待选', required: true }] },
-      { ...row('b'), dependsOn: ['a'] }, row('c')] });
+      { ...row('b'), dependsOn: ['a'], ...(mode === 'inline' && { performance: undefined,
+        script: '镜头：b\n时长：3000ms\n表演：\n镜头时间=500ms｜运镜｜预设=推近｜时长=600ms' }) }, row('c')] });
   const base = { ...buildProject(), shots: [] };
   const plan = mixedEpisode.planMixedEpisodeSheet(base, sheet, {});
   expect(plan.receipt).toMatchObject({ catalogSummary: { readyShotKeys: ['c'], blockedShotKeys: ['a', 'b'] },
     shots: [{ held: true }, { held: true, pendingDependencies: ['a'] }, {}] });
   const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.creation!.project)));
+  if (mode === 'inline') expect(plan.receipt.shots[1]!.performances).toMatchObject([{ status: 'skipped' }]);
   expect(reopened.shots.map(s => s.camera?.keys.length)).toEqual([undefined, undefined, 2]);
   expect(reopened.genesisScriptSources![0]!.shots.map(s => {
     if (!s.snapshot) throw new Error('Missing draft source snapshot');
@@ -1116,9 +1118,14 @@ it.each([false, true])('isolates held camera work before capturing draft and sou
   expect(mixedEpisode.planMixedEpisodeSheet(base, { ...sheet, productionMode: 'strict' }, {}).receipt.strictReady).toBe(false);
 });
 
-it.each(['speech', 'thought'])('keeps matching recorded %s and profile; refuses incompatible retakes', context => {
+it.each(['speech', 'thought', 'dedicated-thought'])('keeps matching recorded %s and profile; refuses incompatible retakes', mode => {
+  const context = mode === 'speech' ? 'speech' : 'thought';
+  const voiceId = mode === 'dedicated-thought' ? crypto.randomUUID() : IDS.voiceProfile;
   const audioId = crypto.randomUUID();
   const project = buildProject();
+  if (mode === 'dedicated-thought') project.voiceProfiles.push({
+    ...project.voiceProfiles[0]!, id: voiceId, name: '心声', thoughtDefault: true,
+  });
   const base = ProjectSchema.parse({ ...project, shots: [], assets: [...project.assets, {
     id: audioId, kind: 'audio', name: '录音', relativePath: 'assets/recording.wav', sha256: 'e'.repeat(64),
     mimeType: 'audio/wav', durationMs: 1200 }] });
@@ -1130,10 +1137,10 @@ it.each(['speech', 'thought'])('keeps matching recorded %s and profile; refuses 
       scene: { cast: { 0: { characterId: IDS.character } } }, ...(context === 'thought' && { performance: { mode: 'thought' } }),
       requirements: [{ kind, key: 'context', required: true, detail: kind, edit: { line } },
         { kind: 'voice', key: 'voice', required: true, detail: '声线', edit: { line, voiceProfileId: profile } }] }] }), { 1: audioId });
-  const matched = plan(context, IDS.voiceProfile);
+  const matched = plan(context, voiceId);
   expect(matched.receipt.strictReady, JSON.stringify(matched.receipt.shots[0]?.requirements)).toBe(true);
   expect(matched.creation!.project.shots[0]!.audioClips[0]).toMatchObject({ assetId: audioId, endMs: 1200 });
-  const mismatch = plan(context, crypto.randomUUID());
+  const mismatch = plan(context, mode === 'dedicated-thought' ? IDS.voiceProfile : crypto.randomUUID());
   expect(mismatch.receipt.shots[0]!.requirements[1]).toMatchObject({ status: 'conflict', message: expect.stringContaining('声线') });
   expect(mismatch.creation!.project.shots[0]!.audioClips[0]!.assetId).toBe(audioId);
   if (context === 'speech') expect(plan('thought', IDS.voiceProfile).receipt.strictReady).toBe(false);

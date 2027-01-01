@@ -5,6 +5,7 @@ import type { Dialogue, Project, Shot } from '../models';
 import { recordingPermission } from '../models/eventSound';
 import { isAutomaticSpeechDisabled } from '../models/speechPerformance';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
+import { newRecordingVoiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { DialogueService } from '../services/DialogueService';
 import { preserveShotTakes, forkShotTakeSet } from '../services/ShotTakeService';
@@ -81,8 +82,13 @@ export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: Epis
           problems.push({ shotKey: row.key, message: '心声要求与受保护的对白冲突。' });
         return line;
       }
-      if (direction.mode === 'thought' && line.characterId)
-        return dialogueService.applyVoiceSelection(project, line, { voiceContext: 'thought' });
+      if (direction.mode === 'thought' && line.characterId) {
+        const thought = dialogueService.applyVoiceSelection(project, line, { voiceContext: 'thought' });
+        // The schedule and the direction jointly declare the first binding of this new line.
+        // Edits to existing dialogue must keep their original recording evidence.
+        return line.audioClipId && line.voiceProfileId !== thought.voiceProfileId
+          ? { ...thought, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, thought) } : thought;
+      }
       if (continuous || !ordinarySpeech(line)) return line;
       if (!line.audioClipId) return { ...line, speechSteps: { kind: 'temporary' } };
       const voice = resolveDialogueVoice(shot, line, id => project.assets.find(a => a.id === id));

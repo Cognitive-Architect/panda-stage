@@ -522,13 +522,14 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   // Project every row and preview from the same plan that will be applied.
   let finalProject = update ? appliedMove?.project ?? edits?.project ?? updatePlan?.project : mapped?.candidateProject;
   // Direction is speculative until requirements and dependencies settle. Use
-  // the original script candidate for held rows, including the Genesis baseline.
-  if (!update && finalProject && rawMapped?.candidateProject && held.size) {
+  // scheduled dialogue baseline: the raw script may already contain camera or actor edits.
+  if (!update && finalProject && rawMapped?.scheduledShots && held.size) {
     const withheldIds = new Set(rawMapped.blocks.flatMap((block, i) =>
       held.has(rows[i]!.key) ? [block.scene.createdShotId] : []));
-    const originalShots = rawMapped.candidateProject.shots;
-    finalProject = { ...finalProject, shots: finalProject.shots.map((shot, i) =>
-      withheldIds.has(shot.id) ? originalShots[i]! : shot) };
+    const original = new Map(rawMapped.scheduledShots.map(shot => [shot.id, shot]));
+    finalProject = { ...finalProject, shots: finalProject.shots.map(shot =>
+      withheldIds.has(shot.id) ? original.get(shot.id) ?? shot : shot),
+      ...(finalProject.shotTakes && { shotTakes: finalProject.shotTakes.filter(take => !withheldIds.has(take.shotId)) }) };
   }
   const extraChanges: string[] = [];
   let unsafe = false;
@@ -694,7 +695,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
         dialogues: block.dialogues.map(line => ({ ordinal: line.ordinal, draftRowId: line.draftRowId, text: line.text, speakerName: line.speakerName,
           characterId: line.characterId, status: line.status, startMs: line.startMs, endMs: line.endMs, issue: line.issueMessage })),
         performances: block.performances.map(action => ({ directiveId: action.directiveId, requested: action.raw,
-          status: action.status, startMs: action.startMs, endMs: action.endMs, issue: action.issueMessage })) } : {}) };
+          status: held.has(row.key) && action.status === 'ready' ? 'skipped' as const : action.status, startMs: action.startMs, endMs: action.endMs, issue: action.issueMessage })) } : {}) };
   });
   const updateRows = updatePlan?.rows.map(({ key, kind, label, status, shotId, targetId, details, candidates }) => ({
     key, kind, label, status, shotId: project.shots.some(shot => shot.id === shotId) ? shotId : null,
@@ -766,7 +767,10 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const previewProject = finalProject;
   const previewId = update ? nativeShotRow(previewIndex)?.shotId : mapped?.blocks[previewIndex]?.scene.createdShotId;
   const creationSourceId = creationAudio && !update && mapped?.candidateProject && !unsafe && !problems.length ? crypto.randomUUID() : undefined;
-  const created = creationSourceId && mapped && finalProject ? captureGenesisScriptSource({ ...mapped, candidateProject: finalProject }, creationSourceId, JSON.stringify(sheet.source)) : undefined;
+  const created = creationSourceId && mapped && finalProject ? captureGenesisScriptSource({
+    ...mapped, candidateProject: finalProject,
+    blocks: mapped.blocks.map((block, i) => held.has(rows[i]!.key) ? { ...block, performances: [] } : block),
+  }, creationSourceId, JSON.stringify(sheet.source)) : undefined;
   const createdShots = created && mapped ? mapped.blocks.map((block, index) =>
     ({ key: sheet.shots[index]!.key, shotId: block.scene.createdShotId })) : [];
   return {
