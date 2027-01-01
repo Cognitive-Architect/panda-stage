@@ -442,6 +442,33 @@ describe('#2723 actor local paint, occlusion & memory optimization', () => {
     painter.dispose();
   });
 
+  it('restores logical FLA dimensions after downscaling and feathers on the authored canvas', () => {
+    vi.stubGlobal('OffscreenCanvas', SoftwarePixelCanvas);
+    const painter = new DirectStagePainter();
+    const id = '11111111-1111-4111-8111-111111111111';
+    const paint = (width: number, feather: number) => {
+      painter.setAssetBitmap(id, new SoftwareSprite(width, 8, [200, 20, 40, 255]) as unknown as ImageBitmap);
+      const stage = new SoftwarePixelCanvas(120, 60);
+      const visual = makeSubtreeVisual(8, 8, id, width + 16, 24);
+      const model = {
+        shotId: 's', timeMs: 0, width: 120, height: 60,
+        layers: [{
+          id: 'standalone-' + width, parts: [], effectiveDepth: 0,
+          render: { x: 60, y: 30, width: width + 16, height: 24, scaleX: 1, scaleY: 1, rotationDeg: 0,
+            offsetX: 0, offsetY: 0, opacity: 1, visible: true, zIndex: 0 },
+          visual: { flaGraphic: visual },
+          visualEffects: { feather, blend: 'multiply', blur: 0, glow: { radius: 0 }, outline: { radius: 0 } },
+        }],
+      } as unknown as StageRenderModel;
+      painter.paintFrame(stage as unknown as OffscreenCanvas, model);
+      const draw = stage.context.drawCalls.at(-1)!;
+      return [draw.dx, draw.dy, draw.dw ?? draw.image.width, draw.dh ?? draw.image.height];
+    };
+    expect(paint(5000, 0)).toEqual([-2500, -4, 5000, 8]);
+    expect(paint(24, 4)).toEqual([-20, -12, 40, 24]);
+    painter.dispose();
+  });
+
   it('bounds DirectEffectsResourcePool by byte budget and preserves effect padding at scale', () => {
     vi.stubGlobal('OffscreenCanvas', SoftwarePixelCanvas);
     const pool = new DirectEffectsResourcePool(64, 512 * 1024); // 512 KiB budget

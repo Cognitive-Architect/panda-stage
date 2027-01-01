@@ -262,7 +262,7 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
         batchCallIndex = 0;
         encodeInFlightBatch = 0;
         retainOverlappedWithBatch2 = false;
-        const tightRes = await runDirectWebCodecsBatch({
+        const tightOptions: Parameters<typeof runDirectWebCodecsBatch>[0] = {
           jobId: '00000000-0000-4000-8000-000000000089',
           input: fakeInput,
           layout: layout.map((l) => ({ ...l, cacheKey: `tight-${l.cacheKey}` })),
@@ -308,9 +308,18 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
           fs: { cleanupFinalOutputStaging: async () => undefined },
           signal: new AbortController().signal,
           verifyRoute: () => true,
-        });
+        };
+        const tightRes = await runDirectWebCodecsBatch(tightOptions);
         expect(tightRes.status).toBe('completed');
         expect(retainOverlappedWithBatch2).toBe(false);
+
+        // Fail the first staging write with other segments already queued.
+        const broken = path.join(root, 'write-error');
+        await mkdir(path.join(broken, layout[3]!.name), { recursive: true });
+        await expect(runDirectWebCodecsBatch({
+          ...tightOptions, directory: broken, cacheRoot: undefined, maxInMemorySegmentBytes: 0,
+          maxPendingSaveBytes: 1024 * 1024, layout: layout.map(p => ({ ...p, cacheable: false })),
+        })).rejects.toMatchObject({ code: expect.stringMatching(/^(EISDIR|EACCES|EPERM)$/) });
       } finally {
         retainSpy.mockRestore();
       }

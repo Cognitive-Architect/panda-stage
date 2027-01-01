@@ -714,7 +714,7 @@ export class DirectStagePainter {
         structuredVisual,
         this.imageSourceMap,
         targetCacheScale,
-        { cropToVisible: true },
+        { cropToVisible: !(fx && fx.feather > 0) },
       );
       if (rendered) {
         if (!rendered.visibleRect) {
@@ -752,7 +752,7 @@ export class DirectStagePainter {
               if (fx.blend && fx.blend !== 'normal') {
                 ctx.globalCompositeOperation = DIRECT_BLEND_MODES[fx.blend];
               }
-              ctx.drawImage(cached.canvas, cached.offsetX, cached.offsetY);
+              ctx.drawImage(cached.canvas, cached.offsetX, cached.offsetY, cached.width, cached.height);
             }
           } else {
             ctx.globalAlpha *= render.opacity;

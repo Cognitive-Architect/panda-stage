@@ -730,9 +730,10 @@ export async function runDirectWebCodecsBatch(options: {
     const enqueueSaveTask = (bytes: number, task: () => Promise<void>) => {
       pendingSaveBytes += bytes;
       const run = saveChain.then(async () => {
-        if (pendingSaveError !== undefined) return;
         const t0 = performance.now();
         try {
+          // Even skipped writes own a queue entry and a byte reservation.
+          if (pendingSaveError !== undefined) return;
           await task();
         } catch (error) {
           if (pendingSaveError === undefined) pendingSaveError = error;
