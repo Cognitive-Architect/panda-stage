@@ -12,6 +12,7 @@ import {
   flaShapeIrToEditableRegions,
 } from '../../src/domain/fla-shape-ir';
 import { FlaStructureIRSchema } from '../../src/shared/fla-import-api';
+import { FLA_IMPORT_LIMITS } from '../../src/shared/fla-import-limits';
 import { preflightFlaBytesAsync } from '../../src/main/services/fla-import-preflight-service';
 import { parseFlaStructureSinglePass } from '../../src/main/services/fla-single-pass-structure';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
@@ -379,6 +380,24 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       for (const [index, exposure] of result.batch.frames.slice(start).entries()) {
         const color = ['#FF0000', '#00AA00', '#0000FF'][index % 3]!;
         expect(exposure.svg.toUpperCase()).toContain('FILL="' + color + '"');
+      }
+      if (count === 4) {
+        // Scale the budget to this fixture instead of inflating a 256 MiB actor.
+        const original = FLA_IMPORT_LIMITS.maxSourceBytes;
+        try {
+          Object.assign(FLA_IMPORT_LIMITS, { maxSourceBytes: Math.min(...result.batch.frames.map(f => f.byteLength)) * count - 1 });
+          const compact = await part.buildGraphicDefinitionFrameBatch({ sessionId, planId: preview.planId, generation: 1,
+            poseIdentity: preview.poseIdentity, unitId }, { sampleSingleHeldFrameZero: true });
+          if (!compact.ok) throw Error(compact.message);
+          expect(compact.batch.structure?.frames).toHaveLength(count);
+          expect(compact.batch.frames).toHaveLength(count);
+          expect(new Set(compact.batch.frames.map(f => f.sha256)).size).toBe(count);
+          for (const frame of compact.batch.frames) {
+            expect(frame.svg).toContain('data:image/png;base64,');
+            const source = result.batch.frames[frame.ordinal]!;
+            expect([frame.width, frame.height, frame.sourceViewport]).toEqual([source.width, source.height, source.sourceViewport]);
+          }
+        } finally { Object.assign(FLA_IMPORT_LIMITS, { maxSourceBytes: original }); }
       }
     } finally { part.close(); }
   });

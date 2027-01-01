@@ -82,7 +82,7 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
   const { projectRoot, flaImportService, partPreviewService } = input;
   const { sessionId, inspectionInfo, sourceSha256 } = await inspectActorSourceSinglePass(input, sample);
   const sampled: string[] = [];
-  const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0 };
+  const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0, rasterizedFrames: 0 };
   const baseRegions = new Map<string, FlaEditableShapeRegion>();
   try {
     const session = flaImportService.getSession(sessionId);
@@ -117,6 +117,7 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
           if (result.sampled) sampled.push(symbol);
           drawing.vectors += result.vectors;
           drawing.svgFallbacks += result.svgFallbacks;
+          drawing.rasterizedFrames += result.rasterizedFrames;
           drawing.reused += result.reused;
           // The base actor is split from pose zero only. Preserve complete
           // multi-paint shapes as artwork rather than extracting a single fill.
@@ -177,7 +178,7 @@ export interface EpisodeCastReceipt {
     readonly totalMs: number;
   };
   readonly inspection?: { parser: string; symbolCount: number; recovered: boolean; fallback: boolean };
-  readonly drawing?: { vectors: number; svgFallbacks: number; reused: number; editableParts: number };
+  readonly drawing?: { vectors: number; svgFallbacks: number; reused: number; editableParts: number; rasterizedFrames?: number };
   readonly missingFaceParts?: readonly string[];
   readonly endRssBytes?: number;
   readonly sampledPeakRssBytes?: number;

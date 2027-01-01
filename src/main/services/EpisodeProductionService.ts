@@ -1058,13 +1058,19 @@ export class EpisodeProductionService {
     const assertSources = () => {
       // The target project does not yet exist, so an existing-project-only L4
       // grant cannot silently authorize copying into a new project.
-      for (const source of [...sources, ...confirmedSources]) assertLexicalSource(source);
+      // As for episode.compile, share only an unconditional directory grant
+      // inside this synchronous check. Re-evaluate it after every await.
+      assertCompileSources(access, [...sources, ...confirmedSources]);
     };
     assertOutput(parentDirectory);
     const parent = await realpath(parentDirectory);
     const dest = path.join(parent, sheet.name + '.pandastage');
     if (legacy && dest !== legacy.destination) throw new OwnedDirectoryChangedError();
-    const assertAccess = () => { assertOutput(parentDirectory); assertOutput(parent); assertSources(); };
+    const assertAccess = () => {
+      assertOutput(parentDirectory);
+      if (parent !== parentDirectory) assertOutput(parent);
+      assertSources();
+    };
     const assertProductionSource = (source: string, lexicalOnly: boolean) => {
       assertAccess();
       if (lexicalOnly) assertLexicalSource(source);

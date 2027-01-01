@@ -114,6 +114,16 @@ import { FlaStaticSnapshotRasterizerError } from './fla-static-snapshot-render-s
 import { FlaImportService } from './FlaImportService';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
 
+function hasValidSnapshotPng(raster: FlaStaticSnapshotRasterizeOutput): boolean {
+  const dimensions = validatePngEncodedImage(Buffer.from(raster.pngBytes), {
+    maxWidth: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth,
+    maxHeight: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight,
+    maxPixels: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels,
+    maxEncodedBytes: FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes,
+  });
+  return dimensions?.width === raster.width && dimensions.height === raster.height;
+}
+
 interface FlaPartPreviewPng {
   width: number;
   height: number;
@@ -1239,7 +1249,7 @@ export interface FlaGraphicInstancePlanIdentity {
 export interface ActorDrawingOptions {
   readonly sampleSingleHeldFrameZero?: boolean;
   readonly onActorDrawing?: (result: { sampled: boolean; vectors: number; svgFallbacks: number;
-    reused: number; isolated: readonly FlaGraphicBatchFallback[] }) => void;
+    reused: number; rasterizedFrames: number; isolated: readonly FlaGraphicBatchFallback[] }) => void;
 }
 
 export interface FlaGraphicDefinitionFrameBatch {
@@ -2143,6 +2153,7 @@ export class FlaPartPreviewService {
     }
     let totalBytes = 0;
     let expandedBytes = 0;
+    let rasterizedFrames = 0;
     let requiresFullFrame = false;
     let failedIsolationFrameIndex: number | undefined;
     let anyFrameHasPartialFidelityFeatures = false;
@@ -2228,12 +2239,10 @@ export class FlaPartPreviewService {
           viewport = resolvedRaster.sourceViewport;
         }
       }
-      const svgBytes = Buffer.from(finalSvg, 'utf8');
-      expandedBytes += svgBytes.byteLength;
+      let svgBytes = Buffer.from(finalSvg, 'utf8');
       if (
         svgBytes.byteLength <= 0 ||
         svgBytes.byteLength > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes ||
-        expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes ||
         !Number.isSafeInteger(finalWidth) ||
         !Number.isSafeInteger(finalHeight) ||
         finalWidth <= 0 ||
@@ -2246,6 +2255,30 @@ export class FlaPartPreviewService {
         viewport.height <= 0
       ) {
         return { ok: false, code: 'RENDER_FAILED', message: `Graphic frame ${ordinal} exceeded the bounded SVG asset dimensions or bytes.` };
+      }
+      // Dense actors can embed the same bitmap and thousands of paths on
+      // every cell. Only compact the full-frame fallback. The original
+      // display list, part vectors, transforms and timeline stay editable.
+      if (actorPass && svgBytes.length * frameCount > FLA_IMPORT_LIMITS.maxSourceBytes) {
+        if (finalWidth > FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth || finalHeight > FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight ||
+            finalWidth * finalHeight > FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels) {
+          return { ok: false, code: 'RENDER_FAILED', message: 'Actor fallback exceeds the snapshot dimensions.' };
+        }
+        const raster = await this.rasterizer.rasterize({
+          requestId: crypto.randomUUID(), svg: finalSvg, width: finalWidth, height: finalHeight,
+          pixelCount: finalWidth * finalHeight,
+        }).catch(() => undefined);
+        if (!execution.shouldContinue()) return interrupted();
+        if (!raster || raster.width !== finalWidth || raster.height !== finalHeight || !hasValidSnapshotPng(raster)) {
+          return { ok: false, code: 'RENDER_FAILED', message: `Actor fallback failed at frame ${ordinal}.` };
+        }
+        rasterizedFrames++;
+        const size = `width="${finalWidth}" height="${finalHeight}"`;
+        svgBytes = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" ${size}><image ${size} href="data:image/png;base64,${Buffer.from(raster.pngBytes).toString('base64')}"/></svg>`);
+      }
+      expandedBytes += svgBytes.length;
+      if (expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes || svgBytes.length > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {
+        return { ok: false, code: 'RENDER_FAILED', message: `Graphic frame ${ordinal} exceeded the bounded SVG asset bytes.` };
       }
       const drawing = await retainGraphicDrawing(svgBytes, frameCount);
       totalBytes += drawing.storedBytes;
@@ -2941,7 +2974,7 @@ export class FlaPartPreviewService {
       options.onActorDrawing({ sampled: isSingleHeldSixtyFramePose, vectors,
         // A vector can still have a compatibility SVG. Do not subtract it
         // from the count of actually generated fallback resources.
-        svgFallbacks: isolatedFallbacks.size, reused, isolated: [...isolatedFallbacks.values()] });
+        svgFallbacks: isolatedFallbacks.size, reused, rasterizedFrames, isolated: [...isolatedFallbacks.values()] });
     }
     return {
       ok: true,
@@ -3827,13 +3860,7 @@ export class FlaPartPreviewService {
         raster.pngBytes.byteLength <= 0 || raster.pngBytes.byteLength > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {
       throw new Error('Sandbox rasterizer returned out-of-budget dimensions or bytes');
     }
-    const dimensions = validatePngEncodedImage(Buffer.from(raster.pngBytes), {
-      maxWidth: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth,
-      maxHeight: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight,
-      maxPixels: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels,
-      maxEncodedBytes: FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes,
-    });
-    if (!dimensions || dimensions.width !== raster.width || dimensions.height !== raster.height) {
+    if (!hasValidSnapshotPng(raster)) {
       throw new Error('Sandbox rasterizer returned an invalid PNG');
     }
     return {
