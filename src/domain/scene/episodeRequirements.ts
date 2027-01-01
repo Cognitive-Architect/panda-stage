@@ -47,7 +47,7 @@ function layerId(target: Target, block: Block, existing: boolean) {
 
 // Saved objects require their IDs, never the ordinal of a scratch candidate.
 function editRequirement(project: Project, shot: Shot, item: EpisodeRequirement, block: Block,
-  existing: boolean, claimed: Set<string>): Project {
+  existing: boolean, claimed: Set<string>, media: ReadonlyMap<string, string>): Project {
   if (!item.edit) throw Error('缺少明确操作。');
   const shotId = shot.id;
   const claim = (key: string) => {
@@ -190,8 +190,15 @@ function editRequirement(project: Project, shot: Shot, item: EpisodeRequirement,
     }
     case 'music':
     case 'sound': {
-      const { sha256, startMs, endMs, volume } = item.edit;
-      const asset = exact(project.assets.filter(a => a.kind === 'audio' && a.sha256 === sha256), '需要唯一的已入库录音。');
+      const { mediaKey, sha256, startMs, endMs, volume } = item.edit;
+      const matches = project.assets.filter(a => a.kind === 'audio' && a.sha256 === sha256 &&
+        (!mediaKey || a.id === media.get(mediaKey)));
+      if (matches.length > 1) {
+        const ids = new Set(matches.map(a => a.id));
+        const keys = [...media].filter(([, id]) => ids.has(id)).map(([key]) => key);
+        throw Error(keys.length ? '同版录音有多个来源，请用 mediaKey 指定 ' + keys.join('、') : '需要唯一的已入库录音。');
+      }
+      const asset = exact(matches, mediaKey ? '找不到指定来源和版本的录音。' : '需要唯一的已入库录音。');
       if (asset.kind !== 'audio' || !asset.durationMs || endMs <= startMs || endMs > shot.durationMs || endMs - startMs > asset.durationMs)
         throw Error('声音超出镜头或原录音。');
       const role = item.kind === 'sound' ? 'sfx' : 'bgm';
@@ -219,7 +226,10 @@ function editRequirement(project: Project, shot: Shot, item: EpisodeRequirement,
 }
 
 export function planEpisodeRequirements(project: Project, row: Row, shotId: string | undefined | null, block: Block | undefined,
-  original: Shot | undefined, allowed: boolean) {
+  original: Shot | undefined, allowed: boolean, preparedMedia?: ReadonlyMap<string, string>) {
+  const media = preparedMedia ?? new Map(row.references?.flatMap(ref =>
+    ref.kind === 'asset' && project.assets.some(a => a.id === ref.id && a.sha256 === ref.sha256)
+      ? [[ref.key, ref.id] as const] : []));
   const initial = project.shots.find(s => s.id === shotId);
   const currentShotDigest = original && row.requirements?.length ? bytesToHex(sha256(stableReceiptJson(original))) : undefined;
   const stale = original && row.expectedShotDigest !== currentShotDigest;
@@ -241,7 +251,7 @@ export function planEpisodeRequirements(project: Project, row: Row, shotId: stri
     try {
       assertShotEditable(candidate, initial.id);
       const shot = candidate.shots.find(s => s.id === initial.id)!;
-      candidate = editRequirement(candidate, shot, item, block, !!original, claimed);
+      candidate = editRequirement(candidate, shot, item, block, !!original, claimed, media);
       return { ...item, status: 'candidate-bound' };
     } catch (error) {
       return { ...item, status: 'conflict', ...(error instanceof AmbiguousAction && { candidates: error.candidates }),

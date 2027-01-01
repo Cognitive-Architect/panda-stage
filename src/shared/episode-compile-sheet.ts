@@ -4,6 +4,9 @@ import { GenesisAdaptationUpdateRequestSchema, GenesisSceneOverridesSchema } fro
 
 const maxShots = 128;
 const key = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
+export const EpisodeRequirementGapSchema = z.strictObject({
+  shotKey: key, key, message: z.string(), sourceActionIds: z.array(z.uuid()).optional(),
+});
 const note = z.string().trim().min(1).max(2000);
 const reference = z.discriminatedUnion('kind', [
   z.strictObject({ key, kind: z.literal('character'), id: z.uuid() }),
@@ -36,7 +39,7 @@ const requirement = z.discriminatedUnion('kind', [
   z.strictObject({ ...base, kind: z.literal('voice'), edit: z.strictObject({ line, voiceProfileId: z.uuid() }).optional() }),
   z.strictObject({ ...base, kind: z.literal('timing'), edit: z.strictObject({ durationMs: ms.positive() }).optional() }),
   z.strictObject({ ...base, kind: z.literal('pause'), edit: z.strictObject({ line, minimumMs: ms }).optional() }),
-  z.strictObject({ ...base, kind: z.enum(['sound', 'music']), edit: z.strictObject({ sha256: z.hash('sha256'), startMs: ms, endMs: ms, volume: z.number().min(0).max(2) }).optional() }),
+  z.strictObject({ ...base, kind: z.enum(['sound', 'music']), edit: z.strictObject({ mediaKey: key.optional(), sha256: z.hash('sha256'), startMs: ms, endMs: ms, volume: z.number().min(0).max(2) }).optional() }),
   z.strictObject({ ...base, kind: z.literal('mix'), edit: z.strictObject({ clipId: z.uuid(), volume: z.number().min(0).max(2), muted: z.boolean() }).optional() }),
 ]);
 export type EpisodeRequirement = z.infer<typeof requirement>;

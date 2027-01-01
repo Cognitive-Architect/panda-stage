@@ -10,6 +10,7 @@ import { pinOwnedDirectory, OwnedDirectoryChangedError, OwnedTreeLedger } from '
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { EpisodeRequirementGapSchema } from '../../shared/episode-compile-sheet';
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
@@ -57,6 +58,7 @@ const recordingIssueSchema = z.object({ ordinal: z.int().positive(), shotId: z.u
 const compileGapsSchema = z.object({ missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
   unverifiedAuthorizationRefs: z.array(z.int().positive()).optional(), pendingDeliveryChecks: z.array(z.int().positive()).optional(),
   failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional(),
+  requirements: z.array(EpisodeRequirementGapSchema).optional(),
   assetsDirectoryMissing: z.literal(true).optional() });
 type CompileGaps = z.infer<typeof compileGapsSchema>;
 type RecordingIssue = z.infer<typeof recordingIssueSchema>;
@@ -914,7 +916,7 @@ export class EpisodeProductionService {
         if (samples?.length) levels[Number(ordinal)] = samples;
       }
       progress.phase = '排镜';
-      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed);
+      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media);
       const creation = plan.creation;
       if (!creation?.project || !creation.project.shots.length) throw new EpisodeCompileRejected('制作单无法生成合法镜头。');
       if (plan.receipt.shots.some(row => row.materialAuthorization.some(item => item.authorization === 'restricted'))) throw new EpisodeCompileRejected('制作单包含受限素材。');
@@ -930,7 +932,15 @@ export class EpisodeProductionService {
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
       const complete = plan.receipt.complete && !missingAudio && !failedMedia.length;
-      if (!complete) progress.gaps = { missingRecordings, ...(failedMedia.length && { failedMedia }),
+      const sourceCandidates = (ids?: readonly string[]) => {
+        if (!ids || !cast) return {};
+        const sourceActionIds = ids.flatMap(id => cast.sourceActionIds.get(id) ?? []);
+        return sourceActionIds.length ? { sourceActionIds } : {};
+      };
+      const requirements = plan.receipt.shots.flatMap(row => row.requirements.flatMap(item =>
+        item.message && (item.status === 'conflict' || item.status === 'unsupported')
+          ? [{ shotKey: row.key, key: item.key, message: item.message, ...sourceCandidates(item.candidates) }] : []));
+      if (!complete) progress.gaps = { missingRecordings, ...(requirements.length && { requirements }), ...(failedMedia.length && { failedMedia }),
         ...(plan.receipt.authorization.length && { unverifiedAuthorizationRefs: plan.receipt.authorization.map((_, index) => index + 1) }),
         ...(plan.receipt.deliveryChecks.length && { pendingDeliveryChecks: plan.receipt.deliveryChecks.map((_, index) => index + 1) }),
         shotKeys: plan.receipt.catalogSummary.blockedShotKeys };
@@ -979,7 +989,7 @@ export class EpisodeProductionService {
                 { sourceId: original.id, assetId: item.id }) };
           }),
           requirements: row.requirements.map(item => ({ key: item.key, kind: item.kind,
-            ...(item.candidates && { candidates: item.candidates }),
+            ...(item.candidates && { candidates: item.candidates, ...sourceCandidates(item.candidates) }),
             status: item.status === 'candidate-bound' ? 'saved' : item.status, message: item.message })),
           ...(row.held && { held: true, pendingDependencies: row.pendingDependencies }),
           performances: row.performances?.map(item => ({ directiveId: item.directiveId, status: item.status })),

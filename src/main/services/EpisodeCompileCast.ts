@@ -121,6 +121,8 @@ export async function prepareEpisodeCast(source: NonNullable<Submission['castSou
   }
   return {
     project: imported, sheet: mapped,
+    sourceActionIds: new Map([...candidate.characterActionIdMaps.values()]
+      .flatMap(ids => [...ids].map(([from, to]) => [to, from] as const))),
     cast: available.map(({ id }) => ({ sourceId: id, characterId: candidate.characterIdMap.get(id)! })),
     media: closure.assets.map(asset => ({
       key: 'cast-' + asset.id, assetId: candidate.assetIdMap.get(asset.id)!, sourceId: asset.id,

@@ -328,7 +328,7 @@ function sceneOverrides(sheet: EpisodeCompileMixedSheet) {
  * Planned new identities are provisional: do not report random scratch IDs as formal IDs. */
 export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet,
   creationAudio?: Readonly<Record<number, string | null>>, speechLevels?: SpeechLevels,
-  streamed?: ReturnType<typeof stageEpisodeVoices>) {
+  streamed?: ReturnType<typeof stageEpisodeVoices>, preparedMedia?: ReadonlyMap<string, string>) {
   const problems: { shotKey?: string; message: string }[] = [];
   const rows = sheet.shots.map(row => {
     const parsed = parseScriptSceneInput(row.script);
@@ -462,7 +462,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       (!update.selected || update.selected.includes(target.key)) && (row.targetShotId === null
         ? target.status === 'add' && !!target.shotId && !project.shots.some(s => s.id === target.shotId)
         : !!original && row.targetShotId === target.shotId);
-    return planEpisodeRequirements(base, row, update ? target?.shotId : block?.scene.createdShotId, block, original, allowed);
+    return planEpisodeRequirements(base, row, update ? target?.shotId : block?.scene.createdShotId, block, original, allowed, preparedMedia);
   };
   const initial = (update ? updatePlan?.project : mapped?.candidateProject) ?? project;
   const director = rows.map((_, i) => evaluate(initial, i));

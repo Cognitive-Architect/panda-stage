@@ -599,10 +599,11 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     const pair = actors.create(first, { name: '乙', expressions: [{ name: '默认', assetId }] });
     const animation = buildProjectWithAnimation().animations![0]!;
     const gesture = { id: randomUUID(), name: '转头A', animationId: animation.id, placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+    const alternateId = randomUUID();
     const restricted = recordPartSourceEvidence({ ...pair,
       animations: [{ ...animation, frames: animation.frames.map(frame => ({ ...frame, assetId, sha256: digest(png) })) }],
       characters: pair.characters.map(c => c.id === selected.id ? { ...c, actions: [
-        gesture, { ...gesture, id: randomUUID(), name: '转头Ａ' },
+        gesture, { ...gesture, id: alternateId, name: '转头Ａ' },
       ] } : c) }, assetId, digest(png),
       { use: 'external-distribution', decision: 'restricted', basis: '限内部使用' });
     const libraryJson = JSON.stringify(restricted);
@@ -624,6 +625,16 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     await submit(stale, { ...actual, name: '旧版本', castSource: { ...castSource, sha256: '0'.repeat(64) } });
     expect(await settle(stale)).toMatchObject({ status: 'failed' });
     expect(await readdir(output)).toHaveLength(0);
+    const ambiguous = randomUUID();
+    await submit(ambiguous, { ...actual, name: '重名', sheet: { ...actual.sheet, shots: [{ ...shot,
+      requirements: [{ key: 'turn', kind: 'action', required: true, detail: '转头',
+        edit: { layer: { cast: 0 }, startMs: 0, endMs: 500, action: { name: '转头A' } } }],
+    }] } });
+    const failed = { status: 'failed', gaps: { requirements: [{ shotKey: 'first', key: 'turn',
+      message: expect.stringContaining('同名'), sourceActionIds: [gesture.id, alternateId] }] } };
+    expect(await settle(ambiguous)).toMatchObject(failed);
+    await restart();
+    expect(await status(ambiguous)).toMatchObject(failed);
     const wrongAssembly = randomUUID();
     await submit(wrongAssembly, { ...actual, name: '错误装配', sheet: { ...actual.sheet, shots: [
       { ...shot, references: [{ key: 'assembly', kind: 'assembly', id: pair.characters[1]!.id, characterId: selected.id }] },
@@ -1639,7 +1650,12 @@ it('moves only owned episode inputs into assembly and delivery while retaining s
     });
     try {
       const id = randomUUID();
-      await submit(id, { ...action, media: { ...action.media, alternate: other } });
+      const sha256 = createHash('sha256').update(wave).digest('hex');
+      await submit(id, { ...action, media: { ...action.media, alternate: other },
+        sheet: { ...action.sheet, shots: [{ ...action.sheet.shots[0]!, requirements: [
+          { kind: 'sound', key: 'effect', detail: '同版独立音效', required: true,
+            edit: { mediaKey: 'alternate', sha256, startMs: 0, endMs: 400, volume: 1 } },
+        ] }] } });
       const result = await settle(id);
       expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
       const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
@@ -1652,6 +1668,10 @@ it('moves only owned episode inputs into assembly and delivery while retaining s
       expect(links.filter(([, to]) => to!.startsWith(path.join(result.projectRoot, 'assets')))).toHaveLength(2);
       expect(await readFile(other)).toEqual(wave);
       const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      expect(project.shots[0]!.audioClips).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: 'sfx', assetId: alternate.assetId }),
+        expect.objectContaining({ role: 'dialogue', assetId: original.assetId }),
+      ]));
       const voice = project.assets.find(row => row.id === original.assetId)!;
       expect(project.assets.find(row => row.id === alternate.assetId)).toMatchObject({
         name: '另一个名字', relativePath: voice.relativePath, sha256: voice.sha256,

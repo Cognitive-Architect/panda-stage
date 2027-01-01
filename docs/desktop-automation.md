@@ -197,7 +197,9 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 需要复用已保存的演员时，可在 `action` 提供 `castSource:{projectRoot,projectId,sha256}`，分别指定已授权读取的工程目录、工程 ID 和原 `project.json` 文件的 SHA-256。用 `scene.cast` 写明原演员及可选表情 ID。仅按明确选角取用现有定义、动作和所需图片，重映射到独立新工程，`cast` 回执记录原演员和新演员的 ID。按 `series.continuity` 的 `identity-list` 引用本地装配时，`kind:"assembly"` 的 `id` 和 `characterId` 均填写原角色定义 ID。仅在候选镜确有对应出场时确认绑定，回执用 `sourceId`、`assemblyId` 对照原装配和新装配。系列身份、皮肤编号与场记组合不可代替本地装配。不会按同名猜演员或从原始 FLA 自动建角。源工程版本不符时停止，缺件或工程使用受限的演员留缺项，严格单不发布。使用范围以原有记录为界，未知许可仍为未知。
 
-严格单因缺项停止且暂存清理完成后，可按原编号取回 `failed`、`gaps` 和 `preparedMedia`。整单缺项在 `gaps.unverifiedAuthorizationRefs` 和 `gaps.pendingDeliveryChecks` 分别列出未核授权及未执行交付检查在原单中的序号，均从 1 开始。准备记录只保留已导入素材的短键、类型、版本和已测音长，不保留临时资产编号。原号重交仍返回这次结果。补齐后用新编号，在 `action.reusePreparationOperationId` 指明原编号。须有原目标的读取权限并重新提供授权源文件。新单仍核对实读版本，只有内容相同且需要再次探测的录音才能沿用原音长，交付回执对应项以 `durationSourceOperationId` 标明。换录会重新测量，PCM 沿用本次文件实读时长。未确认结果、已取消和已交付的任务均不能用作这类准备记录。
+音效和配乐要求的 `edit.mediaKey` 可点名 `action.media` 的导入短键，已打开工程则沿用本镜 `references` 中已核对的素材短键。须同时匹配 `edit.sha256` 与使用授权。省略短键时只能选中唯一匹配的录音。同版多来源时，按回执列出的短键指定所需来源。
+
+严格单因缺项停止且暂存清理完成后，可按原编号取回 `failed`、`gaps` 和 `preparedMedia`。逐项冲突在 `gaps.requirements` 标明镜头、要求短键和原因。演员库同名动作可用 `sourceActionIds` 中的源编号重提，草稿的 `issues[].requirements[].candidates` 另列本工程编号。整单缺项在 `gaps.unverifiedAuthorizationRefs` 和 `gaps.pendingDeliveryChecks` 分别列出未核授权及未执行交付检查在原单中的序号，均从 1 开始。准备记录只保留已导入素材的短键、类型、版本和已测音长，不保留临时资产编号。原号重交仍返回这次结果。补齐后用新编号，在 `action.reusePreparationOperationId` 指明原编号。须有原目标的读取权限并重新提供授权源文件。新单仍核对实读版本，只有内容相同且需要再次探测的录音才能沿用原音长，交付回执对应项以 `durationSourceOperationId` 标明。换录会重新测量，PCM 沿用本次文件实读时长。未确认结果、已取消和已交付的任务均不能用作这类准备记录。
 
 `media` 和 `recordings` 各支持最多 512 项，退回时可保留全部 512 条准备记录。表演无法执行或说话人缺件时，`gaps.shotKeys` 标出受影响的镜头。草稿的 `issues` 按镜头列出表演编号与状态。说话人未能出场的录音仍是独立素材，不自动移给下一句。实际排入的每句都要核对录音绑定，查询或取消时读取回执都需要当前读取权限。
 
