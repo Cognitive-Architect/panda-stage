@@ -99,7 +99,7 @@ export function probeWavBytes(bytes: Uint8Array): ParsedWavInfo {
   };
 }
 
-function decodeWavToStereoFloat32(bytes: Uint8Array, info: ParsedWavInfo): Float32Array {
+export function decodeWavToStereoFloat32(bytes: Uint8Array, info: ParsedWavInfo): Float32Array {
   const { frameCount, channels, codecName, dataOffset } = info;
   const out = new Float32Array(frameCount * 2);
   const dv = new DataView(bytes.buffer, bytes.byteOffset + dataOffset, info.dataBytes);
@@ -140,7 +140,7 @@ function decodeWavToStereoFloat32(bytes: Uint8Array, info: ParsedWavInfo): Float
   return out;
 }
 
-function evaluateEnvelopeGain(
+export function evaluateEnvelopeGain(
   points: ReadonlyArray<{ timeMs: number; gain: number }> | undefined,
   timeMs: number,
 ): number {

@@ -8,7 +8,13 @@ import {
   type AdaptivePartsCharacter, type Project,
 } from '../../domain';
 import { measureFlaGraphicSubtreeBounds } from '../../domain/fla-graphic-subtree';
+import { characterPartSourceBounds } from '../../domain/geometry/characterPartLayout';
 import { nativeActionFaceFromVisual } from '../../domain/selectors/nativeActionFace';
+import {
+  fitActorFaceCalibration,
+  mergeActorFaceCalibration,
+  type ActorFaceCalibrationProfile,
+} from '../../domain/services/actorFaceCalibration';
 
 import type { FlaImportService } from './FlaImportService';
 import type { FlaPartPreviewService } from './FlaPartPreviewService';
@@ -24,6 +30,9 @@ export interface EpisodeCastInput {
   faceLibraryPath: string;
   extraFaceLibraryPath?: string;
   poses: Record<string, string>;
+  calibrationProfile?: ActorFaceCalibrationProfile;
+  productionCache?: import('./ProductionCacheManager').ProductionCacheManager;
+  cacheOwner?: string;
   flaImportService: FlaImportService;
   partPreviewService: FlaPartPreviewService;
   rasterizer: FlaStaticSnapshotRasterizer;
@@ -138,10 +147,13 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     poses[action.name] = { actionId: action.id, animationId: definition.id, width, height, bounds, placement: action.placement };
   }
   const actionIds = Object.fromEntries(Object.entries(poses).map(([name, pose]) => [name, pose.actionId]));
-  const { mouthPartId, expressionIds } = await installFace(input, project, actor);
+  if (input.calibrationProfile?.sourceFingerprint && input.calibrationProfile.sourceFingerprint !== sourceSha256) {
+    throw Error('校准对应的演员原件已改变，请重新确认：' + input.name);
+  }
+  const { mouthPartId, expressionIds, needsFaceCalibration } = await installFace(input, project, actor);
   const saved = await service.save(input.projectRoot, ProjectSchema.parse(project), revision + 1);
   const { assets, animations, characters, voiceProfiles } = saved.project;
-  const receipt = { name: input.name, sourceSha256, sampledFirstFrame: sampled, partCount: actor.parts.length, elapsedMs: Math.round(performance.now() - start) };
+  const receipt = { name: input.name, sourceSha256, sampledFirstFrame: sampled, ...(needsFaceCalibration && { needsFaceCalibration }), partCount: actor.parts.length, elapsedMs: Math.round(performance.now() - start) };
   return { project: saved.project, projectRoot: saved.projectRoot, revision: revision + 1, characterId: actor.id,
     actionIds, expressionIds, mouthPartId, poses, delta: { assets, animations, characters, voiceProfiles }, receipt };
 }
@@ -166,7 +178,14 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   async function draw(key: string, width: number, height: number, box: string, nodes: string) {
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" overflow="hidden" viewBox="' + box + '" width="' + width +
       '" height="' + height + '">' + nodes + '</svg>';
-    const { pngBytes } = await rasterizer.rasterize({ requestId: randomUUID(), svg, width, height, pixelCount: width * height });
+    const hash = createHash('sha256').update(svg).digest('hex');
+    const descriptor = { key: 'face:' + hash, category: 'fla-raster' as const, projectId: input.cacheOwner ?? project.id,
+      authorizationScope: 'authorized-local-svg', deliverySpecHash: width + 'x' + height,
+      dependencyHash: hash, pipelineVersion: 'expression-png-1', extension: 'png' };
+    const hit = await input.productionCache?.get(descriptor).catch(() => undefined);
+    const pngBytes = hit?.hit ? hit.bytes :
+      (await rasterizer.rasterize({ requestId: randomUUID(), svg, width, height, pixelCount: width * height })).pngBytes;
+    if (!hit?.hit) await input.productionCache?.put(descriptor, pngBytes).catch(() => undefined);
     const id = randomUUID();
     const relativePath = 'assets/' + id + '.png';
     await writeFile(path.join(input.projectRoot, relativePath), pngBytes, { flag: 'wx' });
@@ -202,8 +221,23 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
     flaImportService.releaseSession(sessionId);
   }
 
-  const [x, y, scale] = 'master_stand' in input.poses ? [270, 333, .79] : 'sis_stand' in input.poses ?
-    [210, 191, .69] : 'dem_true_stand' in input.poses ? [362, 235, 1.18] : [169, 284, .82];
+  // A pose name is an alias chosen by the sheet author, not an actor identity.
+  const firstPoseKey = Object.keys(input.poses)[0];
+  const autoFitted = visual
+    ? fitActorFaceCalibration({ visual, assets: project.assets, poseKey: firstPoseKey })
+    : undefined;
+  const calibrated = autoFitted && input.calibrationProfile
+    ? mergeActorFaceCalibration(autoFitted, input.calibrationProfile, firstPoseKey)
+    : autoFitted;
+  // The importer already measured this actor's own part. For an unlabelled
+  // face keep an editable placement and flag only that actor for adjustment.
+  const bounds = !calibrated && characterPartSourceBounds(face, project.animations, project.assets);
+  const crop = bounds || face.imageMapping?.crop;
+  const origin = face.restTransform;
+  const x = calibrated?.centerX ?? (crop ? crop.x + crop.width / 2 : origin.tx);
+  const y = calibrated?.centerY ?? (crop ? crop.y + crop.height / 2 : origin.ty);
+  const fittedScale = crop ? Math.min(crop.width / 156, crop.height / 142) : Math.hypot(origin.a, origin.b);
+  const scale = calibrated?.scale ?? Math.max(0.15, Math.min(4, fittedScale));
   const x0 = x - 61 * scale, y0 = y - 54 * scale;
   const restTransform = { a: scale / 2, b: 0, c: 0, d: scale / 2, tx: x0 + 32 * scale, ty: y0 + 74 * scale };
   const mouthPartId = randomUUID();
@@ -217,6 +251,10 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   const anchorRect = { x: x0 - 5 * scale, y: y0 - 5 * scale, width: 132 * scale, height: 82 * scale };
   actor.faceBinding = { targetPartId: face.partId, replacePartIds: [], keepBase: true, anchorRect,
     placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false } };
+  if (input.calibrationProfile) {
+    actor.faceCalibration = { ...input.calibrationProfile,
+      ...(calibrated && { installedPose: firstPoseKey }) };
+  }
   const rest = randomUUID(), open = randomUUID(), target = { kind: 'mouth' as const, partId: mouthPartId };
   actor.mouthPoseSet = {
     poses: [
@@ -256,7 +294,7 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   actor.expressions = expressions.map(name => ({ id: randomUUID(), name, assetId: images[name]! }));
   actor.defaultExpressionId = actor.expressions[0]!.id;
   const expressionIds: Record<string, string> = Object.fromEntries(actor.expressions.map(row => [row.name, row.id]));
-  return { mouthPartId, expressionIds };
+  return { mouthPartId, expressionIds, needsFaceCalibration: !calibrated };
 }
 
 // 02 (male), 05 (female), zero-based frame 3. Some strokes share the

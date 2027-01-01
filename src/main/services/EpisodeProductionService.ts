@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { IncrementalTtsService } from './IncrementalTtsService';
+import { cacheOwner } from './export-cache-budget';
+import type { ProductionCacheManager } from './ProductionCacheManager';
 import { lstatSync, mkdtempSync, realpathSync } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, OwnedTreeLedger } from './owned-directory';
 import { createHash, randomUUID } from 'node:crypto';
@@ -22,7 +25,7 @@ import type { AudioMetadataProbe } from './AssetMetadataService';
 import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor } from './episode-timeline';
 
-type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { audioProbe: AudioMetadataProbe };
+type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { audioProbe: AudioMetadataProbe; productionCache?: ProductionCacheManager };
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
   receiptPath?: string; shotCount?: number; message?: string; operationId?: string;
   delivery?: 'editable-project' | 'editable-project-with-gaps'; saveStatus?: 'saved'; next?: string;
@@ -290,44 +293,34 @@ try {
     $pitch = if ($line.pitch -gt 0) { '+' + [string]$line.pitch } else { [string]$line.pitch }
     $ssml = '<speak xmlns="http://www.w3.org/2001/10/synthesis" version="1.0" xml:lang="zh-CN"><prosody pitch="' + $pitch + '%">' + $speech + '</prosody></speak>'
     $speaker.Rate = [int]$line.rate
-    $speaker.SetOutputToWaveFile([IO.Path]::Combine($inputData.directory, "$index.wav"))
+    $recording = [IO.Path]::Combine($inputData.directory, "$index.wav")
+    $speaker.SetOutputToWaveFile("$recording.part")
     $speaker.SpeakSsml($ssml)
     $speaker.SetOutputToNull()
+    [IO.File]::Move("$recording.part", $recording)
     $index++
   }
 } finally { $speaker.Dispose() }`;
 
-async function speak(sheet: EpisodeSheet, directory: string) {
+async function speak(sheet: EpisodeSheet, directory: string, cache: ProductionCacheManager | undefined, assertAccess: () => void, owner: string) {
   const executable = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  // A single already-authorized local SAPI invocation selects one installed
-  // voice, zh-CN and WAV. Never reuse across operations or voice installations.
-  // Exact text, role, speech context and parameters are still distinct even
-  // when the current engine happens to return byte-identical recordings.
-  const lines: Array<{ text: string; rate: number; pitch: number }> = [];
-  const requests = new Map<string, number>();
-  const requestOrdinals = sheet.shots.map(({ text, voice, speaker, thought }) => {
-    const key = JSON.stringify([sheet.voice, speaker, !!thought, text, voice.rate, voice.pitch]);
-    let ordinal = requests.get(key);
-    if (ordinal === undefined) {
-      ordinal = lines.length;
-      requests.set(key, ordinal);
-      lines.push({ text, ...voice });
-    }
-    return ordinal;
-  });
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-      Buffer.from(speechScript, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
-    child.on('error', reject);
-    child.stdin.on('error', reject);
-    child.on('close', code => code === 0 ? resolve() : reject(Error('本地配音失败，请检查 Windows 中文语音。')));
-    child.stdin.end(Buffer.from(JSON.stringify({ directory, voice: sheet.voice, lines })).toString('base64'));
-  });
-  return { requestOrdinals, requestCount: lines.length,
-    recordings: requestOrdinals.map(ordinal => path.join(directory, ordinal + '.wav')) };
+  // One SAPI process for all misses. Scope local reuse to this Windows user,
+  // authorized destination and voice installation, never to a remote provider.
+  const scope = createHash('sha256').update(pathKey(path.dirname(directory))).digest('hex');
+  return IncrementalTtsService.renderWindowsBatch(sheet, directory, cache, scope, assertAccess, async lines => {
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+        Buffer.from(speechScript, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+      child.on('error', reject);
+      child.stdin.on('error', reject);
+      child.on('close', code => code === 0 ? resolve() : reject(Error('本地配音失败，请检查 Windows 中文语音。')));
+      child.stdin.end(Buffer.from(JSON.stringify({ directory, voice: sheet.voice, lines })).toString('base64'));
+    });
+  }, owner);
 }
 
-async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'media'>, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void, assertOwned?: () => void, ledger?: OwnedTreeLedger, allowInvalidMedia = false) {
+async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'media'>, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void, assertOwned?: () => void, ledger?: OwnedTreeLedger, allowInvalidMedia = false,
+  assembly?: Awaited<ReturnType<ProjectService['createAt']>>) {
   assertAccess();
   const inputGuards: (() => void)[] = [];
   const stagedVersions = new Map<string, string>();
@@ -356,7 +349,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
   }
   assertAccess();
   const created = assertOwned ? await new ProjectService().create(path.join(root, 'Assembly.pandastage'), { name: sheet.name }, assertAccess, undefined, ledger)
-    : await new ProjectService().createAt(root, 'Assembly', { name: sheet.name });
+    : assembly ?? await new ProjectService().createAt(root, 'Assembly', { name: sheet.name });
   assertAccess();
   const assertAssembly = assertOwned ? pinOwnedDirectory(created.projectRoot) : undefined;
   const assertAssets = assertOwned ? pinOwnedDirectory(path.join(created.projectRoot, 'assets')) : undefined;
@@ -879,15 +872,18 @@ export class EpisodeProductionService {
     try {
       assertAccess();
       progress.phase = '本机配音';
-      const { recordings, requestOrdinals, requestCount } = await speak(sheet, staging);
+      const assembly = await new ProjectService().createAt(staging, 'Assembly', { name: sheet.name });
+      const owner = cacheOwner(dest, assembly.project.id);
+      const { recordings, requestOrdinals, requestCount } = await speak(sheet, staging, this.services.productionCache, assertAccess, owner);
       progress.phase = '导入和测量';
-      const { projectRoot, project, voices, media } = await importMedia(staging, sheet, recordings, this.services.audioProbe, assertAccess, assertProductionSource);
+      const { projectRoot, project, voices, media } = await importMedia(staging, sheet, recordings, this.services.audioProbe,
+        assertAccess, assertProductionSource, undefined, undefined, false, assembly);
       const cast = new Map<string, EpisodeActor>();
       const actors = [];
       for (const row of sheet.cast) {
         assertAccess();
         progress.phase = '装配 ' + row.name;
-        const actor = await assembleT01Actor({ ...this.services, ...row, faceLibraryPath: sheet.faceLibraryPath,
+        const actor = await assembleT01Actor({ ...this.services, ...row, cacheOwner: owner, faceLibraryPath: sheet.faceLibraryPath,
           projectRoot: path.join(staging, randomUUID() + '.pandastage'), assertSourceAccess: assertProductionSource });
         assertAccess();
         for (const asset of actor.project.assets) {

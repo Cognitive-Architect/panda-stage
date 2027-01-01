@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { buildFaststartAudioM4a, parseMp4AudioFile } from './mp4-muxer';
@@ -8,26 +9,45 @@ const groups = 4;
 /** Only split the final 48 kHz mix, never individual clips. Leave three
  * silent AAC blocks on either side of every transform/priming boundary. */
 export function planSilentAacCuts(pcm: Float32Array, channels: number, count = groups) {
+  return planCuts(pcm, channels, count, 0);
+}
+
+// For an already mixed continuous bed, use only low-level sections on
+// *both* channels. The encoder also receives real samples beyond each cut.
+export function planQuietAacCuts(pcm: Float32Array, channels: number) {
+  // 24 seconds is exactly 1,125 AAC packets. Anchor long mixes to the
+  // start so extending the tail doesn't move unrelated voice boundaries.
+  const span = 1125 * packet;
+  const count = Math.round(pcm.length / channels / span);
+  const fine = count > groups ? planCuts(pcm, channels, count, 0.04, span) : undefined;
+  return fine ?? planCuts(pcm, channels, groups, 0.04);
+}
+
+function planCuts(pcm: Float32Array, channels: number, count: number, peak: number, span = pcm.length / channels / count) {
   const frames = pcm.length / channels;
-  if (![1, 2].includes(channels) || !Number.isSafeInteger(frames) || count < 2 || count > groups) return;
+  if (![1, 2].includes(channels) || !Number.isSafeInteger(frames) || count < 2 || (!peak && count > groups)) return;
   const cuts = [0];
-  const span = frames / count;
   for (let i = 1; i < count; i++) {
     const center = Math.round(i * span / packet) * packet;
     let cut: number | undefined;
-    // Bound work per encoder. With no balanced silent split the normal
-    // full-track encode is preferable to splicing through a sound.
-    for (let offset = 0; cut === undefined && offset < span / 4; offset += packet) {
-      for (const at of [center - offset, center + offset]) {
-        if (at < 3 * packet || at + 3 * packet > frames) continue;
-        const around = pcm.subarray((at - 3 * packet) * channels, (at + 3 * packet) * channels);
-        if (around.every(value => value === 0)) { cut = at; break; }
+    // Prefer silence independently at each seam so a new sound near one
+    // boundary cannot change the encoder input at the other boundaries.
+    for (const limit of peak ? [0, peak] : [0]) {
+      for (let offset = 0; cut === undefined && offset < span / 4; offset += packet) {
+        for (const at of [center - offset, center + offset]) {
+          if (at < 3 * packet || at + 3 * packet > frames) continue;
+          const around = pcm.subarray((at - 3 * packet) * channels, (at + 3 * packet) * channels);
+          if (around.every(value => Math.abs(value) <= limit)) { cut = at; break; }
+        }
       }
+      if (cut !== undefined) break;
     }
-    if (cut === undefined) return;
-    cuts.push(cut);
+    // Merge only the neighbours of a newly loud section on the fixed
+    // grid. The original four-way split still needs all three seams.
+    if (cut !== undefined) cuts.push(cut);
+    else if (count <= groups) return;
   }
-  return [...cuts, frames];
+  if (cuts.length > 1) return [...cuts, frames];
 }
 
 /** Divide the *mix* only between complete clips. No recording, fade or
@@ -93,11 +113,16 @@ export interface SoundtrackTiming {
  * is private to this invocation. No seam or sample clock is guessed. */
 export async function trySegmentedSoundtrack(args: readonly string[], durationMs: number, channels: number,
   signal: AbortSignal, intervals: Record<string, number>, run: (args: string[]) => Promise<boolean>,
-  canStartEncoders?: () => boolean, windows?: () => PcmWindow[] | undefined) {
+  canStartEncoders?: () => boolean, windows?: () => PcmWindow[] | undefined, preparedPcm?: Buffer,
+  reuse?: {
+    encoder: string;
+    segments: { get(key: string): Buffer | undefined; set(key: string, bytes: Buffer, size: number): void };
+    parallel: boolean;
+  }) {
   const frames = durationMs * 48;
   const expectedBytes = frames * channels * 4;
   const codec = args.indexOf('-c:a');
-  if (durationMs < 60_000 || expectedBytes > 64 * 1024 * 1024 || ![1, 2].includes(channels) ||
+  if (durationMs < 60_000 || expectedBytes > 256 * 1024 * 1024 || ![1, 2].includes(channels) ||
       codec < 0 || args[codec + 1] !== 'aac') return;
   const output = args.at(-1)!;
   const root = await mkdtemp(path.join(path.dirname(output), 'aac-'));
@@ -106,7 +131,10 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     const started = performance.now();
     const parts = windows?.();
     let buffer: Buffer;
-    if (parts) {
+    if (preparedPcm) {
+      if (preparedPcm.length !== expectedBytes) return;
+      buffer = preparedPcm;
+    } else if (parts) {
       const combined = await mixSeparateWindows(parts, root, expectedBytes, channels, signal, run);
       if (!combined) return;
       buffer = combined;
@@ -118,20 +146,41 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
       buffer = await readFile(pcm, { signal });
     }
     if (buffer.length !== expectedBytes) return;
-    const cuts = planSilentAacCuts(new Float32Array(buffer.buffer, buffer.byteOffset, frames * channels), channels);
+    const samplesIn = new Float32Array(buffer.buffer, buffer.byteOffset, frames * channels);
+    const cuts = reuse && preparedPcm ? planQuietAacCuts(samplesIn, channels) : planSilentAacCuts(samplesIn, channels);
     const ready = performance.now();
     intervals.audioPcmMixMs = Math.round(ready - started);
     if (!cuts || canStartEncoders?.() === false) return;
-    const results = await Promise.allSettled(cuts.slice(1).map(async (end, index) => {
+
+    // Feed the same surround to both encoders. Priming and context are
+    // discarded as whole AUs, never cross-faded or encoded a second time.
+    const overlap = (at: number) => at === 0 || at === frames ||
+      samplesIn.subarray((at - 3 * packet) * channels, (at + 3 * packet) * channels).every(v => v === 0)
+      ? 0 : 12 * packet;
+    const encode = async (end: number, index: number) => {
       signal.throwIfAborted();
       const start = cuts[index]!;
-      const length = end - start;
-      const file = path.join(root, index + '.m4a');
-      if (!await run(['-n', '-v', 'error', '-f', 'f32le', '-ar', '48000', '-ac', String(channels),
-        '-skip_initial_bytes', String(start * channels * 4), '-i', pcm,
-        '-af', 'atrim=end_sample=' + length + ',asetpts=N/SR/TB', '-threads:a', '1',
-        ...args.slice(codec, -1), file])) return;
-      const bytes = await readFile(file, { signal });
+      const from = start - overlap(start);
+      const to = end + overlap(end);
+      const length = to - from;
+      const input = buffer.subarray(from * channels * 4, to * channels * 4);
+      const key = reuse && createHash('sha256')
+        .update(JSON.stringify([reuse.encoder, channels, args.slice(codec, -1)]))
+        .update(input).digest('hex');
+      let bytes = key && reuse ? reuse.segments.get(key) : undefined;
+      if (!bytes) {
+        const file = path.join(root, index + '.m4a');
+        // A warm retake only writes the missing PCM including both handles.
+        const source = preparedPcm ? file + '.f32' : pcm;
+        if (preparedPcm) await writeFile(source, input, { flag: 'wx', signal });
+        if (!await run(['-n', '-v', 'error', '-f', 'f32le', '-ar', '48000', '-ac', String(channels),
+          '-skip_initial_bytes', String(preparedPcm ? 0 : from * channels * 4), '-i', source,
+          // Keep the input's integer 48 kHz clock. N/SR/TB rounds the
+          // 3,003rd boundary down a sample on long, continuous sections.
+          '-af', 'atrim=end_sample=' + length + ',asetpts=PTS-STARTPTS', '-threads:a', '1',
+          ...args.slice(codec, -1), file])) return;
+        bytes = await readFile(file, { signal });
+      }
       const track = parseMp4AudioFile(bytes);
       // MP4's sample entry may say 2 for mono. The AAC-LC config carries
       // the actual channel layout and 48 kHz frequency index (3).
@@ -145,22 +194,42 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
           track.durationTs !== length + packet || track.samples.length !== Math.ceil(length / packet) + 1 ||
           track.samples.some((sample, i) => sample.duration !== (i === track.samples.length - 1
             ? length % packet || packet : packet))) return;
-      return { bytes, track };
-    }));
+      return { bytes, track, key, skip: index ? 1 + (start - from) / packet : 0, tail: (to - end) / packet };
+    };
+    // Cache hits should not make two misses on opposite sides of a
+    // group boundary wait for each other. Keep the same process limit.
+    const tracks: NonNullable<Awaited<ReturnType<typeof encode>>>[] = [];
+    const lanes = reuse && !reuse.parallel ? 1 : groups;
+    let next = 0;
+    const runLane = async () => {
+      while (next < cuts.length - 1) {
+        const i = next++;
+        signal.throwIfAborted();
+        const track = i >= lanes && canStartEncoders?.() === false
+          ? undefined : await encode(cuts[i + 1]!, i).catch(() => undefined);
+        if (!track) {
+          next = cuts.length;
+          return false;
+        }
+        tracks[i] = track;
+      }
+      return true;
+    };
+    const jobs = await Promise.allSettled(Array.from({ length: lanes }, runLane));
     signal.throwIfAborted();
+    if (jobs.some(job => job.status !== 'fulfilled' || !job.value)) return;
     const encoded = performance.now();
     intervals.aacSegmentEncodeMs = Math.round(encoded - ready);
-    const tracks = results.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []);
-    if (tracks.length !== groups) return;
     const first = tracks[0]!.track;
     if (tracks.some(({ track }) => track.channels !== first.channels ||
         !Buffer.from(first.audioSpecificConfig).equals(track.audioSpecificConfig))) return;
-    // Keep the first encoder delay in the edit list, drop each subsequent
-    // priming packet and preserve the final partial access unit.
-    const samples = tracks.flatMap(({ bytes, track }, index) => track.samples.slice(index ? 1 : 0).map(sample => ({
-      data: bytes.subarray(sample.offset, sample.offset + sample.size), duration: sample.duration,
-    })));
+    // Keep exactly one priming packet and the final partial access unit.
+    const samples = tracks.flatMap(({ bytes, track, skip, tail }) =>
+      track.samples.slice(skip, track.samples.length - tail).map(sample => ({
+        data: bytes.subarray(sample.offset, sample.offset + sample.size), duration: sample.duration,
+      })));
     const joined = buildFaststartAudioM4a({ ...first, samples });
+    for (const { key, bytes } of tracks) if (key) reuse?.segments.set(key, bytes, bytes.length);
     intervals.aacSegmentJoinMs = Math.round(performance.now() - encoded);
     return joined;
   } finally {

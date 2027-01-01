@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { freemem, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,6 +15,11 @@ import {
 import { inspectIndependentMp4Bytes, parseMp4VideoFile } from '../../src/main/services/mp4-inspector';
 import { resolveDirectBatchBitrateKbps, selectH264LevelHex } from '../../src/shared/export-types';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
+
+vi.mock('node:os', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  return { ...actual, freemem: vi.fn(actual.freemem) };
+});
 
 const execFileAsync = promisify(execFile);
 const FFMPEG = process.platform === 'win32'
@@ -65,12 +70,12 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         width: 320,
         height: 180,
         fps: 24,
-        shots: [{ id: shotId, name: 'Shot 1', durationMs: 2000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
+        shots: [{ id: shotId, name: 'Shot 1', durationMs: 3000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
         assets: [],
         characters: [],
         subtitleStyles: [],
       } as unknown as Project;
-      const layout: DirectBatchSegmentPlan[] = [0, 1].map((segIdx) => ({
+      const segment = (segIdx: number): DirectBatchSegmentPlan => ({
         segmentIndex: segIdx,
         from: segIdx * 24,
         count: 24,
@@ -88,7 +93,8 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
             shotLocalTimeMs: Math.round(((segIdx * 24 + k) * 1000) / 24),
           })),
         },
-      }));
+      });
+      const layout = [0, 1].map(segment);
 
       const fakeInput = {
         candidate: {
@@ -235,14 +241,56 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       }
       expect(damaged).toBe(true);
       expect(Buffer.compare(await readFile(single), deliveredBytes)).toBe(0);
+      // An equal-duration edit can encode immediately while the previous
+      // picture is verified. A damaged hit needs its own assets on retry.
+      const edits = path.join(root, 'edits');
+      await mkdir(edits);
+      const order: string[] = [];
+      const memory = vi.mocked(freemem).mockReturnValue(6 * 1024 ** 3);
+      try {
+        const retake = await runDirectWebCodecsBatch({
+          jobId: '00000000-0000-4000-8000-000000000014', input: fakeInput, directory: edits,
+          outputPath: path.join(root, 'retake.mp4'), cacheRoot, cachePlan: { slotLimit: 8, writes: 0 },
+          layout: [
+            { ...layout[0]!, imageIds: ['face'] }, { ...layout[1]!, imageIds: ['saved'] },
+            { ...segment(2), cacheKey: 'edited', imageIds: ['mouth'] },
+          ],
+          bitrateKbps: 1500, solidClear: true, renderSettings: fakeInput.candidate.renderSettings,
+          media: ['face', 'mouth', 'saved'].map(assetId => ({ assetId, mimeType: 'image/png', bytes: new Uint8Array([1]) })),
+          drawingMode: () => 'balanced',
+          verifiedSlot: () => { order.push('verified'); },
+          encodeDirectVideoBatch: req => {
+            order.push('encode ' + req.segments.map(s => s.segmentIndex).join());
+            expect(req.segments[0]!.frames[0]!.frameIndex).toBe(order.length === 1 ? 48 : 0);
+            expect(req.previousRequestId).toBeUndefined();
+            expect(req.media?.map(m => m.assetId)).toContain(req.segments[0]!.segmentIndex === 2 ? 'mouth' : 'face');
+            expect(req.media?.map(m => m.assetId)).not.toContain('saved');
+            return mockEncode(req);
+          },
+          fs: { cleanupFinalOutputStaging: async () => undefined },
+          signal: new AbortController().signal, verifyRoute: () => true,
+        });
+        expect(order).toEqual(['encode 2', 'verified', 'encode 0']);
+        expect(retake).toMatchObject({
+          status: 'completed', encodedFramesReused: 24, paintedFrames: 6, closedStarts: [0, 24, 48],
+          segmentEvidence: { segments: [{ outcome: 'encoded' }, { outcome: 'retained' }, { outcome: 'encoded' }] },
+        });
+      } finally { memory.mockRestore(); }
+
       const dir3 = path.join(root, 'job3');
       const outputPath = path.join(root, 'repaired.mp4');
       await mkdir(dir3);
       const repaired = await runDirectWebCodecsBatch({
-        jobId: '00000000-0000-4000-8000-000000000012', input: fakeInput, layout,
+        jobId: '00000000-0000-4000-8000-000000000012', input: fakeInput,
+        layout: layout.map((row, i) => ({ ...row, imageIds: i ? ['saved'] : ['face', 'mouth'] })),
         directory: dir3, outputPath, cacheRoot, cacheOwner: 'test-owner', bitrateKbps: 1500,
-        solidClear: true, media: [], renderSettings: fakeInput.candidate.renderSettings,
-        encodeDirectVideoBatch: mockEncode, fs: { cleanupFinalOutputStaging: async () => undefined },
+        solidClear: true, renderSettings: fakeInput.candidate.renderSettings,
+        media: ['face', 'mouth', 'saved'].map(assetId => ({ assetId, mimeType: 'image/png', bytes: new Uint8Array([1]) })),
+        encodeDirectVideoBatch: req => {
+          expect(req.media?.map(row => row.assetId)).toEqual(['face', 'mouth']);
+          return mockEncode(req);
+        },
+        fs: { cleanupFinalOutputStaging: async () => undefined },
         signal: new AbortController().signal, verifyRoute: () => true,
       });
       expect(repaired).toMatchObject({
@@ -602,6 +650,29 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
       expect(offeredAfter).toEqual([0, 24]);
       expect(done).toBe(120);
       expect(await readFile(path.join(root, 'live.mp4'))).toEqual(await readFile(path.join(root, 'fg.mp4')));
+
+      // Simulate pressure without allocating memory or needing a long episode.
+      const limits: Array<number | undefined> = [];
+      const memory = vi.mocked(freemem).mockReturnValueOnce(5 * 1024 ** 3)
+        .mockReturnValueOnce(3 * 1024 ** 3).mockReturnValue(6 * 1024 ** 3);
+      try {
+        const underPressure = await runDirectWebCodecsBatch({
+          jobId: '00000000-0000-4000-8000-000000000034', input: fakeInput, directory: fgDir,
+          layout: Array.from({ length: 33 }, (_, i) => ({
+            ...layout[0]!, segmentIndex: i, from: i * 24, name: 'pressure-' + i + '.mp4',
+            cacheable: false, spec: { ...layout[0]!.spec, segmentIndex: i },
+          })),
+          outputPath: path.join(root, 'pressure.mp4'), bitrateKbps: 1500, solidClear: true, media: [],
+          renderSettings: fakeInput.candidate.renderSettings, drawingMode: () => 'balanced',
+          encodeDirectVideoBatch: req => { limits.push(req.maxWorkers); return mockEncode(req); },
+          fs: { cleanupFinalOutputStaging: async () => undefined },
+          signal: new AbortController().signal, verifyRoute: () => true,
+        });
+        expect(underPressure.status).toBe('completed');
+        expect(limits).toEqual([4, 2, 2]);
+      } finally {
+        memory.mockRestore();
+      }
 
     } finally {
       await rm(root, { recursive: true, force: true });

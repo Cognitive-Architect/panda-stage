@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, utimes, writeFil
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { cacheOwner, ExportCacheBudget, planCacheWrites, segmentJoinGroups } from '../../src/main/services/export-cache-budget';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { ExportVisualCache } from '../../src/main/services/export-still-shot';
@@ -11,6 +12,54 @@ import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-a
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+it('shares a custom ceiling and accounts for voice-only projects before their first export', async () => {
+  const { dir, root } = await fixture();
+  const production = new ProductionCacheManager({ rootDir: path.join(dir, 'derived'), allowTempDirForTests: true });
+  const cache = new ExportCacheBudget(root, production);
+  const policy = { profile: 'custom' as const, segmentMiB: 32, memoryMiB: 8, budgetMiB: 1024 };
+  await cache.manage({ kind: 'configure', policy }, 'A');
+  // Segments, two tracks, frame checkpoints, one 4K visual snapshot and metadata.
+  expect(production.budgetBytes).toBe((1024 - 32 - 2 * 128 - 64 - 32 - 8) * 1024 ** 2);
+  for (const owner of ['A', 'B']) {
+    await production.put({ key: 'voice:' + owner, projectId: owner, category: 'tts-audio', authorizationScope: owner,
+      deliverySpecHash: 'wav', dependencyHash: 'voice', pipelineVersion: '1', extension: 'wav' }, Buffer.alloc(96));
+  }
+  expect(await cache.manage({ kind: 'inspect' }, 'A')).toMatchObject({ productionBytes: 192, projectBytes: 96 });
+  expect(await cache.manage({ kind: 'clear', scope: 'project', confirm: true }, 'A')).toMatchObject({
+    productionBytes: 96, projectBytes: 0, removedBytes: 96, failed: 0,
+  });
+  expect(await cache.manage({ kind: 'inspect' }, 'B')).toMatchObject({ productionBytes: 96, projectBytes: 96 });
+});
+
+it('reports occupied cache objects, clears other entries and forgets only missing buckets', async () => {
+  const { dir, root } = await fixture();
+  const rootDir = path.join(dir, 'derived');
+  const production = new ProductionCacheManager({ rootDir, allowTempDirForTests: true });
+  const cache = new ExportCacheBudget(root, production);
+  const put = (key: string) => production.put({ key, projectId: 'A', category: 'tts-audio',
+    authorizationScope: 'local', deliverySpecHash: 'wav', dependencyHash: key, pipelineVersion: '1' }, Buffer.alloc(4));
+  const occupied = path.join(rootDir, (await put('occupied')).relativePath);
+  const absent = path.dirname(path.join(rootDir, (await put('absent')).relativePath));
+  const normal = path.join(rootDir, (await put('normal')).relativePath);
+  await rm(occupied);
+  await mkdir(occupied);
+  await rm(absent, { recursive: true });
+  const clear = { kind: 'clear' as const, scope: 'all' as const, confirm: true as const };
+  expect(await cache.manage(clear, 'A')).toMatchObject({
+    failed: 1, productionBytes: 4, projectBytes: 4, removedBytes: 4,
+  });
+  await expect(stat(normal)).rejects.toMatchObject({ code: 'ENOENT' });
+  const reopened = new ProductionCacheManager({ rootDir, allowTempDirForTests: true });
+  expect(await reopened.usage('A')).toEqual({ projectBytes: 4, productionBytes: 4 });
+  // Reserve the entire budget without allocating a large fixture.
+  production.shareExportBudget(async () => ({ policy: { profile: 'compact' }, reservedBytes: 2048 * 1024 ** 2 }));
+  expect(await cache.manage({ kind: 'configure', policy: { profile: 'compact' } }, 'A')).toMatchObject({
+    failed: 1, productionBytes: 4,
+  });
+  await rm(occupied, { recursive: true });
+  expect(await cache.manage(clear, 'A')).toMatchObject({ failed: 0, productionBytes: 0, removedBytes: 0 });
 });
 
 async function fixture() {
@@ -183,7 +232,7 @@ it('keeps a chapter-sized edition without spending the low-space reserve', async
   expect(await entry.retain(source, new AbortController().signal, true)).toBe(true);
   expect(await cache.manage({ kind: 'inspect' }, owner)).toMatchObject({ projectBytes: bytes });
   const plan = planCacheWrites({ profile: 'balanced' }, 512 * 1024 * 1024);
-  expect(plan).toMatchObject({ writable: true, trackWriteBytes: 92 * 1024 * 1024, writes: 0 });
+  expect(plan).toMatchObject({ writable: true, trackWriteBytes: 76 * 1024 * 1024, writes: 0 });
   const small = planCacheWrites({ profile: 'balanced' }, 456 * 1024 * 1024);
   expect(await entry.retain(source, new AbortController().signal, true, small.trackWriteBytes)).toBe(false);
   expect(await entry.available()).toBe(true);

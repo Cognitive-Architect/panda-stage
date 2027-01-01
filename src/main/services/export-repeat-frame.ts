@@ -6,6 +6,7 @@ import { evaluateFormalExportFrame } from '../../export-renderer/evaluateExportS
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 import { buildStageRenderModel } from '../../shared/stage/render-model';
 import { supportsBitmapProjection } from '../../shared/stage/direct-export-viewport';
+import { buildFlaGraphicSignature } from '../../shared/stage/fla-graphic-signature';
 import type { EvaluatedPinWarpMesh } from '../../domain';
 import type { FrozenExportInput } from './ExportPreparationService';
 
@@ -52,32 +53,46 @@ export function prepareRepeatFrame(candidate: Pick<FrozenExportInput['candidate'
     const camera = cameraAt(authoringClock ? resolveExportFrameAuthoringTime(timeMs, shot.durationMs) : timeMs);
     const captions = resolveActiveSubtitleCaptions(project.subtitleStyles, cues, timeMs, captionShot, project.characters);
     const model = buildStageRenderModel(project, evaluatedShot, images, undefined, { camera, collectCandidates: false });
-    if (model.layers.some(layer => layer.visual?.flaGraphic || layer.parts.some(part => part.flaGraphic))) return;
+    if (model.layers.some(layer =>
+      (!rigidAdaptiveObservation && (layer.visual?.flaGraphic || layer.parts.some(part => part.flaGraphic))) ||
+      (layer.visual?.flaGraphic && layer.visual.flaGraphic.resourceAssetIds.some(id => !images[id])) ||
+      layer.parts.some(part => part.flaGraphic && part.flaGraphic.resourceAssetIds.some(id => !images[id]))
+    )) return;
     // The adaptive observation path must bind the exact native owner and
     // ordered bitmap drawing instructions. Never approximate a mesh or
     // structured graphic by its rest transform or a bone count.
     if (rigidAdaptiveObservation && model.layers.some(layer => layer.historyGroups?.length ||
         layer.resources?.length || layer.visual?.compositionCrop || layer.visual?.adjustedEffects?.length ||
-        layer.parentSpaceUnavailable || layer.parts.some(part => !part.sourceUrl || !images[part.asset.id] ||
+        layer.parentSpaceUnavailable || layer.parts.some(part => !part.flaGraphic && (!part.sourceUrl || !images[part.asset.id]) ||
           (part.bitmapSkin && !exactBitmapMesh(part.bitmapSkin)) || part.nestedGroup || part.particleBatch || part.compositionClips?.length) ||
         layer.visual?.parts.some(part => part.vectorSkin || (part.bitmapSkinStatus && (part.bitmapSkinStatus.fallback ||
           part.bitmapSkinStatus.deformed !== Boolean(part.bitmapSkin)))))) return;
+    let nonFiniteFla = false;
     const layers = model.layers.map(layer => {
       const head = layer.visual?.headGroup;
+      const layerFla = buildFlaGraphicSignature(layer.visual?.flaGraphic, images);
+      if (layer.visual?.flaGraphic && layerFla === undefined) nonFiniteFla = true;
       return {
         space: layer.parentSpace,
         projection: resolveLayerCameraTransform(layer, camera, model.width, model.height),
         render: { ...layer.render, id: undefined, assetId: undefined },
         ...(rigidAdaptiveObservation && { ownerId: layer.id, headGroup: head }),
         kind: layer.visual?.kind, bounds: layer.visual?.combinedLocalBounds,
+        flaGraphic: layerFla,
         head: head && visualHeadGroupRenderTransform(head),
-        parts: layer.parts.map(part => ({
-          ...(rigidAdaptiveObservation && { id: part.id, slot: part.slot, asset: part.asset, bitmapSkin: part.bitmapSkin }),
-          source: part.sourceUrl, order: part.drawOrder, head: head?.partIds.includes(part.id),
-          render: { ...part.render, id: undefined, assetId: undefined },
-        })),
+        parts: layer.parts.map(part => {
+          const partFla = buildFlaGraphicSignature(part.flaGraphic, images);
+          if (part.flaGraphic && partFla === undefined) nonFiniteFla = true;
+          return {
+            ...(rigidAdaptiveObservation && { id: part.id, slot: part.slot, asset: part.asset, bitmapSkin: part.bitmapSkin }),
+            source: part.sourceUrl, order: part.drawOrder, head: head?.partIds.includes(part.id),
+            flaGraphic: partFla,
+            render: { ...part.render, id: undefined, assetId: undefined },
+          };
+        }),
       };
     });
+    if (nonFiniteFla) return;
     const text = captions.map(({ text, anchorY, style }) => ({
       text, anchorY, style: style && { ...style, name: undefined, id: undefined },
     }));

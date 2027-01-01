@@ -1,9 +1,13 @@
 import type { CameraView, Project, Shot } from '../domain';
+import { createMotionRaster, MOTION_RASTER_BYTES } from './motion-raster';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
 import { resolveCompositionDialogues } from '../domain/composition-playback';
-import { resolveCharacterPropOcclusionSplits } from '../domain/selectors/propOcclusionSplit';
+import {
+  resolveCharacterPropOcclusionSplits,
+  type CharacterPropOcclusionSplit,
+} from '../domain/selectors/propOcclusionSplit';
 import type { ExportRenderSettings } from '../shared/export-output-profile';
 import { applyPngOffsets } from '../shared/export-png-offsets';
 import type {
@@ -143,6 +147,13 @@ export type DirectBatchWorkerOutMessage =
       readonly uniquePngSizes: number[];
     }
   | {
+      readonly type: 'segment-unsupported';
+      readonly jobId: string;
+      readonly segmentIndex: number;
+      readonly fallbackReason: string;
+      readonly error: string;
+    }
+  | {
       readonly type: 'segment-failed';
       readonly jobId: string;
       readonly segmentIndex: number;
@@ -163,6 +174,7 @@ interface EvaluatedUniqueRun {
   readonly model: StageRenderModel;
   readonly camera: CameraView | null;
   readonly captions: readonly ActiveSubtitleCaption[];
+  readonly occlusionSplit: CharacterPropOcclusionSplit | null;
   repeatCount: number;
 }
 
@@ -181,6 +193,7 @@ const shotCache = new Map<string, ShotDerivedCache>();
 const loadedFontKeys = new Set<string>();
 const painter = new DirectStagePainter();
 let surface: OffscreenCanvas | null = null;
+let motionRaster: ReturnType<typeof createMotionRaster>;
 
 function getShotCache(shot: Shot): ShotDerivedCache {
   let entry = shotCache.get(shot.id);
@@ -331,7 +344,30 @@ async function runVideoEncoderPass(
     remainingRuns.set(run.signature, (remainingRuns.get(run.signature) ?? 0) + 1);
   }
   const retained = new Map<string, VideoFrame>();
-  const maxRetained = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
+  const slots = Math.floor(MAX_RAW_EXPORT_FRAME_BYTES / (cfg.width * cfg.height * 4));
+  // Never evict a reusable complete frame to hold only its background.
+  // Skip moving-camera segments before consulting any canvas transforms.
+  const first = runs[0]!;
+  const camera = first.camera;
+  const repeated = [...remainingRuns.values()].filter(count => count > 1).length;
+  const stationary = runs.every(run => run.camera?.centerX === camera?.centerX &&
+    run.camera?.centerY === camera?.centerY && run.camera?.zoom === camera?.zoom &&
+    run.camera?.rotationDeg === camera?.rotationDeg);
+  const cacheBackground = stationary && slots >= 4 && runs.length > 2 && repeated < slots &&
+    first.model.layers.some(layer => layer.render.isBackground && layer.render.opacity === 1);
+  if (!cacheBackground) painter.clearBackground();
+
+  // Prefer complete snapshots over the optional moving-camera scratch space.
+  const moving = !stationary && runs.length > 2 && !cfg.hardwareAccelerated;
+  const bytesPerFrame = cfg.width * cfg.height * 4;
+  const budget = MAX_RAW_EXPORT_FRAME_BYTES - (cacheBackground ? bytesPerFrame : 0);
+  if (repeated * bytesPerFrame + MOTION_RASTER_BYTES > budget) motionRaster = undefined;
+  else if (moving) motionRaster ??= createMotionRaster(cfg.width, cfg.height);
+  let raster = moving ? motionRaster : undefined;
+  raster?.startSegment();
+  const maxRetained = Math.floor((budget - (motionRaster?.byteLength ?? 0)) / bytesPerFrame);
+  const context = raster && canvas.getContext('2d');
+  let localFrame: VideoFrame | undefined;
   try {
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
@@ -344,18 +380,31 @@ async function runVideoEncoderPass(
       if (!retainedFrame) {
         await ensureFontsLoaded(run.captions);
         const paintT0 = performance.now();
-        painter.paintFrame(canvas, run.model, {
+        const options = {
+          cacheBackground,
           camera: run.camera,
           directOutput: currentViewport,
           solidClear: currentSolidClear,
           captions: run.captions,
           captionArea: STAGE_CAPTION_SAFE_AREA,
-        });
+          occlusionSplit: run.occlusionSplit,
+        };
+        if (raster && context) {
+          try {
+            if (painter.tryPaintBitmaps(context, run.model, options, raster)) {
+              localFrame = new VideoFrame(raster.pixels, {
+                format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
+              });
+            }
+          } catch { raster = undefined; }
+        }
+        if (!localFrame) painter.paintFrame(canvas, run.model, options);
         paintMs += performance.now() - paintT0;
         paintedFrames++;
         if (signature !== undefined && remaining > 0 && retained.size < maxRetained) {
           try {
-            retainedFrame = new VideoFrame(canvas, { timestamp: 0 });
+            retainedFrame = localFrame ?? new VideoFrame(canvas, { timestamp: 0 });
+            localFrame = undefined;
             retained.set(signature, retainedFrame);
           } catch { /* no optional snapshot: submit from the freshly painted canvas */ }
         }
@@ -366,7 +415,7 @@ async function runVideoEncoderPass(
         if (cancelledJobId === jobId || encodeError) break;
         await waitEncoderBackpressure(encoder);
         const encT0 = performance.now();
-        const vf = new VideoFrame(retainedFrame ?? canvas, {
+        const vf = new VideoFrame(retainedFrame ?? localFrame ?? canvas, {
           timestamp: Math.round((encodedIndex * 1_000_000) / cfg.fps),
           duration: frameDurationUs,
         });
@@ -379,6 +428,8 @@ async function runVideoEncoderPass(
         chunkRepeatCounts.push(usePSkip ? run.repeatCount : 1);
         encodedIndex++;
       }
+      localFrame?.close();
+      localFrame = undefined;
       if (signature !== undefined && retainedFrame && remaining === 0) {
         retainedFrame.close();
         retained.delete(signature);
@@ -415,6 +466,7 @@ async function runVideoEncoderPass(
       encodeMs,
     };
   } finally {
+    localFrame?.close();
     for (const frame of retained.values()) frame.close();
     try {
       if (encoder.state !== 'closed') encoder.close();
@@ -524,7 +576,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       });
       if (!check.supported) {
         post({
-          type: 'segment-failed',
+          type: 'segment-unsupported',
           jobId,
           segmentIndex: segment.segmentIndex,
           fallbackReason: check.reason ?? 'unsupported-stage-feature',
@@ -539,16 +591,23 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         derived.captionShot,
         project.characters,
       );
-      const sig = buildDirectFrameSignature(model, camera ?? null, captions);
+      const sig = buildDirectFrameSignature(model, camera ?? null, captions, occlusionSplit ?? null);
       if (sig !== undefined && sig === lastSig && runs.length > 0) {
         runs[runs.length - 1]!.repeatCount++;
       } else {
         lastSig = sig;
-        runs.push({ signature: sig, model, camera: camera ?? null, captions, repeatCount: 1 });
+        runs.push({
+          signature: sig,
+          model,
+          camera: camera ?? null,
+          captions,
+          occlusionSplit: occlusionSplit ?? null,
+          repeatCount: 1,
+        });
       }
     }
 
-    // 2. Encode unique frames via zero-copy OffscreenCanvas -> VideoFrame -> WebCodecs VideoEncoder.
+    // 2. Encode unique frames locally. Only the compressed stream leaves the worker.
     const hasRepeats = runs.length < segment.frames.length;
     const capKey = `${cfg.codec}:${cfg.hardwareAcceleration}:${cfg.width}x${cfg.height}@${cfg.fps}:${cfg.bitrateKbps}`;
     const knownPSkip = pskipCapabilityCache.get(capKey);
@@ -733,7 +792,9 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         derived.captionShot,
         project.characters,
       );
-      const sig = sigToUnique ? buildDirectFrameSignature(model, camera ?? null, captions) : undefined;
+      const sig = sigToUnique
+        ? buildDirectFrameSignature(model, camera ?? null, captions, occlusionSplit ?? null)
+        : undefined;
       let uniqueIdx = sig === undefined ? undefined : sigToUnique?.get(sig);
       if (uniqueIdx === undefined) {
         await ensureFontsLoaded(captions);
@@ -744,6 +805,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
           solidClear: currentSolidClear,
           captions,
           captionArea: STAGE_CAPTION_SAFE_AREA,
+          occlusionSplit: occlusionSplit ?? null,
         });
         paintMs += performance.now() - paintT0;
 
@@ -801,6 +863,7 @@ async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<vo
       currentDialogueSilence = msg.dialogueSilence;
       currentSolidClear = Boolean(msg.solidClear);
       currentEncoderConfig = msg.encoderConfig;
+      motionRaster = undefined;
       shotCache.clear();
       // The PNG coordinator compares the complete bytes. Any removed asset
       // also invalidates local rasters in releaseAsset during loadMediaEntries.

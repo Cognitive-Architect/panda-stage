@@ -104,7 +104,8 @@ export function collectCompositionAudioOccurrences(project: Project, root: Shot)
     if (volume === 0) return;
     for (const clip of content.audioClips) {
       const bySource = assetDurations.get(clip.assetId);
-      const localLast = Math.min(clip.endMs, bySource === undefined ? Infinity : clip.startMs + bySource - clip.offsetMs);
+      const { playbackRate: clipRate = 1, ...source } = clip;
+      const localLast = Math.min(clip.endMs, bySource === undefined ? Infinity : clip.startMs + (bySource - clip.offsetMs) / clipRate);
       if (localLast <= clip.startMs) continue;
       const [incoming, outgoing] = linearInterval(clock, clip.startMs, localLast);
       const exactStart = Math.max(start, incoming), exactEnd = Math.min(end, outgoing);
@@ -113,12 +114,12 @@ export function collectCompositionAudioOccurrences(project: Project, root: Shot)
       if (endMs <= startMs) continue;
       const atFirst = exactStart * clock.rate + clock.intercept;
       const atLast = exactEnd * clock.rate + clock.intercept;
-      const offsetMs = Math.max(clip.offsetMs, Math.round(Math.min(atFirst, atLast) - clip.startMs + clip.offsetMs));
-      const sourceEndMs = Math.min(bySource ?? Infinity, Math.round(Math.max(atFirst, atLast) - clip.startMs + clip.offsetMs));
+      const offsetMs = Math.max(clip.offsetMs, Math.round((Math.min(atFirst, atLast) - clip.startMs) * clipRate + clip.offsetMs));
+      const sourceEndMs = Math.min(bySource ?? Infinity, Math.round((Math.max(atFirst, atLast) - clip.startMs) * clipRate + clip.offsetMs));
       if (sourceEndMs <= offsetMs) continue;
-      const playbackRate = Math.abs(clock.rate);
+      const playbackRate = Math.abs(clock.rate) * clipRate;
       const reverse = clock.rate < 0;
-      clips.push({ ...clip, id: occurrenceId(root.id, path, clip.id), startMs, endMs, offsetMs,
+      clips.push({ ...source, id: occurrenceId(root.id, path, clip.id), startMs, endMs, offsetMs,
         instancePath: path, volume: clip.muted ? 0 : Math.min(2, clip.volume * volume),
         ...(reverse || playbackRate !== 1 ? { playbackRate, sourceEndMs, ...(reverse ? { reverse: true as const } : {}) } : {}),
       });
@@ -136,7 +137,7 @@ export function collectCompositionAudioOccurrences(project: Project, root: Shot)
 /** Trim in parent time, retaining the correct end of the source for a reversed interval. */
 export function trimCompositionAudioOccurrence(clip: CompositionAudioOccurrence, startMs: number, endMs: number): CompositionAudioOccurrence {
   const rate = clip.playbackRate ?? 1;
-  const sourceEnd = clip.sourceEndMs ?? clip.offsetMs + (clip.endMs - clip.startMs) * rate;
+  const sourceEnd = clip.sourceEndMs ?? clip.offsetMs + Math.round((clip.endMs - clip.startMs) * rate);
   const from = Math.max(0, startMs - clip.startMs), to = Math.min(clip.endMs - clip.startMs, endMs - clip.startMs);
   const lower = clip.reverse ? sourceEnd - to * rate : clip.offsetMs + from * rate;
   const upper = clip.reverse ? sourceEnd - from * rate : clip.offsetMs + to * rate;

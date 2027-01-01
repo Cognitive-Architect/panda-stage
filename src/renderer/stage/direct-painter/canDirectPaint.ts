@@ -1,5 +1,8 @@
 import type { EvaluatedPinWarpMesh } from '../../../domain';
+import { buildFlaGraphicSignature } from '../../../shared/stage/fla-graphic-signature';
 import type { StageRenderLayer, StageRenderModel } from '../../../shared/stage/render-model';
+
+export { buildFlaGraphicSignature };
 
 export interface DirectPaintModelOptions {
   readonly hasTransition?: boolean;
@@ -16,9 +19,11 @@ export interface DirectPaintModelCheck {
 
 /**
  * Determine whether a StageRenderModel can be painted directly by the headless
- * DirectStagePainter with full pixel fidelity. Any exotic feature (effect stacks,
- * coverage masks, temporal history trails, particle batches, nested groups,
- * editorial transitions) cleanly falls back to the legacy Konva stage.
+ * DirectStagePainter with full pixel fidelity. Native layered FLA Graphic parts,
+ * FLA Graphic layers (without pinWarp), and character-prop occlusion splits are
+ * supported directly; exotic features (effect stacks, coverage masks, temporal
+ * history trails, particle batches, nested groups, editorial transitions) cleanly
+ * fall back to Konva on a per-segment basis.
  */
 export function canDirectPaintModel(
   model: StageRenderModel,
@@ -26,7 +31,6 @@ export function canDirectPaintModel(
 ): DirectPaintModelCheck {
   if (options.hasTransition) return { supported: false, reason: 'editorial-transition' };
   if (options.hasCoverageMasks) return { supported: false, reason: 'coverage-masks' };
-  if (options.hasOcclusionSplits) return { supported: false, reason: 'occlusion-splits' };
 
   for (const layer of model.layers) {
     if (!layer.render.visible) continue;
@@ -46,12 +50,14 @@ export function canDirectPaintModel(
     if (layer.historyGroups && layer.historyGroups.length > 0) {
       return { supported: false, reason: 'history-groups' };
     }
-    if (layer.visual?.flaGraphic) {
-      return { supported: false, reason: 'fla-graphic-layer' };
+    if (layer.visual?.flaGraphic && layer.pinWarp) {
+      return { supported: false, reason: 'fla-graphic-pin-warp' };
     }
     for (const part of layer.parts) {
       if (!part.render.visible) continue;
-      if (part.flaGraphic) return { supported: false, reason: 'fla-graphic-part' };
+      if (part.flaGraphic && (layer.pinWarp || part.bitmapSkin)) {
+        return { supported: false, reason: 'fla-graphic-part-warp' };
+      }
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
       if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
       if (part.compositionClips && part.compositionClips.length > 0) {
@@ -97,6 +103,7 @@ export function buildLocalEffectsCacheKey(
       p.render.skewY ?? 0,
       p.render.opacity,
       p.bitmapSkin ?? null,
+      buildFlaGraphicSignature(p.flaGraphic),
     ]);
   const fx = layer.visualEffects
     ? [
@@ -115,5 +122,6 @@ export function buildLocalEffectsCacheKey(
   const cropKey = layer.visual?.compositionCrop
     ? [Boolean(layer.visual.explicitCompositionCrop), layer.visual.compositionCrop]
     : null;
-  return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds]);
+  const layerFlaKey = buildFlaGraphicSignature(layer.visual?.flaGraphic);
+  return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds, layerFlaKey]);
 }

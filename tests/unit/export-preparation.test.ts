@@ -44,6 +44,7 @@ import {
 import {
   ExportPreparationService,
   readFrozenMediaBytes,
+  readVerifiedExportMedia,
   MainProjectAssetReader,
   type ExportPreparationMediaReader,
   type TrackedProjectSnapshot,
@@ -374,6 +375,28 @@ it.each([false, true])('overlaps only bounded native preparation reads and prese
   expect(prepared.candidate.mediaManifest.map(entry => entry.assetId)).toEqual(order);
   expect(peak).toBe(large ? 1 : Math.min(order.length, segmentReadBatchSize()));
   expect(active).toBe(0);
+});
+
+it('stops dispatching frozen reads on failure and drains active readers before cleanup', async () => {
+  const fixture = await harness();
+  const selection = await selectOutput(fixture);
+  const ready = await fixture.service.prepare(requestFor(fixture, selection.selectionId));
+  if (ready.status !== 'PREPARATION_READY') throw new Error(JSON.stringify(ready));
+  const image = ready.candidate.mediaManifest.find(item => item.kind === 'image')!;
+  const bytes = Uint8Array.from(fixture.media.get(image.assetId)!);
+  let release!: () => void;
+  const drain = new Promise<void>(resolve => { release = resolve; });
+  const readAsset = vi.fn(async () => { await drain; return bytes; })
+    .mockRejectedValueOnce(new Error('FROZEN_MEDIA_CHANGED'));
+  let settled = false;
+  const task = readVerifiedExportMedia({ ...ready.candidate, mediaManifest: Array(12).fill(image) }, { readAsset })
+    .catch((error: Error) => { settled = true; return error.message; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const beforeDrain = settled;
+  release();
+  expect(await task).toBe('FROZEN_MEDIA_CHANGED');
+  expect(beforeDrain).toBe(false);
+  expect(readAsset).toHaveBeenCalledTimes(8);
 });
 
 it('drains native media writes before removing a cancelled snapshot', async () => {

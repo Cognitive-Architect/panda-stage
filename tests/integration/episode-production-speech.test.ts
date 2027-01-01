@@ -10,6 +10,8 @@ import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import * as castService from '../../src/main/services/EpisodeCastService';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import { IncrementalTtsService } from '../../src/main/services/IncrementalTtsService';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import * as windowsVolume from '../../src/main/services/windows-volume';
 import type { EpisodeSheet } from '../../src/shared/episode-production';
@@ -88,6 +90,27 @@ it('uses exact local speech requests once and maps their native recordings to ea
       cast: ['a', 'b'].map(role => ({ name: '角色' + role, role, sourcePath: source, poses: { stand: '站' } })),
       media: { bg: background }, shots: variants.map((row, index) => ({ ...row, id: String(index), title: '镜' + index,
         pauseMs: 250, background: 'bg', actors: [], camera: [{ at: 0, zoom: 1, x: 960, y: 540 }] })) };
+    // Same approved parent after restart: the unchanged clip survives, only the new reading is synthesized.
+    const cacheOptions = { rootDir: path.join(directory, 'voice-cache'), allowTempDirForTests: true };
+    const render = async (spokenText: string, scope: string) => {
+      const temp = await mkdtemp(path.join(directory, 'take-'));
+      const batch = { ...sheet, shots: [sheet.shots[0]!, { ...sheet.shots[1]!, spokenText }] };
+      return IncrementalTtsService.renderWindowsBatch(batch, temp, new ProductionCacheManager(cacheOptions), scope, () => {}, async lines => {
+        expect(lines.at(-1)?.text).toBe(spokenText);
+        for (const [index] of lines.entries()) await writeFile(path.join(temp, index + '.wav'), wave(index + 1));
+      });
+    };
+    expect((await render('第一次', 'A')).requestCount).toBe(2);
+    expect((await render('第一次', 'A')).requestCount).toBe(0);
+    expect((await render('改读', 'A')).requestCount).toBe(1);
+    expect((await render('改读', 'B')).requestCount).toBe(2);
+    const partial = await mkdtemp(path.join(directory, 'partial-'));
+    await expect(IncrementalTtsService.renderWindowsBatch(sheet, partial, new ProductionCacheManager(cacheOptions), 'C',
+      () => {}, async () => {
+        await writeFile(path.join(partial, '0.wav'), wave(0));
+        throw Error('interrupted');
+      })).rejects.toThrow('interrupted');
+    expect((await render('改读', 'C')).requestCount).toBe(1);
     connection = await start();
     const operationId = randomUUID();
     const submit = () => connection!.run('episode.produce', { operationId, sessionId: connection!.sessionId,

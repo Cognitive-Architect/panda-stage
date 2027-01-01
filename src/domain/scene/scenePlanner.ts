@@ -11,6 +11,7 @@ import {
   type Character,
   type Project,
 } from '../models';
+import { isValidatedBatchSnapshot, withValidatedProjectBatch } from '../editor-project-edit';
 import { LayerService } from '../services/LayerService';
 import { ShotService } from '../services/ShotService';
 import {
@@ -442,12 +443,18 @@ export function planAutoScenes(
   overrides: ScenePlanOverrides = {},
   options: PlanAutoScenesOptions = {},
 ): AutoScenePlan {
+  const nativeServices = !options.shotService && !options.layerService;
+  if (nativeServices && !isValidatedBatchSnapshot(project)) {
+    const plan = withValidatedProjectBatch(project, validatedRoot =>
+      planAutoScenes(validatedRoot, draftBlocks, overrides, options));
+    // Apply checks the caller's snapshot identity to retain the preview's IDs.
+    return { ...plan, baseProject: project };
+  }
   let candidate = project;
   // The native ShotService validates each append before the private layer edits.
   // Never extend this trust to the input or to results from injected services.
-  const nativeServices = !options.shotService && !options.layerService;
   const { shotService, layerService } = createServices(options, snapshot =>
-    nativeServices && snapshot !== project && snapshot === candidate);
+    nativeServices && snapshot === candidate);
   const existingShotNames = new Set(
     project.shots.map((shot) => normalizeSceneResourceName(shot.name)),
   );
@@ -872,7 +879,9 @@ export function planAutoScenes(
   }
 
   const candidateProject =
-    applicableCount > 0 ? ProjectSchema.parse(candidate) : null;
+    applicableCount > 0
+      ? (isValidatedBatchSnapshot(candidate) ? candidate : ProjectSchema.parse(candidate))
+      : null;
   const staleCheck = buildStaleCheckToken(project, plannedBlocks);
 
   return {

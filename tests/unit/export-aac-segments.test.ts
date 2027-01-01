@@ -2,7 +2,7 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { planMixWindows, planSilentAacCuts, trySegmentedSoundtrack } from '../../src/main/services/export-aac-segments';
+import { planMixWindows, planQuietAacCuts, planSilentAacCuts, trySegmentedSoundtrack } from '../../src/main/services/export-aac-segments';
 
 describe('formal AAC packet boundaries', () => {
   it('never splits overlapping clips or their resampler tails into independent mixes', () => {
@@ -32,6 +32,31 @@ describe('formal AAC packet boundaries', () => {
     expect(planSilentAacCuts(pcm, 1, 2)).toBeUndefined();
     pcm.fill(0, 175 * 1024, 185 * 1024);
     expect(planSilentAacCuts(pcm, 1, 2)).toEqual([0, 180 * 1024, pcm.length]);
+  });
+
+  it('keeps earlier quiet AAC boundaries fixed when a long episode gains a tail', () => {
+    const pcm = new Float32Array(145 * 48_000).fill(0.01);
+    const before = planQuietAacCuts(pcm.subarray(0, 138 * 48_000), 1)!;
+    const after = planQuietAacCuts(pcm, 1)!;
+    expect(before.length).toBeGreaterThan(5);
+    expect(before.slice(0, -1)).toEqual(after.slice(0, -1));
+    expect(after.slice(1, -1).every(t => t % 1024 === 0)).toBe(true);
+    // Only join neighbours of an unsafe cut. All later cuts stay reusable.
+    pcm.fill(0.6, 17 * 48_000, 31 * 48_000);
+    expect(planQuietAacCuts(pcm, 1)).toEqual([0, ...after.slice(2)]);
+  });
+
+  it('can surround a quiet continuous bed but avoids transients on either channel', () => {
+    const frames = 1024 * 800 + 347;
+    const pcm = new Float32Array(frames * 2).fill(0.015);
+    pcm[200 * 1024 * 2 + 1] = 0.8;
+    const cuts = planQuietAacCuts(pcm, 2)!;
+    expect(cuts).toHaveLength(5);
+    expect(cuts[1]! % 1024).toBe(0);
+    expect(Math.abs(cuts[1]! - 200 * 1024)).toBeGreaterThanOrEqual(3 * 1024);
+    expect(cuts.at(-1)).toBe(frames);
+    pcm.fill(0.3);
+    expect(planQuietAacCuts(pcm, 2)).toBeUndefined();
   });
 
   it('drains a partially failed PCM pass without publishing fragments or starting AAC', async () => {

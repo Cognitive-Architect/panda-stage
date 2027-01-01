@@ -181,7 +181,7 @@ const hiddenApi = Object.freeze({
         const parsed = ExportEncodeVideoBatchRequestSchema.parse(payload);
         return {
           ...parsed,
-          project: ProjectSchema.parse(parsed.project),
+          ...(parsed.project !== undefined ? { project: ProjectSchema.parse(parsed.project) } : {}),
         } as ExportEncodeVideoBatchRequest;
       },
       callback,

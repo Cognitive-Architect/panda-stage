@@ -148,6 +148,18 @@ export class CachedSubtitlePainter {
     defaultAnchorY?: number,
     pixelRatio = 1,
   ): void {
+    const entry = this.overlay(stageWidth, stageHeight, captions, area, defaultAnchorY, pixelRatio);
+    if (entry) target.drawImage(entry.canvas, entry.offsetX, entry.offsetY, entry.width, entry.height);
+  }
+
+  overlay(
+    stageWidth: number,
+    stageHeight: number,
+    captions: readonly ActiveSubtitleCaption[],
+    area: CaptionArea = STAGE_CAPTION_SAFE_AREA,
+    defaultAnchorY?: number,
+    pixelRatio = 1,
+  ): CachedSubtitleOverlay | undefined {
     const active = captions.filter((c) => c.text.trim().length > 0);
     if (active.length === 0) return;
 
@@ -209,7 +221,7 @@ export class CachedSubtitlePainter {
       this.cache.set(key, entry);
     }
 
-    target.drawImage(entry.canvas, entry.offsetX, entry.offsetY, entry.width, entry.height);
+    return entry;
   }
 
   clear(): void {

@@ -1,3 +1,4 @@
+import { isValidatedBatchSnapshot } from '../editor-project-edit';
 import { resolveRecordingSourceRange } from '../audio-contract';
 import {
   DIALOGUE_SPEAKER_NARRATOR,
@@ -1290,7 +1291,9 @@ export class AutoSubtitleAudioService {
       },
     );
 
-    const validatedProject = ProjectSchema.parse(batchResult.project);
+    const validatedProject = isValidatedBatchSnapshot(batchResult.project)
+      ? batchResult.project
+      : ProjectSchema.parse(batchResult.project);
     const resultShot = validatedProject.shots.find(
       (shot) => shot.id === plan.shotId,
     )!;

@@ -184,12 +184,13 @@ interface ActiveCatalogOperation {
   cancelled: boolean;
 }
 
-// The inspection already holds the archive. Only one prepared display source
-// survives, so budget the extra space against its expanded content as well.
-const MAX_CACHED_DISPLAY_SOURCE_BYTES = 16 * 1024 * 1024;
-const MAX_CACHED_DISPLAY_SOURCE_XML_BYTES = 48 * 1024 * 1024;
-const MAX_CONFIRMED_PER_SESSION = 8;
-const MAX_CONFIRMED_BYTES_PER_SESSION = 32 * 1024 * 1024;
+// Keep up to 4 prepared display sources (e.g., 4 actor FLAs or actor + expression libraries)
+// warm in memory so cross-FLA inspect/split avoids re-parsing ZIP/XML archives on every switch.
+const MAX_CACHED_DISPLAY_SOURCES = 4;
+const MAX_CACHED_DISPLAY_SOURCE_BYTES = 64 * 1024 * 1024;
+const MAX_CACHED_DISPLAY_SOURCE_XML_BYTES = 128 * 1024 * 1024;
+const MAX_CONFIRMED_PER_SESSION = 32;
+const MAX_CONFIRMED_BYTES_PER_SESSION = 64 * 1024 * 1024;
 
 export class FlaStaticSnapshotRenderSession {
   private readonly rasterizer: FlaStaticSnapshotRasterizer | null;
@@ -204,9 +205,9 @@ export class FlaStaticSnapshotRenderSession {
   private readonly latestAccepted = new Map<string, AcceptedPreview>();
   // requestId -> confirmed preview bytes (R1-E consumption).
   private readonly confirmed = new Map<string, FlaConfirmedSnapshotPreview>();
-  // One prepared source per inspection session. Frame-local resolution state,
+  // Multi-session LRU prepared display source cache. Frame-local resolution state,
   // SVG composition and rasterization remain fresh for every request.
-  private preparedDisplaySource: CachedPreparedDisplaySource | null = null;
+  private readonly preparedDisplaySources = new Map<string, CachedPreparedDisplaySource>();
   private directoryCache: {
     sessionId: string;
     sourceSha256: string;
@@ -226,12 +227,11 @@ export class FlaStaticSnapshotRenderSession {
   }
 
   private clearPreparedDisplaySource(sessionId?: string): void {
-    if (sessionId && this.preparedDisplaySource &&
-        this.preparedDisplaySource.sessionId !== sessionId) {
-      this.preparedDisplaySourceEpoch += 1;
-      return;
+    if (sessionId) {
+      this.preparedDisplaySources.delete(sessionId);
+    } else {
+      this.preparedDisplaySources.clear();
     }
-    this.preparedDisplaySource = null;
     this.preparedDisplaySourceEpoch += 1;
   }
 
@@ -278,9 +278,12 @@ export class FlaStaticSnapshotRenderSession {
     execution?: FlaStaticSnapshotDisplaySourceExecution,
   ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult> {
     const cacheStartedAt = startFlaProfile();
-    const cached = this.preparedDisplaySource;
-    if (allowCache && cached && cached.sessionId === sessionId &&
+    const cached = this.preparedDisplaySources.get(sessionId);
+    if (allowCache && cached &&
         cached.sourceSha256 === source.sha256 && cached.sourceBytes === source.bytes) {
+      // Promote to MRU
+      this.preparedDisplaySources.delete(sessionId);
+      this.preparedDisplaySources.set(sessionId, cached);
       finishFlaProfile('fla.snapshot.prepared-source.cache-hit', cacheStartedAt, {
         sourceSha256: source.sha256,
         sourceByteLength: source.bytes.byteLength,
@@ -288,7 +291,7 @@ export class FlaStaticSnapshotRenderSession {
       });
       return { ok: true, source: cached.source, xmlByteLength: cached.xmlByteLength };
     }
-    if (cached) this.clearPreparedDisplaySource();
+    if (cached) this.preparedDisplaySources.delete(sessionId);
     const epochAtStart = this.preparedDisplaySourceEpoch;
     const prepared = await prepareFlaStaticSnapshotDisplaySource(
       source.bytes,
@@ -312,13 +315,18 @@ export class FlaStaticSnapshotRenderSession {
       currentSource?.bytes === source.bytes && currentSource.sha256 === source.sha256;
     const cachedResult = allowCache && withinCacheBudget && cacheStillCurrent;
     if (cachedResult) {
-      this.preparedDisplaySource = {
+      while (this.preparedDisplaySources.size >= MAX_CACHED_DISPLAY_SOURCES) {
+        const oldestKey = this.preparedDisplaySources.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.preparedDisplaySources.delete(oldestKey);
+      }
+      this.preparedDisplaySources.set(sessionId, {
         sessionId,
         sourceSha256: source.sha256,
         sourceBytes: source.bytes,
         source: prepared.source,
         xmlByteLength: prepared.xmlByteLength,
-      };
+      });
     }
     finishFlaProfile('fla.snapshot.prepared-source.cache-miss', cacheStartedAt, {
       sourceSha256: source.sha256,
@@ -351,9 +359,8 @@ export class FlaStaticSnapshotRenderSession {
         message: 'The FLA inspection session has expired. Inspect the source again.',
       };
     }
-    const cached = this.preparedDisplaySource;
-    const cacheHit = Boolean(cached && cached.sessionId === sessionId &&
-      cached.sourceSha256 === source.sha256 && cached.sourceBytes === source.bytes);
+    const cached = this.preparedDisplaySources.get(sessionId);
+    const cacheHit = Boolean(cached && cached.sourceSha256 === source.sha256 && cached.sourceBytes === source.bytes);
     const prepared = await this.getPreparedDisplaySource(
       sessionId,
       source,

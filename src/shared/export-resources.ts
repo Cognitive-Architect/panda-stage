@@ -19,6 +19,7 @@ export type ExportResourceContext = z.infer<typeof context>;
 const count = z.number().int().nonnegative();
 // Project only fields used in the workbench. No file paths, raw diagnostics or project data.
 const idle = z.object({
+  enabled: z.boolean().optional(),
   phase: z.enum(['inactive', 'cancelled', 'waiting', 'preparing', 'rendering', 'paused', 'ready', 'partial', 'skipped', 'failed']),
   pressure: z.object({ memoryBytes: count.nullable(), diskBytes: count.nullable(), state: z.enum(['normal', 'low-memory', 'low-disk', 'unknown', 'recovering']) }).optional(),
   reclaimed: z.object({ expiredCandidates: count, cacheBytes: count,
@@ -43,7 +44,7 @@ const idle = z.object({
 });
 const cache = z.object({
   policy: ExportCachePolicySchema, writable: z.boolean(), rendererReady: z.boolean(),
-  encodedBytes: count, projectBytes: count, frameBytes: count, pixelBytes: count,
+  encodedBytes: count, projectBytes: count, frameBytes: count, pixelBytes: count, productionBytes: count.optional(),
   removedBytes: count, failed: count, availableBytes: count,
 });
 export const ExportResourceResponseSchema = z.discriminatedUnion('kind', [

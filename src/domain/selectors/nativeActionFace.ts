@@ -15,13 +15,13 @@ export interface NativeActionFace {
 }
 
 export function isFaceOccluder(name: string): boolean {
-  return /胡[子须鬚]|鬍|刘海|瀏海|前发|头发|帽|beard|bangs|hat|fringe/iu.test(name);
+  return /胡[子须鬚]|鬍|刘海|瀏海|前发|头发|发丝|发冠|斗笠|帽|面纱|beard|bangs|hat|fringe|cap|hood|veil|hair/iu.test(name);
 }
 
 export function faceLabel(name: string): number {
   const label = name.split(/[\\/]/u).at(-1)?.replace(/[\s_.-]+/gu, '').replace(/\d+$/u, '') ?? '';
   if (/^(?:脸底|脸型|臉底|facebase|faceskin)$/iu.test(label)) return 3;
-  if (/^(?:[左右]?[侧側斜正]?面?[脸臉](?:部|底)?|(?:left|right|side)?face|profile)$/iu.test(label)) return 2;
+  if (/^(?:[左右]?[侧側斜正]?面?[脸臉](?:部|底|蛋)?|面部|面庞|面龐|(?:left|right|side)?face|profile)$/iu.test(label)) return 2;
   return /^(?:头|頭|头部|頭部|head)$/iu.test(label) ? 1 : 0;
 }
 

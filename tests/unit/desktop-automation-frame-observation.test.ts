@@ -221,7 +221,7 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, undefined, wave);
   });
 
-  it.each(['share', 'cancel-first', 'cancel-second', 'epoch', 'different-frame', 'unknown-epoch', 'source-change'] as const)('shares only an exact in-flight still: %s', async mode => {
+  it.each(['share', 'cancel-first', 'cancel-second', 'epoch', 'different-frame', 'different-pending', 'unknown-epoch', 'source-change'] as const)('shares only an exact in-flight still: %s', async mode => {
     const base = buildProject();
     const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
     const asset = { ...base.assets.find(row => row.id === IDS.assetBg)!, relativePath: 'assets/still.png',
@@ -235,17 +235,28 @@ describe('formal desktop frame observation', () => {
     await fixture(async ({ observation, request, root, renderer, result, nativeStarts }) => {
       await mkdir(path.join(root, 'assets'));
       await writeFile(path.join(root, 'assets', 'still.png'), png);
+      const samples = { kind: 'times' as const, timesMs: mode === 'different-pending' ? [42, 125] : [42] };
+      let keys: string[] | undefined;
+      if (mode === 'different-pending') {
+        const seed = { ...request, jobId: randomUUID(), layerIds: undefined, samples, qa: {} };
+        expect(observation.request(seed, root).ok).toBe(true);
+        keys = ((await result(seed.jobId)).qa as { keys: string[] }).keys;
+        expect(new Set(keys).size).toBe(2);
+        epoch = 'renderer-after-seed';
+        nativeStarts.mockClear();
+      }
       let enter!: () => void, release!: () => void;
       const entered = new Promise<void>(resolve => { enter = resolve; });
       const held = new Promise<void>(resolve => { release = resolve; });
       const originalRender = renderer.renderFrame.bind(renderer);
       renderer.renderFrame = async input => { enter(); await held; return originalRender(input); };
-      const first = { ...request, layerIds: undefined, samples: { kind: 'times' as const, timesMs: [42] } };
+      const first = { ...request, layerIds: undefined, samples, qa: keys && { reviewedKeys: keys.slice(0, 1) } };
       expect(observation.request(first, root).ok).toBe(true);
       await entered;
       try {
         const second = { ...first, jobId: secondJobId,
-          samples: { kind: 'times' as const, timesMs: [mode === 'different-frame' ? 125 : 42] } };
+          qa: keys && { reviewedKeys: keys.slice(1) },
+          samples: mode === 'different-frame' ? { kind: 'times' as const, timesMs: [125] } : samples };
         expect(observation.request(second, root).ok).toBe(true);
         if (mode === 'cancel-first' || mode === 'cancel-second') {
           expect(data(observation.inspect({ name: 'job.cancel', jobId: mode === 'cancel-first' ? jobId : secondJobId }))).toMatchObject({ accepted: true });
@@ -257,10 +268,37 @@ describe('formal desktop frame observation', () => {
       const a = await result(), b = await result(secondJobId);
       expect(a.status).toBe(mode === 'cancel-first' ? 'cancelled' : 'completed');
       expect(b.status).toBe(mode === 'cancel-second' ? 'cancelled' : mode === 'source-change' ? 'failed' : 'completed');
-      expect(nativeStarts).toHaveBeenCalledTimes(mode === 'epoch' || mode === 'different-frame' || mode === 'unknown-epoch' ? 2 : 1);
+      if (mode === 'different-pending') {
+        expect(a.frames).toMatchObject([{ shotTimeMs: 125 }]);
+        expect(b.frames).toMatchObject([{ shotTimeMs: 42 }]);
+      }
+      expect(nativeStarts).toHaveBeenCalledTimes(keys || mode === 'epoch' || mode === 'different-frame' || mode === 'unknown-epoch' ? 2 : 1);
       if (mode === 'share') expect(b.frames).toEqual(a.frames);
       if (mode === 'cancel-first') expect(a.frames).toBeUndefined();
     }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('reuses only explicitly reviewed matching storyboard frames and asks for changed inputs again', async () => {
+    await fixture(async ({ observation, request, root, result, renders, moveControl }) => {
+      expect(observation.request({ ...request, qa: {} }, root).ok).toBe(true);
+      const first = await result();
+      expect(first).toMatchObject({ status: 'completed', qa: { pendingCount: 2 } });
+      const reviewedKeys = (first.qa as { keys: string[] }).keys;
+      expect(reviewedKeys).toHaveLength(2);
+      const count = renders.length;
+      const retry = { ...request, jobId: randomUUID(), qa: { reviewedKeys } };
+      expect(data(observation.request(retry, root))).toMatchObject({
+        status: 'completed', delivery: 'review-reuse', qa: { pendingCount: 0 },
+      });
+      expect(renders).toHaveLength(count);
+      const partial = { ...request, jobId: randomUUID(), qa: { reviewedKeys: reviewedKeys.slice(0, 1) } };
+      expect(observation.request(partial, root).ok).toBe(true);
+      expect(await result(partial.jobId)).toMatchObject({ status: 'completed', totalFrames: 1,
+        frames: [{ shotTimeMs: 1251 }], qa: { pendingCount: 1 } });
+      moveControl(205);
+      expect(data(observation.request({ ...retry, jobId: randomUUID(), expectedRevision: request.expectedRevision + 1 }, root)))
+        .toMatchObject({ status: 'running' });
+    });
   });
 
   it('sends a self-contained observed shot on its local clock while keeping the full project for fallback', async () => {

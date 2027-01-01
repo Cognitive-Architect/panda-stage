@@ -9,6 +9,7 @@ import {
   type FlaEditableShapeRegion,
 } from './fla-shape-vector';
 import type { FlaGraphicStructureFrame, FlaGraphicStructureNode } from './models';
+import { findAssetById } from './selectors/projectCollectionIndex';
 
 export interface FlaGraphicAssetDimensionLike {
   readonly id: string;
@@ -196,10 +197,11 @@ export function selectFlaGraphicSubtreeVisual(
   nodePath: readonly string[],
   regionSelection?: FlaGraphicSubtreeRegionSelection,
 ): EvaluatedFlaGraphicVisual {
-  const useCache = !regionSelection?.regionVector && !regionSelection?.regionRef;
-  const pathKey = useCache ? JSON.stringify(nodePath) : '';
-  const cache = useCache ? subtreeVisualCache.get(visual) : undefined;
-  const cached = useCache ? cache?.get(pathKey) : undefined;
+  const pathKey = regionSelection?.regionRef || regionSelection?.regionVector
+    ? JSON.stringify([nodePath, regionSelection.regionRef ?? null, regionSelection.regionVector ?? null])
+    : JSON.stringify(nodePath);
+  const cache = subtreeVisualCache.get(visual);
+  const cached = cache?.get(pathKey);
   if (cached) return cached;
 
   let selected: EvaluatedFlaGraphicVisual;
@@ -241,14 +243,12 @@ export function selectFlaGraphicSubtreeVisual(
     }
   }
 
-  if (useCache) {
-    let targetCache = cache;
-    if (!targetCache) {
-      targetCache = new Map();
-      subtreeVisualCache.set(visual, targetCache);
-    }
-    if (targetCache.size < 256) targetCache.set(pathKey, selected);
+  let targetCache = cache;
+  if (!targetCache) {
+    targetCache = new Map();
+    subtreeVisualCache.set(visual, targetCache);
   }
+  if (targetCache.size < 256) targetCache.set(pathKey, selected);
   return selected;
 }
 
@@ -293,11 +293,6 @@ export function measureFlaGraphicSubtreeBounds(
   assets: readonly FlaGraphicAssetDimensionLike[] = [],
 ): { x: number; y: number; width: number; height: number } | null {
   if (!visual.layers || visual.layers.length === 0) return null;
-
-  const assetsById = new Map<string, FlaGraphicAssetDimensionLike>();
-  for (const asset of assets) {
-    if (asset.kind === 'image') assetsById.set(asset.id, asset);
-  }
 
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
@@ -368,9 +363,10 @@ export function measureFlaGraphicSubtreeBounds(
         }
       } else if (node.source.type === 'bitmap') {
         if (!node.source.assetId) continue;
-        const asset = assetsById.get(node.source.assetId);
-        const width = asset?.width;
-        const height = asset?.height;
+        const asset = findAssetById(assets, node.source.assetId);
+        if (asset?.kind !== 'image') return false;
+        const width = asset.width;
+        const height = asset.height;
         if (!width || !height || width <= 0 || height <= 0) {
           return false;
         }

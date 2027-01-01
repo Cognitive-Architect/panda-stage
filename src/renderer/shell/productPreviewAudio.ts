@@ -1,4 +1,5 @@
 import { readWaveMetadata, type WaveAudioMetadata } from '../../shared/wave-audio-metadata';
+import { previewSpeechTempo } from './previewSpeechTempo';
 import { editorialMixClips, gainEnvelopeAt, type EditorialMixClip } from '../../domain/selectors/editorialMix';
 import { editorialTimeForSource } from '../../domain/selectors/editorialTiming';
 import { editorialClock } from '../../domain/selectors/editorialClock';
@@ -62,7 +63,7 @@ export function productPreviewSourceTimeMs(timeMs: number, clip: CompositionAudi
   const resolved = Number.isFinite(timeMs) ? timeMs : clip.startMs;
   const scaled = (resolved - clip.startMs) * (clip.playbackRate ?? 1);
   const source = clip.reverse ? (clip.sourceEndMs ?? clip.offsetMs) - scaled
-    : clip.playbackRate ? clip.offsetMs + scaled : audioClipSourceTimeMs(clip, resolved);
+    : audioClipSourceTimeMs(clip, resolved);
   return Math.min(asset.durationMs ?? 0, Math.max(0, source));
 }
 
@@ -926,7 +927,7 @@ export class ProductPreviewAudioTransport {
       const playbackRate = snapshot.playbackRate ?? 1;
       const scheduledAt = audioNow + Math.max(0, deltaMs) / (1_000 * playbackRate);
       const clip = voice.selection.clip;
-      const clipRate = clip.playbackRate ?? 1;
+      let clipRate = clip.playbackRate ?? 1;
       const activeFromMs = Math.max(shotLocalTime, clip.startMs);
       let buffer = record.buffer;
       let offsetMs: number;
@@ -949,12 +950,24 @@ export class ProductPreviewAudioTransport {
       // half-open local range end (also for retimed and reversed clips).
       const remainingWindowMs = input.playbackWindow
         ? input.playbackWindow.endMs - Math.max(position, voice.clipStartMasterMs) : Infinity;
-      const durationMs = Math.min(
+      let durationMs = Math.min(
         (clip.endMs - activeFromMs) * clipRate,
         remainingWindowMs * clipRate,
         buffer.duration * 1_000 - offsetMs,
       );
       if (durationMs <= 0) { voice.reversePcmBytes = undefined; voice.state = 'ended'; return; }
+      if (clip.preservePitch && clipRate !== 1 && context.createBuffer) {
+        const size = Math.max(1, Math.ceil(durationMs * buffer.sampleRate / (1000 * clipRate))) * buffer.numberOfChannels * 4;
+        if (this.estimatedWorkingSetBytes() + size > PRODUCT_PREVIEW_AUDIO_WORKING_SET_BYTES) {
+          throw new AudioWorkingSetCapacityError();
+        }
+        buffer = previewSpeechTempo(buffer, offsetMs, durationMs, clipRate,
+          (channels, length, hz) => context.createBuffer!(channels, length, hz));
+        voice.reversePcmBytes = size;
+        offsetMs = 0;
+        durationMs = buffer.duration * 1000;
+        clipRate = 1;
+      }
 
       const source = context.createBufferSource();
       voice.source = source;
@@ -2173,7 +2186,7 @@ export class ProductPreviewAudioTransport {
   private voiceKey(item: PlannedVoice, range: 'project' | 'shot'): string {
     const { clip } = item.selection;
     return [range, item.shot.id, clip.id, item.selection.asset.id, item.selection.asset.sha256,
-      clip.startMs, clip.endMs, clip.offsetMs, clip.volume, clip.playbackRate, clip.reverse, clip.sourceEndMs, JSON.stringify(clip.gainEnvelope)].join('\u0000');
+      clip.startMs, clip.endMs, clip.offsetMs, clip.volume, clip.playbackRate, clip.preservePitch, clip.reverse, clip.sourceEndMs, JSON.stringify(clip.gainEnvelope)].join('\u0000');
   }
 
   private assetKey(selection: ProductPreviewAudioSelection, input: ProjectAudioAssetContext): string {

@@ -54,6 +54,22 @@ it('keeps one audible interval per pass, reverses the source window and mutes on
   expect(collectCompositionAudioOccurrences(muted, muted.shots[0]!).map(clip => clip.startMs)).toEqual([50, 550]);
 });
 
+it('uses the combined speed when an outer slow-down cancels a voice speed-up', () => {
+  const { project, definitionId } = audioStory();
+  const { content } = project.compositions!.find(row => row.id === definitionId)!;
+  const child = saveCompositionContent(project, definitionId, { ...content,
+    audioClips: content.audioClips.map(clip => ({ ...clip, startMs: 0, endMs: 800, playbackRate: 1.25 })),
+  });
+  const instance = addCompositionInstance(child, IDS.shot, definitionId);
+  const edit = setCompositionTiming(instance.project, IDS.shot, instance.layer.id, {
+    firstFrame: 0, endFrameExclusive: 24, startMs: 0, rate: 0.8, reverse: false, loop: false, endBehavior: 'hold',
+  });
+  const [clip] = collectCompositionAudioOccurrences(edit, edit.shots[0]!);
+  expect(clip).toMatchObject({ startMs: 0, endMs: 1000, offsetMs: 1000 });
+  expect(clip!.playbackRate ?? 1).toBe(1);
+  expect(trimCompositionAudioOccurrence(clip!, 800, 1000).offsetMs).toBe(1800);
+});
+
 it('makes two nested reversals cancel and retains stable occurrence identity after reopen', () => {
   const story = audioStory();
   const wrapper = createBlankComposition(story.project, { name: 'Reverse bridge', durationMs: 1000 });

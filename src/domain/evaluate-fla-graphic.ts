@@ -737,11 +737,13 @@ export function evaluateFlaGraphicVisual(input: {
   // A baked frame or a structured frame without any authored temporal
   // systems has the same local pixels throughout its exposure cell. Keep
   // the exact ordinal and override/resource partitions; continuous tracks,
-  // nested Definitions and Shape Tweens retain the exact fractional clock.
+  // nested timelines and Shape Tweens retain the exact fractional clock.
+  // A symbol definition by itself only supplies static artwork. Its local
+  // clock affects rendering only when a track actually samples that clock.
   const cacheStructure = definition.structure;
   const timeDependent = Boolean(cacheStructure && (
     cacheStructure.timeline?.tracks.length || cacheStructure.shapeTweenTracks?.length ||
-    Object.keys(cacheStructure.symbolDefinitions ?? {}).length
+    Object.values(cacheStructure.symbolDefinitions ?? {}).some(symbol => symbol.timeline?.tracks.length)
   ));
   const cacheTimeMs = timeDependent ? effectiveInternalTimeMs : 0;
   const hidden = mode === 'instance' ? input.hiddenLayers : undefined;

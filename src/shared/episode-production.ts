@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ActorFaceCalibrationProfileSchema } from '../domain/models/face-calibration';
 import { EpisodeCompileMixedSheetSchema } from './episode-compile-sheet';
 import { ProjectNameSchema } from './project-api';
 import { DesktopLocalProjectPathSchema as file } from './structured-script-input';
@@ -11,6 +12,8 @@ const placement = z.strictObject({
 });
 const shot = z.strictObject({
   id: key, title: key, text: z.string().trim().min(1).max(8000), speaker: key, thought: z.boolean().optional(),
+  spokenText: z.string().trim().min(1).max(8000).optional(),
+  slotBudgetMs: z.int().positive().optional(), autoSpeedupDisabled: z.boolean().optional(), isPunchline: z.boolean().optional(),
   voice: profile, pauseMs: z.int().nonnegative(), background: key, actors: z.array(placement),
   image: key.optional(), prop: key.optional(), soundIn: key.optional(), soundOut: key.optional(),
   silence: z.boolean().optional(), camera: z.array(z.strictObject({
@@ -20,6 +23,7 @@ const shot = z.strictObject({
 export const EpisodeSheetSchema = z.strictObject({
   version: z.literal(1), name: ProjectNameSchema, voice: key, faceLibraryPath: file,
   cast: z.array(z.strictObject({ role: key, name: key, sourcePath: file,
+    calibrationProfile: ActorFaceCalibrationProfileSchema.optional(),
     extraFaceLibraryPath: file.optional(), poses: z.record(key, key) })).min(1),
   media: z.record(key, file), music: key.optional(), shots: z.array(shot).min(1),
 });
@@ -40,8 +44,8 @@ const localKey = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
 const compileSubmission = z.strictObject({
   kind: z.literal('submit'), parentDirectory: file, name: ProjectNameSchema,
   sheet: EpisodeCompileMixedSheetSchema.refine(sheet => sheet.operation === 'create', 'New projects require a creation sheet.'),
-  media: z.record(localKey, file).refine(items => Object.keys(items).length <= 100),
-  recordings: z.record(z.string().regex(/^[1-9]\d{0,3}$/u), localKey).refine(items => Object.keys(items).length <= 128),
+  media: z.record(localKey, file).refine(items => Object.keys(items).length <= 512),
+  recordings: z.record(z.string().regex(/^[1-9]\d{0,3}$/u), localKey).refine(items => Object.keys(items).length <= 512),
 }).refine(({ media, recordings }) => Object.values(recordings).every(key => Object.hasOwn(media, key)),
   'All explicit recording bindings must refer to submitted media keys.');
 export const EpisodeCompileCreateCommand = z.strictObject({
