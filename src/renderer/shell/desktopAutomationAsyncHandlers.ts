@@ -10,7 +10,8 @@ import { executeDesktopAssetDelete } from './desktopAutomationAssetDelete';
 import { readDesktopAnimationFrame, readDesktopAssetImage } from './desktopAutomationAssetImage';
 import { executeDesktopAssetImport } from './desktopAutomationAssetImport';
 import { inspectAudioOnset } from './desktopAutomationAudioOnset';
-import { isAutoRigDesktopCommand, runDesktopAutoRigCommand } from './desktopAutomationAutoRig';
+import { runDesktopAutoRigCommand } from './desktopAutomationAutoRig';
+import { resolveAsyncDesktopCommand } from './desktopAutomationCommandSets';
 import { readDesktopCharacterAppearance } from './desktopAutomationCharacterAppearance';
 import { executeDesktopAutomation, executeDesktopNativeGeometry } from './desktopAutomationCommands';
 import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
@@ -63,7 +64,7 @@ export {
   runDesktopGraphicShapeSource,
 };
 
-export function executeAsyncQueuedDesktopAutomation(input: {
+export async function executeAsyncQueuedDesktopAutomation(input: {
   readonly request: DesktopAutomationRendererRequest;
   readonly getState: () => DesktopAutomationAsyncEditorState;
   readonly bridge: NonNullable<NonNullable<typeof window.pandaStage>['desktopAutomation']>;
@@ -71,137 +72,130 @@ export function executeAsyncQueuedDesktopAutomation(input: {
   readonly canCommitLifecycle: () => boolean;
 }): Promise<DesktopAutomationResult> {
   const { request, getState, bridge, canCommit, canCommitLifecycle } = input;
-  const expired = Date.now() >= request.deadlineMs;
-  const initialState = getState();
-  const { genesisScript, lifecycle, syncAssetImport } = initialState;
-  const name = request.command.name;
+  if (Date.now() >= request.deadlineMs) {
+    return { ok: false, code: 'TIMEOUT', message: 'The desktop command expired.' };
+  }
+  // A pointer gesture or a pause (even one already resumed) can intervene
+  // while the handler chunk loads. Nothing has entered the editor yet.
+  if (!canCommit()) return { ok: false, code: 'PAUSED', message: 'Desktop edit interrupted. Read state again.' };
+  const state = getState();
+  const route = resolveAsyncDesktopCommand(request.command, state);
+  if (!route) return { ok: false, code: 'UNAVAILABLE', message: 'The editor service is no longer available.' };
 
-  const asynchronous = !expired && (request.command.name === 'episode.compile' && request.command.sheet.version === 1 || request.command.name === 'episode.retake' ||
-      request.command.name === 'dialogue.edit' && request.command.edit.kind === 'voice.bind' ||
-      (request.command.name === 'dialogue.schedule.plan' || request.command.name === 'dialogue.schedule.apply') &&
-        request.command.recordingFit === 'existing-gaps')
-    ? prepareEpisodeAudio(request, request.command, canCommit,
-        (episodeAudioMs, recordingSteps) => executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, getState().previewDraft))
-    : request.command.name === 'rehearsal' && request.command.action.kind === 'confirm'
-      && request.command.action.observeAfter && syncAssetImport
-    ? (async () => {
+  switch (route.kind) {
+    case 'episodeAudio':
+      return prepareEpisodeAudio(request, route.command, canCommit, (episodeAudioMs, recordingSteps) =>
+        executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, getState().previewDraft));
+    case 'confirmAndObserve': {
+      const before = editorProjectStore.getSnapshot();
+      const { session } = route.command;
+      if (!before || session.sessionId !== request.sessionId || session.projectId !== before.project.id ||
+          session.instanceId !== editorProjectStore.getProjectInstanceId()) {
+        return { ok: false, code: 'STALE_SESSION', message: '工程会话已切换，请重新读取。' };
+      }
+      if (route.action.expectedRevision !== before.revision) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化，请重新读取。' };
+      }
+      const result = executeDesktopAutomationEdit(request, state.previewDraft, state.readPreviewGeneration);
+      const snapshot = editorProjectStore.getSnapshot();
+      if (result.ok && result.data.status === 'confirmed' && snapshot && snapshot.revision === result.data.revision) {
+        try { await route.syncAssetImport(snapshot); } catch { /* Main verifies the revision before capture. */ }
+      }
+      return result;
+    }
+    case 'occurrenceSound': {
+      const { command, action } = route;
+      const snapshot = editorProjectStore.getSnapshot();
+      if (!snapshot || command.session.sessionId !== request.sessionId || command.session.projectId !== snapshot.project.id ||
+          command.session.instanceId !== editorProjectStore.getProjectInstanceId() || action.expectedRevision !== snapshot.revision) {
+        return { ok: false, code: 'REVISION_CONFLICT', message: '工程已变化。' };
+      }
+      const assetId = action.kind === 'occurrence-sound-start' ? action.input.sourceAssetId : action.sourceAssetId;
+      try {
+        if (!assetId) throw Error('音效原件不明确。');
+        await verifyCreativeIntentAudio(snapshot, assetId);
+        if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程或编辑授权已变化。');
         const current = getState();
-        const result = executeDesktopAutomationEdit(request, current.previewDraft, current.readPreviewGeneration);
-        const snapshot = editorProjectStore.getSnapshot();
-        if (result.ok && result.data.status === 'confirmed' && snapshot && snapshot.revision === result.data.revision) {
-          try { await syncAssetImport(snapshot); } catch { /* Main still verifies the revision before capture. */ }
-        }
-        return result;
-      })()
-    : !expired && request.command.name === 'rehearsal' && (request.command.action.kind === 'occurrence-sound-start' ||
-        request.command.action.kind === 'occurrence-sound-preview' || request.command.action.kind === 'occurrence-sound-accept')
-    ? (async () => {
-        const command = request.command as Extract<DesktopAutomationRendererRequest['command'], { name: 'rehearsal' }>;
-        const action = command.action;
-        const snapshot = editorProjectStore.getSnapshot();
-        if (!snapshot || command.session.projectId !== snapshot.project.id ||
-            command.session.instanceId !== editorProjectStore.getProjectInstanceId() ||
-            !('expectedRevision' in action) || action.expectedRevision !== snapshot.revision)
-          return { ok: false as const, code: 'REVISION_CONFLICT' as const, message: '工程已变化。' };
-        const assetId = action.kind === 'occurrence-sound-start' ? action.input.sourceAssetId :
-          action.kind === 'occurrence-sound-preview' || action.kind === 'occurrence-sound-accept' ? action.sourceAssetId : undefined;
-        try {
-          if (!assetId) throw Error('音效原件不明确。');
-          await verifyCreativeIntentAudio(snapshot, assetId);
-          if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot) throw Error('工程或编辑授权已变化。');
-          const current = getState();
-          return executeDesktopAutomation(request, current.previewDraft, assetId, undefined, undefined, undefined, 'static', current.readPreviewGeneration);
-        } catch (error) {
-          return { ok: false as const, code: 'COMMAND_FAILED' as const, message: error instanceof Error ? error.message : '原件核对失败。' };
-        }
-      })()
-    : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'artwork-return-impact'
-    ? readArtworkGrips(request.command.action.input, executeDesktopAutomation(request, getState().previewDraft), window.pandaStage.assets)
-    : !expired && (request.command.name === 'audio.mix.preview' || request.command.name === 'audio.mix.apply' ||
-      request.command.name === 'audio.marker.remove' || request.command.name === 'audio.search' || request.command.name === 'audio.event.preview' || request.command.name === 'audio.event.apply')
-    ? executeRecordingCommand(request, request.command, getState().previewDraft, canCommit)
-    : !expired && request.command.name === 'audio.onset'
-    ? inspectAudioOnset(request, request.command, window.pandaStage.assets, canCommit)
-    : request.command.name === 'dialogue.recording-review.decide'
-    ? executeRecordingDecision(request, request.command, window.pandaStage.assets, canCommit, getState().previewDraft)
-    : request.command.name === 'dialogue.script-line.voice.preview' || request.command.name === 'dialogue.script-line.voice.apply'
-    ? executeDesktopScriptLineVoiceRevision(request, request.command, window.pandaStage.assets, canCommit, getState().previewDraft)
-    : request.command.name === 'dialogue.voice.splice.preview' || request.command.name === 'dialogue.edit' &&
-      (request.command.edit.kind === 'voice.splice' || request.command.edit.kind === 'voice.splice.restore')
-    ? executeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit, getState().previewDraft)
-    : request.command.name === 'dialogue.voice.splice.analyze'
-    ? analyzeDesktopDialogueSplice(request, request.command, window.pandaStage.assets, canCommit)
-    : !expired && request.command.name === 'rehearsal' && request.command.action.kind === 'voice-audition'
-    ? prepareDesktopVoiceAudition(request, request.command, request.command.action, window.pandaStage.assets, canCommit,
-      calibrated => executeDesktopAutomation(calibrated, getState().previewDraft, undefined, undefined, true))
-    : request.command.name === 'asset.import' && syncAssetImport
-    ? executeDesktopAssetImport(request, request.command, bridge, syncAssetImport, canCommit)
-    : request.command.name === 'review.occlusion.check'
-    ? runRegionOcclusionSource(request, request.command, window.pandaStage.assets,
-      (command, unavailable) => {
+        return executeDesktopAutomation(request, current.previewDraft, assetId, undefined, undefined, undefined, 'static', current.readPreviewGeneration);
+      } catch (error) {
+        return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '原件核对失败。' };
+      }
+    }
+    case 'artwork':
+      return readArtworkGrips(route.action.input, executeDesktopAutomation(request, state.previewDraft), window.pandaStage.assets);
+    case 'recording':
+      return executeRecordingCommand(request, route.command, state.previewDraft, canCommit);
+    case 'onset':
+      return inspectAudioOnset(request, route.command, window.pandaStage.assets, canCommit);
+    case 'recordingDecision':
+      return executeRecordingDecision(request, route.command, window.pandaStage.assets, canCommit, state.previewDraft);
+    case 'scriptLineVoice':
+      return executeDesktopScriptLineVoiceRevision(request, route.command, window.pandaStage.assets, canCommit, state.previewDraft);
+    case 'splice':
+      return executeDesktopDialogueSplice(request, route.command, window.pandaStage.assets, canCommit, state.previewDraft);
+    case 'analyzeSplice':
+      return analyzeDesktopDialogueSplice(request, route.command, window.pandaStage.assets, canCommit);
+    case 'voiceAudition':
+      return prepareDesktopVoiceAudition(request, route.command, route.action, window.pandaStage.assets, canCommit,
+        calibrated => executeDesktopAutomation(calibrated, getState().previewDraft, undefined, undefined, true));
+    case 'importAsset':
+      return executeDesktopAssetImport(request, route.command, bridge, route.syncAssetImport, canCommit);
+    case 'occlusion':
+      return runRegionOcclusionSource(request, route.command, window.pandaStage.assets, (command, unavailable) => {
         const current = getState();
         return executeDesktopAutomation({ ...request, command }, current.previewDraft, undefined, undefined, undefined, unavailable, current.autoCameraEnabled ? 'speaker-focus' : 'static');
-      })
-    : request.command.name === 'graphic.palette.plan' || request.command.name === 'graphic.palette.apply'
-    ? runDesktopGraphicPalette(request, request.command, window.pandaStage.assets, canCommit)
-    : request.command.name === 'graphic.native.trace.plan' || request.command.name === 'graphic.native.trace.apply'
-    ? runDesktopNativeBitmapTrace(request, request.command, window.pandaStage.assets, canCommit)
-    : name === 'graphic.native.boolean' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.import'
-    ? executeDesktopNativeGeometry(request, canCommit, getState().previewDraft)
-    : request.command.name === 'graphic.shape.edit'
-    ? runDesktopGraphicShapeSource(request, request.command, window.pandaStage.assets,
-      svg => executeDesktopAutomation(request, getState().previewDraft, undefined, svg), canCommit)
-    : request.command.name === 'asset.delete' && syncAssetImport
-    ? executeDesktopAssetDelete(request, request.command, window.pandaStage.assets, syncAssetImport, canCommit)
-    : syncAssetImport && (request.command.name === 'resource.source' || request.command.name === 'resource.preview' || request.command.name === 'resource.apply')
-    ? executeDesktopResourceCommand(request, request.command, bridge, window.pandaStage.projectResourceImport, syncAssetImport, canCommit)
-    : syncAssetImport && request.command.name === 'fla.raster.import'
-    ? executeDesktopFlaRaster(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
-    : syncAssetImport && request.command.name === 'fla.sound.import'
-    ? executeDesktopFlaSound(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
-    : syncAssetImport && request.command.name === 'fla.snapshot.import'
-    ? executeDesktopFlaSnapshot(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
-    : syncAssetImport && request.command.name === 'fla.video.import'
-    ? executeDesktopFlaVideo(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
-    : syncAssetImport && request.command.name === 'fla.sequence.import'
-    ? executeDesktopFlaSequence(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
-    : syncAssetImport && request.command.name === 'fla.graphic.import'
-    ? executeDesktopFlaGraphic(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
-    : syncAssetImport && request.command.name === 'fla.parts.import'
-    ? executeDesktopFlaParts(request, request.command, window.pandaStage.fla, syncAssetImport, canCommit)
-    : request.command.name === 'fla.parts.import.status'
-    ? readDesktopFlaPartsImportStatus(request, request.command, window.pandaStage.fla)
-    : lifecycle && (request.command.name === 'project.create' || request.command.name === 'project.open' || request.command.name === 'project.close' || request.command.name === 'project.save')
-    ? executeDesktopProjectLifecycle(request, request.command, lifecycle, canCommit, canCommitLifecycle)
-    : name === 'character.knee-audition.apply'
-    ? executeKneeAuditionApply(request, canCommit)
-    : name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
-    ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
-    : genesisScript && (name === 'script.plan' || name === 'script.apply' || name === 'script.compare')
-      ? executeGenesisScriptCommand(request, genesisScript, canCommit)
-      : genesisScript && (name === 'visual.plan' || name === 'visual.apply' || name === 'visual.supplement')
-        ? executeGenesisVisualCommand(request, genesisScript, canCommit)
-      : (name === 'arrangement.apply' || name === 'arrangement.plan')
-        ? executeVerifiedCreativeIntentBinding(request, canCommit, getState().previewDraft)
-        : name === 'completion.plan' || name === 'completion.apply'
-          ? executeGenesisCompletionCommand(request, canCommit)
-        : isAutoRigDesktopCommand(request.command)
-          ? runDesktopAutoRigCommand(request.command, request, canCommit)
-          : prepareDesktopFaceBinding(request, canCommit, prepared => {
-              const current = getState();
-              return executeDesktopAutomationEdit(
-                prepared, current.previewDraft, current.readPreviewGeneration, current.closePreview,
-              );
-            });
-
-  if (asynchronous) return asynchronous;
-  const current = getState();
-  return Promise.resolve(
-    executeDesktopAutomationEdit(
-      request,
-      current.previewDraft,
-      current.readPreviewGeneration,
-      current.closePreview,
-    ),
-  );
+      });
+    case 'palette':
+      return runDesktopGraphicPalette(request, route.command, window.pandaStage.assets, canCommit);
+    case 'trace':
+      return runDesktopNativeBitmapTrace(request, route.command, window.pandaStage.assets, canCommit);
+    case 'geometry':
+      return executeDesktopNativeGeometry(request, canCommit, state.previewDraft);
+    case 'shape':
+      return runDesktopGraphicShapeSource(request, route.command, window.pandaStage.assets,
+        svg => executeDesktopAutomation(request, getState().previewDraft, undefined, svg), canCommit);
+    case 'deleteAsset':
+      return executeDesktopAssetDelete(request, route.command, window.pandaStage.assets, route.syncAssetImport, canCommit);
+    case 'resource':
+      return executeDesktopResourceCommand(request, route.command, bridge, window.pandaStage.projectResourceImport, route.syncAssetImport, canCommit);
+    case 'raster':
+      return executeDesktopFlaRaster(request, route.command, window.pandaStage.fla, route.syncAssetImport, canCommit);
+    case 'sound':
+      return executeDesktopFlaSound(request, route.command, window.pandaStage.fla, route.syncAssetImport, canCommit);
+    case 'snapshot':
+      return executeDesktopFlaSnapshot(request, route.command, window.pandaStage.fla, route.syncAssetImport, canCommit);
+    case 'video':
+      return executeDesktopFlaVideo(request, route.command, window.pandaStage.fla, route.syncAssetImport, canCommit);
+    case 'sequence':
+      return executeDesktopFlaSequence(request, route.command, window.pandaStage.fla, route.syncAssetImport, canCommit);
+    case 'graphic':
+      return executeDesktopFlaGraphic(request, route.command, window.pandaStage.fla, route.syncAssetImport, canCommit);
+    case 'parts':
+      return executeDesktopFlaParts(request, route.command, window.pandaStage.fla, route.syncAssetImport, canCommit);
+    case 'partsStatus':
+      return readDesktopFlaPartsImportStatus(request, route.command, window.pandaStage.fla);
+    case 'project':
+      return executeDesktopProjectLifecycle(request, route.command, route.lifecycle, canCommit, canCommitLifecycle);
+    case 'knee':
+      return executeKneeAuditionApply(request, canCommit);
+    case 'appearance':
+      return executeCharacterAppearanceAutomation(request, canCommit, undefined, state.genesisScript ?? undefined);
+    case 'script':
+      return executeGenesisScriptCommand(request, route.genesisScript, canCommit);
+    case 'visual':
+      return executeGenesisVisualCommand(request, route.genesisScript, canCommit);
+    case 'arrangement':
+      return executeVerifiedCreativeIntentBinding(request, canCommit, state.previewDraft);
+    case 'completion':
+      return executeGenesisCompletionCommand(request, canCommit);
+    case 'autoRig':
+      return runDesktopAutoRigCommand(route.command, request, canCommit);
+    case 'faceBinding': {
+      const execute = (prepared: Parameters<typeof executeDesktopAutomationEdit>[0]) => {
+        const current = getState();
+        return executeDesktopAutomationEdit(prepared, current.previewDraft, current.readPreviewGeneration, current.closePreview);
+      };
+      return prepareDesktopFaceBinding(request, canCommit, execute) ?? execute(request);
+    }
+  }
 }

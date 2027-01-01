@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import type Konva from 'konva';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildEditorStageRenderModel,
@@ -11,7 +10,11 @@ import {
 import type { CharacterPropOcclusionSplit } from '../../src/domain/selectors/propOcclusionSplit';
 import {
   AdaptivePreviewQualityController,
+  attachAdaptiveEditorCanvas,
 } from '../../src/renderer/features/canvas/adaptivePreviewQuality';
+import { canvasImageResourceKey } from '../../src/renderer/features/canvas/canvasImageResources';
+import * as graphicRenderer from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
+import { SelectableLayer } from '../../src/renderer/features/canvas/SelectableLayer';
 import {
   buildEditorDirectStagePlan,
   editorPlaybackFrame,
@@ -20,6 +23,7 @@ import {
 import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
 import type { StageRenderModel } from '../../src/shared/stage/render-model';
 import { buildProject } from './domain/testProject';
+import { buildNativeBitmapOnlyProject, buildSourceGraphicFixture, placeGraphicLayer, UNUSED_MEDIA_ASSET_ID } from '../helpers/nativeGraphicProject';
 
 function createMinimalFlaGraphic(resourceAssetIds: readonly string[] = []): EvaluatedFlaGraphicVisual {
   return {
@@ -54,6 +58,40 @@ function createMinimalFlaGraphic(resourceAssetIds: readonly string[] = []): Eval
 }
 
 describe('#2730 AdaptivePreviewQualityController', () => {
+  it('adapts only the artwork during a slow edit and redraws at full resolution on release', () => {
+    let ratio = 1.5;
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const draws: number[] = [];
+    const canvas = document.createElement('canvas');
+    const hit = vi.fn();
+    const batchDraw = vi.fn();
+    const layer = {
+      getNativeCanvasElement: () => canvas,
+      getCanvas: () => ({ getPixelRatio: () => ratio, setPixelRatio: (next: number) => { ratio = next; } }),
+      getHitCanvas: hit,
+      batchDraw,
+      clearBeforeDraw: () => false,
+      drawScene() { draws.push(ratio); now += 24; return this; },
+    } as unknown as Konva.Layer;
+    try {
+      const artwork = attachAdaptiveEditorCanvas(layer, 1.5, () => false);
+      artwork.setEditing(true);
+      layer.drawScene();
+      layer.drawScene();
+      layer.drawScene();
+      expect(draws).toEqual([1.5, 1.5, 1.125]);
+      artwork.setEditing(false);
+      expect(batchDraw).toHaveBeenCalledOnce();
+      layer.drawScene();
+      expect(draws.at(-1)).toBe(1.5);
+      expect(hit).not.toHaveBeenCalled();
+      artwork.detach();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('steps down under sustained heavy frames during motion, applies hysteresis, and restores full clarity immediately on pause/settle', () => {
     const controller = new AdaptivePreviewQualityController();
     expect(controller.currentScale).toBe(1);
@@ -96,6 +134,76 @@ describe('#2730 AdaptivePreviewQualityController', () => {
 });
 
 describe('#2730 Direct-canvas parity for occlusion splits and native layered FLA actors', () => {
+  it.each(['native', 'source'])('paints a standalone %s graphic from evaluated nodes without loading a baked frame', origin => {
+    const source = origin === 'native' ? buildNativeBitmapOnlyProject() : buildSourceGraphicFixture();
+    const placed = placeGraphicLayer(source.project, source.project.shots[0]!.id,
+      'animationId' in source ? source.animationId : source.definitionId);
+    const { project } = placed;
+    const shot = project.shots[0]!;
+    const evaluatedShot = evaluateShotAtTime(shot, 0, project);
+    const stage = buildEditorStageRenderModel(project, shot, evaluatedShot);
+    const layer = stage.layers.find(row => row.layer.id === placed.layerId)!;
+    const graphic = layer.visual.flaGraphic!;
+    expect(graphic.structureFrame).toBeTruthy();
+    expect(Boolean(layer.visual.parts[0]?.assetId)).toBe(origin === 'source');
+    expect(graphic.resourceAssetIds).not.toContain(graphic.frameAssetId);
+    const images = new Map(graphic.resourceAssetIds.map(id => [id, new Image()]));
+    const plan = () => buildEditorDirectStagePlan({
+      project, stageModel: { ...stage, layers: [layer] }, evaluatedShot,
+      stageWidth: project.width, stageHeight: project.height,
+      currentReadyImages: images, imagesByResourceKey: new Map(), hasCoverageMasks: false,
+    });
+    const ready = plan();
+    expect(ready).toMatchObject({ supported: true });
+    if (!ready.supported) return;
+    expect(ready.model.layers[0]?.visual?.flaGraphic).toBe(graphic);
+    expect(ready.model.layers[0]?.parts[0]?.sourceUrl).toBe('');
+    expect(ready.borrowedImages).toEqual(images);
+    images.delete(UNUSED_MEDIA_ASSET_ID);
+    expect(plan().supported).toBe(false);
+  });
+
+  it('keeps both retained and current versions when the same embedded bitmap has two layer sources', () => {
+    const source = buildSourceGraphicFixture();
+    const first = placeGraphicLayer(source.project, source.shotId, source.definitionId);
+    const second = placeGraphicLayer(first.project, source.shotId, source.definitionId);
+    const { project } = second;
+    const shot = project.shots[0]!;
+    const evaluatedShot = evaluateShotAtTime(shot, 0, project);
+    const stage = buildEditorStageRenderModel(project, shot, evaluatedShot);
+    const layers = [first, second].map(({ layerId }) => stage.layers.find(row => row.layer.id === layerId)!);
+    const assetId = UNUSED_MEDIA_ASSET_ID;
+    const old = new Image(), current = new Image();
+    const imagesByResourceKey = new Map([
+      [canvasImageResourceKey(assetId, 'old'), old], [canvasImageResourceKey(assetId, 'new'), current],
+    ]);
+    const images = new Map(project.assets.map(asset => [asset.id, new Image()]));
+    images.set(assetId, current);
+    const keys = new Map([[first.layerId, new Map([[assetId, 'old']])], [second.layerId, new Map([[assetId, 'new']])]]);
+    const plan = () => buildEditorDirectStagePlan({
+      project, stageModel: { ...stage, layers }, evaluatedShot,
+      stageWidth: project.width, stageHeight: project.height,
+      currentReadyImages: images, imagesByResourceKey, visualSourceKeysByLayer: keys, hasCoverageMasks: false,
+    });
+    expect(plan().supported).toBe(false);
+    const renderGraphic = vi.spyOn(graphicRenderer, 'renderFlaGraphicCanvas').mockReturnValue(null);
+    try {
+      for (const { layer, render, visual } of layers) {
+        SelectableLayer({ layer, render, visual, images, imagesByResourceKey, visualSourceKeys: keys.get(layer.id),
+          nodeRef: { current: null }, selected: false, onSelect: vi.fn(), onCommitPosition: vi.fn(),
+          onCommitTransform: vi.fn(), onError: vi.fn() });
+      }
+      expect(renderGraphic.mock.calls[0]?.[1].get(assetId)).toBe(old);
+      expect(renderGraphic.mock.calls[1]?.[1].get(assetId)).toBe(current);
+    } finally {
+      renderGraphic.mockRestore();
+    }
+    keys.set(second.layerId, keys.get(first.layerId)!);
+    expect(plan().supported).toBe(true);
+    imagesByResourceKey.delete(canvasImageResourceKey(assetId, 'old'));
+    expect(plan().supported).toBe(false);
+  });
+
   it('supports occlusion splits on direct canvas and distinguishes Map/Set occlusion changes in editorPlaybackFrame', () => {
     const project = buildProject();
     const shot = project.shots[0]!;
@@ -267,11 +375,7 @@ describe('#2730 DirectStagePainter previewRasterScale isolation', () => {
 });
 
 describe('#2730 Renderer cold-start lazy split of heavy desktop automation handlers', () => {
-  it('keeps heavy async automation modules out of static imports in useDesktopAutomation.ts', () => {
-    const source = readFileSync(
-      resolve(process.cwd(), 'src/renderer/shell/useDesktopAutomation.ts'),
-      'utf8',
-    );
+  it('defers the actual transitive dependencies of the workbench until async automation loads', { timeout: 30000 }, async () => {
     const heavyModules = [
       'desktopAutomationAutoRig',
       'nativeBitmapTraceSource',
@@ -281,9 +385,16 @@ describe('#2730 Renderer cold-start lazy split of heavy desktop automation handl
       'desktopAutomationVisual',
       'desktopAutomationDialogueSplice',
     ];
+    const loaded = new Set<string>();
     for (const mod of heavyModules) {
-      expect(source).not.toMatch(new RegExp(`from\\s+['"][^'"]*${mod}['"]`, 'u'));
+      vi.doMock(`../../src/renderer/shell/${mod}`, async importOriginal => {
+        loaded.add(mod);
+        return importOriginal();
+      });
     }
-    expect(source).toMatch(/import\(['"]\.\/desktopAutomationAsyncHandlers['"]\)/u);
+    await import('../../src/renderer/App');
+    expect([...loaded]).toEqual([]);
+    await import('../../src/renderer/shell/desktopAutomationAsyncHandlers');
+    expect(loaded).toEqual(new Set(heavyModules));
   });
 });

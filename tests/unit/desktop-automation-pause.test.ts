@@ -4,12 +4,79 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { DesktopAutomationCard } from '../../src/renderer/shell/DesktopAutomationCard';
 import { useDesktopAutomation } from '../../src/renderer/shell/useDesktopAutomation';
+import { setDesktopAutomationPaused } from '../../src/renderer/shell/desktopAutomationPause';
 import type { DesktopAutomationRendererRequest } from '../../src/shared/desktop-automation-api';
 import { DialogueService } from '../../src/domain';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildProject, IDS } from './domain/testProject';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+
+it('rechecks a dequeued rehearsal confirmation after loading, including a pause followed by resume', async () => {
+  const saved = window.pandaStage;
+  const respond = vi.fn();
+  let receive!: (request: DesktopAutomationRendererRequest) => void;
+  Object.defineProperty(window, 'pandaStage', { configurable: true, value: { desktopAutomation: {
+    onRequest: (handler: typeof receive) => { receive = handler; return () => undefined; }, respond,
+  } } });
+  const root = createRoot(document.createElement('div'));
+  const syncAssetImport = vi.fn(async () => undefined);
+  function Harness() {
+    useDesktopAutomation({ isBusy: () => false, previewDraft: () => false, syncAssetImport });
+    return null;
+  }
+  const project = buildProject();
+  editorProjectStore.open('C:/tmp/rehearsal.pandastage', project);
+  const sessionId = crypto.randomUUID();
+  const session = { sessionId, projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  const request = (command: DesktopAutomationRendererRequest['command']) => receive({
+    appVersion: '0.1.0', requestId: crypto.randomUUID(), sessionId, deadlineMs: Date.now() + 5000,
+    command,
+  });
+  try {
+    await act(async () => { root.render(createElement(Harness)); });
+    const before = editorProjectStore.getSnapshot();
+    request({ name: 'rehearsal', session, action: {
+      kind: 'start', expectedRevision: 0, goal: '试改镜头名', shotIds: [IDS.shot],
+      variants: [{ label: 'A', operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '新镜头名' }] }],
+    } });
+    const { setId, candidates } = respond.mock.lastCall?.[0].result.data;
+    const confirm = () => request({ name: 'rehearsal', session, action: {
+      kind: 'confirm', setId, candidateId: candidates[0].id, expectedRevision: 0,
+      observeAfter: { jobId: crypto.randomUUID(), shotId: IDS.shot, samples: { kind: 'frames', frameIndexes: [0] } },
+    } });
+    respond.mockClear();
+    confirm();
+    setDesktopAutomationPaused(true);
+    setDesktopAutomationPaused(false);
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledTimes(1), { timeout: 4000 });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(respond.mock.lastCall?.[0].result.code).toBe('PAUSED');
+    confirm();
+    window.dispatchEvent(new PointerEvent('pointerdown', { isPrimary: true, button: 0, pointerId: 5 }));
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledTimes(2));
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(syncAssetImport).not.toHaveBeenCalled();
+    window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 5 }));
+    confirm();
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledTimes(3));
+    expect(respond.mock.lastCall?.[0].result).toMatchObject({ ok: true, data: { status: 'confirmed' } });
+    expect(editorProjectStore.getSnapshot()?.project.shots[0]?.name).toBe('新镜头名');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(syncAssetImport).toHaveBeenCalledExactlyOnceWith(editorProjectStore.getSnapshot());
+    confirm();
+    editorProjectStore.open('C:/tmp/reopened.pandastage', project);
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledTimes(4));
+    expect(respond.mock.lastCall?.[0].result.code).toBe('STALE_SESSION');
+    expect(syncAssetImport).toHaveBeenCalledOnce();
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    setDesktopAutomationPaused(false);
+    await act(async () => { root.unmount(); });
+    editorProjectStore.clear();
+    Object.defineProperty(window, 'pandaStage', { configurable: true, value: saved });
+  }
+});
 
 it('cancels queued edits from the tool drawer, keeps reads available and does not replay on resume', async () => {
   const saved = window.pandaStage;

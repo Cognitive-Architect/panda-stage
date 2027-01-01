@@ -20,7 +20,7 @@ import type {
 } from '../../../shared/stage/render-model';
 import { canDirectPaintModel } from '../../stage/direct-painter/canDirectPaint';
 import type { DirectPaintFrameOptions } from '../../stage/direct-painter/DirectStagePainter';
-import { canvasImageResourceKey } from './canvasImageResources';
+import { canvasImageForSource, canvasImageResourceKey } from './canvasImageResources';
 
 export interface BuildEditorDirectStageInput {
   readonly project: Project;
@@ -131,12 +131,11 @@ function borrowFlaGraphicResources(
 ): boolean {
   for (const resourceAssetId of flaGraphic.resourceAssetIds) {
     const sourceKey = layerSourceKeys?.get(resourceAssetId);
-    const img =
-      (sourceKey
-        ? input.imagesByResourceKey.get(canvasImageResourceKey(resourceAssetId, sourceKey))
-        : undefined) ?? input.currentReadyImages.get(resourceAssetId);
-    if (!img) return false;
-    // renderFlaGraphicSurface looks up embedded bitmap resources by raw assetId.
+    const img = canvasImageForSource(resourceAssetId, sourceKey, input.currentReadyImages, input.imagesByResourceKey);
+    // The direct painter shares one raw-id map for all embedded bitmaps.
+    // Konva can supply a separate version map to each layer.
+    const existing = borrowedImages.get(resourceAssetId);
+    if (!img || (existing && existing !== img)) return false;
     borrowedImages.set(resourceAssetId, img);
   }
   return true;
@@ -219,12 +218,17 @@ export function buildEditorDirectStagePlan(
         }
       }
 
-      if (!part.assetId) {
-        if (!part.flaGraphic) return { supported: false, reason: 'missing-asset-id' };
+      // A standalone structured drawing lives on the layer. Its single part
+      // supplies geometry, with a baked frame only if the drawing uses it.
+      const graphic = part.slot === 'single' ? visual.flaGraphic : undefined;
+      const geometryOnly = graphic?.structureFrame && (!part.assetId ||
+        (graphic.frameAssetId === part.assetId && !graphic.resourceAssetIds.includes(part.assetId)));
+      if (!part.assetId || geometryOnly) {
+        if (!part.flaGraphic && !geometryOnly) return { supported: false, reason: 'missing-asset-id' };
         const characterPartId =
           'characterPartId' in part.source ? part.source.characterPartId : undefined;
         const syntheticAsset: RenderModelAsset = {
-          id: part.partId,
+          id: part.assetId ?? part.partId,
           kind: 'image',
           name: part.partId,
           relativePath: '',
@@ -238,7 +242,7 @@ export function buildEditorDirectStagePlan(
           ...(characterPartId ? { characterPartId } : {}),
           drawOrder: part.drawOrder,
           asset: syntheticAsset,
-          sourceUrl: part.partId,
+          sourceUrl: '',
           flaGraphic: part.flaGraphic,
           render: buildLocalPartRender(part, true),
         });
@@ -246,15 +250,14 @@ export function buildEditorDirectStagePlan(
       }
 
       const sourceKey = layerSourceKeys?.get(part.assetId);
-      const img =
-        (sourceKey
-          ? input.imagesByResourceKey.get(canvasImageResourceKey(part.assetId, sourceKey))
-          : undefined) ?? input.currentReadyImages.get(part.assetId);
+      const img = canvasImageForSource(part.assetId, sourceKey, input.currentReadyImages, input.imagesByResourceKey);
       if (!img) return { supported: false, reason: 'image-not-ready' };
 
       const runtimeAsset = resolveRuntimeImageAsset(input.project, part.assetId);
       const sha256 = sourceKey ?? runtimeAsset?.sha256;
-      const borrowedAssetKey = sourceKey ? `${part.assetId}\0${sourceKey}` : part.assetId;
+      const borrowedAssetKey = sourceKey ? canvasImageResourceKey(part.assetId, sourceKey) : part.assetId;
+      const existing = borrowedImages.get(borrowedAssetKey);
+      if (existing && existing !== img) return { supported: false, reason: 'image-version-conflict' };
       borrowedImages.set(borrowedAssetKey, img);
 
       const partAsset: RenderModelAsset = {

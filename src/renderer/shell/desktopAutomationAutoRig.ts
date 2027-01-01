@@ -21,17 +21,11 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { generateBitmapSkin } from '../features/properties/generateBitmapSkin';
 import { subscribeDesktopAutomationPause } from './desktopAutomationPause';
-import { AUTORIG_COMMAND_NAMES, type AutoRigDesktopCommand } from './desktopAutomationCommandSets';
+import type { AutoRigDesktopCommand } from './desktopAutomationCommandSets';
 
 export type { AutoRigDesktopCommand };
 
 const bitmapSkinService = new CharacterBitmapSkinService();
-
-export function isAutoRigDesktopCommand(
-  command: DesktopAutomationRendererRequest['command'],
-): command is AutoRigDesktopCommand {
-  return AUTORIG_COMMAND_NAMES.has(command.name);
-}
 
 function fail(code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult {
   return { ok: false, code, message };

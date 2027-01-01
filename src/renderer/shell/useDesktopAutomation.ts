@@ -1,15 +1,12 @@
 import { useEffect, useRef } from 'react';
-import type { Project } from '../../domain';
 import type { DesktopAutomationAvailabilityContext, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
-import type { RetainedRehearsalPreview } from '../../shared/desktop-automation-rehearsal-api';
-import type { EditorialPreviewGeometry, GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
-import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import { editorProjectStore } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
-import { AUTORIG_COMMAND_NAMES } from './desktopAutomationCommandSets';
+import { resolveAsyncDesktopCommand } from './desktopAutomationCommandSets';
+import type { DesktopAutomationAsyncEditorState } from './desktopAutomationAsyncHandlers';
 import { executeDesktopAutomationEdit, readDesktopAutomationEditReceipt } from './desktopAutomationEditReceipt';
-import type { DesktopProjectLifecycle } from './desktopAutomationLifecycle';
 import { readDesktopProductionMediaReceipt, rememberDesktopProductionMediaReceipt } from './desktopAutomationMediaReceipt';
 import { getDesktopAutomationPauseGeneration, isDesktopAutomationPaused, subscribeDesktopAutomationPause } from './desktopAutomationPause';
 
@@ -19,23 +16,10 @@ interface EditorTransportState {
   save: 'saved' | 'dirty' | 'saving' | 'failed';
 }
 
-type EditorState = {
-  closePreview?: () => void;
-  readPreviewGeneration?: () => number | undefined;
-  autoCameraEnabled?: boolean;
+type EditorState = DesktopAutomationAsyncEditorState & {
   readTransport?: () => EditorTransportState;
-  syncAssetImport?: (snapshot: EditorProjectSnapshot) => Promise<void>;
   canNavigate?: () => boolean;
-  lifecycle?: DesktopProjectLifecycle;
-  genesisScript?: GenesisScriptActions | null;
   isBusy: () => boolean;
-  previewDraft: (
-    project: Project,
-    shotId: string,
-    range?: 'project' | 'shot',
-    geometry?: EditorialPreviewGeometry,
-    retained?: RetainedRehearsalPreview,
-  ) => boolean;
 };
 
 type AsyncHandlersModule = typeof import('./desktopAutomationAsyncHandlers');
@@ -57,110 +41,6 @@ function canCoalescePresentation(command: DesktopAutomationRendererRequest['comm
   if (name === 'layer.edit') return command.edit.kind === 'visibility' || command.edit.kind === 'transform';
   return name === 'dialogue.update' || name === 'dialogue.anchor' || name === 'dialogue.timing' ||
     name === 'layer.keyframe' || name === 'shot.rename' || name === 'audio.edit' || name === 'camera.edit';
-}
-
-function hasFaceBindingOperation(command: DesktopAutomationRendererRequest['command']): boolean {
-  if (command.name === 'character.definition.edit') {
-    return command.edit.kind === 'face.binding' && Boolean(command.edit.binding);
-  }
-  if (command.name === 'batch' || command.name === 'sequence') {
-    return command.operations.some(
-      (step) => step.name === 'character.definition.edit' && step.edit.kind === 'face.binding' && Boolean(step.edit.binding),
-    );
-  }
-  if (command.name === 'rehearsal') {
-    if (command.action.kind === 'derive') {
-      return command.action.variant.operations.some(
-        (step) => step.name === 'character.definition.edit' && step.edit.kind === 'face.binding' && Boolean(step.edit.binding),
-      );
-    }
-    if (command.action.kind === 'start') {
-      return command.action.variants.some((variant) =>
-        variant.operations.some(
-          (step) => step.name === 'character.definition.edit' && step.edit.kind === 'face.binding' && Boolean(step.edit.binding),
-        ),
-      );
-    }
-  }
-  return false;
-}
-
-function requiresAsyncDesktopAutomationHandler(
-  request: DesktopAutomationRendererRequest,
-  state: EditorState,
-  expired: boolean,
-): boolean {
-  const { command } = request;
-  const { name } = command;
-  const { genesisScript, lifecycle, syncAssetImport } = state;
-
-  if (!expired && (
-    (command.name === 'episode.compile' && command.sheet.version === 1) ||
-    command.name === 'episode.retake' ||
-    (command.name === 'dialogue.edit' && command.edit.kind === 'voice.bind') ||
-    ((command.name === 'dialogue.schedule.plan' || command.name === 'dialogue.schedule.apply') &&
-      command.recordingFit === 'existing-gaps')
-  )) return true;
-
-  if (command.name === 'rehearsal') {
-    if (command.action.kind === 'confirm' && command.action.observeAfter && syncAssetImport) return true;
-    if (!expired && (
-      command.action.kind === 'occurrence-sound-start' ||
-      command.action.kind === 'occurrence-sound-preview' ||
-      command.action.kind === 'occurrence-sound-accept' ||
-      command.action.kind === 'artwork-return-impact' ||
-      command.action.kind === 'voice-audition'
-    )) return true;
-  }
-
-  if (!expired && (
-    name === 'audio.mix.preview' || name === 'audio.mix.apply' ||
-    name === 'audio.marker.remove' || name === 'audio.search' ||
-    name === 'audio.event.preview' || name === 'audio.event.apply' ||
-    name === 'audio.onset'
-  )) return true;
-
-  if (
-    name === 'dialogue.recording-review.decide' ||
-    name === 'dialogue.script-line.voice.preview' ||
-    name === 'dialogue.script-line.voice.apply' ||
-    name === 'dialogue.voice.splice.preview' ||
-    name === 'dialogue.voice.splice.analyze' ||
-    (command.name === 'dialogue.edit' && (command.edit.kind === 'voice.splice' || command.edit.kind === 'voice.splice.restore'))
-  ) return true;
-
-  if (
-    name === 'review.occlusion.check' ||
-    name === 'graphic.palette.plan' || name === 'graphic.palette.apply' ||
-    name === 'graphic.native.trace.plan' || name === 'graphic.native.trace.apply' ||
-    name === 'graphic.native.boolean' || name === 'graphic.native.svg.inspect' || name === 'graphic.native.svg.import' ||
-    name === 'graphic.shape.edit' ||
-    name === 'fla.parts.import.status' ||
-    name === 'character.knee-audition.apply' ||
-    name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source' ||
-    name === 'arrangement.apply' || name === 'arrangement.plan' ||
-    name === 'completion.plan' || name === 'completion.apply' ||
-    AUTORIG_COMMAND_NAMES.has(name)
-  ) return true;
-
-  if (syncAssetImport && (
-    name === 'asset.import' || name === 'asset.delete' ||
-    name === 'resource.source' || name === 'resource.preview' || name === 'resource.apply' ||
-    name === 'fla.raster.import' || name === 'fla.sound.import' || name === 'fla.snapshot.import' ||
-    name === 'fla.video.import' || name === 'fla.sequence.import' || name === 'fla.graphic.import' ||
-    name === 'fla.parts.import'
-  )) return true;
-
-  if (lifecycle && (
-    name === 'project.create' || name === 'project.open' || name === 'project.close' || name === 'project.save'
-  )) return true;
-
-  if (genesisScript && (
-    name === 'script.plan' || name === 'script.apply' || name === 'script.compare' ||
-    name === 'visual.plan' || name === 'visual.apply' || name === 'visual.supplement'
-  )) return true;
-
-  return hasFaceBindingOperation(command);
 }
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
@@ -222,7 +102,7 @@ export function useDesktopAutomation(state: EditorState): void {
           continue;
         }
 
-        if (requiresAsyncDesktopAutomationHandler(request, currentState, expired)) {
+        if (!expired && resolveAsyncDesktopCommand(request.command, currentState)) {
           dispatching = true;
           void loadDesktopAutomationAsyncHandlers()
             .then((handlers) => handlers.executeAsyncQueuedDesktopAutomation({

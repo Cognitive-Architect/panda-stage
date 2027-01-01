@@ -1,3 +1,7 @@
+import type Konva from 'konva';
+import { configureKonvaScenePixelRatio } from '../../stage/konva-pixel-ratio';
+import { attachProductPreviewDirtyCanvas } from '../../stage/product-preview-dirty-canvas';
+
 export const ADAPTIVE_PREVIEW_TIERS = [1, 0.75, 0.5] as const;
 
 export type AdaptivePreviewScale = (typeof ADAPTIVE_PREVIEW_TIERS)[number];
@@ -14,7 +18,7 @@ export interface AdaptivePreviewQualityOptions {
 }
 
 export interface AdaptivePreviewFrameContext {
-  /** True while actively playing or scrubbing the timeline. */
+  /** True while editing, playing or scrubbing the timeline. */
   readonly activeMotion: boolean;
   /** Explicit user light-playback toggle (caps active motion at 0.5x). */
   readonly lightPlayback?: boolean;
@@ -26,7 +30,7 @@ const DEFAULT_UPGRADE_THRESHOLD_MS = 8;
 const DEFAULT_UPGRADE_STREAK = 6;
 
 /**
- * Pure session-only preview quality governor for interactive workbench playback
+ * Pure session-only preview quality governor for interactive editing, playback
  * and scrubbing (#2730). Lowers preview resolution/raster scale smoothly under
  * sustained heavy paint load and immediately restores full clarity (1.0x) on
  * pause or settle. Never mutates Project, History, 24fps timing, or formal export.
@@ -117,4 +121,33 @@ export class AdaptivePreviewQualityController {
     if (context.lightPlayback) return 0.5;
     return ADAPTIVE_PREVIEW_TIERS[this.tierIndex]!;
   }
+}
+
+/** Keep the editable scene mounted. Only its artwork backing store changes,
+ * never Konva's hit canvas, the transformer overlay or project coordinates. */
+export function attachAdaptiveEditorCanvas(
+  layer: Konva.Layer,
+  fullPixelRatio: number,
+  coalesced: () => boolean,
+) {
+  const quality = new AdaptivePreviewQualityController();
+  const context = { activeMotion: false };
+  let started = 0;
+  const detach = attachProductPreviewDirtyCanvas(layer, () => 'editor', () => {
+    if (context.activeMotion) quality.recordFrameDuration(performance.now() - started, context);
+  }, coalesced, () => {
+    // Resizing clears the canvas, so do it immediately before a real paint.
+    configureKonvaScenePixelRatio(layer, quality.resolvePixelRatio(fullPixelRatio, context), false);
+    if (context.activeMotion) started = performance.now();
+  });
+  return {
+    detach,
+    setEditing(active: boolean) {
+      context.activeMotion = active;
+      if (!active) {
+        quality.settle();
+        if (layer.getCanvas().getPixelRatio() !== fullPixelRatio) layer.batchDraw();
+      }
+    },
+  };
 }

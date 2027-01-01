@@ -13,6 +13,18 @@ export function canvasImageResourceKey(
   return `${assetId}\u0000${sourceKey}`;
 }
 
+/** A retained layer pins the exact decoded version, even after a same-id replacement. */
+export function canvasImageForSource(
+  assetId: string,
+  sourceKey: string | undefined,
+  current: ReadonlyMap<string, HTMLImageElement> | undefined,
+  versions: ReadonlyMap<string, HTMLImageElement> | undefined,
+): HTMLImageElement | undefined {
+  return sourceKey
+    ? versions?.get(canvasImageResourceKey(assetId, sourceKey))
+    : current?.get(assetId);
+}
+
 const cachedSvgTextByResourceKey = new Map<string, string>();
 const cachedSvgTextByAssetId = new Map<string, string>();
 

@@ -1,4 +1,3 @@
-import { previewNativeBitmapTrace } from './nativeBitmapTraceSource';
 import type { NativeBitmapTraceOptions } from '../../domain/models/nativeBitmapTrace';
 import { EditableGeometryPreview } from '../features/assets/EditableGeometryPreview';
 import { exportNativeGraphicSvg } from '../../domain/native-graphic-svg-export';
@@ -326,8 +325,13 @@ function NativeBitmapTraceControls({ snapshot, disabled, onCreated }: {
         setBusy(true); setError(''); setResult(undefined);
         const api = window.pandaStage?.assets;
         if (!api) { setError('仅桌面工程可读取实际位图。'); setBusy(false); return; }
-        void previewNativeBitmapTrace(snapshot, assetId, settings, api).then(preview => {
-          if (requestId.current === token) setResult({ ...preview, revision, instanceId });
+        void import('./nativeBitmapTraceSource').then(({ previewNativeBitmapTrace }) => {
+          if (requestId.current !== token) return;
+          if (editorProjectStore.getProjectInstanceId() !== instanceId ||
+            editorProjectStore.getSnapshot()?.revision !== revision) throw new Error('原工程已变化，请重新描摹比较。');
+          return previewNativeBitmapTrace(snapshot, assetId, settings, api);
+        }).then(preview => {
+          if (preview && requestId.current === token) setResult({ ...preview, revision, instanceId });
         }, cause => {
           if (requestId.current === token) setError(cause instanceof Error ? cause.message : '无法描摹此位图。');
         }).finally(() => { if (requestId.current === token) setBusy(false); });

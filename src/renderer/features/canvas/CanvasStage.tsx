@@ -3,7 +3,7 @@ import { isIndependentMouthPart } from '../../../domain/character-bone-pose';
 import { characterEndEffectorLayerStageMatrix } from '../../../domain/character-end-effector-lock';
 import { pointThroughContactMatrix } from '../../../domain/services/LayerContactMarkService';
 import { readCanvasControlColor } from './canvasControlColors';
-import { AdaptivePreviewQualityController } from './adaptivePreviewQuality';
+import { AdaptivePreviewQualityController, attachAdaptiveEditorCanvas } from './adaptivePreviewQuality';
 import { resolveCompositionDialogues } from '../../../domain/composition-playback';
 import { enterCompositionEditor } from '../../shell/compositionEditorContext';
 import './creativeStagePick.css';
@@ -33,7 +33,6 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type Konva from 'konva';
-import { attachProductPreviewDirtyCanvas } from '../../stage/product-preview-dirty-canvas';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { CharacterMotionGesture, selectedPartActionTarget } from './characterMotionGesture';
 import { CharacterPartRigidFallbackRequired } from '../../../domain/services/CharacterPartInstanceService';
@@ -489,6 +488,7 @@ export function CanvasStage({
   const stageHeight = compositionStage?.height ?? PROJECT_HEIGHT;
   const compositionViewportSize = useMemo(() => ({ width: stageWidth, height: stageHeight }), [stageWidth, stageHeight]);
   const konvaArtworkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editorArtwork = useRef<ReturnType<typeof attachAdaptiveEditorCanvas> | null>(null);
   const directCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const directPainterRef = useRef<DirectStagePainter | null>(null);
   const prevDirectPlaybackActiveRef = useRef(false);
@@ -510,7 +510,13 @@ export function CanvasStage({
     const nativeCanvas = layer.getNativeCanvasElement();
     konvaArtworkCanvasRef.current = nativeCanvas;
     nativeCanvas.dataset.stageContent = 'true';
-    return attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined, editorProjectStore.isPresentingBatch);
+    const artwork = attachAdaptiveEditorCanvas(layer, editorCanvasPixelRatio, editorProjectStore.isPresentingBatch);
+    editorArtwork.current = artwork;
+    return () => {
+      artwork.detach();
+      editorArtwork.current = null;
+      konvaArtworkCanvasRef.current = null;
+    };
   }, []);
   const snapshot = useSyncExternalStore(
     panelVisible ? editorProjectStore.subscribePresentation : skipSubscription,
@@ -3118,6 +3124,11 @@ export function CanvasStage({
       ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
       : editorCanvasPixelRatio;
   const activeMotion = playbackActive || timelineScrubbing;
+  const editing = panelVisible && !activeMotion && Boolean(selectionGeometry?.manipulating ||
+    activePropertyPreview || activeOpacityPreview || activeDepthPreview || activeCharacterBonePreview);
+  useLayoutEffect(() => {
+    editorArtwork.current?.setEditing(editing);
+  }, [editing, projectInstanceId, currentShotId]);
   if (!activeMotion) {
     adaptivePreviewQualityRef.current.settle();
   }
