@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { faceLabel, isFaceOccluder } from '../../domain/selectors/nativeActionFace';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import { retainGraphicDrawing } from './fla-graphic-frame-storage';
+import { compileFlaShapeIrFromSvg, type FlaShapeIR } from '../../domain/fla-shape-ir';
 import { decodePngBufferToRgba } from './autorig/RgbaImageCodec';
 import { pickPoseMember, pickSceneMember, wrappedPose } from './fla-picked-part';
 import {
@@ -699,6 +700,7 @@ function toSnapshotSource(
     sha256: sha256.toLowerCase(),
     originalSourceSha256: session.originalSourceSha256?.toLowerCase() ?? sha256.toLowerCase(),
     archiveEntries: session.archiveEntries,
+    actorSource: session.actorSource,
     media: session.ir.media,
     loadMedia: session.loadMedia,
     hydrateMedia: session.hydrateMedia,
@@ -1234,6 +1236,11 @@ export interface FlaGraphicInstancePlanIdentity {
   readonly unitId: string;
 }
 
+export interface ActorDrawingOptions {
+  readonly sampleSingleHeldFrameZero?: boolean;
+  readonly onActorDrawing?: (result: { sampled: boolean; vectors: number; svgFallbacks: number; reused: number }) => void;
+}
+
 export interface FlaGraphicDefinitionFrameBatch {
   readonly sourceFrameLabels?: readonly { sourceFrameIndex: number; text: string }[];
   readonly plan: FlaPartPlan;
@@ -1291,6 +1298,7 @@ export interface FlaGraphicDefinitionFrameBatch {
 }
 
 export interface FlaGraphicBatchFallback {
+  readonly vector?: FlaShapeIR;
   readonly sourceRef: string;
   readonly svg: string;
   readonly sha256: string;
@@ -1994,14 +2002,14 @@ export class FlaPartPreviewService {
    */
   buildGraphicDefinitionFrameBatch(
     identity: FlaGraphicInstancePlanIdentity,
-    options?: { readonly sampleSingleHeldFrameZero?: boolean },
+    options?: ActorDrawingOptions,
   ): Promise<FlaGraphicDefinitionFrameBatchResult> {
     return withFlaFrameCache(() => this.buildFrameBatch(identity, options));
   }
 
   private async buildFrameBatch(
     identity: FlaGraphicInstancePlanIdentity,
-    options?: { readonly sampleSingleHeldFrameZero?: boolean },
+    options?: ActorDrawingOptions,
   ): Promise<FlaGraphicDefinitionFrameBatchResult> {
     const held = this.getValidHeldResult(identity.planId);
     if (
@@ -2078,12 +2086,19 @@ export class FlaPartPreviewService {
     ) {
       return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'The Graphic Definition frame count or source frame rate is not verified.' };
     }
+    const actorPass = Boolean(options?.onActorDrawing);
+    const captured = new Map<number, {
+      displayList: FlaResolvedDisplayList;
+      shapeBlocks: ReadonlyMap<string, string>;
+      staticTextBlocks: ReadonlyMap<string, FlaStaticTextDescriptor>;
+    }>();
+    let reused = 0;
     const isSingleHeldSixtyFramePose = Boolean(
       options?.sampleSingleHeldFrameZero &&
       rawFrameCount === 60 &&
       descriptor.frameSpanIndex?.layers.length &&
       descriptor.frameSpanIndex.layers.every(
-        (layer) => layer.spans.length > 0 && layer.spans.every((span) => span.index === 0 && span.duration === 60),
+        (layer) => layer.spans.length > 0 && layer.spans.every((span) => span.index === 0 && span.duration === 60 && span.tweenType === 'none'),
       ),
     );
     const frameCount = isSingleHeldSixtyFramePose ? 1 : rawFrameCount;
@@ -2129,6 +2144,20 @@ export class FlaPartPreviewService {
     let anyFrameHasPartialFidelityFeatures = false;
     for (let ordinal = 0; ordinal < frameCount; ordinal += 1) {
       if (!execution.shouldContinue()) return interrupted();
+      // A held shape does not need SVG composition again. Nested playheads and
+      // tweens still resolve at their authored times. Preserve the frame slots.
+      const previous = frames.at(-1);
+      if (actorPass && previous && !descriptor.hasNestedSymbol &&
+          descriptor.frameSpanIndex.layers.every(layer => !layer.visible || layer.spans.some(span =>
+            span.index < ordinal && ordinal < span.endExclusive && span.tweenType === 'none'))) {
+        expandedBytes += previous.byteLength;
+        if (expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes) {
+          return { ok: false, code: 'RENDER_FAILED', message: 'Held frames exceed the bounded SVG asset bytes.' };
+        }
+        frames.push({ ...previous, ordinal, sourceFrameIndex: ordinal, get svg() { return previous.svg; } });
+        reused++;
+        continue;
+      }
       const target: FlaRenderTarget = {
         renderTargetId,
         kind: 'graphic-symbol',
@@ -2143,7 +2172,8 @@ export class FlaPartPreviewService {
         target,
         mediaLookup,
         prepared.source,
-        { prepareBitmapMedia: mediaLoader.prepare },
+        { prepareBitmapMedia: mediaLoader.prepare,
+          retainResolvedFrame: actorPass ? frame => captured.set(ordinal, frame) : undefined },
       );
       if (!execution.shouldContinue()) return interrupted();
       if (!rendered.ok) {
@@ -2243,6 +2273,8 @@ export class FlaPartPreviewService {
         readonly shapeBlocks: ReadonlyMap<string, string>;
         readonly staticTextBlocks: ReadonlyMap<string, FlaStaticTextDescriptor>;
       } | null => {
+        const resolvedActorFrame = captured.get(ordinal);
+        if (resolvedActorFrame) return resolvedActorFrame;
         if (ordinal === 0) {
           prepared.source.resetFrameBuildState();
         }
@@ -2735,6 +2767,7 @@ export class FlaPartPreviewService {
                 if (!xml || xml !== allShapeBlocks.get(node.shapeId)) return undefined;
                 const cached = isolatedShapes.get(xml);
                 if (cached) {
+                  reused++;
                   if (!isolatedFallbacks.has(node.shapeId)) {
                     isolatedFallbacks.set(node.shapeId, { ...cached.art, sourceRef: node.shapeId });
                   }
@@ -2759,7 +2792,8 @@ export class FlaPartPreviewService {
                      totalBytes + bytes.byteLength > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes)) return undefined;
                 if (!isolatedFallbacks.has(node.shapeId)) {
                   totalBytes += bytes.byteLength;
-                  isolatedFallbacks.set(node.shapeId, { sourceRef: node.shapeId, svg: rendered.svg,
+                  const vector = actorPass ? compileFlaShapeIrFromSvg(rendered.svg) : undefined;
+                  isolatedFallbacks.set(node.shapeId, { sourceRef: node.shapeId, svg: rendered.svg, vector,
                     sha256: crypto.createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.byteLength,
                     width: rendered.width, height: rendered.height,
                   });
@@ -2777,7 +2811,10 @@ export class FlaPartPreviewService {
                 // An isolated drawing keeps one asset id across held frames.
                 // Store its fitting contour once, leaving alpha effects untouched.
                 if (shapeCoverage.has(shapeBlock)) return needsCoverage ? shapeCoverage.get(shapeBlock) : undefined;
-                const coverage = extractFlaGraphicShapeCoverage({
+                const vector = isolatedFallbacks.get(node.shapeId)?.vector;
+                const coverage = vector ? vector.regions.flatMap((region, index) => region.fill.kind === 'solid'
+                  ? [{ pathD: vector.coveragePathData[index]!, zeroAlphaColor: region.fill.opacity === 0 ? region.fill.color! : null }]
+                  : []) : extractFlaGraphicShapeCoverage({
                   shapeBlock,
                   shapeId: node.shapeId,
                   renderTargetId,
@@ -2891,6 +2928,11 @@ export class FlaPartPreviewService {
     }
 
     if (!execution.shouldContinue()) return interrupted();
+    if (options?.onActorDrawing) {
+      const vectors = [...isolatedFallbacks.values()].filter(art => art.vector).length;
+      options.onActorDrawing({ sampled: isSingleHeldSixtyFramePose, vectors,
+        svgFallbacks: isolatedFallbacks.size - vectors, reused });
+    }
     return {
       ok: true,
       batch: {
@@ -3152,7 +3194,12 @@ export class FlaPartPreviewService {
     if (!frameResult.ok) {
       return this.failure('UNSUPPORTED_SOURCE', frameResult.message, active.request);
     }
-    const sceneFrameContext = frameResult.value;
+    const actorRoots = sourceIdentity.actorSource?.roots;
+    const sceneFrameContext = actorRoots && targetKind === 'scene'
+      ? { ...frameResult.value, layers: frameResult.value.layers.map(layer => ({
+          ...layer, elements: layer.elements.filter(element => element.kind !== 'symbol' || actorRoots.includes(element.libraryItemName)),
+        })) }
+      : frameResult.value;
     if (sceneFrameContext.unsupportedDisplayReason) {
       return this.failure('UNSUPPORTED_SOURCE', sceneFrameContext.unsupportedDisplayReason, active.request);
     }

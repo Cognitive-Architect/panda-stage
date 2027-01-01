@@ -1,9 +1,7 @@
 import { createHash } from 'node:crypto';
-import { SaxesParser } from 'saxes';
+import { SaxesParser, type SaxesTagPlain } from 'saxes';
+import { setImmediate as yieldToWorker } from 'node:timers/promises';
 import {
-  FLA_PARSER_COMMIT,
-  FLA_PARSER_ENTRYPOINT,
-  FLA_PARSER_PACKAGE,
   FlaStructureIRSchema,
   type FlaStructureIR,
 } from '../../shared/fla-import-api';
@@ -112,12 +110,15 @@ interface ParsedTimelineResult {
   readonly symbolTypeAttr?: string;
 }
 
-function parseTimelinesFromXml(
+async function parseTimelinesFromXml(
   xml: string,
   scopeKey: string,
   bitmapIdByName: ReadonlyMap<string, string>,
   soundIdByName: ReadonlyMap<string, string>,
-): ParsedTimelineResult {
+  options: ParseOptions,
+  signal?: AbortSignal,
+  visitDocumentTag?: (tag: SaxesTagPlain) => void,
+): Promise<ParsedTimelineResult> {
   const parser = new SaxesParser({ xmlns: false });
   const timelines: MutableTimeline[] = [];
   let symbolName: string | undefined;
@@ -136,6 +137,7 @@ function parseTimelinesFromXml(
   let timelineOrd = 0;
 
   parser.on('opentag', (node) => {
+    visitDocumentTag?.(node);
     const attrs = node.attributes as Record<string, string | undefined>;
     switch (node.name) {
       case 'DOMSymbolItem': {
@@ -219,8 +221,8 @@ function parseTimelinesFromXml(
       case 'DOMBitmapInstance': {
         if (!currentFrame) break;
         const libName = attrs.libraryItemName?.trim();
-        if (!libName) break;
-        const mediaId = bitmapIdByName.get(libName) ?? stableId('fla-media', `${scopeKey}:bmp:${libName}`);
+        const mediaId = libName && bitmapIdByName.get(libName);
+        if (!libName || !mediaId) throw new Error('Unresolved bitmap in FLA structure');
         currentBitmapInstance = {
           mediaId,
           sourceLibraryItemName: libName.slice(0, 500),
@@ -243,7 +245,7 @@ function parseTimelinesFromXml(
       case 'DOMSymbolInstance': {
         if (!currentFrame) break;
         const libName = attrs.libraryItemName?.trim();
-        if (!libName) break;
+        if (!libName) throw new Error('Unresolved symbol in FLA structure');
         const firstFrame = parseIntNonNeg(attrs.firstFrame);
         const lastFrame = parseIntNonNeg(attrs.lastFrame);
         const instanceName = attrs.name?.trim();
@@ -284,18 +286,38 @@ function parseTimelinesFromXml(
     }
   });
 
-  parser.write(xml).close();
+  for (let offset = 0; offset < xml.length; offset += 128 * 1024) {
+    if (offset) await yieldToWorker();
+    signal?.throwIfAborted();
+    parser.write(xml.slice(offset, offset + 128 * 1024));
+    options.progress?.();
+  }
+  parser.close();
   return { timelines, tweenCount, hasActionScript, symbolName, symbolTypeAttr };
 }
 
-/**
- * Single-pass Main-process FLA structure parser (#2728).
- * Reads already-preflighted ZIP entries directly via `saxes` without booting a hidden
- * Chromium `BrowserWindow` or re-scanning via `JSZip`, producing a `FlaStructureIRSchema`-valid IR.
- */
+export interface ActorDisplaySource {
+  readonly roots: readonly string[];
+  readonly xml: ReadonlyMap<string, string>;
+}
+
+interface ParseOptions {
+  roots?: readonly string[];
+  xml?: Map<string, string>;
+  progress?: () => void;
+}
+
+/** Collect selected XML in the parser worker for the existing display-list adapter. */
+export async function parseActorArchive(preflight: FlaPreflightResult, roots?: readonly string[], progress?: () => void) {
+  const xml = roots?.length ? new Map<string, string>() : undefined;
+  const ir = await parseFlaStructureSinglePass(preflight, undefined, { roots, xml, progress });
+  return { ir, actorSource: roots && xml ? { roots, xml } : undefined, rssBytes: process.memoryUsage.rss() };
+}
+
 export async function parseFlaStructureSinglePass(
   preflight: FlaPreflightResult,
   signal?: AbortSignal,
+  options: ParseOptions = {},
 ): Promise<FlaStructureIR> {
   signal?.throwIfAborted();
   const entryMap = new Map<string, FlaArchiveEntry>();
@@ -344,8 +366,8 @@ export async function parseFlaStructureSinglePass(
   const bitmapIdByName = new Map<string, string>();
   const soundIdByName = new Map<string, string>();
 
-  const domParser = new SaxesParser({ xmlns: false });
-  domParser.on('opentag', (node) => {
+  options.xml?.set(domEntry.name, domXml);
+  const mainParsed = await parseTimelinesFromXml(domXml, preflight.sha256, bitmapIdByName, soundIdByName, options, signal, (node) => {
     const attrs = node.attributes as Record<string, string | undefined>;
     switch (node.name) {
       case 'DOMDocument': {
@@ -431,9 +453,6 @@ export async function parseFlaStructureSinglePass(
         break;
     }
   });
-  domParser.write(domXml).close();
-
-  const mainParsed = parseTimelinesFromXml(domXml, preflight.sha256, bitmapIdByName, soundIdByName);
   const symbolTimelines: Array<{
     name: string;
     symbolType: 'graphic' | 'movieclip' | 'button';
@@ -470,11 +489,30 @@ export async function parseFlaStructureSinglePass(
     }
   }
 
-  for (const { entry, href } of symbolCandidates) {
+  // Follow nested placements on every exposure of the selected poses. An unresolved
+  // alias requires the full compatibility parser, never a partial actor.
+  const pending = options.roots?.length ? [] as typeof symbolCandidates : symbolCandidates;
+  const queued = new Set<FlaArchiveEntry>();
+  const enqueue = (name: string) => {
+    const href = name + '.xml';
+    const entry = entryMap.get(normalizeEntryKey('LIBRARY/' + href));
+    if (!entry) throw new Error('Unresolved actor symbol: ' + name);
+    if (queued.has(entry)) return;
+    queued.add(entry);
+    pending.push({ entry, href });
+  };
+  for (const root of options.roots ?? []) enqueue(root);
+  for (const { entry, href } of pending) {
     signal?.throwIfAborted();
     const xml = await readFlaArchiveEntryTextAsync(preflight.bytes, entry);
+    options.xml?.set(entry.name, xml);
     const defaultSymName = href.replace(/\.xml$/iu, '');
-    const symParsed = parseTimelinesFromXml(xml, `${preflight.sha256}:sym:${defaultSymName}`, bitmapIdByName, soundIdByName);
+    const symParsed = await parseTimelinesFromXml(xml, `${preflight.sha256}:sym:${defaultSymName}`, bitmapIdByName, soundIdByName, options, signal);
+    if (options.roots?.length) {
+      for (const timeline of symParsed.timelines) for (const layer of timeline.layers) {
+        for (const frame of layer.frames) for (const instance of frame.symbolInstances) enqueue(instance.libraryItemName);
+      }
+    }
     const symName = symParsed.symbolName ?? defaultSymName;
     const symbolType = xflDefinitionSymbolType(symParsed.symbolTypeAttr);
     if (symbolType === 'movieclip') {
@@ -558,11 +596,7 @@ export async function parseFlaStructureSinglePass(
       basename: preflight.basename,
       byteLength: preflight.byteLength,
       sha256: preflight.sha256,
-      parser: {
-        package: FLA_PARSER_PACKAGE,
-        entrypoint: FLA_PARSER_ENTRYPOINT,
-        commit: FLA_PARSER_COMMIT,
-      },
+      parser: { package: 'saxes', entrypoint: 'parseFlaStructureSinglePass' },
     },
     document: {
       width,
@@ -578,8 +612,8 @@ export async function parseFlaStructureSinglePass(
     compatibility: [
       {
         feature: 'single-pass-structure',
-        status: 'exact',
-        reason: 'Parsed in-process from preflighted archive entries without hidden parser window.',
+        status: 'degraded',
+        reason: options.roots?.length ? 'Selected poses and their dependencies only.' : 'Structure summary only. Media and effects require the display adapter.',
       },
       ...(totalHasActionScript
         ? [{

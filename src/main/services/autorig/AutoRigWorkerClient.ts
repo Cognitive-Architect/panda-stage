@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 export class AutoRigWorkerFailure extends Error {}
 
 /** One outstanding request per worker. Exit without a reply is always a failure. */
-export function awaitAutoRigWorker<T>(worker: Worker, signal?: AbortSignal): Promise<T> {
+export function awaitAutoRigWorker<T>(worker: Worker, signal?: AbortSignal, onProgress?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const cleanup = () => {
       clearTimeout(timeout);
@@ -17,7 +17,8 @@ export function awaitAutoRigWorker<T>(worker: Worker, signal?: AbortSignal): Pro
       reject(signal!.reason);
       void worker.terminate();
     };
-    const reply = (message: { ok: boolean; result: T; error?: string }) => {
+    const reply = (message: { ok: boolean; result: T; error?: string; progress?: true }) => {
+      if (message.progress) return onProgress?.();
       cleanup();
       if (message.ok) resolve(message.result);
       else reject(new Error(message.error ?? '自动绑定后台计算失败。'));
@@ -31,7 +32,7 @@ export function awaitAutoRigWorker<T>(worker: Worker, signal?: AbortSignal): Pro
       fail(new Error('自动绑定后台计算超时，请重试。'));
       void worker.terminate();
     }, 120_000);
-    worker.once('message', reply).once('error', fail).once('messageerror', fail).once('exit', exit);
+    worker.on('message', reply).once('error', fail).once('messageerror', fail).once('exit', exit);
     if (signal?.aborted) cancel();
     else signal?.addEventListener('abort', cancel, { once: true });
   });
@@ -62,7 +63,7 @@ type Tasks = typeof compute;
 export async function runAutoRigTask<K extends keyof Tasks>(
   kind: K,
   args: Parameters<Tasks[K]>,
-  options: { signal?: AbortSignal; disabled?: boolean; transferList?: ArrayBuffer[] } = {},
+  options: { signal?: AbortSignal; disabled?: boolean; onProgress?: () => void; transferList?: ArrayBuffer[] } = {},
 ): Promise<Awaited<ReturnType<Tasks[K]>>> {
   options.signal?.throwIfAborted();
   // Vitest runs TS sources. Both compiled layouts emit a standalone worker.
@@ -76,7 +77,7 @@ export async function runAutoRigTask<K extends keyof Tasks>(
     throw new AutoRigWorkerFailure(error instanceof Error ? error.message : String(error));
   }
   try {
-    const result = await awaitAutoRigWorker<Awaited<ReturnType<Tasks[K]>>>(worker, options.signal);
+    const result = await awaitAutoRigWorker<Awaited<ReturnType<Tasks[K]>>>(worker, options.signal, options.onProgress);
     if (idle) void worker.terminate();
     else {
       const timer = setTimeout(() => {

@@ -59,7 +59,7 @@ import {
   runExclusiveFlaSessionCommit,
   stripFlaExtension,
 } from './fla-commit-primitives';
-import type { FlaGraphicDefinitionFrameBatch } from './FlaPartPreviewService';
+import type { ActorDrawingOptions, FlaGraphicDefinitionFrameBatch } from './FlaPartPreviewService';
 import {
   FlaPartPreviewService,
   isGraphicPlaybackRangeRepresentable,
@@ -526,7 +526,7 @@ export class FlaGraphicInstanceCommitService {
 
   async commit(
     rawRequest: unknown,
-    options?: { readonly sampleSingleHeldFrameZero?: boolean },
+    options?: ActorDrawingOptions,
   ): Promise<FlaGraphicInstanceCommitResponse> {
     let request: FlaGraphicInstanceCommitRequest;
     try {

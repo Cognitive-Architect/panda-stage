@@ -264,6 +264,7 @@ async function parseArchive(
   operation: 'catalog' | 'preview',
   execution?: FlaStaticSnapshotDisplaySourceExecution,
   prevalidatedEntries?: readonly FlaArchiveEntry[],
+  actorSource?: import('./fla-single-pass-structure').ActorDisplaySource,
 ): Promise<{ ok: true; archive: ParsedArchive } | { ok: false; code: FlaStaticSnapshotPreviewErrorCode; message: string }> {
   if (bytes.byteLength > MAX_SOURCE_BYTES) {
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'FLA source exceeds the byte limit' };
@@ -310,7 +311,7 @@ async function parseArchive(
   }
   let docXml: string;
   try {
-    docXml = await readFlaArchiveEntryTextAsync(bytes, docDocEntry, MAX_XML_BYTES);
+    docXml = actorSource?.xml.get(docDocEntry.name) ?? await readFlaArchiveEntryTextAsync(bytes, docDocEntry, MAX_XML_BYTES);
   } catch (error) {
     return {
       ok: false,
@@ -325,12 +326,13 @@ async function parseArchive(
   let hasActionScript = false;
   for (const entry of entries) {
     if (!/^LIBRARY\//i.test(entry.name) || !/\.xml$/i.test(entry.name)) continue;
+    if (actorSource && !actorSource.xml.has(entry.name)) continue;
     if (entry.uncompressedSize > MAX_XML_BYTES) {
       return { ok: false, code: 'BUDGET_EXCEEDED', message: `LIBRARY entry too large: ${entry.name}` };
     }
     let xml: string;
     try {
-      xml = await readFlaArchiveEntryTextAsync(bytes, entry, MAX_XML_BYTES);
+      xml = actorSource?.xml.get(entry.name) ?? await readFlaArchiveEntryTextAsync(bytes, entry, MAX_XML_BYTES);
     } catch (error) {
       return {
         ok: false,
@@ -2773,8 +2775,9 @@ export async function prepareFlaStaticSnapshotDisplaySource(
   execution?: FlaStaticSnapshotDisplaySourceExecution,
   prevalidatedEntries?: readonly FlaArchiveEntry[],
   inspectDrawing?: string,
+  actorSource?: import('./fla-single-pass-structure').ActorDisplaySource,
 ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult> {
-  const archive = await parseArchive(bytes, operation, execution, prevalidatedEntries);
+  const archive = await parseArchive(bytes, operation, execution, prevalidatedEntries, actorSource);
   if (!archive.ok) return archive;
   const adaptStartedAt = startFlaProfile();
   const adapted = await displaySourceFromArchive(archive.archive, execution, inspectDrawing);
@@ -3357,6 +3360,11 @@ export async function buildSvgForRenderTarget(
   preparedDisplaySource?: FlaStaticSnapshotDisplaySource,
   options?: {
     readonly observeDisplayList?: (displayList: FlaResolvedDisplayList) => void;
+    readonly retainResolvedFrame?: (frame: {
+      displayList: FlaResolvedDisplayList;
+      shapeBlocks: ReadonlyMap<string, string>;
+      staticTextBlocks: ReadonlyMap<string, FlaStaticTextDescriptor>;
+    }) => void;
     readonly prepareBitmapMedia?: (references: ReadonlySet<string>) => Promise<FlaStaticSnapshotBitmapMediaLookup>;
     readonly isolatedAddress?: string;
     readonly symbolVisibility?: FlaSymbolVisibility;
@@ -3379,6 +3387,7 @@ export async function buildSvgForRenderTarget(
   const resolved = resolveTargetDisplayList(source, target, options?.isolatedAddress);
   if (!resolved.ok) return resolved;
   options?.observeDisplayList?.(resolved.displayList);
+  options?.retainResolvedFrame?.(resolved);
   finishFlaProfile('fla.preview.display-list-resolve', resolveStartedAt, details);
   const selectedMediaLookup = options?.prepareBitmapMedia
     ? await options.prepareBitmapMedia(collectFlaResolvedBitmapReferences(resolved.displayList, resolved.shapeBlocks))

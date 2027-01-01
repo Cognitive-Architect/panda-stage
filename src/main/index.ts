@@ -1289,6 +1289,7 @@ async function initialize(): Promise<void> {
         sha256,
         originalSourceSha256: session.originalSourceSha256 ?? sha256,
         archiveEntries: session.archiveEntries,
+        actorSource: session.actorSource,
         media: session.ir.media,
         loadMedia: session.loadMedia,
         hydrateMedia: session.hydrateMedia,

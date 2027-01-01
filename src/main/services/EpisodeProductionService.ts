@@ -1147,6 +1147,8 @@ export class EpisodeProductionService {
         assertAccess();
         progress.phase = '装配 ' + row.name;
         const actor = await assembleT01Actor({ ...this.services, ...row, cacheOwner: owner, faceLibraryPath: sheet.faceLibraryPath,
+          expressionNames: [...new Set(sheet.shots.flatMap(shot => shot.actors.flatMap(placement =>
+            placement.role === row.role && placement.expression ? [placement.expression] : [])))],
           projectRoot: path.join(staging, randomUUID() + '.pandastage'), assertSourceAccess: assertProductionSource });
         assertAccess();
         for (const asset of actor.project.assets) {

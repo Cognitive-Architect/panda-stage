@@ -1,4 +1,5 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -157,6 +158,8 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     const preflight = await preflightFlaBytesAsync({ bytes, basename: 'hero.fla', sourcePath: flaPath }, new AbortController().signal);
     const ir = await parseFlaStructureSinglePass(preflight, new AbortController().signal);
     const validated = FlaStructureIRSchema.parse(ir);
+    expect(validated.source.parser).toEqual({ package: 'saxes', entrypoint: 'parseFlaStructureSinglePass' });
+    expect(validated.compatibility).toContainEqual(expect.objectContaining({ feature: 'single-pass-structure', status: 'degraded' }));
     expect(validated.document.width).toBe(1280);
     expect(validated.document.height).toBe(720);
     expect(validated.document.frameRate).toBe(24);
@@ -187,6 +190,9 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       '<path d="M 10 10 L 90 10 L 90 70 L 10 70 Z" fill="#ffddcc" stroke="#221100" stroke-width="2"/>' +
       '<path d="M 30 30 L 60 30 L 45 50 Z" fill="#cc3333"/>' +
       '</svg>';
+    for (const invalid of ['M0 0 Z 1', 'M0 0 L4', 'M0 0 A1 2 3', 'M0 0 @']) {
+      expect(compileFlaShapeIrFromSvg('<svg><path d="' + invalid + '"/></svg>')).toBeUndefined();
+    }
     const ir = compileFlaShapeIrFromSvg(svg);
     expect(ir).toBeDefined();
     expect(ir!.viewBox).toEqual({ x: 0, y: 0, width: 120, height: 80 });
@@ -259,6 +265,73 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     });
     expect(third.sourceSha256).not.toBe(first.sourceSha256);
     expect(exprCache.getStats().archiveParses).toBe(2);
+  });
+
+  it('limits the actor session to the selected poses and their nested dependencies', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-pose-'));
+    tempDirs.push(dir);
+    const source = path.join(dir, 'poses.fla');
+    const zip = await JSZip.loadAsync(await buildSampleFlaBytes({
+      symbols: [{ name: 'stand' }, { name: 'arm' }, { name: 'unrelated' }],
+    }));
+    const root = await zip.file('LIBRARY/stand.xml')!.async('string');
+    zip.file('LIBRARY/stand.xml', root.replace('<elements>', '<elements><DOMSymbolInstance libraryItemName="arm" symbolType="graphic"/>'));
+    await writeFile(source, await zip.generateAsync({ type: 'uint8array' }));
+    const service = new FlaImportService({ cancel: vi.fn() } as unknown as FlaParserWindowManager);
+    const inspection = await service.inspectSource(source, 'pose', undefined, undefined, undefined,
+      { singlePassStructure: true, actorSymbols: ['stand'] });
+    if (!inspection.ok) throw Error(inspection.error.message);
+    expect(inspection.ir.symbolTimelines?.map(item => item.name)).toEqual(['stand', 'arm']);
+    expect([...(service.getSession(inspection.sessionId)?.actorSource?.xml.keys() ?? [])])
+      .toEqual(['DOMDocument.xml', 'LIBRARY/stand.xml', 'LIBRARY/arm.xml']);
+    service.releaseSession(inspection.sessionId);
+    zip.file('LIBRARY/stand.xml', root.replace('<elements>', '<elements><DOMBitmapInstance libraryItemName="gone.png"/>'));
+    const preflight = await preflightFlaBytesAsync({ bytes: await zip.generateAsync({ type: 'uint8array' }), basename: 'poses.fla' });
+    await expect(parseFlaStructureSinglePass(preflight)).rejects.toThrow('Unresolved bitmap');
+  });
+
+  it('recovers either expression library in memory and separates a new symbol by geometry in either path order', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-mouth-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'unknown.fla');
+    const zip = new JSZip();
+    const shape = (color: string, edges: string) => '<DOMShape><fills><FillStyle index="1"><SolidColor color="' +
+      color + '"/></FillStyle></fills><edges><Edge fillStyle1="1" edges="' + edges + '"/></edges></DOMShape>';
+    const eyes = shape('#222222', '!0 0|2000 0|2000 600|0 600|0 0');
+    const nose = shape('#777777', '!850 1200|1150 1200|1150 1420|850 1420|850 1200');
+    const jaw = shape('#AAAAAA', '!800 2020|1200 2020|1200 2100|800 2100|800 2020');
+    const open = shape('#CC0000', '!400 1500|1600 1500|1600 1900|400 1900|400 1500');
+    const closed = shape('#000000', '!400 1650|1600 1650|1600 1730|400 1730|400 1650');
+    zip.file('DOMDocument.xml', '<DOMDocument><symbols><Include href="Smile.xml"/></symbols></DOMDocument>');
+    zip.file('LIBRARY/Smile.xml', '<DOMSymbolItem name="Smile" symbolType="graphic"><timeline><DOMTimeline name="Smile">' +
+      '<layers><DOMLayer name="L"><frames><DOMFrame index="0" duration="5"><elements>' + closed + jaw + eyes + nose +
+      '</elements></DOMFrame><DOMFrame index="5"><elements>' + eyes + nose + open + jaw +
+      '</elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>');
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    const size = bytes.length - 22 + 12;
+    bytes.writeUInt32LE(bytes.readUInt32LE(size) + 54, size);
+    await writeFile(file, bytes);
+    const rasterizer = createResvgFlaRasterizer();
+    const spy = vi.spyOn(rasterizer, 'rasterize');
+    const cache = new SharedExpressionLibraryCache();
+    const core = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer });
+    expect(core.sourceSha256).toBe(createHash('sha256').update(bytes).digest('hex'));
+    expect(core.missing).toEqual([]);
+    const [rest, opened, brows] = spy.mock.calls.map(([call]) => call.svg);
+    expect(rest).toContain('#000000');
+    expect(opened).toContain('#CC0000');
+    for (const svg of [rest, opened]) expect(svg).not.toMatch(/#777777|#AAAAAA/u);
+    expect(brows).toContain('#777777');
+    expect(brows).not.toContain('#CC0000');
+    const extra = await new SharedExpressionLibraryCache().loadExtraExpressions({
+      extraFaceLibraryPath: file, names: ['Smile', 'missing'], rasterizer,
+    });
+    expect(extra.images.Smile?.sha256).toBe(core.images.Smile?.sha256);
+    expect(extra.missing).toEqual(['missing']);
+    expect(await readFile(file)).toEqual(bytes);
+    bytes.writeUInt32LE(bytes.readUInt32LE(size) + 1, size);
+    await writeFile(file, bytes);
+    await expect(cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer })).rejects.toMatchObject({ code: 'MALFORMED_ARCHIVE' });
   });
 
   it('rejects transformed/non-path SVGs in compileFlaShapeIrFromSvg and classifies omitted MovieClip placements + ActionScript in single-pass structure', async () => {

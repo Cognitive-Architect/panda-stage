@@ -115,6 +115,7 @@ export interface FlaStaticSnapshotSource {
   originalSourceSha256?: string;
   /** Main-owned preflight-validated ZIP entries bound to `bytes` (R003). */
   archiveEntries?: readonly FlaArchiveEntry[];
+  actorSource?: import('./fla-single-pass-structure').ActorDisplaySource;
   /** Main-owned bitmap metadata or legacy decoded inspection media. */
   media?: FlaInspectionIR['media'];
   loadMedia?: () => Promise<FlaInspectionIR['media']>;
@@ -308,7 +309,7 @@ export class FlaStaticSnapshotRenderSession {
       return { ok: true, source: cached.source, xmlByteLength: cached.xmlByteLength };
     }
     if (cached) this.preparedDisplaySources.delete(sessionId);
-    const shaHit = allowCache ? this.preparedBySha256.get(source.sha256) : undefined;
+    const shaHit = allowCache && !source.actorSource ? this.preparedBySha256.get(source.sha256) : undefined;
     if (shaHit) {
       this.preparedBySha256.delete(source.sha256);
       this.preparedBySha256.set(source.sha256, shaHit);
@@ -332,6 +333,8 @@ export class FlaStaticSnapshotRenderSession {
       operation,
       execution,
       source.archiveEntries,
+      undefined,
+      source.actorSource,
     );
     if (!prepared.ok) {
       finishFlaProfile('fla.snapshot.prepared-source.cache-miss', cacheStartedAt, {
@@ -356,6 +359,8 @@ export class FlaStaticSnapshotRenderSession {
         source: prepared.source,
         xmlByteLength: prepared.xmlByteLength,
       });
+      // Pose-scoped XML must never stand in for a complete source or a different selection.
+      if (source.actorSource) return prepared;
       while (this.preparedBySha256.size >= MAX_CACHED_DISPLAY_SOURCES) {
         const oldestSha = this.preparedBySha256.keys().next().value;
         if (oldestSha === undefined) break;
@@ -401,7 +406,7 @@ export class FlaStaticSnapshotRenderSession {
     const cached = this.preparedDisplaySources.get(sessionId);
     const cacheHit = Boolean(
       (cached && cached.sourceSha256 === source.sha256 && cached.sourceBytes === source.bytes) ||
-      this.preparedBySha256.has(source.sha256),
+      (!source.actorSource && this.preparedBySha256.has(source.sha256)),
     );
     const prepared = await this.getPreparedDisplaySource(
       sessionId,

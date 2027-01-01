@@ -61,6 +61,7 @@ export interface FlaAssetCommitSession {
   sourceBytes?: Uint8Array;
   /** Main-owned preflight-validated ZIP entries bound to `sourceBytes` (R003). */
   archiveEntries?: readonly FlaArchiveEntry[];
+  actorSource?: import('./fla-single-pass-structure').ActorDisplaySource;
 }
 
 export interface FlaAssetCommitProjectSnapshot {

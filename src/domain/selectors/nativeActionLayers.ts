@@ -6,6 +6,7 @@ import type { AdaptivePartsCharacter, BakedCharacterAction, NativeFaceFrameOffse
 import { faceCenterFromAnchor } from '../services/actorFaceCalibration';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { nativeActionFaceFromVisual } from './nativeActionFace';
+import { classifyActorPoseBuckets } from '../fla-shape-ir';
 import { nativeFaceRegion } from './nativeFaceRegion';
 import type { LayerVisualPart, LayerVisualParts } from './visualParts';
 
@@ -13,7 +14,11 @@ const translation = (tx: number, ty: number): AffineMatrix2D => ({ a: 1, b: 0, c
 const idOf = (part: LayerVisualPart) => 'characterPartId' in part.source ? part.source.characterPartId : undefined;
 
 type Graphic = EvaluatedFlaGraphicVisual;
-type Split = { behind: Graphic; front?: Graphic };
+type Split = {
+  behind: Graphic[];
+  front: Graphic[];
+  counts: { backStaticCount: number; dynamicCount: number; frontOccluderCount: number };
+};
 const splitCache = new WeakMap<Graphic, Map<string, Split>>();
 
 
@@ -35,7 +40,7 @@ function sliceVisual(graphic: Graphic, layers: Row[]): Graphic {
 
 // Retain neutral parent transforms on both sides. A mask, opacity group or
 // blend that needs its backdrop must never become two independent composites.
-function splitAtFace(graphic: Graphic, target: Path, replace: boolean, hide: Path[]): Split | undefined {
+export function prepareNativeActionLayers(graphic: Graphic, target: Path, replace = false, hide: Path[] = []): Split | undefined {
   const cache = splitCache.get(graphic);
   const key = JSON.stringify([target, replace, hide]);
   const hit = cache?.get(key);
@@ -67,7 +72,30 @@ function splitAtFace(graphic: Graphic, target: Path, replace: boolean, hide: Pat
     if (after.length) front.push({ ...layer, nodes: after });
   }
   if (!found || unsafe || front.some(row => row.nodes.some(blendsWithBackdrop))) return;
-  const split = { behind: sliceVisual(graphic, back), ...(front.length && { front: sliceVisual(graphic, front) }) };
+  // Split only contiguous runs. A raised hand may sit between two static
+  // foreground layers. Never move it in front of the nearer one.
+  const rows = [...back, ...front].map((row, drawOrder) => ({
+    row, drawOrder, partId: String(drawOrder), displayName: row.name, visible: true,
+  }));
+  const buckets = classifyActorPoseBuckets(rows, { facePartId: String(back.length - 1) });
+  const dynamic = new Set(buckets.dynamic);
+  const runs = (slice: typeof rows) => {
+    if (slice.some(({ row }) => row.nodes.some(blendsWithBackdrop))) {
+      return [sliceVisual(graphic, slice.map(item => item.row))];
+    }
+    const groups: { dynamic: boolean; rows: Row[] }[] = [];
+    for (const item of slice) {
+      const moves = dynamic.has(item);
+      if (groups.at(-1)?.dynamic !== moves) groups.push({ dynamic: moves, rows: [] });
+      groups.at(-1)!.rows.push(item.row);
+    }
+    return groups.map(group => sliceVisual(graphic, group.rows));
+  };
+  const split = {
+    behind: runs(rows.slice(0, back.length)), front: runs(rows.slice(back.length)),
+    counts: { backStaticCount: buckets.backStatic.length, dynamicCount: buckets.dynamic.length,
+      frontOccluderCount: buckets.frontOccluders.length },
+  };
   if (cache) cache.set(key, split);
   else splitCache.set(graphic, new Map([[key, split]]));
   return split;
@@ -217,7 +245,7 @@ export function projectNativeActionFace(
         graphic.layers?.some(row => /^(五官|表情)$/u.test(row.name) &&
           row.nodes.some(node => !hide.some(path => sameNodePath(path, node.path))))) return;
     }
-    const split = splitAtFace(graphic, target, replace, hide);
+    const split = prepareNativeActionLayers(graphic, target, replace, hide);
     if (!split) return;
     const originalPart = action.parts[0]!;
     // A head binding belongs to a particular exposure. Never guess paths in
@@ -253,8 +281,9 @@ export function projectNativeActionFace(
       });
     }
     const controlsAtHead = move ? overlays.map(part => ({ ...part, imageTransform: multiply(move, part.imageTransform) })) : overlays;
-    return [...pieces(split.behind, 'back'), ...controlsAtHead,
-      ...(split.front ? pieces(split.front, 'front') : [])]
+    const drawRuns = (runs: Graphic[], slot: string) => runs.flatMap((visual, index) =>
+      pieces(visual, runs.length === 1 ? slot : slot + index + '-'));
+    return [...drawRuns(split.behind, 'back'), ...controlsAtHead, ...drawRuns(split.front, 'front')]
       .map((part, drawOrder) => ({ ...part, drawOrder }));
   }
 }
