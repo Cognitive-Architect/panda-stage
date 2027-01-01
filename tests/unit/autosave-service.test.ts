@@ -1,5 +1,7 @@
+import { mkdtempSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../src/domain';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import {
@@ -13,7 +15,8 @@ import { migrateProject } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotService } from '../../src/domain/services/ShotService';
 
-const PROJECT_ROOT = path.resolve('projects', 'autosave.pandastage');
+const PROJECT_ROOT = mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'autosave-owner-'));
+afterAll(() => rmdirSync(PROJECT_ROOT));
 
 function project(name: string): Project {
   return migrateProject({ ...structuredClone(exampleProject), name });
@@ -575,6 +578,7 @@ describe('AutosaveService', () => {
       new Set(),
       undefined, // no checkpoint returned by this historical mock
       undefined, // no editor context supplied
+      base,
     );
 
     // Second session tick passes ONLY B1 -> rotates B1 without touching historical A.
@@ -592,6 +596,7 @@ describe('AutosaveService', () => {
       new Set([b1Name]),
       undefined, // no checkpoint returned by this historical mock
       undefined, // no editor context supplied
+      base,
     );
     expect(service.getSessionWrittenRecoveryFileNames(PROJECT_ROOT)).toEqual(
       new Set([b2Name]),
@@ -635,7 +640,7 @@ describe('AutosaveService', () => {
     await service.stop(PROJECT_ROOT);
     expect(writeSessionRecovery).toHaveBeenNthCalledWith(
       3, PROJECT_ROOT, expect.objectContaining({ name: 'Restored A' }),
-      new Set([b2Name]), undefined, undefined,
+      new Set([b2Name]), undefined, undefined, base,
     );
   });
 
@@ -740,6 +745,7 @@ describe('AutosaveService', () => {
       new Set([b1Name, b2Name]),
       undefined, // no checkpoint returned by this historical mock
       undefined, // no editor context supplied
+      base,
     );
     expect(service.getSessionWrittenRecoveryFileNames(PROJECT_ROOT)).toEqual(
       new Set([b3Name]),

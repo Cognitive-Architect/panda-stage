@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { DesktopScriptInputSchema } from './structured-script-input';
 import { GenesisAdaptationUpdateRequestSchema, GenesisSceneOverridesSchema } from './genesis-script-api';
 
+const maxShots = 128;
 const key = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
 const note = z.string().trim().min(1).max(2000);
 const reference = z.discriminatedUnion('kind', [
@@ -26,6 +27,11 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
   authorizationRefs: z.array(note).max(128),
   deliveryChecks: z.array(note).max(32),
   update: GenesisAdaptationUpdateRequestSchema.optional(),
+  shotOrder: z.array(key).min(2).max(maxShots).optional(),
+  moveOccurrence: z.strictObject({
+    shotKey: key, referenceKey: key, expectedOrder: z.array(z.uuid()).min(1).max(2048),
+    beforeOccurrenceId: z.uuid().nullable(),
+  }).optional(),
   expectedSourceOperationId: z.uuid().nullable().optional(),
   shots: z.array(z.strictObject({
     key, fidelity: z.enum(['script-cast', 'storyboard-dialogue', 'director', 'structured']),
@@ -35,7 +41,7 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     targetShotId: z.uuid().nullable().optional(),
     references: z.array(reference).max(128).refine(distinct, 'Duplicate reference key.').optional(),
     requirements: z.array(requirement).max(128).refine(distinct, 'Duplicate requirement key.').optional(),
-  })).min(1).max(128).refine(distinct, 'Duplicate shot key.'),
+  })).min(1).max(maxShots).refine(distinct, 'Duplicate shot key.'),
   previewShotKey: key.optional(),
 }).superRefine((sheet, ctx) => {
   if (sheet.operation === 'update' && (!sheet.update || sheet.expectedSourceOperationId === undefined))
@@ -47,6 +53,19 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     if (row.targetShotId === undefined)
       ctx.addIssue({ code: 'custom', path: ['shots', index, 'targetShotId'], message: 'Choose exact saved Shot ID or null for new.' });
   });
+  if (sheet.shotOrder) {
+    const keys = new Set(sheet.shots.map(row => row.key));
+    if (sheet.operation !== 'update' || new Set(sheet.shotOrder).size !== sheet.shotOrder.length ||
+        sheet.shotOrder.some(key => !keys.has(key)))
+      ctx.addIssue({ code: 'custom', path: ['shotOrder'], message: 'Order uses distinct keys from this update.' });
+  }
+  if (sheet.moveOccurrence) {
+    const move = sheet.moveOccurrence;
+    const shot = sheet.shots.find(row => row.key === move.shotKey);
+    const ref = shot?.references?.find(row => row.key === move.referenceKey);
+    if (sheet.operation !== 'update' || ref?.kind !== 'occurrence' || ref.shotId !== shot?.targetShotId)
+      ctx.addIssue({ code: 'custom', path: ['moveOccurrence'], message: 'Move requires an exact editorial occurrence of the submitted shot.' });
+  }
   if (sheet.shots.reduce((length, row) => length + row.script.length + 5, 0) > 96_000)
     ctx.addIssue({ code: 'custom', path: ['shots'], message: 'Combined script exceeds 96,000-character limit.' });
   if (sheet.previewShotKey && !sheet.shots.some(row => row.key === sheet.previewShotKey))

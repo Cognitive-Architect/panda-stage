@@ -38,17 +38,18 @@ export const OrdinaryPopShakeRecordSchema = z.strictObject({
 export type OrdinaryPopShakeRecord = z.infer<typeof OrdinaryPopShakeRecordSchema>;
 
 /** Bounded native relative transform composition. Discrete visibility needs an explicit conflict side. */
-export const OrdinaryPositionCompositionSchema = z.strictObject({
-  firstLayerId: z.uuid(), secondLayerId: z.uuid(),
+export const ordinaryPositionCompositionFor = <T extends z.ZodType>(layerId: T) => z.strictObject({
+  firstLayerId: layerId, secondLayerId: layerId,
   startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative(), secondStartFrame: z.int().nonnegative().optional(), targetStartFrame: z.int().nonnegative(),
   mode: z.enum(['override', 'add', 'blend', 'off']), weight: z.number().min(0).max(1).optional(),
   visibilityConflict: z.enum(['first', 'second']).optional(),
-}).refine(row => (row.firstLayerId !== row.secondLayerId ||
+}).refine(row => (('firstLayerId' in row && 'secondLayerId' in row && row.firstLayerId !== row.secondLayerId) ||
     (row.secondStartFrame !== undefined && (row.secondStartFrame > row.endFrame ||
       row.secondStartFrame + (row.endFrame - row.startFrame) < row.startFrame))) && row.endFrame > row.startFrame &&
   row.endFrame - row.startFrame <= 96 && (row.mode === 'blend' ? row.weight !== undefined : row.weight === undefined) &&
   (row.visibilityConflict === undefined || row.mode === 'add' || row.mode === 'blend'),
 'Select bounded 2–97 frame source ranges (disjoint on the same layer) and a weight only for blend.');
+export const OrdinaryPositionCompositionSchema = ordinaryPositionCompositionFor(z.uuid());
 export type OrdinaryPositionComposition = z.infer<typeof OrdinaryPositionCompositionSchema>;
 
 export const OrdinaryPositionRangeRetimeSchema = z.strictObject({
@@ -76,8 +77,8 @@ const NativeGroupShift = {
   mode: z.enum(['follow', 'fixed', 'independent']),
   offsetFrames: z.int().min(-1000).max(1000).optional(),
 };
-const GazeGroupInput = z.strictObject({
-  layerId: z.uuid(), targetLayerId: z.uuid(), originPartId: z.uuid(),
+const gazeGroupInputFor = <T extends z.ZodType>(layerId: T) => z.strictObject({
+  layerId, targetLayerId: layerId, originPartId: z.uuid(),
   eyePartIds: z.array(z.uuid()).max(24), headPartIds: z.array(z.uuid()).min(1).max(24),
   headStartFrame: z.int().nonnegative(), endFrame: z.int().positive(), leadFrames: z.int().min(0).max(24),
   eyeTravel: z.number().min(0).max(200), headTravel: z.number().min(0).max(200),
@@ -85,14 +86,15 @@ const GazeGroupInput = z.strictObject({
   covered: z.array(z.strictObject({ fromFrame: z.int().nonnegative(), toFrame: z.int().positive() })).max(24).optional(),
 }).refine(row => new Set([...row.eyePartIds, ...row.headPartIds]).size === row.eyePartIds.length + row.headPartIds.length);
 const GripPoint = z.strictObject({ layerId: z.uuid(), partId: z.string().min(1), x: z.number().min(0).max(1), y: z.number().min(0).max(1) });
-export const NativeGroupMemberSchema = z.discriminatedUnion('kind', [
+const nativeGroupMemberFor = <T extends z.ZodType>(layerId: T) => z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('generated-catch'), layerId: z.uuid(), expectedReceipt: z.hash('sha256'),
     ...NativeGroupShift, gripPoints: z.strictObject({ handPoint: GripPoint, propPoint: GripPoint }).optional() }),
   z.strictObject({ kind: z.literal('listener-expression'), layerId: z.uuid(), beginEventId: z.uuid(),
     expectedReceipt: z.hash('sha256'), ...NativeGroupShift }),
   // This is a new explicit native gaze plan, not inference/retiming of older unowned keys.
-  z.strictObject({ kind: z.literal('new-gaze'), gaze: GazeGroupInput, ...NativeGroupShift }),
+  z.strictObject({ kind: z.literal('new-gaze'), gaze: gazeGroupInputFor(layerId), ...NativeGroupShift }),
 ]).refine(row => row.mode === 'independent' ? row.offsetFrames !== undefined : row.offsetFrames === undefined);
+export const NativeGroupMemberSchema = nativeGroupMemberFor(z.uuid());
 export const NativeCameraGroupSchema = z.strictObject({
   expectedReceipt: z.hash('sha256'), expectedKeys: z.array(ShotCameraKeySchema).min(1).max(128)
     .refine(keys => keys.every((key, index) => key.timeMs > 0 && (!index || key.timeMs > keys[index - 1]!.timeMs))),
@@ -101,16 +103,19 @@ export const NativeCameraGroupSchema = z.strictObject({
 export type NativeCameraGroup = z.infer<typeof NativeCameraGroupSchema>;
 export type NativeGroupMember = z.infer<typeof NativeGroupMemberSchema>;
 
+// Two separately parsed references to the same target still name a single track.
+const layerKey = (row: object) => 'layerId' in row ? JSON.stringify(row.layerId) : undefined;
+
 /** One bounded set of explicit native root-position ranges in the same source
  * clock. Different offsets stagger the group; a single entry can be nudged. */
-export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
+export const ordinaryPositionGroupRetimeFor = <T extends z.ZodType>(layerId: T) => z.strictObject({
   sequenceId: z.uuid().optional(), occurrenceId: z.uuid().optional(),
   startMs: z.int().nonnegative(), endMs: z.int().positive(),
   protectedRanges: z.array(z.strictObject({ startMs: z.int().nonnegative(), endMs: z.int().positive() })
     .refine(range => range.endMs > range.startMs)).max(100).optional(),
   soundGroup: z.strictObject({
     eventMapping: z.literal('selected-key').optional(),
-    anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']), timeMs: z.int().nonnegative() }),
+    anchor: z.strictObject({ layerId, property: z.enum(['transform.offsetX', 'transform.offsetY']), timeMs: z.int().nonnegative() }),
     clips: z.array(z.strictObject({ expected: AudioClipSchema, mode: z.enum(['follow', 'fixed', 'independent']),
       deltaMs: z.int().optional() }).refine(row => row.mode === 'independent' ? row.deltaMs !== undefined : row.deltaMs === undefined)).max(16)
       .refine(rows => rows.every(row => row.expected.role === 'sfx') && new Set(rows.map(row => row.expected.id)).size === rows.length),
@@ -124,14 +129,14 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
   }).refine(group => group.clips.length + group.markers.length > 0 &&
     (group.markerPolicies ?? []).every(policy => group.markers.some(marker => marker.id === policy.id))).optional(),
   nativeGroup: z.strictObject({
-    anchor: z.strictObject({ layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
+    anchor: z.strictObject({ layerId, property: z.enum(['transform.offsetX', 'transform.offsetY']),
       timeMs: z.int().nonnegative(), eventMapping: z.literal('selected-key').optional() }).optional(),
-    members: z.array(NativeGroupMemberSchema).max(8).refine(rows =>
-      new Set(rows.map(row => row.kind === 'new-gaze' ? row.gaze.layerId : row.layerId)).size === rows.length),
+    members: z.array(nativeGroupMemberFor(layerId)).max(8).refine(rows =>
+      new Set(rows.map(row => layerKey(row.kind === 'new-gaze' ? row.gaze : row))).size === rows.length),
     camera: NativeCameraGroupSchema.optional(),
   }).refine(group => group.members.length + Number(!!group.camera) > 0 && group.members.length + Number(!!group.camera) <= 8).optional(),
   entries: z.array(z.strictObject({
-    layerId: z.uuid(), property: z.enum(['transform.offsetX', 'transform.offsetY']),
+    layerId, property: z.enum(['transform.offsetX', 'transform.offsetY']),
     expectedKeys: z.array(AnimationKeySchema).min(2).max(100).refine(keys =>
       keys.every((key, i) => i === 0 || key.timeMs > keys[i - 1]!.timeMs)),
     mode: z.enum(['follow', 'fixed', 'independent']).optional(),
@@ -139,5 +144,6 @@ export const OrdinaryPositionGroupRetimeSchema = z.strictObject({
     frames: z.int().positive().max(1000).optional(),
   }).refine(row => row.mode !== 'fixed' || (row.offsetFrames === 0 && row.frames === undefined))).min(1).max(24),
 }).refine(input => input.startMs < input.endMs && !!input.sequenceId === !!input.occurrenceId &&
-  new Set(input.entries.map(entry => entry.layerId + ':' + entry.property)).size === input.entries.length);
+  new Set(input.entries.map(entry => layerKey(entry) + ':' + entry.property)).size === input.entries.length);
+export const OrdinaryPositionGroupRetimeSchema = ordinaryPositionGroupRetimeFor(z.uuid());
 export type OrdinaryPositionGroupRetime = z.infer<typeof OrdinaryPositionGroupRetimeSchema>;

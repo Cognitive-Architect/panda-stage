@@ -100,11 +100,21 @@ describe('incremental session recovery', () => {
     // breaks hardlink sharing and project.json subsequently changes elsewhere.
     const copy = path.join(parent, 'copied.pandastage');
     await cp(root, copy, { recursive: true });
-    await projects.save(copy, { ...formal, name: 'Later independent formal edit' }, 0);
     const copiedPath = path.join(copy, 'recovery', path.basename(latest.recoveryFilePath));
-    const copied = await new RecoveryService().restore(copy, copiedPath, formal.id);
+    const copiedRecoveryReader = new RecoveryService();
+    const copied = await copiedRecoveryReader.restore(copy, copiedPath, formal.id);
     expect(copied.project).toEqual(latest.project);
     expect(copied.editingContext).toEqual(latest.editingContext);
+    const { project: changed } = await projects.save(copy, { ...formal, name: 'Later independent formal edit' }, 0);
+    const historical = (await copiedRecoveryReader.detectLatest(copy, changed))!;
+    expect(historical).toMatchObject({ staleAgainstFormal: true, protectedVersion: true, editingContext: latest.editingContext });
+    const preserved = await copiedRecoveryReader.readProtectedCopy({
+      ...historical.protectedVersions![0]!, snapshotSha256: historical.protectedVersions![0]!.snapshotSha256!,
+      projectRoot: copy, projectId: formal.id, parentDirectory: parent, projectName: 'Conflict',
+      operationId: '60000000-0000-4000-8000-000000000088', action: 'copy',
+    }, changed);
+    expect(preserved).toEqual(latest.project);
+    await expect(copiedRecoveryReader.restore(copy, copiedPath, formal.id)).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
 
     // A different process' unpublished companion is not owned by a cleanup
     // for this receipt, and a partial cleanup retries only this exact nonce.

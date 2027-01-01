@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -1097,14 +1099,17 @@ describe('EditorShell project session integration', () => {
     expect(markup).toContain('忽略会保留快照');
   });
 
-  it('immediately syncs restored adoption snapshot before a rapid follow-up edit and explicit save against real AutosaveService (#1611 R10)', async () => {
+  it('immediately syncs restored adoption snapshot before a rapid follow-up edit and explicit save against real AutosaveService (#1611 R10)', async ({ onTestFinished }) => {
+    const projectRoot = realpathSync.native(mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'editor-session-')));
+    onTestFinished(() => rmdirSync(projectRoot));
     const recoveredProject = migrateProject({
       ...structuredClone(exampleProject),
       name: 'Recovered Snapshot A',
     });
     const recoveryCandidate: RecoveryCandidate = {
       ...candidate(recoveredProject),
-      recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
+      projectRoot,
+      recoveryFilePath: `${projectRoot}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
     };
     const store = new EditorProjectStore();
     const autosave = new AutosaveService({
@@ -1151,7 +1156,7 @@ describe('EditorShell project session integration', () => {
       recoveryApi: {
         restore: vi.fn(async () => {
           const adoptionToken = autosave.issueRestoreAdoptionToken(
-            PROJECT_ROOT,
+            projectRoot,
             recoveryCandidate,
           );
           return {
@@ -1187,7 +1192,7 @@ describe('EditorShell project session integration', () => {
       },
     });
 
-    await session.switchProject(PROJECT_ROOT);
+    await session.switchProject(projectRoot);
     const restored = await session.restoreRecovery();
     expect(restored.ok).toBe(true);
 
