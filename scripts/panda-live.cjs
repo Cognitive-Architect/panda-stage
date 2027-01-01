@@ -870,7 +870,7 @@ async function deliverImages(data, folder) {
 
 const storyboardHelp = {
   name: 'observe.storyboard', limit: 12, requiresImageDir: true,
-  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode, qaByShot:{shotId:{reviewedKeys?,exceptions?}}. Supply only keys already reviewed from a prior manifest. Matching Shots skip capture; this is not a delivery check. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
+  parameters: 'session, expectedRevision, shotIds (1–12) or projectPage:{offset?,limit?} (ordered, limit 1–12); optional sampleLimit (2–12), frameIndexesByShot (1–12 exact frames per selected Shot), output, region, cameraMode, qaByShot:{shotId:{reviewedKeys?,review?:{key,verdict,notes?},exceptions?}}. Use eventOverview:true for one ranked event per Shot; repeat the whole request at the current revision, passing only actual reviews. Supply only keys already reviewed from a prior manifest. Matching Shots skip capture; this is not a delivery check. One exact frame per selected Shot across 2–12 Shots also produces a labelled overview PNG and missing-frame retry receipt.',
 };
 const htmlEscape = value => String(value).replace(/[&<>"']/gu, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -946,7 +946,7 @@ async function runStoryboard(descriptor, input, folder) {
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
   const validIds = ids => Array.isArray(ids) && ids.length <= storyboardHelp.limit &&
     new Set(ids).size === ids.length && ids.every(id => typeof id === 'string' && uuid.test(id));
-  if (!folder || !session || typeof session.sessionId !== 'string' || !uuid.test(session.sessionId) ||
+  if (!session || typeof session.sessionId !== 'string' || !uuid.test(session.sessionId) ||
       typeof session.projectId !== 'string' || !uuid.test(session.projectId) || !Number.isSafeInteger(session.instanceId) ||
       !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !Number.isInteger(sampleLimit) || sampleLimit < 2 || sampleLimit > 12 ||
       !frameIndexesByShot || typeof frameIndexesByShot !== 'object' || Array.isArray(frameIndexesByShot)) {
@@ -989,17 +989,56 @@ async function runStoryboard(descriptor, input, folder) {
       indexes.some(index => !Number.isSafeInteger(index) || index < 0))) {
     throw new Error('Invalid exact frames for the requested Shot page.');
   }
+  // Dispatch a single authorized request for the whole ordered sheet. The CLI
+  // never reopens a caller-supplied manifest or trusts a caller's image paths.
+  let batch;
+  if (shotIds.length > 1 && shotIds.every(id => frameIndexesByShot[id]?.length === 1 ||
+      ((!folder || input.eventOverview === true) && !frameIndexesByShot[id]))) {
+    const [first, ...storyboard] = shotIds.map(shotId => ({ shotId, frameIndex: frameIndexesByShot[shotId]?.[0],
+      qa: qaByShot?.[shotId] }));
+    const response = await command(descriptor, 'observe.frames', {
+      session, expectedRevision, jobId: randomUUID(), shotId: first.shotId, qa: first.qa, storyboard,
+      samples: first.frameIndex === undefined ? { kind: 'milestones', limit: 2 } : { kind: 'frames', frameIndexes: [first.frameIndex] },
+      output, region, cameraMode,
+    }, 93_000);
+    if (!response.ok) {
+      if (!folder || response.code !== 'UNAVAILABLE' || response.message !== 'Batch storyboard unavailable.') return response;
+    } else {
+      batch = response.data;
+      if (batch.kind !== 'storyboard' || batch.session?.sessionId !== session.sessionId ||
+          batch.session.projectId !== session.projectId || batch.session.instanceId !== session.instanceId ||
+          batch.revision !== expectedRevision || batch.shots?.length !== shotIds.length ||
+          !batch.shots.every((row, i) => row.shotId === shotIds[i] && Number.isSafeInteger(row.frameIndex) &&
+            row.frameIndex >= 0 && (!frameIndexesByShot[row.shotId] || frameIndexesByShot[row.shotId][0] === row.frameIndex))) {
+        throw new Error('No same-version batch storyboard receipt.');
+      }
+      if (!folder && !batch.overviewPngBase64) return { ok: false, code: 'UNAVAILABLE',
+        message: 'Inline composition unavailable; retry with --image-dir for original frames.' };
+      if (!folder) return { ok: true, data: { ...batch, shots: batch.shots.map(row => ({
+        shotId: row.shotId, name: row.name, index: row.index, frameIndex: row.frameIndex, reasons: row.reasons,
+        jobId: row.jobId, snapshotId: row.snapshotId, status: row.status, qa: row.qa,
+      })) } };
+    }
+  }
+  if (!folder) throw new Error('Inline storyboard requires 2–12 shots with one exact frame or ranked event each.');
   const dir = await fs.mkdtemp(path.join(path.resolve(folder), 'panda-storyboard-'));
   const shots = [];
   let count = 0;
   for (const shotId of shotIds) {
-    const jobId = randomUUID();
-    const frameIndexes = Object.hasOwn(frameIndexesByShot, shotId) ? frameIndexesByShot[shotId] : undefined;
+    const slot = batch?.shots[shots.length];
+    const jobId = slot?.jobId ?? randomUUID();
+    const frameIndexes = slot ? [slot.frameIndex] : Object.hasOwn(frameIndexesByShot, shotId) ? frameIndexesByShot[shotId] : undefined;
     const samples = frameIndexes ? { kind: 'frames', frameIndexes } : { kind: 'milestones', limit: sampleLimit };
     const record = { shotId, ...shotDetails?.get(shotId), jobId, status: 'failed', samples, frames: [] };
     shots.push(record);
     try {
-      let current = await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
+      if (slot) {
+        Object.assign(record, { index: slot.index, name: slot.name, qa: slot.qa, capturedRevision: slot.capturedRevision,
+          reused: slot.status === 'reused' });
+        if (slot.status === 'pending') throw new Error(slot.message || 'Frame pending');
+      }
+      let current = slot ? { ok: true, data: { ...slot, status: 'completed', projectId: session.projectId,
+        instanceId: session.instanceId, revision: expectedRevision } } : await command(descriptor, 'observe.frames', { session, expectedRevision, shotId, jobId,
         ...(qaByShot && Object.hasOwn(qaByShot, shotId) ? { qa: qaByShot[shotId] } : {}),
         samples, ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}),
       });
@@ -1022,7 +1061,7 @@ async function runStoryboard(descriptor, input, folder) {
       const data = current.data;
       if (data.status === 'completed' && data.jobId === jobId && data.shotId === shotId &&
           data.projectId === session.projectId && data.instanceId === session.instanceId && data.revision === expectedRevision &&
-          data.qa && qaByShot && Object.hasOwn(qaByShot, shotId)) {
+          !slot && data.qa && qaByShot && Object.hasOwn(qaByShot, shotId)) {
         record.qa = data.qa;
         if (data.delivery === 'review-reuse' && data.qa.pendingCount === 0) {
           record.status = 'review-reuse';
@@ -1049,7 +1088,7 @@ async function runStoryboard(descriptor, input, folder) {
         count++;
         record.frames.push({ file, shotTimeMs: frame.shotTimeMs, frameIndex: frame.frameIndex, state: frame.state,
           width: frame.width, height: frame.height,
-          reasons: data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
+          reasons: slot?.reasons ?? data.milestones?.find(item => item.timeMs === frame.shotTimeMs)?.reasons ?? [] });
       }
       if (data.renderSettings) record.renderSettings = data.renderSettings;
       if (data.captureRegion) record.captureRegion = data.captureRegion;
@@ -1067,8 +1106,8 @@ async function runStoryboard(descriptor, input, folder) {
   if (page && shots.some(shot => ['REVISION_CONFLICT', 'STALE_SESSION'].includes(shot.code))) {
     page = { ...page, nextOffset: null, interrupted: true };
   }
-  const reusedShots = shots.filter(shot => shot.status === 'review-reuse').length;
-  const exactOverview = !reusedShots && shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
+  const reusedShots = shots.filter(shot => shot.reused || shot.status === 'review-reuse').length;
+  const exactOverview = (batch || !reusedShots) && shots.length > 1 && shots.every(shot => shot.samples.kind === 'frames' && shot.samples.frameIndexes.length === 1);
   const cells = exactOverview ? shots.map(shot => {
     const frameIndex = shot.samples.frameIndexes[0];
     const frame = shot.frames.find(item => item.frameIndex === frameIndex);
@@ -1081,16 +1120,22 @@ async function runStoryboard(descriptor, input, folder) {
         !shot.frames.some(frame => frame.frameIndex === index))
       .map(frameIndex => ({ shotId: shot.shotId, frameIndex })) : []);
   const retryShots = [...new Set(missing.map(item => item.shotId))];
-  const retry = missing.length ? { session, expectedRevision, shotIds: retryShots,
+  const retry = missing.length && batch ? { session, expectedRevision, shotIds, frameIndexesByShot:
+    Object.fromEntries(shots.map(shot => [shot.shotId, shot.samples.frameIndexes])), qaByShot, output, region, cameraMode }
+    : missing.length ? { session, expectedRevision, shotIds: retryShots,
     frameIndexesByShot: Object.fromEntries(retryShots.map(shotId =>
       [shotId, missing.filter(item => item.shotId === shotId).map(item => item.frameIndex)])),
     ...(qaByShot && { qaByShot: Object.fromEntries(retryShots.filter(id => Object.hasOwn(qaByShot, id))
       .map(id => [id, qaByShot[id]])) }),
     ...(output ? { output } : {}), ...(region ? { region } : {}), ...(cameraMode ? { cameraMode } : {}) } : undefined;
-  const overview = cells ? { ...await composeStoryboardOverview(dir, cells), cells } : undefined;
+  let overview;
+  if (cells && batch?.overviewPngBase64 && missing.length === batch.pendingCount) {
+    await fs.writeFile(path.join(dir, 'overview.png'), Buffer.from(batch.overviewPngBase64, 'base64'), { flag: 'wx' });
+    overview = { status: 'completed', file: 'overview.png', columns: Math.min(3, cells.length), rows: Math.ceil(cells.length / 3), cells };
+  } else if (cells) overview = { ...await composeStoryboardOverview(dir, cells), cells };
   const allSucceeded = shots.every(shot => shot.status === 'completed' || shot.status === 'review-reuse') && (!overview || overview.status === 'completed');
   const manifest = { projectId: session.projectId, instanceId: session.instanceId, revision: expectedRevision,
-    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), shots, ...(overview ? { overview } : {}), ...(retry ? { retry, retryGuidance: 'Retry only while the exact session and revision remain current. Otherwise start a new overview; never merge different revisions.' } : {}) };
+    cameraMode: cameraMode ?? 'static', ...(output ? { output } : {}), ...(region ? { region } : {}), ...(page ? { page } : {}), ...(batch && { qaByShot }), shots, ...(overview ? { overview } : {}), ...(retry ? { retry, retryGuidance: 'Retry only while the exact session and revision remain current. Otherwise start a new overview; never merge different revisions.' } : {}) };
   await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { flag: 'wx' });
   const markup = shots.map((shot, index) => `<section><h2>Shot ${(shot.index ?? index) + 1} · ${htmlEscape(shot.name ?? shot.shotId)}</h2>
     ${shot.status === 'completed' ? '' : `<p>${htmlEscape(shot.status)}: ${htmlEscape(shot.message ?? '')}</p>`}
@@ -1100,12 +1145,18 @@ async function runStoryboard(descriptor, input, folder) {
   await fs.writeFile(indexPath, '<!doctype html><meta charset="utf-8"><title>Panda Stage Storyboard</title>' +
     '<style>body{font:15px system-ui;background:#16181d;color:#eee;padding:16px} .frames{display:flex;flex-wrap:wrap;gap:12px} figure{margin:0 0 12px} img{width:300px;max-width:100%;display:block}</style>' +
     `<h1>Storyboard · revision ${expectedRevision}</h1>${overview?.file ? '<p><a href="overview.png">Overview PNG</a></p>' : overview ? '<p>' + htmlEscape(overview.message) + '</p>' : ''}${retry ? '<p>Missing exact frames: see manifest.json retry receipt. Retry at this same revision only.</p>' : ''}${markup}`, { flag: 'wx' });
+  const reviewParamsPath = batch && path.join(dir, 'review.json');
+  if (reviewParamsPath) await fs.writeFile(reviewParamsPath, JSON.stringify({ session, expectedRevision, shotIds,
+    frameIndexesByShot, eventOverview: input.eventOverview, output, region, cameraMode, qaByShot },
+  null, 2), { flag: 'wx' });
   const capturedQa = shots.filter(shot => shot.status === 'completed' && qaByShot && Object.hasOwn(qaByShot, shot.shotId));
   const repeatFetchCount = capturedQa.every(shot => Number.isInteger(shot.qa?.repeatFetchCount))
     ? capturedQa.reduce((sum, shot) => sum + shot.qa.repeatFetchCount, 0) : null;
   return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count,
-    ...(qaByShot ? { reusedShots, repeatFetchCount, overviewReadyMs: Math.round(performance.now() - started), fullReviewMs: null,
-      aiObservationCount: 0, pendingShots: shots.filter(shot => shot.status !== 'review-reuse').map(shot => shot.shotId) } : {}),
+    ...(batch || qaByShot ? { reusedShots, repeatFetchCount: batch?.repeatFetchCount ?? repeatFetchCount,
+      ...(batch && { capturedCount: batch.capturedCount, engineOverviewMs: batch.overviewReadyMs, reviewParamsPath }),
+      overviewReadyMs: Math.round(performance.now() - started), fullReviewMs: null,
+      aiObservationCount: 0, pendingShots: shots.filter(shot => shot.status !== 'review-reuse' && (!batch || shot.status !== 'completed' || shot.qa?.pendingCount)).map(shot => shot.shotId) } : {}),
     allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
 }
 

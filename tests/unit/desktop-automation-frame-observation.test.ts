@@ -279,6 +279,106 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, project, false, () => epoch);
   });
 
+  it('keeps six current storyboard slots, refreshes L20, fills a missing PNG and rejects interrupted capture', async () => {
+    const base = buildProject();
+    const shots = ['L08', 'L17', 'L20', 'L28', 'L40', 'L49'].map(name => ({
+      ...base.shots[0]!, name, id: randomUUID(), backgroundLayerId: null, layers: [], timelineEvents: [], audioClips: [],
+      dialogues: [{ id: randomUUID(), speakerType: 'narrator', startMs: 0, endMs: 1500, text: name,
+        subtitleStyleId: base.subtitleStyles[0]!.id }],
+    }));
+    const project = ProjectSchema.parse({ ...base, shots, assets: [], characters: [], voiceProfiles: [] });
+    let epoch = 'renderer-1';
+    await fixture(async ({ request, observation, root, renderer, replaceSnapshot, renders }) => {
+      const original = renderer.renderFrame.bind(renderer);
+      renderer.renderFrame = async input => {
+        const frame = await original(input);
+        return { ...frame, pngBytes: encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(255) }) };
+      };
+      const rows = shots.map(({ id }) => ({ shotId: id, frameIndex: project.fps,
+        qa: { reviewedKeys: [] } as NonNullable<DesktopFrameObservationCommand['qa']> }));
+      const run = (expectedRevision = 8, denied = false) => observation.requestStoryboard({ ...request, layerIds: undefined,
+        jobId: randomUUID(), expectedRevision, shotId: rows[0]!.shotId, qa: rows[0]!.qa,
+        samples: { kind: 'frames', frameIndexes: [project.fps] }, storyboard: rows.slice(1) }, root, undefined,
+        async () => denied ? { ok: false, code: 'PAUSED', message: 'Paused during capture' } : undefined);
+      const first = data(await run());
+      expect(first).toMatchObject({ capturedCount: 6, reusedCount: 0, pendingCount: 0, fullReviewMs: null, aiObservationCount: 0 });
+      expect(Buffer.from(String(first.overviewPngBase64), 'base64').readUInt32BE(16)).toBe(1152);
+      type Receipt = { qa: { keys: string[] }; frames: { path: string }[] };
+      (first.shots as Receipt[]).forEach((shot, i) => { rows[i]!.qa.reviewedKeys = shot.qa.keys; });
+      expect(new Set(rows.map(row => row.qa.reviewedKeys![0])).size).toBe(6);
+      rows[1]!.qa.review = { key: rows[1]!.qa.reviewedKeys![0]!, verdict: 'suspect' };
+      expect(await run(8, true)).toMatchObject({ ok: false, code: 'PAUSED' });
+      delete rows[1]!.qa.review;
+      rows[4]!.qa.review = { key: rows[4]!.qa.reviewedKeys![0]!, verdict: 'suspect' };
+      const edit = structuredClone(project);
+      edit.shots[2]!.dialogues[0]!.text = '改字';
+      replaceSnapshot(edit);
+      const delta = data(await run(9));
+      expect(delta).toMatchObject({ capturedCount: 1, reusedCount: 5, pendingCount: 0, repeatFetchCount: 0 });
+      expect(renders).toHaveLength(7);
+      expect((delta.shots as Receipt[]).map((row, i) => row.qa.keys[0] === rows[i]!.qa.reviewedKeys![0]))
+        .toEqual([true, true, false, true, true, true]);
+      expect((delta.shots as Receipt[])[1]!.qa).not.toHaveProperty('verdict.verdict');
+      expect((delta.shots as Receipt[])[4]!.qa).toMatchObject({ verdict: { verdict: 'suspect' }, followUp: {
+        automaticEdit: false, original: { name: 'observe.frames', shotId: rows[4]!.shotId, expectedRevision: 9 },
+        adjacentWithAudio: { name: 'observe.clip', expectedRevision: 9 } } });
+      await rm((delta.shots as Receipt[])[4]!.frames[0]!.path);
+      const capture = renderer.renderFrame;
+      renderer.renderFrame = async () => { throw new Error('Transiently missing'); };
+      const hole = data(await run(9));
+      expect(hole).toMatchObject({ capturedCount: 0, reusedCount: 5, pendingCount: 1 });
+      expect((hole.shots as Receipt[])[4]).toMatchObject({ status: 'pending', frames: [], qa: { keys: [], pendingCount: 1 } });
+      renderer.renderFrame = capture;
+      const retry = data(await run(9));
+      expect(retry).toMatchObject({ capturedCount: 1, reusedCount: 5, pendingCount: 0 });
+      expect(renders).toHaveLength(8);
+      const short = structuredClone(edit);
+      short.shots[2]!.dialogues = [];
+      short.shots[2]!.durationMs = frameTimeMs(short.fps, short.fps);
+      replaceSnapshot(ProjectSchema.parse(short));
+      const shortened = data(await run(10));
+      expect(shortened).toMatchObject({ pendingCount: 1, reusedCount: 5, capturedCount: 0 });
+      expect((shortened.shots as Receipt[])[2]).toMatchObject({ frameIndex: project.fps, status: 'pending', frames: [], qa: { keys: [] } });
+      expect(shortened.overviewPngBase64).toBeTruthy();
+      expect(renders).toHaveLength(8);
+      epoch = 'renderer-2';
+      renderer.renderFrame = async input => { replaceSnapshot(project); return original(input); };
+      expect(await run(10)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('invalidates a storyboard exception after a physical asset swap with unchanged project metadata', async () => {
+    const base = buildProject();
+    const png = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+    const asset = { ...base.assets.find(row => row.id === IDS.assetBg)!, relativePath: 'assets/still.png',
+      sha256: createHash('sha256').update(png).digest('hex'), width: 2, height: 2 };
+    const original = base.shots[0]!;
+    const shot = { ...original, id: secondShotId, layers: [original.layers.find(layer => layer.source.kind === 'asset')!],
+      timelineEvents: [], dialogues: [], audioClips: [] };
+    const project = ProjectSchema.parse({ ...base, assets: [asset], characters: [], voiceProfiles: [],
+      shots: [shot, { ...shot, id: IDS.shot, layers: [], backgroundLayerId: null }] });
+    await fixture(async ({ observation, request, root }) => {
+      await mkdir(path.join(root, 'assets'));
+      const file = path.join(root, 'assets', 'still.png');
+      await writeFile(file, png);
+      const run = async (qa?: DesktopFrameObservationCommand['qa']) => {
+        const batch = data(await observation.requestStoryboard({ ...request, layerIds: undefined, qa,
+          samples: { kind: 'frames', frameIndexes: [1] }, storyboard: [{ shotId: IDS.shot, frameIndex: 1 }] }, root));
+        return (batch.shots as { qa: { inputFingerprint: string; issues: { exceptionId?: string }[] } }[])[0]!.qa;
+      };
+      const { inputFingerprint } = await run();
+      const exception = { id: randomUUID(), issueCode: 'background-edge-gap', directorApproved: true as const,
+        shotId: secondShotId, reason: 'Intentional border', inputFingerprint };
+      const qa = { exceptions: [exception] };
+      expect((await run(qa)).issues.some(issue => issue.exceptionId === exception.id)).toBe(true);
+      await writeFile(file, encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(50) }));
+      const changed = await run(qa);
+      expect(changed.inputFingerprint).not.toBe(inputFingerprint);
+      expect(changed.issues).toContainEqual(expect.objectContaining({ code: 'background-edge-gap' }));
+      expect(changed.issues.every(issue => !issue.exceptionId)).toBe(true);
+    }, false, false, undefined, undefined, project, false, () => 'renderer-1');
+  });
+
   it('rechecks only the affected frames when a dialogue overlap exception is withdrawn', async () => {
     await fixture(async ({ request }) => {
       const project = buildProject();

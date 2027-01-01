@@ -533,8 +533,8 @@ export async function startDesktopAutomation(options: {
   directorReviews?: ReturnType<typeof createDirectorReviewStore>;
   controlledFeedbackBoard?: ControlledFeedbackBoard;
   cliFile: string;
-  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'hasActiveCapture' | 'prepareRecentFrame' | 'discardPreparedFrame' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>
-    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
+  frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestStoryboard' | 'hasActiveCapture' | 'prepareRecentFrame' | 'discardPreparedFrame' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>
+    & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestStoryboard' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
   exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'>>;
   queueReady?: Promise<void>;
@@ -3452,8 +3452,17 @@ export async function startDesktopAutomation(options: {
       if (command.name === 'observe.frames') {
         const frames = options.frameObservation;
         if (!frames) reply(failure('UNAVAILABLE', 'Formal frame observation is unavailable.'));
-        else authorizeProject(readyWindow, command.session, command.expectedRevision, root =>
-          options.exportJobs?.has(command.jobId) ? failure('INVALID_REQUEST', 'This jobId belongs to another command.') : frames.request(command, root));
+        else authorizeProject(readyWindow, command.session, command.expectedRevision, root => {
+          if (options.exportJobs?.has(command.jobId)) return failure('INVALID_REQUEST', 'This jobId belongs to another command.');
+          if (command.storyboard) {
+            if (!frames.requestStoryboard) return failure('UNAVAILABLE', 'Batch storyboard unavailable.');
+            socket.setTimeout(91_000);
+            return frames.requestStoryboard(command, root, () => !socket.destroyed && !readyWindow.isDestroyed(),
+              () => new Promise(resolve => readObservationScope(readyWindow, command.session, command.expectedRevision, scope =>
+                resolve(!scope.ok ? scope : scope.root === root ? undefined : failure('STALE_SESSION', 'The storyboard Project changed.')))));
+          }
+          return frames.request(command, root);
+        });
         return;
       }
       if (command.name === 'series.production') {

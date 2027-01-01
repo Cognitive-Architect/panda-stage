@@ -522,22 +522,34 @@ const IntentBindingShape = {
   source: CreativeIntentSourceSchema,
 };
 
-export const DesktopFrameObservationCommandSchema = z.strictObject({
-  name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: z.union([ObservationSamplesSchema, ObservationSilhouetteWindowSchema, ObservationSequenceSchema]),
-  qa: z.strictObject({
+const StoryboardQa = z.strictObject({
     reviewedKeys: z.array(z.string().regex(/^[a-f0-9]{64}$/u)).max(MAX_OBSERVATION_SAMPLES).optional(),
     exceptions: z.array(z.strictObject({
       id: z.uuid(), shotId: z.uuid(), issueCode: z.string().min(1).max(64), directorApproved: z.literal(true),
       reason: z.string().trim().min(1).max(256), inputFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
-    })).max(24).optional(),
-  }).optional(),
+      scope: z.enum(['shot', 'character', 'series']).optional(), characterId: z.uuid().optional(), seriesId: z.uuid().optional(),
+    }).refine(value => value.scope === 'character' ? !!value.characterId && !value.seriesId :
+      value.scope === 'series' ? !!value.seriesId && !value.characterId : !value.characterId && !value.seriesId)).max(24).optional(),
+    review: z.strictObject({ key: z.string().regex(/^[a-f0-9]{64}$/u), verdict: z.enum(['pass', 'suspect', 'fail']),
+      notes: z.string().trim().max(256).optional() }).optional(),
+  });
+export const DesktopFrameObservationCommandSchema = z.strictObject({
+  name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: z.union([ObservationSamplesSchema, ObservationSilhouetteWindowSchema, ObservationSequenceSchema]),
+  qa: StoryboardQa.optional(),
+  storyboard: z.array(z.strictObject({ shotId: z.uuid(), frameIndex: TimeMsSchema.optional(),
+    qa: StoryboardQa.optional() })).min(1).max(11).optional(),
   output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   delivery: z.enum(['png', 'geometry']).optional(), reachProbe: ObservationReachProbeSchema.optional(),
   silhouetteProbe: ObservationSilhouetteProbeSchema.optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
-}).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+}).refine(command => !command.storyboard || (
+  !command.layerIds && !command.silhouetteProbe && !command.compareToJobId && !command.reachProbe && !command.delivery &&
+  (command.samples.kind === 'frames' && command.samples.frameIndexes.length === 1 || command.samples.kind === 'milestones') &&
+  new Set([command.shotId, ...command.storyboard.map(row => row.shotId)]).size === command.storyboard.length + 1),
+'Storyboard expects distinct shots, one exact frame or one ranked event per shot.')
+  .refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
   .refine(command => command.samples.kind !== 'sequence' || command.samples.count <= MAX_OBSERVATION_SAMPLES ||
     !(command.delivery === 'geometry' || command.silhouetteProbe || command.compareToJobId),
   'Long sequences require ordinary PNG delivery.')

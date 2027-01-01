@@ -1039,5 +1039,26 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
       session, expectedRevision: 10, shotIds, qaByShot: { [shotIds[0]!]: { reviewedKeys: ['a'.repeat(64)] } },
     }));
     expect(delta.data).toMatchObject({ frameCount: 1, reusedShots: 1, fullReviewMs: null, pendingShots: [shotIds[1]] });
+    const png = (await readFile(pngPath)).toString('base64');
+    const requestStoryboard = vi.fn(async (cmd: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand,
+      _root: string, _connected: () => boolean, reauthorize: () => Promise<unknown>) => {
+      expect(await reauthorize()).toBeUndefined();
+      expect(cmd.storyboard?.map(row => row.shotId)).toEqual(sixShotIds.slice(1));
+      return { ok: true, data: { kind: 'storyboard', session, revision: 10, pendingCount: 0, capturedCount: 1,
+        overviewPngBase64: png, repeatFetchCount: 0, shots: sixShotIds.map((shotId, index) => ({
+          shotId, jobId: randomUUID(), index, frameIndex: index === 1 ? 11 : 12, outputPath: dir,
+          status: index === 2 ? 'captured' : 'reused', qa: { pendingCount: index === 2 ? 1 : 0 },
+          frames: [{ path: pngPath, frameIndex: index === 1 ? 11 : 12, shotTimeMs: 500 }],
+        })) } };
+    });
+    Object.assign(frameObservation, { requestStoryboard });
+    const inline = await run('observe.storyboard', JSON.stringify(exactInputs));
+    expect(inline.data.overviewPngBase64).toBe(png);
+    expect(JSON.stringify(inline)).not.toContain(dir);
+    const full = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(exactInputs));
+    expect(full.data).toMatchObject({ allSucceeded: true, frameCount: 6, capturedCount: 1, reusedShots: 5,
+      pendingShots: [sixShotIds[2]], overviewStatus: 'completed' });
+    expect(JSON.parse(await readFile(full.data.manifestPath, 'utf8')).overview.cells).toHaveLength(6);
+    expect(requestStoryboard).toHaveBeenCalledTimes(2);
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });
