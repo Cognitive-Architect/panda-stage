@@ -34,7 +34,7 @@ import { editorialClock, editorialSequence, editorialView } from '../../domain/s
 
 export type SegmentDecoderProof = { decoder: string; averageVideoBitrateKbps?: number };
 type Adapter = Pick<FFmpegAdapter, 'encodeIndependentMp4Segment' | 'inspectIndependentMp4' | 'joinIndependentMp4Segments'>;
-type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: false; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; editorial?: SegmentEvidenceRow['editorial']; editorialDependencies?: ExportSegmentEvidence['editorialDependencies']; outputSpecKey?: string };
+type Layout = { from: number; count: number; cacheKey: string; legacyKey?: string; name: string; shotId?: string; localStartMs?: number; priority?: boolean; cacheable?: boolean; ineligibleReason?: 'unverified-editorial-transition'; comparisonBasis?: SegmentEvidenceRow['comparisonBasis']; editorial?: SegmentEvidenceRow['editorial']; editorialDependencies?: ExportSegmentEvidence['editorialDependencies']; outputSpecKey?: string };
 type Profile = { width: number; height: number; fps: ExportOutputFps; quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; raw?: boolean; rgb24?: boolean };
 type FailureStage = '分段渲染与编码' | '片段校验' | '片段拼接' | '成轨校验';
 export class IndependentMp4Error extends Error {

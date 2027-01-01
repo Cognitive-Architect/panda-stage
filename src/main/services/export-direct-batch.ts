@@ -163,12 +163,25 @@ export async function planDirectBatchSegments(
   signal?: AbortSignal,
   drawingKeys?: Map<string, string>,
 ): Promise<DirectBatchSegmentPlan[] | undefined> {
-  const { candidate } = input;
+  return planDirectSegmentLayout(input.candidate, frozenVisualInputs(input, [...shots], fontEnvironment),
+    frames, totalFrames, route, encoderIdentity, signal, drawingKeys);
+}
+
+/** Share the segment keys with preflight. Delivery still checks frozen media above and verifies every restored file. */
+export async function planDirectSegmentLayout(
+  candidate: FrozenExportInput['candidate'],
+  visual: ReturnType<typeof frozenVisualInputs>,
+  frames: Iterable<ProjectFrameScheduleEntry>,
+  totalFrames: number,
+  route: string,
+  encoderIdentity: string,
+  signal?: AbortSignal,
+  drawingKeys?: Map<string, string>,
+): Promise<DirectBatchSegmentPlan[] | undefined> {
   const settings = pictureSettings(candidate.renderSettings);
   const fps = settings.fps;
   const gopSize = resolveAdaptiveDirectGopSize(totalFrames, fps);
   const maxGop = fps * 2;
-  const visual = frozenVisualInputs(input, [...shots], fontEnvironment);
   const cacheableAll = !visual.reason;
   const images = cacheableAll ? Object.fromEntries([...visual.images].map(([id, value]) => [id, value.join(':')])) : undefined;
   const assets = drawingKeys && new Map(candidate.project.assets.map(asset => [asset.id, asset]));
