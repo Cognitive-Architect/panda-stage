@@ -28,7 +28,8 @@ function fixture(failure?: string) {
         setTimeout(() => emit({ type: 'segment-failed', segmentIndex, fallbackReason: failure, error: failure }), 0);
       } else {
         queueMicrotask(() => emit({ type: 'segment-done', segmentIndex, hardwareAccelerated, codec,
-          totalFrames: 24, paintedFrames: 24, uniqueFrames: 24, paintMs: 1, encodeMs: 20 }));
+          totalFrames: 24, paintedFrames: 2, uniqueFrames: 2, chunkSizes: [6, 6], paintMs: 1, encodeMs: 20,
+          conversionMs: 2, backpressureMs: 8, flushMs: 4 }));
       }
     }
   });
@@ -74,16 +75,33 @@ describe('direct encoder handoff', () => {
       project: undefined, media: undefined });
     expect(result).toMatchObject({ ok: true, hardwareAccelerated: true });
     expect(attempts.map(a => a[1])).toEqual(Array(3).fill('prefer-hardware'));
-    expect(stats.mock.calls.every(([s]) => s.hardwareAccelerated)).toBe(true);
+    expect(stats.mock.calls).toHaveLength(3);
+    for (const [sample] of stats.mock.calls) {
+      expect(sample).toMatchObject({ hardwareAccelerated: true, frames: 2, encodeMs: 28 });
+      expect(sample.pskipSupported).toBeUndefined();
+    }
+    expect(result).toMatchObject({ conversionMs: 4, backpressureMs: 16, flushMs: 8 });
   });
 
-  it.each(['shot-map-mismatch', 'delivery', 'cancel', 'yield'])('does not demote or resubmit on %s', async reason => {
+  it('keeps acknowledged segments and defers software repair when hardware fails during yield', async () => {
+    const { coordinator, request, attempts } = fixture('encoder-failed');
+    const result = await coordinator.encodeBatch(request, async () => false);
+    expect(result).toMatchObject({ ok: true, streamedCount: 1 });
+    expect(attempts).toHaveLength(2);
+    const resumed = await coordinator.encodeBatch({ ...request, requestId: 'resume',
+      previousRequestId: request.requestId, project: undefined, media: undefined,
+      segments: request.segments.slice(1) }, async () => true);
+    expect(resumed).toMatchObject({ ok: true, streamedCount: 1, hardwareAccelerated: false });
+    expect(attempts.slice(2)).toEqual([[1, 'prefer-software']]);
+  });
+
+  it.each(['shot-map-mismatch', 'delivery', 'cancel'])('does not demote or resubmit on %s', async reason => {
     const { coordinator, request, attempts } = fixture(reason === 'shot-map-mismatch' ? reason : 'encoder-failed');
     const failures = vi.spyOn(EncoderTrackPolicy.prototype, 'recordHardwareFailure');
     await coordinator.encodeBatch(request, async () => {
       if (reason === 'delivery') throw new Error('rejected');
       if (reason === 'cancel') coordinator.cancel(request.jobId);
-      return reason !== 'yield';
+      return true;
     });
     expect(attempts).toHaveLength(2);
     expect(failures).not.toHaveBeenCalled();

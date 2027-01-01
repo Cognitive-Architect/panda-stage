@@ -314,7 +314,7 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
         expect(tightRes.status).toBe('completed');
         expect(retainOverlappedWithBatch2).toBe(false);
 
-        // Main accepts out-of-order deliveries and resumes the undispatched suffix after a foreground turn.
+        // Worker 0 fails during yield. Keep later deliveries and retry only the gaps.
         const streamedDir = path.join(root, 'streamed');
         await mkdir(streamedDir);
         const dispatched: number[][] = [];
@@ -326,13 +326,14 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
             expect(req.streamSegments).toBe(true);
             const encoded = await tightOptions.encodeDirectVideoBatch(req, signal);
             if (!encoded.ok) return encoded;
-            const sent = dispatched.length ? encoded.segments.reverse() : encoded.segments.slice(0, 2).reverse();
+            const sent = dispatched.length ? encoded.segments.reverse() : encoded.segments.slice(1, 3).reverse();
             dispatched.push(sent.map(segment => segment.segmentIndex));
             for (const seg of sent) expect(await accept!(seg)).toBe(dispatched.length > 1);
             return { ...encoded, segments: [], streamedCount: sent.length };
           },
         });
         expect(dispatched).toHaveLength(2);
+        expect(dispatched.flat().sort()).toEqual([0, 1, 2, 3, 4]);
         expect(streamed).toMatchObject({ status: 'completed', totalFrames: 120, closedStarts: [0, 12, 24, 48, 96] });
         expect(await readFile(path.join(root, 'out-streamed.mp4'))).toEqual(Buffer.from(outBytes));
 

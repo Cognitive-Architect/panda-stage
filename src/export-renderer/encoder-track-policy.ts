@@ -21,7 +21,7 @@ export interface WebCodecsH264Candidate {
 interface TrackStats {
   frames: number;
   encodeMs: number;
-  pskipSupported: boolean;
+  pskipSupported?: boolean;
 }
 
 interface ProfileHistory {
@@ -77,7 +77,7 @@ export class EncoderTrackPolicy {
     readonly hardwareAccelerated: boolean;
     readonly frames: number;
     readonly encodeMs: number;
-    readonly pskipSupported: boolean;
+    readonly pskipSupported?: boolean;
   }): void {
     if (sample.frames <= 0 || !Number.isFinite(sample.encodeMs) || sample.encodeMs <= 0) return;
     const history = this.getHistory(sample.env, sample.profileKey);
@@ -86,7 +86,9 @@ export class EncoderTrackPolicy {
       : (history.sw ??= { frames: 0, encodeMs: 0, pskipSupported: sample.pskipSupported });
     bucket.frames += sample.frames;
     bucket.encodeMs += sample.encodeMs;
-    bucket.pskipSupported = bucket.pskipSupported && sample.pskipSupported;
+    if (sample.pskipSupported !== undefined) {
+      bucket.pskipSupported = bucket.pskipSupported !== false && sample.pskipSupported;
+    }
   }
 
   shouldPreferSoftware(env: string, profileKey: string): boolean {
@@ -98,7 +100,7 @@ export class EncoderTrackPolicy {
       const swFps = history.sw.frames / (history.sw.encodeMs / 1000);
       // If SW outperforms HW (or HW broke P-Skip while SW supports P-Skip and is comparable), prefer SW.
       if (swFps > hwFps * 1.05) return true;
-      if (!history.hw.pskipSupported && history.sw.pskipSupported && swFps >= hwFps * 0.85) return true;
+      if (history.hw.pskipSupported === false && history.sw.pskipSupported && swFps >= hwFps * 0.85) return true;
     }
     return false;
   }

@@ -130,6 +130,10 @@ export type DirectBatchWorkerOutMessage =
       readonly discardedPass?: ExportEncodedVideoBatchSegment['discardedPass'];
       readonly paintMs: number;
       readonly encodeMs: number;
+      readonly conversionMs: number;
+      readonly backpressureMs: number;
+      readonly flushMs: number;
+      readonly pskipSupported?: boolean;
       readonly chunks: Uint8Array<ArrayBuffer>;
       readonly chunkSizes: number[];
       readonly chunkFlags: number[];
@@ -271,6 +275,9 @@ async function runVideoEncoderPass(
   paintedFrames: number;
   paintMs: number;
   encodeMs: number;
+  conversionMs: number;
+  backpressureMs: number;
+  flushMs: number;
 }> {
   const canvas = ensureSurface(cfg.width, cfg.height);
   const encodedChunks: Uint8Array[] = [];
@@ -334,6 +341,8 @@ async function runVideoEncoderPass(
   let paintedFrames = 0;
   let paintMs = 0;
   let encodeMs = 0;
+  let conversionMs = 0;
+  let backpressureMs = 0;
 
   // Keep only pictures referenced by a later non-adjacent run and restrict
   // retained GPU snapshots to the existing per-worker raw-frame byte budget.
@@ -406,7 +415,9 @@ async function runVideoEncoderPass(
           try {
             if (painter.tryPaintBitmaps(context, run.model, options, raster)) {
               const isHd = cfg.width >= 1280 || cfg.height >= 720;
+              const conversionStart = performance.now();
               const i420 = raster.toI420(isHd ? 'bt709' : 'bt601');
+              conversionMs += performance.now() - conversionStart;
               if (i420) {
                 try {
                   localFrame = new VideoFrame(i420, {
@@ -446,7 +457,11 @@ async function runVideoEncoderPass(
       const submitCopies = usePSkip ? 1 : run.repeatCount;
       for (let copy = 0; copy < submitCopies; copy++) {
         if (cancelledJobId === jobId || encodeError) break;
-        await waitEncoderBackpressure(encoder);
+        if (encoder.encodeQueueSize >= 8) {
+          const waiting = performance.now();
+          await waitEncoderBackpressure(encoder);
+          backpressureMs += performance.now() - waiting;
+        }
         const encT0 = performance.now();
         const vf = new VideoFrame(retainedFrame ?? localFrame ?? canvas, {
           timestamp: Math.round((encodedIndex * 1_000_000) / cfg.fps),
@@ -476,7 +491,8 @@ async function runVideoEncoderPass(
     }
     const flushT0 = performance.now();
     await encoder.flush().catch(error => { throw encoderFailure(error); });
-    encodeMs += performance.now() - flushT0;
+    const flushMs = performance.now() - flushT0;
+    encodeMs += flushMs;
     if (encodeError) throw encoderFailure(encodeError);
     if (hasTimestampReordering) {
       throw Object.assign(
@@ -497,8 +513,8 @@ async function runVideoEncoderPass(
       chunkFlags,
       chunkRepeatCounts,
       paintedFrames,
-      paintMs,
-      encodeMs,
+      paintMs: Math.max(0, paintMs - conversionMs),
+      encodeMs, conversionMs, backpressureMs, flushMs,
     };
   } finally {
     motionScene?.dispose();
@@ -667,6 +683,9 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         }))));
       } catch { expands = false; }
     }
+    const discarded = tryPSkip && !expands ? {
+      conversionMs: pass.conversionMs, backpressureMs: pass.backpressureMs, flushMs: pass.flushMs,
+    } : undefined;
     let discardedPass: ExportEncodedVideoBatchSegment['discardedPass'];
     if (tryPSkip && !expands) {
       discardedPass = { paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
@@ -687,6 +706,10 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       ...(discardedPass && { discardedPass }),
       paintMs: pass.paintMs + (discardedPass?.paintMs ?? 0),
       encodeMs: pass.encodeMs + (discardedPass?.encodeMs ?? 0),
+      conversionMs: pass.conversionMs + (discarded?.conversionMs ?? 0),
+      backpressureMs: pass.backpressureMs + (discarded?.backpressureMs ?? 0),
+      flushMs: pass.flushMs + (discarded?.flushMs ?? 0),
+      ...(tryPSkip ? { pskipSupported: expands } : !avccSupportsPSkip ? { pskipSupported: false } : {}),
       chunks: packedChunks,
       chunkSizes: pass.chunkSizes,
       chunkFlags: pass.chunkFlags,

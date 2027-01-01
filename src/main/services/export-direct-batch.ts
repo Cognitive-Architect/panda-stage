@@ -709,6 +709,7 @@ export async function runDirectWebCodecsBatch(options: {
   let saveAndRetainMs = 0;
   let saveOverlapMs = 0;
   let queueWaitMs = 0;
+  let conversionMs = 0, backpressureMs = 0, flushMs = 0;
   let batchTailWaitMs = 0;
   const fallbackSegments: Array<{
     readonly segmentIndex: number;
@@ -971,7 +972,19 @@ export async function runDirectWebCodecsBatch(options: {
       if (batchResult.ok) {
         const count = streamed.size + batchResult.segments.length + (batchResult.unsupportedSegments?.length ?? 0);
         if ((yielding || (streaming && batchResult.unsupportedSegments?.length)) && count > 0 && count < sliceSpecs.length) {
-          sliceSpecs.length = count;
+          // A failed worker can leave a hole before a later acknowledged
+          // segment. Partition by actual delivery, keeping the remaining
+          // scheduling order, rather than assuming a completed prefix.
+          const returned = new Set([...streamed,
+            ...batchResult.segments.map(s => s.segmentIndex),
+            ...(batchResult.unsupportedSegments ?? []).map(s => s.segmentIndex)]);
+          const complete = sliceSpecs.filter(s => returned.has(s.segmentIndex));
+          if (complete.length !== count) failure ??= 'unexpected-segment';
+          else {
+            const deferred = sliceSpecs.filter(s => !returned.has(s.segmentIndex));
+            missingSpecs.splice(batchStart, sliceSpecs.length, ...complete, ...deferred);
+            sliceSpecs.splice(0, sliceSpecs.length, ...complete);
+          }
         }
         if ((batchResult.streamedCount ?? 0) !== streamed.size || count !== sliceSpecs.length ||
             (streamed.size > 0 && sliceSpecs.filter(spec => streamed.has(spec.segmentIndex)).length !== streamed.size)) failure ??= 'missing-batch-segment';
@@ -1034,6 +1047,9 @@ export async function runDirectWebCodecsBatch(options: {
         paintMs += batchResult.paintMs;
         encodeMs += batchResult.encodeMs;
         queueWaitMs += batchResult.queueWaitMs ?? 0;
+        conversionMs += batchResult.conversionMs ?? 0;
+        backpressureMs += batchResult.backpressureMs ?? 0;
+        flushMs += batchResult.flushMs ?? 0;
         batchTailWaitMs += batchResult.tailWaitMs ?? 0;
 
         const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
@@ -1214,6 +1230,10 @@ export async function runDirectWebCodecsBatch(options: {
       // Discarded-pass time is already included in the total worker figures.
       ...(fallbackSegments.length && { directFallbackMs: Math.round(fallbackMs) }),
       directWorkerPaintSumMs: Math.round(paintMs),
+      directWorkerConversionSumMs: Math.round(conversionMs),
+      directWorkerBackpressureSumMs: Math.round(backpressureMs),
+      directWorkerSubmitSumMs: Math.round(Math.max(0, encodeMs - flushMs)),
+      directWorkerFlushSumMs: Math.round(flushMs),
       directWorkerEncodeSumMs: Math.round(encodeMs),
       directDiscardedPaintSumMs: Math.round(discardedPaintMs),
       directDiscardedEncodeSumMs: Math.round(discardedEncodeMs),

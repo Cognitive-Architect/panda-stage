@@ -692,11 +692,12 @@ it('retries an incompatible encoded hold as ordinary CFR within that GOP, withou
     frameIndex, timeMs: 0, shotId: shot.id, shotLocalTimeMs: 0,
   }));
   const long = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 0, frames: frames(5) } });
-  expect(long).toMatchObject({ type: 'segment-done', totalFrames: 5,
+  expect(long).toMatchObject({ type: 'segment-done', totalFrames: 5, pskipSupported: false,
+    backpressureMs: expect.any(Number), conversionMs: expect.any(Number), flushMs: expect.any(Number),
     chunkRepeatCounts: [1, 1, 1, 1, 1], paintedFrames: 1, discardedPass: { paintedFrames: 1 } });
   expect(submitted).toEqual([[0], [0, 41667, 83333, 125000, 166667]]);
   const short = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 1, frames: frames(4) } });
-  expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, chunkRepeatCounts: [4], paintedFrames: 1 });
+  expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, pskipSupported: true, chunkRepeatCounts: [4], paintedFrames: 1 });
   expect(short).not.toHaveProperty('discardedPass');
   expect(submitted.at(-1)).toEqual([0]);
 

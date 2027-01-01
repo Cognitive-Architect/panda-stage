@@ -373,6 +373,7 @@ export class DirectBatchCoordinator {
     const unsupportedSegments: Array<{ segmentIndex: number; reason: string }> = [];
     let totalPaintMs = 0;
     let totalEncodeMs = 0;
+    let conversionMs = 0, backpressureMs = 0, flushMs = 0;
     type Failure = { fallbackReason?: string; error: string };
     const dispatchStartAt = performance.now();
     let firstWorkerDispatchedAt: number | null = null;
@@ -466,6 +467,9 @@ export class DirectBatchCoordinator {
             if (msg.type === 'segment-done') {
               totalPaintMs += msg.paintMs;
               totalEncodeMs += msg.encodeMs;
+              conversionMs += msg.conversionMs ?? 0;
+              backpressureMs += msg.backpressureMs ?? 0;
+              flushMs += msg.flushMs ?? 0;
               const segment: ExportEncodedVideoBatchSegment = {
                 segmentIndex: msg.segmentIndex,
                 avcC: msg.avcC,
@@ -481,10 +485,13 @@ export class DirectBatchCoordinator {
                 chunkRepeatCounts: msg.chunkRepeatCounts,
               };
               // WebCodecs exposes the requested hint, not physical device identity.
-              if (config.hardwareAcceleration !== 'no-preference') {
+              if (config.hardwareAcceleration !== 'no-preference' && msg.chunkSizes?.length) {
                 this.trackPolicy.recordSegmentPerformance({
                   env: envFingerprint, profileKey, hardwareAccelerated: msg.hardwareAccelerated,
-                  frames: msg.totalFrames, encodeMs: msg.encodeMs, pskipSupported: !msg.discardedPass,
+                  // Only real accepted encoder outputs, not the later expanded
+                  // hold duration. Include failed compression passes and stalls.
+                  frames: msg.chunkSizes.length, encodeMs: msg.encodeMs + (msg.backpressureMs ?? 0),
+                  pskipSupported: msg.pskipSupported,
                 });
               }
               issued.add(segment.segmentIndex);
@@ -538,12 +545,17 @@ export class DirectBatchCoordinator {
 
     try {
       let fail = await runPool(segments, encoderConfig);
-      if (fail && !yielding && encoderConfig.hardwareAccelerated &&
+      if (fail && encoderConfig.hardwareAccelerated &&
           ['encoder-failed', 'decoder-config-changed', 'b-frame-reordering'].includes(fail.fallbackReason ?? '')) {
         this.trackPolicy.recordHardwareFailure(jobId, envFingerprint, profileKey, fail.fallbackReason!);
         const remaining = segments.filter(s => !issued.has(s.segmentIndex));
-        const software = await chooseTrack();
-        if (software && remaining.length && !this.cancelledJobs.has(jobId)) {
+        const software = yielding ? undefined : await chooseTrack();
+        if (yielding && issued.size) {
+          // Foreground work takes priority. Return the completed subset now.
+          // Main will resume the missing indices on software with fresh workers.
+          pool = [];
+          fail = undefined;
+        } else if (software && remaining.length && !this.cancelledJobs.has(jobId)) {
           // abortPool retired the failed workers. New ones receive full
           // prepared media even when Main sent a continuation without bytes.
           encoderConfig = software;
@@ -597,6 +609,7 @@ export class DirectBatchCoordinator {
         encodeMs: totalEncodeMs,
         queueWaitMs,
         tailWaitMs,
+        conversionMs, backpressureMs, flushMs,
         ...(streamedCount && { streamedCount }),
         segments: results,
         ...(unsupportedSegments.length > 0 ? { unsupportedSegments } : {}),
