@@ -1109,7 +1109,10 @@ it.each([false, true])('isolates held camera work before capturing draft and sou
     shots: [{ held: true }, { held: true, pendingDependencies: ['a'] }, {}] });
   const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.creation!.project)));
   expect(reopened.shots.map(s => s.camera?.keys.length)).toEqual([undefined, undefined, 2]);
-  expect(reopened.genesisScriptSources![0]!.shots.map(s => JSON.parse(s.snapshot).camera?.keys.length)).toEqual([undefined, undefined, 2]);
+  expect(reopened.genesisScriptSources![0]!.shots.map(s => {
+    if (!s.snapshot) throw new Error('Missing draft source snapshot');
+    return JSON.parse(s.snapshot).camera?.keys.length;
+  })).toEqual([undefined, undefined, 2]);
   expect(mixedEpisode.planMixedEpisodeSheet(base, { ...sheet, productionMode: 'strict' }, {}).receipt.strictReady).toBe(false);
 });
 
