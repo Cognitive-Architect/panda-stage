@@ -75,6 +75,7 @@ export interface FlaGraphicSubtreeSelectionInput {
 }
 
 export interface CollectFlaGraphicSubtreeSelectionsInput {
+  readonly isolatedRegions?: ReadonlyMap<string, FlaEditableShapeRegion>;
   readonly definition: FlaGraphicDefinition;
   readonly frameOrdinal: number;
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
@@ -834,7 +835,10 @@ export function collectFlaGraphicSubtreeSelections(
     const regionVector =
       node.regionRef && node.vectorVisual?.regions.length === 1
         ? node.vectorVisual.regions[0]
-        : undefined;
+        : node.source.type === 'opaque' && node.source.opaqueKind === 'shape' && node.source.sourceRef &&
+          node.source.fallbackScope === 'subtree' && !node.children.length && !node.vectorVisual && !node.regionRef
+          ? input.isolatedRegions?.get(node.source.sourceRef)
+          : undefined;
     const assessment = assessFlaGraphicSubtreeCandidate({
       definition: input.definition,
       frameOrdinal: input.frameOrdinal,

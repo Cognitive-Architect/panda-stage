@@ -29,7 +29,7 @@ import { isInsideDirectory } from './project-asset-path';
 import { z } from 'zod';
 import type { AudioMetadataProbe } from './AssetMetadataService';
 import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
-import { episodeTimeline, type EpisodeActor } from './episode-timeline';
+import { episodeTimeline, type EpisodeActor, type MissingEpisodeExpression } from './episode-timeline';
 
 type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio'>>; productionCache?: ProductionCacheManager };
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
@@ -1173,14 +1173,16 @@ export class EpisodeProductionService {
       project.name = sheet.name;
       Object.assign(project.subtitleStyles[0]!, { fontSize: 40, strokeWidth: 7, maxWidth: 1600,
         backgroundColor: '#0a141100', strokeColor: '#0B0B10', textColor: '#FFF9E2' });
-      project.shots = episodeTimeline(project, sheet, cast, media, voices);
+      const missingExpressions: MissingEpisodeExpression[] = [];
+      project.shots = episodeTimeline(project, sheet, cast, media, voices, item => missingExpressions.push(item));
       const shots = project.shots.map((shot, index) => ({
         key: sheet.shots[index]!.id, shotId: shot.id, dialogueId: shot.dialogues[0]!.id, voiceId: voices[index],
         voiceRequestOrdinal: requestOrdinals[index]!,
         audioMs: shot.dialogues[0]!.endMs - shot.dialogues[0]!.startMs, durationMs: shot.durationMs,
         layers: shot.layers.map(layer => layer.id),
       }));
-      const receipt = { hash, operationId: legacy?.operationId, projectId: project.id, actors, voice: sheet.voice, media: Object.fromEntries(media),
+      const receipt = { hash, operationId: legacy?.operationId, projectId: project.id, actors,
+        ...(missingExpressions.length && { missingExpressions }), voice: sheet.voice, media: Object.fromEntries(media),
         voiceBatch: { source: 'windows-sapi', locale: 'zh-CN', format: 'wav', lineCount: sheet.shots.length,
           requestCount, reusedLineCount: sheet.shots.length - requestCount }, shots };
       const document = JSON.stringify(receipt, null, 2);
@@ -1195,7 +1197,9 @@ export class EpisodeProductionService {
       assertOutput(parentDirectory); assertOutput(parent);
       if (!assertPublished) throw new OwnedDirectoryChangedError();
       assertPublished();
-      Object.assign(progress, { status: 'completed', phase: '完工', projectRoot: saved.projectRoot,
+      Object.assign(progress, { status: 'completed',
+          phase: missingExpressions.length ? '完工，' + missingExpressions.length + ' 处表情沿用角色默认外观，详见回执' : '完工',
+          projectRoot: saved.projectRoot,
         projectId: project.id, receiptPath, shotCount: shots.length });
     } finally {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);

@@ -1238,7 +1238,8 @@ export interface FlaGraphicInstancePlanIdentity {
 
 export interface ActorDrawingOptions {
   readonly sampleSingleHeldFrameZero?: boolean;
-  readonly onActorDrawing?: (result: { sampled: boolean; vectors: number; svgFallbacks: number; reused: number }) => void;
+  readonly onActorDrawing?: (result: { sampled: boolean; vectors: number; svgFallbacks: number;
+    reused: number; isolated: readonly FlaGraphicBatchFallback[] }) => void;
 }
 
 export interface FlaGraphicDefinitionFrameBatch {
@@ -2093,7 +2094,10 @@ export class FlaPartPreviewService {
       staticTextBlocks: ReadonlyMap<string, FlaStaticTextDescriptor>;
     }>();
     let reused = 0;
-    const isSingleHeldSixtyFramePose = Boolean(
+    // hasNestedSymbol describes only the first evaluated frame. Later keys
+    // can introduce a child timeline with an independent clock.
+    const hasChildClock = descriptor.hasNestedSymbol || /<DOMSymbolInstance\b/u.test(descriptor.timelineXml);
+    const isSingleHeldSixtyFramePose = Boolean(!hasChildClock &&
       options?.sampleSingleHeldFrameZero &&
       rawFrameCount === 60 &&
       descriptor.frameSpanIndex?.layers.length &&
@@ -2148,7 +2152,7 @@ export class FlaPartPreviewService {
       // A held shape does not need SVG composition again. Nested playheads and
       // tweens still resolve at their authored times. Preserve the frame slots.
       const previous = lastDrawn;
-      if (actorPass && previous && !descriptor.hasNestedSymbol && !sourceLayerEvidence.rows.length && !sourceLayerEvidence.omitted &&
+      if (actorPass && previous && !hasChildClock && !sourceLayerEvidence.rows.length && !sourceLayerEvidence.omitted &&
           descriptor.frameSpanIndex.layers.every(layer => !layer.visible || layer.spans.some(span =>
             span.index < ordinal && ordinal < span.endExclusive && span.tweenType === 'none'))) {
         expandedBytes += previous.byteLength;
@@ -2935,7 +2939,9 @@ export class FlaPartPreviewService {
     if (options?.onActorDrawing) {
       const vectors = [...isolatedFallbacks.values()].filter(art => art.vector).length;
       options.onActorDrawing({ sampled: isSingleHeldSixtyFramePose, vectors,
-        svgFallbacks: isolatedFallbacks.size - vectors, reused });
+        // A vector can still have a compatibility SVG. Do not subtract it
+        // from the count of actually generated fallback resources.
+        svgFallbacks: isolatedFallbacks.size, reused, isolated: [...isolatedFallbacks.values()] });
     }
     return {
       ok: true,

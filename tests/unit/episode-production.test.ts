@@ -24,8 +24,22 @@ function setup(contextualVoices = false) {
   const cast = new Map([['a', { characterId: IDS.character, expressionIds: {}, poses: {
     stand: { actionId: crypto.randomUUID(), width: 400, height: 800, bounds: { x: 0, y: 0, width: 400, height: 800 } },
   } }]]);
-  return { sheet, project, run: (id = voice) => episodeTimeline(project, sheet, cast, new Map([['bg', IDS.assetBg]]), [id, id]) };
+  return { sheet, project, run: (id = voice, report?: Parameters<typeof episodeTimeline>[5]) =>
+    episodeTimeline(project, sheet, cast, new Map([['bg', IDS.assetBg]]), [id, id], report) };
 }
+
+it('keeps the actor and other shots when only an expression is missing and reports the exact placement', () => {
+  const { sheet, run } = setup();
+  sheet.shots[0]!.actors[0]!.expression = '惊讶';
+  const missing: unknown[] = [];
+  const shots = run(undefined, problem => missing.push(problem));
+  expect(missing).toEqual([{ shot: '0', role: 'a', expression: '惊讶' }]);
+  expect(shots).toHaveLength(2);
+  expect(shots[0]!.layers[1]!.source).toEqual({ kind: 'character', characterId: IDS.character });
+  expect(shots[1]!.dialogues[0]!.autoSpeechDisabled).toBe(true);
+  sheet.shots[0]!.actors[0]!.pose = 'missing';
+  expect(() => run(undefined, () => {})).toThrow('找不到动作');
+});
 
 it('projects measured audio and distinct appearances on the editor frame grid', () => {
   const { run } = setup();

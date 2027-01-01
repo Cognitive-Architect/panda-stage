@@ -25,6 +25,7 @@ export interface CachedExpressionImage {
 export interface SharedExpressionLoadResult {
   readonly sourceSha256: string;
   readonly images: Readonly<Record<string, CachedExpressionImage>>;
+  readonly mouthPoses: Readonly<Partial<Record<'闭口' | '张口', CachedExpressionImage>>>;
   readonly missing: readonly string[];
 }
 
@@ -262,10 +263,11 @@ export class SharedExpressionLibraryCache {
       return cached;
     }
     const images: Record<string, CachedExpressionImage> = Object.create(null);
+    const mouthPoses: Record<string, CachedExpressionImage> = Object.create(null);
     const missing: string[] = [];
-    const render = async (key: string, fragment: Fragment, box: string, width: number, height: number) => {
+    const render = async (target: typeof images, key: string, fragment: Fragment, box: string, width: number, height: number) => {
       options.signal?.throwIfAborted();
-      images[key] = await this.rasterizeFragment({
+      target[key] = await this.rasterizeFragment({
         key, width, height, box, nodes: fragment.nodes, rasterizer: options.rasterizer,
         productionCache: options.productionCache, cacheOwner: options.cacheOwner,
       });
@@ -278,7 +280,7 @@ export class SharedExpressionLibraryCache {
       const { sourceLibraryItemName, userLabel, frameCount } = symbol;
       const keys = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans.map(span => span.index) : []);
       const frames: FaceFrame[] = [];
-      const needMouth = core && !images['闭口'];
+      const needMouth = core && !mouthPoses['闭口'];
       const last = keys.reduce((highest, index) => Math.max(highest, index), 0);
       for (const selectedFrameIndex of new Set(needMouth ? [0, last] : [last])) {
         options.signal?.throwIfAborted();
@@ -293,15 +295,15 @@ export class SharedExpressionLibraryCache {
         .sort((a, b) => a.bounds.height - b.bounds.height);
       if (needMouth && mouths.length > 1 && mouths[0]!.nodes !== mouths[1]!.nodes) {
         const box = viewport(extent(mouths));
-        await render('闭口', mouths[0]!, box, 144, 76);
-        await render('张口', mouths[1]!, box, 144, 76);
+        await render(mouthPoses, '闭口', mouths[0]!, box, 144, 76);
+        await render(mouthPoses, '张口', mouths[1]!, box, 144, 76);
       }
       const eyes = frames.at(-1)?.eyes;
-      if (eyes) await render(name, eyes, viewport(eyes.bounds), 264, 164);
+      if (eyes) await render(images, name, eyes, viewport(eyes.bounds), 264, 164);
       else missing.push(name);
     }
-    if (core && !images['闭口']) missing.push('口型');
-    const result: SharedExpressionLoadResult = { sourceSha256: library.sourceSha256, images, missing };
+    if (core && !mouthPoses['闭口']) missing.push('口型');
+    const result: SharedExpressionLoadResult = { sourceSha256: library.sourceSha256, images, mouthPoses, missing };
     this.putBundle(bundleKey, result);
     return result;
   }

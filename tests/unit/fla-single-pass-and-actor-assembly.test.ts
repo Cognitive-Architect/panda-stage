@@ -1,3 +1,4 @@
+import { stableRenderTargetId } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -243,7 +244,8 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       productionCache: prodCache,
       cacheOwner: 'owner-1',
     });
-    expect(Object.keys(first.images).sort()).toEqual(['开心', '张口', '狡猾', '闭口']);
+    expect(Object.keys(first.images).sort()).toEqual(['开心', '狡猾']);
+    expect(Object.keys(first.mouthPoses).sort()).toEqual(['张口', '闭口']);
     expect(exprCache.getStats().archiveParses).toBe(1);
     expect(exprCache.getStats().memoryHits).toBe(0);
 
@@ -254,7 +256,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       productionCache: prodCache,
       cacheOwner: 'owner-1',
     });
-    expect(second.images['张口']!.sha256).toBe(first.images['张口']!.sha256);
+    expect(second.mouthPoses['张口']!.sha256).toBe(first.mouthPoses['张口']!.sha256);
     expect(exprCache.getStats().archiveParses).toBe(1);
     expect(exprCache.getStats().memoryHits).toBe(1);
 
@@ -337,6 +339,50 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     await expect(cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer })).rejects.toMatchObject({ code: 'MALFORMED_ARCHIVE' });
   });
 
+  it.each([4, 60])('keeps a looping child on a %i frame actor timeline even after a static opening', async count => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-animate-'));
+    tempDirs.push(dir);
+    const sourcePath = path.join(dir, 'source.fla');
+    const zip = await JSZip.loadAsync(await buildSampleFlaBytes({ symbols: [{ name: 'pose' }, { name: 'child' }] }));
+    const xml = await zip.file('LIBRARY/pose.xml')!.async('string');
+    const child = await zip.file('LIBRARY/child.xml')!.async('string');
+    const frame = xml.match(/<DOMFrame\b[\s\S]+?<\/DOMFrame>/u)![0];
+    const start = count === 4 ? 1 : 0;
+    zip.file('LIBRARY/pose.xml', xml.replace(frame, (start ? frame : '') + '<DOMFrame index="' + start +
+      '" duration="' + (count - start) + '"><elements><DOMSymbolInstance libraryItemName="child" symbolType="graphic" loop="loop"/></elements></DOMFrame>'));
+    zip.file('LIBRARY/child.xml', child.replace(frame, ['#FF0000', '#00AA00', '#0000FF'].map((color, i) =>
+      frame.replace('#FFDDCC', color).replace('index="0"', 'index="' + i + '"')).join('')));
+    await writeFile(sourcePath, await zip.generateAsync({ type: 'uint8array' }));
+    const rasterizer = createResvgFlaRasterizer();
+    const flaImportService = new FlaImportService({ cancel: vi.fn() } as unknown as FlaParserWindowManager);
+    const renderSession = new FlaStaticSnapshotRenderSession({ rasterizer, sourceLookup: { getSource(sessionId) {
+      const session = flaImportService.getSession(sessionId);
+      return session?.sourceBytes ? { ...session, bytes: session.sourceBytes, sha256: session.ir.source.sha256,
+        basename: session.ir.source.basename, media: session.ir.media } : null;
+    } } });
+    const part = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession });
+    try {
+      const inspected = await flaImportService.inspectSource(sourcePath, crypto.randomUUID(), undefined, undefined, undefined,
+        { singlePassStructure: true, actorSymbols: ['pose'] });
+      if (!inspected.ok) throw Error(inspected.error.message);
+      const { sessionId } = inspected;
+      const preview = await part.preview({ format: 'fla-part-preview', version: 1, requestId: crypto.randomUUID(),
+        sessionId, generation: 1, purpose: 'graphic-instance', target: {
+          renderTargetId: stableRenderTargetId(flaImportService.getSession(sessionId)!.sourceBytes!, 'scene\u0000timeline\u00000'), selectedFrameIndex: 0 } });
+      if (!preview.ok) throw Error(preview.error.message);
+      if (preview.capability !== 'GRAPHIC_INSTANCES_READY') throw Error('Expected actor preview');
+      const unitId = part.getPlan(preview.planId, sessionId, 1)!.units.find(u => u.sourceSymbolId === 'pose')!.unitId;
+      const result = await part.buildGraphicDefinitionFrameBatch({ sessionId, planId: preview.planId, generation: 1,
+        poseIdentity: preview.poseIdentity, unitId }, { sampleSingleHeldFrameZero: true });
+      if (!result.ok) throw Error(result.message);
+      expect(result.batch.frames).toHaveLength(count);
+      for (const [index, exposure] of result.batch.frames.slice(start).entries()) {
+        const color = ['#FF0000', '#00AA00', '#0000FF'][index % 3]!;
+        expect(exposure.svg.toUpperCase()).toContain('FILL="' + color + '"');
+      }
+    } finally { part.close(); }
+  });
+
   it('uses the scoped archive for real actor commits, keeping held frames and honoring the requested library binding across aliases', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-actor-'));
     tempDirs.push(dir);
@@ -358,13 +404,21 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     const expressionLibraryCache = new SharedExpressionLibraryCache();
     const extraFaceLibraryPath = path.join(dir, 'extra.fla');
     const extra = await JSZip.loadAsync(await buildExpressionLibraryFla());
+    extra.file('LIBRARY/张口.xml', (await extra.file('LIBRARY/开心.xml')!.async('string')).replaceAll('开心', '张口'));
     extra.file('LIBRARY/不屑.xml', (await extra.file('LIBRARY/开心.xml')!.async('string')).replaceAll('开心', '不屑'));
     await writeFile(extraFaceLibraryPath, await extra.generateAsync({ type: 'uint8array' }));
     for (const alias of ['sis_stand', 'unfamiliar']) {
       const actor = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer, flaImportService, partPreviewService,
         name: '陌生演员', poses: { [alias]: 'pose' }, projectRoot: path.join(dir, alias + '.pandastage'),
-        expressionLibraryCache, extraFaceLibraryPath, expressionNames: ['f_smug'] });
+        expressionLibraryCache, extraFaceLibraryPath, expressionNames: ['f_smug', '张口'] });
       expect(actor.expressionIds.f_smug).toBeTruthy();
+      expect(actor.expressionIds['张口']).toBeTruthy();
+      const character = actor.project.characters[0]!;
+      if (character.mode !== 'adaptive-parts') throw Error('Expected layered actor');
+      const open = character.mouthPoseSet!.poses.find(p => p.name === '张口')!;
+      const eyes = character.expressions!.find(p => p.name === '张口')!;
+      expect(open.source).not.toMatchObject({ assetId: eyes.assetId });
+      expect(character.parts.some(p => p.visualSource?.kind === 'fla-graphic' && p.visualSource.regionVector)).toBe(true);
       expect(actor.mouthPartId).toBeTruthy();
       expect(actor.project.animations[0]?.frames).toHaveLength(2);
       expect(actor.receipt.inspection).toMatchObject({ parser: 'saxes', symbolCount: 1, fallback: false });
