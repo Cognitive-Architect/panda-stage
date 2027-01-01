@@ -56,7 +56,7 @@ import { SeriesSingleEpisodeOptionsSchema, SeriesTemplateOptionsSchema } from '.
 import { EditorialPresentationSchema, EditorialSubtitleSchema } from '../domain/models/editorialPresentation';
 import { EditorialAudioMixSchema, LocalSfxGainRequestSchema } from '../domain/models/editorialAudioMix';
 import { EditorialOccurrenceSchema, EditorialSequenceSchema, EditorialVoiceGuardSchema } from '../domain/models/editorialSequence';
-import { ShotStoryboardSchema } from '../domain/models/shotStoryboard';
+import { ShotStoryboardSchema, StoryboardExceptionSchema } from '../domain/models/shotStoryboard';
 import { ArsenalNoteEditSchema } from '../domain/models/arsenalNote';
 import { DirectorPreferenceEditSchema, DirectorPreferenceFamilySchema, DirectorPreferencePatchSchema, DirectorPreferenceScopeSchema, DirectorStyleSchema, ScriptDirectionSchema } from '../domain/models/directorStyle';
 import { ComicExtractionSchema, EnsembleRecipeRunSchema, EnsembleRecipeSchema } from '../domain/models/actionRecipe';
@@ -522,22 +522,38 @@ const IntentBindingShape = {
   source: CreativeIntentSourceSchema,
 };
 
-export const DesktopFrameObservationCommandSchema = z.strictObject({
-  name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: z.union([ObservationSamplesSchema, ObservationSilhouetteWindowSchema, ObservationSequenceSchema]),
-  qa: z.strictObject({
+const StoryboardQa = z.strictObject({
+    verifyOriginal: z.literal(true).optional(),
+    faceProbe: z.strictObject({ allowVerifiedRestore: z.literal(true).optional(), expressionEventId: z.uuid(), originalSha256: z.hash('sha256'),
+      protectedRanges: z.array(z.strictObject({ startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative() })
+        .refine(row => row.startFrame <= row.endFrame)).max(24).optional() }).optional(),
     reviewedKeys: z.array(z.string().regex(/^[a-f0-9]{64}$/u)).max(MAX_OBSERVATION_SAMPLES).optional(),
     exceptions: z.array(z.strictObject({
       id: z.uuid(), shotId: z.uuid(), issueCode: z.string().min(1).max(64), directorApproved: z.literal(true),
       reason: z.string().trim().min(1).max(256), inputFingerprint: z.string().regex(/^[a-f0-9]{64}$/u),
-    })).max(24).optional(),
-  }).optional(),
+      scope: z.enum(['shot', 'character', 'series']).optional(), characterId: z.uuid().optional(), seriesId: z.uuid().optional(),
+    }).refine(value => value.scope === 'character' ? !!value.characterId && !value.seriesId :
+      value.scope === 'series' ? !!value.seriesId && !value.characterId : !value.characterId && !value.seriesId)).max(24).optional(),
+    review: z.strictObject({ key: z.string().regex(/^[a-f0-9]{64}$/u), verdict: z.enum(['pass', 'suspect', 'fail']),
+      notes: z.string().trim().max(256).optional() }).optional(),
+  });
+export const DesktopFrameObservationCommandSchema = z.strictObject({
+  name: z.literal('observe.frames'), ...GuardedScene, jobId: z.uuid(), samples: z.union([ObservationSamplesSchema, ObservationSilhouetteWindowSchema, ObservationSequenceSchema]),
+  qa: StoryboardQa.optional(),
+  storyboard: z.array(z.strictObject({ shotId: z.uuid(), frameIndex: TimeMsSchema.optional(),
+    qa: StoryboardQa.optional() })).min(1).max(11).optional(),
   output: ObservationOutputSchema.optional(),
   region: ExportObservationRegionSchema.optional(), compareToJobId: z.uuid().optional(),
   delivery: z.enum(['png', 'geometry']).optional(), reachProbe: ObservationReachProbeSchema.optional(),
   silhouetteProbe: ObservationSilhouetteProbeSchema.optional(),
   cameraMode: z.enum(['static', 'speaker-focus']).optional(),
   layerIds: z.array(z.uuid()).min(1).max(24).optional(),
-}).refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
+}).refine(command => !command.storyboard || (
+  !command.layerIds && !command.silhouetteProbe && !command.compareToJobId && !command.reachProbe && !command.delivery &&
+  (command.samples.kind === 'frames' && command.samples.frameIndexes.length === 1 || command.samples.kind === 'milestones') &&
+  new Set([command.shotId, ...command.storyboard.map(row => row.shotId)]).size === command.storyboard.length + 1),
+'Storyboard expects distinct shots, one exact frame or one ranked event per shot.')
+  .refine(command => !command.reachProbe || command.delivery === 'geometry', 'Reach measurements require geometry delivery.')
   .refine(command => command.samples.kind !== 'sequence' || command.samples.count <= MAX_OBSERVATION_SAMPLES ||
     !(command.delivery === 'geometry' || command.silhouetteProbe || command.compareToJobId),
   'Long sequences require ordinary PNG delivery.')
@@ -1872,6 +1888,8 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   ]) }),
   z.strictObject({ name: z.literal('storyboard'), ...Scene, action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), shotId: z.uuid().optional() }),
+    z.strictObject({ kind: z.literal('qa-exception'), expectedRevision: TimeMsSchema, grant: StoryboardExceptionSchema }),
+    z.strictObject({ kind: z.literal('qa-revoke'), expectedRevision: TimeMsSchema, id: z.uuid() }),
     z.strictObject({ kind: z.literal('edit'), expectedRevision: TimeMsSchema, shotId: z.uuid(), notes: ShotStoryboardSchema }),
     z.strictObject({ kind: z.literal('play'), expectedRevision: TimeMsSchema }),
     z.strictObject({ kind: z.literal('duration'), expectedRevision: TimeMsSchema, commit: z.boolean().default(false),
@@ -2615,11 +2633,28 @@ export const DesktopAutomationStreamSchema = z.strictObject({
   waitForObservationMs: z.number().int().min(1).max(1_800_000).optional(),
   waitForChange: z.strictObject({ since: z.uuid(), timeoutMs: z.number().int().min(1).max(1_800_000) }).optional(),
 });
+// Normalize aliases at the authenticated boundary, before the existing
+// session/revision, permission, replay and admission checks.
+export const EpisodeBuildAlias = z.union([
+  EpisodeProductionCommand.extend({ name: z.literal('episode.build') }),
+  EpisodeCompileCreateSocketCommand.extend({ name: z.literal('episode.build') }),
+  z.strictObject({ name: z.literal('episode.build'), ...Scene, expectedRevision: TimeMsSchema, mode: z.literal('plan'),
+    sheet: EpisodeCompileMixedSheetSchema.refine(sheet => sheet.operation === 'create') }),
+]);
+export const EpisodePatchAlias = z.strictObject({ name: z.literal('episode.patch'), ...Scene, expectedRevision: TimeMsSchema, mode: z.enum(['plan', 'apply']),
+  sheet: EpisodeCompileMixedSheetSchema.refine(sheet => sheet.operation === 'update') });
+const authenticatedCommand = z.preprocess(input => {
+  if (!input || typeof input !== 'object' || !('name' in input)) return input;
+  const schema = input.name === 'episode.build' ? EpisodeBuildAlias : input.name === 'episode.patch' ? EpisodePatchAlias : null;
+  if (!schema) return input;
+  if (!schema.safeParse(input).success) return undefined;
+  return { ...input, name: 'mode' in input ? 'episode.compile' : 'episode.produce' };
+}, DesktopAutomationSocketCommandSchema);
 export const DesktopAutomationSocketRequestSchema = z.object({
   protocol: z.literal(DESKTOP_AUTOMATION_PROTOCOL),
   credential: z.string().regex(/^[a-f0-9]{64}$/u),
   stream: DesktopAutomationStreamSchema.optional(),
-  command: DesktopAutomationSocketCommandSchema,
+  command: authenticatedCommand,
 }).strict();
 
 export const DesktopAutomationStatusSchema = z.object({

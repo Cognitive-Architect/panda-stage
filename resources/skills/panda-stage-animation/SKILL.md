@@ -9,6 +9,18 @@ description: Create, edit, inspect, save, and deliver Panda Stage animation thro
 
 先读全篇或梗概，确认谁知道什么、观众在等什么、用户锁定了什么。按[导演创作](director/direct.md)执行，默认自主导演加 D2，切换联合或教学不扩大权限。排镜前从[导演学院](director/README.md)按观感、人物关系和素材限制取最相关的小节，可[改编旧例](director/direct.md#borrow)。已有经验且剧情简单就直接拍。要独立学课或修订知识时走[学习流程](director/learn.md)。
 
+## 整集制作：先计划，再按同一制作单执行
+
+默认使用随包 `resources/automation/panda-live.cmd mcp`（本地 stdio，不开放网络服务）。先 `session.info` 核对会话，用 `help` 查安装版命令参数；工具参数就是命令参数，不带 `name`。首次调用可按需启动无窗口制作服务；多会话先在 CLI 用 `sessions` 确认，再以 `--session <ID> mcp` 指定。授权只来自原有工程、文件和制作设置；不要传凭证、擅自外发素材或购买服务。没有 MCP 时同名 CLI 与 `stream` 可用；旧版保留 `episode.produce`、`episode.compile` 和精修命令。
+
+1. **整集建单。** V2 制作单用稳定的 `source.key/version`、`operation:create`、`productionMode:draft|strict`、`authorizationRefs`、`deliveryChecks` 与 `shots`。每镜给 `key/fidelity/script`、必要的 `scene` 精确绑定、`dependsOn` 前置镜头 key 和 `requirements`。台词与时间按原剧本；同名素材或动作不猜。已有编辑工程用 `query` 的 `target.kind:project` 取得 `session` 和 `expectedRevision` 对应的修订号，`episode.build` 传 `mode:plan` 与这两项及 `sheet` 只看计划。没有编辑器时不以提交冒充预览。
+2. **正式新建。** `episode.build` 传 `mode:create`、`sessionId`、一个新的 UUID `operationId` 与 `action`（`kind:submit`、已授权的 `parentDirectory`、工程 `name`、同一 `sheet`、`media` 本地素材映射、`recordings` 从 1 起的台词序号到素材键映射）。超 64 KiB 的 V2 单用 CLI 参数文件或一条 MCP / stream 请求，客户端自动分段，整条上限 256 KiB，不内嵌媒体。断线先用同一制作模式和操作 ID、`action.kind:status` 查回执，不重放未知写入。省略 mode 仅用于兼容旧制作单或 `action.kind:openEditor` 打开工作台；打开窗口不会自动选工程。
+3. **局部返工。** 接手前保护未保存手调，用 `project.open` 打开指定工程并重新查询。对 `operation:update` 用 `episode.patch` 先 `mode:plan` 再 `mode:apply`，带同一 `session/expectedRevision/sheet`。绑定 `update.sourceId`、`expectedSourceOperationId`、每镜 `targetShotId`，按计划中的 `currentShotDigest` 填 `expectedShotDigest` 后复核再写；版本冲突停下重读，不能套用旧计划。改名、调序保留原键，不按位置匹配。
+4. **按要求结算。** 每项给 `key/kind/detail/required`；可执行参数写进 `edit`，文字不算已执行。用已有 layer/line UUID，新建镜头可用从 0 起的 cast/prop 槽和从 1 起的全局台词 ordinal。画面看 background、composition、occlusion、camera、keyframe；表演看 pose、action、expression、reaction、mouth；对白看 speech、thought、voiceover、voice、subtitle、style；时声看 timing、pause、sound、music、mix；保护和特效看 lock、exception、effect。核对背景、时长、留白、画外音或保留层不等于生成了新素材。逐项区分写入、沿用、候选和缺口；汇总歧义与受阻依赖，草稿继续独立部分，严格模式有必要缺项不得发布。
+5. **验片交付。** 对指定版本调用 `observe.storyboard` 看内联接触表，缺帧单列。必要时用原有精修命令补改。保存、重开与导出沿用下文正式命令，按实际回执报告，不把计划、排队、测试图或自动检查说成已交付或真人验收。
+
+## 精修与兼容流程
+
 Use the running desktop and its official CLI. On installed Windows use `resources/automation/panda-live.cmd` inside the installation, or copy the exact command from **工具 → 桌面自动化**. The installed entry does not require a separate Node install or source checkout. Only from a source checkout use `pnpm automation:cli`. Use `--params-file <UTF-8 JSON file>` for Chinese text, long inputs, and shell-quoting safety.
 
 1. **Set the delivery target.** Know whether this is an original, a supplied script/article, or a reuse task. Confirm authorized material folders and the editable project plus requested media outputs. Open or choose the intended session via `sessions`; don't assume the active project, overwrite existing work, or print credentials.

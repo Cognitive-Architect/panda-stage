@@ -1,7 +1,7 @@
 import { isAutomaticSpeechDisabled } from '../../domain/models/speechPerformance';
 import type { Project } from '../../domain/models/project';
 import { assertShotEditable } from '../../domain/models/shotFinal';
-import { DialogueService } from '../../domain/services/DialogueService';
+import { DialogueService, type RecordingSteps } from '../../domain/services/DialogueService';
 import { ShotService } from '../../domain/services/ShotService';
 import { editDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import { upsertExpressionEventAtTime } from '../../domain/services/ExpressionEventService';
@@ -47,7 +47,7 @@ function addReaction(project: Project, shotId: string, dialogueId: string,
 
 /** Build the complete revision in memory. The caller owns the single history entry. */
 export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: string) => void,
-  decoded?: ReadonlyMap<string, number>): RetakeResult {
+  decoded?: ReadonlyMap<string, number>, steps?: ReadonlyMap<string, RecordingSteps>): RetakeResult {
   let project = base;
   const dialogue = new DialogueService();
   const lines = new Map<string, RetakeLineReceipt>();
@@ -75,7 +75,7 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
         return local;
       });
       // Run the existing retake owner against an isolated native Take once.
-      const result = retakeEpisode(view.source, { ...command, lines: group.map(row => ({ ...row, target: undefined })) }, checkAsset, decoded);
+      const result = retakeEpisode(view.source, { ...command, lines: group.map(row => ({ ...row, target: undefined })) }, checkAsset, decoded, steps);
       let retainedTarget = target;
       if (result.project !== view.source) {
         const alternate = result.project.shots.find(row => row.id === shotId)!;
@@ -151,7 +151,7 @@ export function retakeEpisode(base: Project, command: Retake, checkAsset: (id: s
     }
     project = dialogue.update(project, { shotId, dialogueId, text });
     project = dialogue.bindAudio(project, { shotId, dialogueId, assetId, sourceStartMs: 0, sourceEndMs: ms,
-      durationPolicy: 'adjust', preserveClipSettings: true });
+      durationPolicy: 'adjust', preserveClipSettings: true, recordingSteps: steps?.get(assetId) });
     if (headPartIds) {
       const actor = project.characters.find(c => c.id === line.characterId);
       if (isAutomaticSpeechDisabled(line) || actor?.mode !== 'adaptive-parts' || !line.speakerLayerId ||

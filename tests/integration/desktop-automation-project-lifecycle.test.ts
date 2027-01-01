@@ -115,6 +115,8 @@ it('returns the actual persisted path with a failing CLI exit when a post-create
     return created;
   });
   let openBudgetMs = 0;
+  let active = true;
+  const ensureEpisodeSession = vi.fn(async () => { active = true; });
   const open = vi.fn(actions.open);
   const sender = { id: 11, mainFrame: senderFrame, isLoadingMainFrame: () => false,
     send: (channel: string, raw: unknown) => {
@@ -129,7 +131,8 @@ it('returns the actual persisted path with a failing CLI exit when a post-create
   let stop: (() => void) | undefined;
   try {
     stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
-      appVersion: '0.1.0', getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
+      appVersion: '0.1.0', ensureEpisodeSession,
+      getWindow: () => active ? ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow : null });
     const descriptor = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
     const sessionId = descriptor.slice('desktop-automation-'.length, -'.json'.length);
     const invoke = (command: string, params: Record<string, unknown>) => exec(process.execPath,
@@ -156,9 +159,19 @@ it('returns the actual persisted path with a failing CLI exit when a post-create
     expect(duplicate).not.toHaveProperty('partial');
 
     stillAllowed = true;
+    active = false; // Worker has a saved copy, but no active editor.
+    expect(await failureResponse('project.open', { sessionId: randomUUID(), projectRoot: created.projectRoot }))
+      .toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    expect(ensureEpisodeSession).not.toHaveBeenCalled();
     const result = await invoke('project.open', { projectRoot: created.projectRoot });
     expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, data: { project: { root: created.projectRoot } } });
     expect(store.getSnapshot()?.projectRoot).toBe(created.projectRoot);
+    expect(ensureEpisodeSession).toHaveBeenCalledOnce();
+    store.editProjectWithResult(project => ({ project: { ...project, name: '导演手调' }, value: null }), '改名');
+    expect(await failureResponse('project.open', { projectRoot: created.projectRoot }))
+      .toMatchObject({ ok: false, code: 'STALE_SESSION' });
+    expect(ensureEpisodeSession).toHaveBeenCalledOnce();
+    expect(store.getSnapshot()?.project.name).toBe('导演手调');
     // Large editable Graphic shots with reusable templates can spend more than
     // the standard 20s just opening. Check the envelope without sleeping.
     expect(openBudgetMs).toBeGreaterThan(20_000);

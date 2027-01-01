@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -884,7 +886,7 @@ it('binds a project recording through the authenticated CLI, real renderer dispa
   }
 });
 
-it('packages a multi-shot storyboard only from formal receipts at the requested revision', async () => {
+it.each(['scope', 'pages', 'overview'])('packages a multi-shot storyboard only from formal receipts at the requested revision: %s', async part => {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-live-storyboard-'));
   const cli = path.resolve('scripts/panda-live.cjs');
   const projectId = IDS.project;
@@ -943,66 +945,73 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
     expect(await run('help', 'observe.storyboard')).toMatchObject({ ok: true, data: { requiresImageDir: true } });
     const info = await run('session.info');
     const session = { sessionId: info.data.sessionId, projectId, instanceId: 3 };
-    const storyboard = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 10, shotIds }));
-    expect(storyboard).toMatchObject({ ok: true, data: { frameCount: 2, allSucceeded: true } });
-    expect(frameObservation.request.mock.calls.map(([request]) => [request.shotId, request.expectedRevision, request.samples]))
-      .toEqual(shotIds.map(id => [id, 10, { kind: 'milestones', limit: 4 }]));
+    if (part === 'scope') {
+      const storyboard = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 10, shotIds }));
+      expect(storyboard).toMatchObject({ ok: true, data: { frameCount: 2, allSucceeded: true } });
+      expect(frameObservation.request.mock.calls.map(([request]) => [request.shotId, request.expectedRevision, request.samples]))
+        .toEqual(shotIds.map(id => [id, 10, { kind: 'milestones', limit: 4 }]));
 
-    expect(await readFile(storyboard.data.indexPath, 'utf8')).toContain('dialogue-start');
-    const manifest = JSON.parse(await readFile(storyboard.data.manifestPath, 'utf8'));
-    expect(manifest.shots).toMatchObject(shotIds.map(shotId => ({
-      shotId, snapshotId: 'frozen', frames: [{ shotTimeMs: 500, state: { camera: null } }],
-    })));
-    expect(await readFile(path.join(path.dirname(storyboard.data.indexPath), 'frame-1.png')))
-      .toEqual(await readFile(pngPath));
-    const scopedInput = { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [12] } };
-    // A previously supported one-Shot exact frame must succeed even when the
-    // optional cross-Shot composition executable cannot be launched.
-    const scoped = JSON.parse((await exec(process.execPath,
-      [cli, '--session-dir', dir, '--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput)],
-      { env: { ...process.env, PANDA_STAGE_FFMPEG_PATH: path.join(dir, 'no-ffmpeg-executable') } })).stdout);
-    expect(scoped).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true } });
-    expect(scoped.data).not.toHaveProperty('overviewStatus');
-    expect(await readFile(path.join(path.dirname(scoped.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
-    expect(frameObservation.request).toHaveBeenLastCalledWith(expect.objectContaining({
-      shotId: shotIds[1], expectedRevision: 10, samples: { kind: 'frames', frameIndexes: [12] },
-    }), expect.any(String));
-    expect(JSON.parse(await readFile(scoped.data.manifestPath, 'utf8')).shots).toMatchObject([{
-      shotId: shotIds[1], samples: { kind: 'frames', frameIndexes: [12] }, frames: [{ frameIndex: 12 }],
-    }]);
-    const invalid = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
-      ...scopedInput, frameIndexesByShot: { [shotIds[0]!]: [12] },
-    })).catch(error => JSON.parse(error.stdout));
-    expect(invalid).toMatchObject({ ok: false, code: 'CLI_ERROR' });
-    const mismatched = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
-      ...scopedInput, frameIndexesByShot: { [shotIds[1]!]: [11] },
-    })).catch(error => JSON.parse(error.stdout));
-    expect(mismatched).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
-    const stale = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 9, shotIds }))
-      .catch(error => JSON.parse(error.stdout));
-    expect(stale).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
-    expect(frameObservation.request).toHaveBeenCalledTimes(4);
-    expect(JSON.parse(await readFile(stale.data.manifestPath, 'utf8')).shots)
-      .toMatchObject([{ status: 'failed', code: 'REVISION_CONFLICT' }, { status: 'not-started' }]);
-    const pageRun = (offset: number, expectedRevision = 10) => run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
-      session, expectedRevision, projectPage: { offset, limit: 1 },
-    })).catch(error => JSON.parse(error.stdout));
-    const firstPage = await pageRun(0);
-    expect(firstPage).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true,
-      page: { offset: 0, total: 2, nextOffset: 1 } } });
-    const secondPage = await pageRun(firstPage.data.page.nextOffset);
-    expect(secondPage).toMatchObject({ ok: true, data: { frameCount: 1,
-      page: { offset: 1, total: 2, nextOffset: null } } });
-    expect(frameObservation.request.mock.calls.slice(-2).map(([request]) => [request.shotId, request.samples]))
-      .toEqual(shotIds.map(shotId => [shotId, { kind: 'milestones', limit: 2 }]));
-    expect(JSON.parse(await readFile(secondPage.data.manifestPath, 'utf8')).shots)
-      .toMatchObject([{ shotId: shotIds[1], name: '镜头 <2>', index: 1, status: 'completed' }]);
-    expect(await readFile(secondPage.data.indexPath, 'utf8')).toContain('Shot 2 · 镜头 &lt;2&gt;');
-    expect(await readFile(path.join(path.dirname(secondPage.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
-    const oldPage = await pageRun(1, 9);
-    expect(oldPage).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
-    expect(frameObservation.request).toHaveBeenCalledTimes(6);
+      expect(await readFile(storyboard.data.indexPath, 'utf8')).toContain('dialogue-start');
+      const manifest = JSON.parse(await readFile(storyboard.data.manifestPath, 'utf8'));
+      expect(manifest.shots).toMatchObject(shotIds.map(shotId => ({
+        shotId, snapshotId: 'frozen', frames: [{ shotTimeMs: 500, state: { camera: null } }],
+      })));
+      expect(await readFile(path.join(path.dirname(storyboard.data.indexPath), 'frame-1.png')))
+        .toEqual(await readFile(pngPath));
+      const scopedInput = { session, expectedRevision: 10, shotIds: [shotIds[1]], frameIndexesByShot: { [shotIds[1]!]: [12] } };
+      // A previously supported one-Shot exact frame must succeed even when the
+      // optional cross-Shot composition executable cannot be launched.
+      const scoped = JSON.parse((await exec(process.execPath,
+        [cli, '--session-dir', dir, '--image-dir', dir, 'observe.storyboard', JSON.stringify(scopedInput)],
+        { env: { ...process.env, PANDA_STAGE_FFMPEG_PATH: path.join(dir, 'no-ffmpeg-executable') } })).stdout);
+      expect(scoped).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true } });
+      expect(scoped.data).not.toHaveProperty('overviewStatus');
+      expect(await readFile(path.join(path.dirname(scoped.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
+      expect(frameObservation.request).toHaveBeenLastCalledWith(expect.objectContaining({
+        shotId: shotIds[1], expectedRevision: 10, samples: { kind: 'frames', frameIndexes: [12] },
+      }), expect.any(String));
+      expect(JSON.parse(await readFile(scoped.data.manifestPath, 'utf8')).shots).toMatchObject([{
+        shotId: shotIds[1], samples: { kind: 'frames', frameIndexes: [12] }, frames: [{ frameIndex: 12 }],
+      }]);
+      const invalid = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+        ...scopedInput, frameIndexesByShot: { [shotIds[0]!]: [12] },
+      })).catch(error => JSON.parse(error.stdout));
+      expect(invalid).toMatchObject({ ok: false, code: 'CLI_ERROR' });
+      const mismatched = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+        ...scopedInput, frameIndexesByShot: { [shotIds[1]!]: [11] },
+      })).catch(error => JSON.parse(error.stdout));
+      expect(mismatched).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
+      const stale = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify({ session, expectedRevision: 9, shotIds }))
+        .catch(error => JSON.parse(error.stdout));
+      expect(stale).toMatchObject({ ok: true, data: { frameCount: 0, allSucceeded: false } });
+      expect(frameObservation.request).toHaveBeenCalledTimes(4);
+      expect(JSON.parse(await readFile(stale.data.manifestPath, 'utf8')).shots)
+        .toMatchObject([{ status: 'failed', code: 'REVISION_CONFLICT' }, { status: 'not-started' }]);
 
+      return;
+    }
+    if (part === 'pages') {
+      const pageRun = (offset: number, expectedRevision = 10) => run('--image-dir', dir, 'observe.storyboard', JSON.stringify({
+        session, expectedRevision, projectPage: { offset, limit: 1 },
+      })).catch(error => JSON.parse(error.stdout));
+      const firstPage = await pageRun(0);
+      expect(firstPage).toMatchObject({ ok: true, data: { frameCount: 1, allSucceeded: true,
+        page: { offset: 0, total: 2, nextOffset: 1 } } });
+      const secondPage = await pageRun(firstPage.data.page.nextOffset);
+      expect(secondPage).toMatchObject({ ok: true, data: { frameCount: 1,
+        page: { offset: 1, total: 2, nextOffset: null } } });
+      expect(frameObservation.request.mock.calls.slice(-2).map(([request]) => [request.shotId, request.samples]))
+        .toEqual(shotIds.map(shotId => [shotId, { kind: 'milestones', limit: 2 }]));
+      expect(JSON.parse(await readFile(secondPage.data.manifestPath, 'utf8')).shots)
+        .toMatchObject([{ shotId: shotIds[1], name: '镜头 <2>', index: 1, status: 'completed' }]);
+      expect(await readFile(secondPage.data.indexPath, 'utf8')).toContain('Shot 2 · 镜头 &lt;2&gt;');
+      expect(await readFile(path.join(path.dirname(secondPage.data.indexPath), 'frame-1.png'))).toEqual(await readFile(pngPath));
+      const oldPage = await pageRun(1, 9);
+      expect(oldPage).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+      expect(frameObservation.request).toHaveBeenCalledTimes(2);
+
+      return;
+    }
     const sixShotIds = [...shotIds, ...Array.from({ length: 4 }, () => randomUUID())];
     const pendingQa = { reviewedKeys: ['c'.repeat(64)], exceptions: [{ id: randomUUID(), shotId: shotIds[1]!,
       issueCode: 'overlap', directorApproved: true, reason: '保留遮挡', inputFingerprint: 'b'.repeat(64) }] };
@@ -1039,5 +1048,70 @@ it('packages a multi-shot storyboard only from formal receipts at the requested 
       session, expectedRevision: 10, shotIds, qaByShot: { [shotIds[0]!]: { reviewedKeys: ['a'.repeat(64)] } },
     }));
     expect(delta.data).toMatchObject({ frameCount: 1, reusedShots: 1, fullReviewMs: null, pendingShots: [shotIds[1]] });
+    const png = (await readFile(pngPath)).toString('base64');
+    let shortened = false;
+    let canCompose = true;
+    const requestStoryboard = vi.fn(async (cmd: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand,
+      _root: string, _connected: () => boolean, reauthorize: () => Promise<unknown>) => {
+      expect(await reauthorize()).toBeUndefined();
+      expect(cmd.storyboard?.map(row => row.shotId)).toEqual(sixShotIds.slice(1));
+      return { ok: true, data: { kind: 'storyboard', session, revision: 10, pendingCount: shortened ? 1 : 0, capturedCount: 1,
+        overviewReadyMs: 24, fullReviewMs: 60, overviewPngBase64: canCompose ? png : undefined, repeatFetchCount: 0, shots: sixShotIds.map((shotId, index) => ({
+          shotId, jobId: randomUUID(), index, frameIndex: index === 1 ? 11 : 12, outputPath: dir,
+          capturedRevision: index === 2 ? 10 : 9,
+          ...(shortened && index === 1 ? { status: 'pending', message: 'outside shot', frames: [] } :
+            { status: index === 2 ? 'captured' : 'reused', frames: [{ path: pngPath, frameIndex: index === 1 ? 11 : 12, shotTimeMs: 500 }] }),
+          qa: { pendingCount: index === 2 ? 1 : 0 },
+        })) } };
+    });
+    Object.assign(frameObservation, { requestStoryboard });
+    const inline = await run('observe.storyboard', JSON.stringify(exactInputs));
+    expect(inline.data.overviewPngBase64).toBe(png);
+    expect(JSON.stringify(inline)).not.toContain(dir);
+    const full = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(exactInputs));
+    expect(full.data).toMatchObject({ allSucceeded: true, frameCount: 6, capturedCount: 1, reusedShots: 5,
+      overviewReadyMs: 24, fullReviewMs: 60,
+      pendingShots: [sixShotIds[2]], overviewStatus: 'completed' });
+    expect(JSON.parse(await readFile(full.data.manifestPath, 'utf8')).overview.cells).toHaveLength(6);
+    expect(requestStoryboard).toHaveBeenCalledTimes(2);
+
+    shortened = true;
+    const { runDesktopAutomationCli } = createRequire(import.meta.url)(cli);
+    const invoke = async (args: string[], stdin = '') => {
+      const output = new PassThrough();
+      const input = new PassThrough();
+      let result = '';
+      output.on('data', chunk => { result += chunk.toString(); });
+      input.end(stdin);
+      const code = await runDesktopAutomationCli(['--session-dir', dir, ...args], output, input);
+      return { code, reply: JSON.parse(result.trim().split('\n').at(-1)!) };
+    };
+    const { code, reply: hole } = await invoke(['observe.storyboard', JSON.stringify(exactInputs)]);
+    expect(code).toBe(1);
+    expect(hole.data).toMatchObject({ allSucceeded: false, overviewPngBase64: png, retry: exactInputs });
+    expect(hole.data.shots[0]).toMatchObject({ capturedRevision: 9 });
+    expect(hole.data.shots[1]).toMatchObject({ message: 'outside shot', status: 'pending' });
+    expect(JSON.stringify(hole)).not.toContain(dir);
+    const rpc = await invoke(['mcp'], [
+      { id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
+      { method: 'notifications/initialized' },
+      { id: 1, method: 'tools/call', params: { name: 'observe.storyboard', arguments: exactInputs } },
+    ].map(msg => JSON.stringify({ jsonrpc: '2.0', ...msg })).join('\n') + '\n');
+    const reply = rpc.reply.result;
+    expect(reply.isError).toBe(true);
+    expect(reply.content[1].data).toBe(png);
+    expect(JSON.parse(reply.content[0].text).data.retry).toEqual(hole.data.retry);
+    canCompose = false;
+    const unavailable = await invoke(['observe.storyboard', JSON.stringify(exactInputs)]);
+    expect(unavailable).toMatchObject({ code: 1, reply: { ok: false, code: 'UNAVAILABLE',
+      data: { allSucceeded: false, retry: exactInputs, missing: [{ shotId: sixShotIds[1], frameIndex: 11, message: 'outside shot' }] } } });
+    expect(unavailable.reply.data.shots[0]).toMatchObject({ jobId: expect.any(String), capturedRevision: 9 });
+    expect(JSON.stringify(unavailable)).not.toContain(dir);
+    shortened = false;
+    expect(await invoke(['observe.storyboard', JSON.stringify(exactInputs)])).toMatchObject({
+      code: 1, reply: { data: { allSucceeded: false, missing: [], retry: exactInputs } },
+    });
+    canCompose = true;
+    expect(await invoke(['observe.storyboard', JSON.stringify(hole.data.retry)])).toMatchObject({ code: 0, reply: { data: { allSucceeded: true } } });
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });

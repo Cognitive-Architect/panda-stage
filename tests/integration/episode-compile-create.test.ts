@@ -10,17 +10,20 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
+import { buildProjectWithAnimation } from '../unit/domain/testProject';
 import { CharacterService } from '../../src/domain/services/CharacterService';
 import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import * as localSpeech from '../../src/main/services/episode-local-voice';
 import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { EpisodeCompileCreateCommand } from '../../src/shared/episode-production';
-import { OwnedTreeLedger } from '../../src/main/services/owned-directory';
+import { OwnedTreeLedger, pinOwnedDirectory } from '../../src/main/services/owned-directory';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { desktopAutomationSocket } from '../helpers/desktopAutomationSocket';
@@ -291,6 +294,12 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
     const outputMutateRoot = path.join(output, outputMutateName + '.pandastage');
     let modifiedAsset: string | undefined, modifiedBytes: Buffer | undefined;
     const { open: actualOpen } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    // Keep this writer-race regression on the cross-volume fallback.
+    const { link: actualLinkAsset } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const crossDevice = vi.spyOn(fsPromises, 'link').mockImplementation(async (from, to) => {
+      if (path.basename(path.dirname(String(to))) === 'assets') throw Object.assign(Error('cross-volume'), { code: 'EXDEV' });
+      await actualLinkAsset(from, to);
+    });
     const outputMutateProbe = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
       const handle = await actualOpen(...args);
       if (args[1] === 'wx' && typeof args[0] === 'string' &&
@@ -316,7 +325,7 @@ it('compiles authorized local media and exact recorded dialogue to a reopenable 
       expect(await run('episode.compile', { ...outputMutateOp, action: { kind: 'status' } })).toMatchObject({ data: { status: 'failed', cleanupPending: true } });
       expect(await readFile(modifiedAsset!)).toEqual(modifiedBytes);
       expect(await readdir(outputMutateRoot)).not.toContain('project.json');
-    } finally { outputMutateProbe.mockRestore(); await rm(outputMutateRoot, { recursive: true, force: true }); }
+    } finally { crossDevice.mockRestore(); outputMutateProbe.mockRestore(); await rm(outputMutateRoot, { recursive: true, force: true }); }
 
     // A receipt is a formal recovery contract, not merely an owned inode.
     // Same-inode edits after its writer closes invalidate publication.
@@ -450,7 +459,7 @@ async function withCompileRecoveryFixture(check: (fixture: {
   restart: () => Promise<void>;
   call: (name: string, params: object) => Promise<CompileFixtureResult>;
   shelf: ReturnType<typeof createArsenalShelf>;
-}) => Promise<void>) {
+}) => Promise<void>, cacheVoices = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-compile-recovery-'));
   const source = path.join(root, 'sources'), output = path.join(root, 'output');
   await mkdir(source); await mkdir(output);
@@ -471,7 +480,8 @@ async function withCompileRecoveryFixture(check: (fixture: {
   const restart = async () => {
     await stop?.();
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
-    const service = new EpisodeProductionService({ audioProbe } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
+    const productionCache = cacheVoices ? new ProductionCacheManager({ rootDir: path.join(root, 'cache'), allowTempDirForTests: true }) : undefined;
+    const service = new EpisodeProductionService({ audioProbe, productionCache } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
     stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
       userData: root, appVersion: 'test', cliFile: 'test', libraryShelf: shelf, episodeProduction: service });
     const descriptor = (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!;
@@ -583,16 +593,30 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     const actors = new CharacterService();
     const first = actors.create({ ...project, assets: [{ id: assetId, name: '原画', relativePath, kind: 'image', mimeType: 'image/png',
       width: png.readUInt32BE(16), height: png.readUInt32BE(20), sha256: digest(png), usage: 'character', keywords: [] }] },
-    { name: '甲', expressions: [{ name: '严肃', assetId }] });
+    { name: '甲', expressions: [{ name: '严肃', assetId }, { name: '意外', assetId }] });
     const selected = first.characters[0]!;
     if (selected.mode !== 'single-image') throw Error('Expected an expression.');
     const pair = actors.create(first, { name: '乙', expressions: [{ name: '默认', assetId }] });
-    const restricted = recordPartSourceEvidence(pair, assetId, digest(png),
+    const animation = buildProjectWithAnimation().animations![0]!;
+    const gesture = { id: randomUUID(), name: '转头A', animationId: animation.id, placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+    const alternateId = randomUUID();
+    const restricted = recordPartSourceEvidence({ ...pair,
+      animations: [{ ...animation, frames: animation.frames.map(frame => ({ ...frame, assetId, sha256: digest(png) })) }],
+      characters: pair.characters.map(c => c.id === selected.id ? { ...c, actions: [
+        gesture, { ...gesture, id: alternateId, name: '转头Ａ' },
+      ] } : c) }, assetId, digest(png),
       { use: 'external-distribution', decision: 'restricted', basis: '限内部使用' });
     const libraryJson = JSON.stringify(restricted);
     await writeFile(path.join(library, 'project.json'), libraryJson);
     const castSource = { projectRoot: library, projectId: project.id, sha256: digest(libraryJson) };
-    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n出场：甲\n对白：\n旁白：开始了。',
+    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n时长：3000ms\n出场：甲\n对白：\n甲：开始了。',
+      requirements: [
+        { key: 'spoken', kind: 'speech' as const, required: true, detail: '正说', edit: { line: { ordinal: 1 } } },
+        { key: 'reply', kind: 'reaction' as const, required: true, detail: '意外',
+          edit: { layer: { cast: 0 }, timeMs: 1000, expressionId: selected.expressions[1]!.id } },
+        { key: 'turn', kind: 'action' as const, required: true, detail: '转头',
+          edit: { layer: { cast: 0 }, startMs: 0, endMs: 500, action: gesture.id } },
+      ],
       references: [{ key: 'lead', kind: 'character' as const, id: selected.id },
         { key: 'assembly', kind: 'assembly' as const, id: selected.id, characterId: selected.id }],
       scene: { cast: { '0': { characterId: selected.id, expressionId: selected.defaultExpressionId } } } };
@@ -601,6 +625,22 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     await submit(stale, { ...actual, name: '旧版本', castSource: { ...castSource, sha256: '0'.repeat(64) } });
     expect(await settle(stale)).toMatchObject({ status: 'failed' });
     expect(await readdir(output)).toHaveLength(0);
+    const ambiguous = randomUUID();
+    await submit(ambiguous, { ...actual, name: '重名', sheet: { ...actual.sheet, shots: [{ ...shot,
+      requirements: [{ key: 'turn', kind: 'action', required: true, detail: '转头',
+        edit: { layer: { cast: 0 }, startMs: 0, endMs: 500, action: { name: '转头A' } } }],
+    }] } });
+    const failed = { status: 'failed', gaps: { requirements: [{ shotKey: 'first', key: 'turn',
+      message: expect.stringContaining('同名'), sourceActionIds: [gesture.id, alternateId] }] } };
+    expect(await settle(ambiguous)).toMatchObject(failed);
+    await restart();
+    expect(await status(ambiguous)).toMatchObject(failed);
+    const incompatible = randomUUID();
+    await submit(incompatible, { ...actual, name: '心声与正说', sheet: { ...actual.sheet,
+      shots: [{ ...shot, performance: { mode: 'thought' } }] } });
+    expect(await settle(incompatible)).toMatchObject({ status: 'failed', gaps: { shotIssues: [
+      { shotKey: 'first', message: expect.stringContaining('心声') },
+    ] } });
     const wrongAssembly = randomUUID();
     await submit(wrongAssembly, { ...actual, name: '错误装配', sheet: { ...actual.sheet, shots: [
       { ...shot, references: [{ key: 'assembly', kind: 'assembly', id: pair.characters[1]!.id, characterId: selected.id }] },
@@ -624,6 +664,10 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     expect(actor.id).not.toBe(selected.id);
     if (actor.mode !== 'single-image') throw Error('Expected a copied expression.');
     expect(actor.defaultExpressionId).not.toBe(selected.defaultExpressionId);
+    expect(reopened.shots[0]!.timelineEvents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'expression', expressionId: actor.expressions.find(e => e.name === '意外')!.id }),
+      expect.objectContaining({ type: 'character-action', actionId: actor.actions!.find(a => a.name === '转头A')!.id }),
+    ]));
     expect(reopened.shots[0]!.layers[0]!.source).toMatchObject({ characterId: actor.id, expressionId: actor.defaultExpressionId });
     const image = reopened.assets.find(asset => asset.kind === 'image')!;
     expect(image.id).not.toBe(assetId);
@@ -819,6 +863,17 @@ it('recovers a full 512-source preparation at the same limit used for submission
     await store.retainRejected(operationId, hash, output, { preparedMedia, gaps: { missingRecordings: [], shotKeys: ['first'] } });
     const reopened = await createProductionRecoveryStore(root).episodeCompile.read(operationId);
     expect(reopened?.rejected?.preparedMedia).toEqual(preparedMedia);
+    const longId = randomUUID();
+    await store.reserve({ version: 1, operationId: longId, hash, destination: output, kind: 'compile' });
+    const shotKeys = Array.from({ length: 31 }, (_, i) => ('s' + i).padEnd(64, 'a'));
+    const requirements = shotKeys.flatMap(shotKey => Array.from({ length: 128 }, (_, i) =>
+      ({ shotKey, key: 'r' + i, message: '需指定结构化 edit；已保留原文。' })));
+    await store.retainRejected(longId, hash, output, { preparedMedia, gaps: { missingRecordings: [], shotKeys, requirements } });
+    const retained = (await createProductionRecoveryStore(root).episodeCompile.read(longId))!.rejected!;
+    expect(retained.preparedMedia).toEqual(preparedMedia);
+    expect(retained.gaps.shotKeys).toEqual(shotKeys);
+    expect(retained.gaps.requirements?.[0]).toEqual(requirements[0]);
+    expect(retained.gaps.omittedDetails! + retained.gaps.requirements!.length).toBe(requirements.length);
   });
 });
 
@@ -1566,4 +1621,265 @@ it('does not accept a cancellation after the native publication phase begins', a
       expect(await readdir(output)).toEqual(['第一次.pandastage']);
     } finally { release(); await settle(id).catch(() => undefined); probe.mockRestore(); }
   });
+});
+
+it('keeps two independent image identities over one delivered file when either name is selected', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, source, restart, status }) => {
+    const stage = path.join(source, '舞台.png');
+    await writeFile(stage, await readFile(action.media.bg!));
+    const id = randomUUID(), first = action.sheet.shots[0]!;
+    const second = { ...first, key: 'second', script: '镜头：落幕\n时长：1800ms\n背景：背景' };
+    await submit(id, { ...action, media: { ...action.media, stage }, sheet: { ...action.sheet,
+      shots: [{ ...first, script: first.script.replace('背景：背景', '背景：舞台') }, second] } });
+    const result = await settle(id);
+    expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    const owner = new ProjectService();
+    const { project } = await owner.openReadOnly(result.projectRoot);
+    const [bg, alternate] = ['背景', '舞台'].map(name => project.assets.find(asset => asset.name === name)!);
+    expect(alternate!.id).not.toBe(bg!.id);
+    expect(alternate).toMatchObject({ relativePath: bg!.relativePath, sha256: bg!.sha256 });
+    expect(project.shots.map(shot => shot.layers.find(layer => layer.id === shot.backgroundLayerId)?.source))
+      .toMatchObject([{ assetId: alternate!.id }, { assetId: bg!.id }]);
+    const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+    expect(receipt.media).toMatchObject([{ key: 'bg', sourceName: '背景.png', assetId: bg!.id },
+      { key: 'voice' }, { key: 'stage', sourceName: '舞台.png', assetId: alternate!.id }]);
+    const allowed = recordPartSourceEvidence(project, bg!.id, bg!.sha256!,
+      { use: 'project-use', decision: 'allowed', basis: '背景可用' });
+    await owner.save(result.projectRoot, recordPartSourceEvidence(allowed, alternate!.id, alternate!.sha256!,
+      { use: 'project-use', decision: 'restricted', basis: '舞台待确认' }));
+    await restart();
+    expect((await status(id)).status).toBe('completed');
+    const reopened = (await owner.openReadOnly(result.projectRoot)).project;
+    expect(readImageSourceEvidence(reopened, bg!.id, 'project-use').status).toBe('allowed');
+    expect(readImageSourceEvidence(reopened, alternate!.id, 'project-use').status).toBe('restricted');
+  });
+});
+
+it('moves only owned episode inputs into assembly and delivery while retaining separate names and bindings', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, source, wave }) => {
+    const other = path.join(source, '另一个名字.wav');
+    await writeFile(other, wave);
+    const links: string[][] = [];
+    const { link } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+    const probe = vi.spyOn(fsPromises, 'link').mockImplementation(async (from, to) => {
+      links.push([String(from), String(to)]);
+      await link(from, to);
+    });
+    try {
+      const id = randomUUID();
+      const sha256 = createHash('sha256').update(wave).digest('hex');
+      await submit(id, { ...action, media: { ...action.media, alternate: other },
+        sheet: { ...action.sheet, shots: [{ ...action.sheet.shots[0]!, requirements: [
+          { kind: 'sound', key: 'effect', detail: '同版独立音效', required: true,
+            edit: { mediaKey: 'alternate', sha256, startMs: 0, endMs: 400, volume: 1 } },
+        ] }] } });
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      const [, original, alternate] = receipt.media;
+      expect(alternate).toMatchObject({ sourceName: '另一个名字.wav', key: 'alternate', sha256: original.sha256 });
+      expect(alternate.assetId).not.toBe(original.assetId);
+      expect(original).toMatchObject({ sourceName: '旁白.wav', recordingOrdinals: [1] });
+      expect(links.filter(([from]) => from!.startsWith(source))).toHaveLength(0);
+      expect(links.filter(([from]) => path.basename(path.dirname(from!)).startsWith('.input-'))).toHaveLength(2);
+      expect(links.filter(([, to]) => to!.startsWith(path.join(result.projectRoot, 'assets')))).toHaveLength(2);
+      expect(await readFile(other)).toEqual(wave);
+      const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      expect(project.shots[0]!.audioClips).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: 'sfx', assetId: alternate.assetId }),
+        expect.objectContaining({ role: 'dialogue', assetId: original.assetId }),
+      ]));
+      const voice = project.assets.find(row => row.id === original.assetId)!;
+      expect(project.assets.find(row => row.id === alternate.assetId)).toMatchObject({
+        name: '另一个名字', relativePath: voice.relativePath, sha256: voice.sha256,
+      });
+      expect((await fsPromises.stat(path.join(result.projectRoot, voice.relativePath))).nlink).toBe(1);
+    } finally { probe.mockRestore(); }
+  });
+});
+
+it('fills only authorized missing readings, coalesces repeated speech and shares actual recording analysis', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, wave }) => {
+    const voiced = Buffer.from(wave);
+    for (let i = 44 + 1600; i < 44 + 4800; i += 2) voiced.writeInt16LE((i % 4 ? 1 : -1) * 10000, i);
+    const analyze = vi.spyOn(FFmpegAdapter.prototype, 'prepareDialogueAudio');
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+      expect(lines).toEqual([{ text: '读法', rate: 0, pitch: 0 }]);
+      await accept(0, voiced);
+      expect(analyze).toHaveBeenCalledOnce();
+    });
+    const voiceBatch = { provider: 'windows-sapi' as const, voice: '本机', lines: [1, 2, 3].map(ordinal => ({
+      ordinal, text: '开始了。', speaker: '旁白', spokenText: ordinal === 1 ? '不使用' : '读法', voice: { rate: 0, pitch: 0 },
+    })) };
+    const request = { ...action, voiceBatch, sheet: { ...action.sheet, shots: ['a', 'b', 'c'].map(key => ({
+      ...action.sheet.shots[0]!, key, script: action.sheet.shots[0]!.script.replace('开场', '开场' + key),
+    })) } };
+    try {
+      const id = randomUUID();
+      await submit(id, request);
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
+      expect(render).toHaveBeenCalledOnce();
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      expect(receipt.voiceBatch).toMatchObject({ lines: 2, distinct: 1, cacheMisses: 1, completedOrdinals: [2, 3], externalCalls: 0 });
+      expect(receipt.audioPreparation).toMatchObject({ analyzedRecordings: 2, lines: [
+        { ordinal: 1, silent: 13 }, { ordinal: 2, windows: 13 }, { ordinal: 3, windows: 13 },
+      ] });
+      expect(receipt.audioPreparation.lines[1].emphasized).toBeGreaterThan(0);
+      expect(receipt.audioPreparation.lines[1].silent).toBeGreaterThan(0);
+      expect(receipt.dialogues[0].audioAssetId).not.toBe(receipt.dialogues[1].audioAssetId);
+      expect(receipt.dialogues[2].audioAssetId).toBe(receipt.dialogues[1].audioAssetId);
+      const stale = randomUUID();
+      await submit(stale, { ...request, name: '旧文', voiceBatch: { ...voiceBatch, lines: [{ ...voiceBatch.lines[1]!, text: '旧文' }] } });
+      expect(await settle(stale)).toMatchObject({ status: 'failed' });
+      expect(render).toHaveBeenCalledOnce();
+    } finally { render.mockRestore(); analyze.mockRestore(); }
+  });
+});
+
+it.each(['unlink-failed', 'revoked-after-unlink'])('preserves unverified shared bytes on %s', async failure => {
+  const root = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'panda-episode-ownership-')));
+  const from = path.join(root, 'assembly'), to = path.join(root, 'final');
+  const { unlink } = await vi.importActual<typeof fsPromises>('node:fs/promises');
+  const source = path.join(from, 'line.wav'), target = path.join(to, 'line.wav');
+  await mkdir(from); await mkdir(to); await writeFile(source, 'original');
+  const stage = new OwnedTreeLedger(from), delivery = new OwnedTreeLedger(to);
+  stage.trackDirectory(from, pinOwnedDirectory(from)); delivery.trackDirectory(to, pinOwnedDirectory(to));
+  stage.trackFile(source, await fsPromises.stat(source, { bigint: true }));
+  let revoked = false;
+  const remove = vi.spyOn(fsPromises, 'unlink').mockImplementationOnce(async file => {
+    if (failure === 'revoked-after-unlink') await unlink(file);
+    await writeFile(target, 'modified');
+    if (failure === 'unlink-failed') throw Error('denied');
+    revoked = true;
+  });
+  try {
+    await expect(stage.transferFile(source, target, delivery, () => { if (revoked) throw Error('denied'); })).rejects.toThrow('denied');
+    expect(delivery.cleanupPending).toBe(true);
+    expect(await delivery.cleanupWithin()).toBe(false);
+    await stage.cleanupWithin();
+    expect(await readFile(target, 'utf8')).toBe('modified');
+    if (!revoked) expect(await readFile(source, 'utf8')).toBe('modified');
+  } finally { remove.mockRestore(); await rm(root, { recursive: true, force: true }); }
+});
+
+it.each(['sound', 'music'] as const)('rechecks the independent %s and its exact shot on restart and restoration', async kind => {
+  await withCompileRecoveryFixture(async ({ source, wave, action, submit, settle, status, restart }) => {
+    const sound = Buffer.from(wave);
+    sound.writeInt16LE(1234, 44);
+    const file = path.join(source, '独立.wav');
+    await writeFile(file, sound);
+    const sha256 = createHash('sha256').update(sound).digest('hex');
+    const id = randomUUID();
+    const row = action.sheet.shots[0]!;
+    await submit(id, { ...action, media: { ...action.media, fx: file }, recordings: { 1: 'voice', 2: 'voice' },
+      sheet: { ...action.sheet, shots: [{ ...row, fidelity: 'director', requirements: [
+        { key: 'fx', kind, detail: '独立音轨', required: true, edit: { sha256, startMs: 0, endMs: 400, volume: 1 } },
+      ] }, { ...row, key: 'second', script: row.script.replace('开场', '转场') }] } });
+    const original = await settle(id);
+    expect(original, JSON.stringify(original)).toMatchObject({ delivery: 'editable-project' });
+    const { project } = await new ProjectService().openReadOnly(original.projectRoot);
+    const asset = project.assets.find(item => item.sha256 === sha256)!;
+    const owned = path.join(original.projectRoot, asset.relativePath);
+    await rename(owned, owned + '.bak');
+    await restart();
+    const gaps = (code: string) => ({ delivery: 'editable-project-with-gaps', gaps: {
+      missingRecordings: [], shotKeys: ['first'], failedMedia: [{ key: 'fx', sourceName: '独立.wav', code }],
+    } });
+    expect(await status(id)).toMatchObject(gaps('ASSET_AUDIO_SOURCE_MISSING'));
+    await writeFile(owned, wave);
+    expect(await status(id)).toMatchObject(gaps('ASSET_AUDIO_READ_FAILED'));
+    await writeFile(owned, sound);
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project' });
+  });
+});
+
+it('assembles the fast independent shot while a later reading is outstanding and retains its exact dialogue', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, wave, source }) => {
+    const root = path.join(source, '角色.pandastage');
+    const { project: library } = await new ProjectService().create(root, { name: '角色' });
+    const png = await readFile(action.media.bg!), assetId = randomUUID();
+    await writeFile(path.join(root, 'assets', 'actor.png'), png);
+    const actor = new CharacterService().create({ ...library, assets: [{ id: assetId, name: '原画',
+      relativePath: 'assets/actor.png', kind: 'image', mimeType: 'image/png',
+      width: png.readUInt32BE(16), height: png.readUInt32BE(20), usage: 'character', keywords: [],
+      sha256: createHash('sha256').update(png).digest('hex') }] },
+    { name: '甲', expressions: [{ name: '默认', assetId }] });
+    const data = JSON.stringify(actor), characterId = actor.characters[0]!.id;
+    await writeFile(path.join(root, 'project.json'), data);
+    const castSource = { projectRoot: root, projectId: library.id, sha256: createHash('sha256').update(data).digest('hex') };
+    const { AutoSubtitleAudioService } = await import('../../src/domain/services/AutoSubtitleAudioService');
+    const apply = vi.spyOn(AutoSubtitleAudioService.prototype, 'apply');
+    let earlyId: string | undefined;
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+      expect(lines).toHaveLength(3);
+      // The first request is slow; the last fails without a WAV.
+      await accept(1, wave);
+      expect(apply).toHaveBeenCalledOnce();
+      earlyId = apply.mock.results[0]!.value.dialogueIds[0];
+      const slow = Buffer.from(wave);
+      slow.writeInt16LE(1000, 44);
+      await accept(0, slow);
+    });
+    const voiceBatch = { provider: 'windows-sapi' as const, voice: '本机', lines: [1, 2, 3].map(ordinal => ({
+      ordinal, text: '开始了。', speaker: ordinal === 2 ? '师父' : '旁白', spokenText: '读法' + ordinal, voice: { rate: 0, pitch: 0 },
+    })) };
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, recordings: {}, voiceBatch, castSource, sheet: { ...action.sheet, productionMode: 'draft',
+        shots: ['slow', 'fast', 'missing'].map(key => ({ ...action.sheet.shots[0]!, key,
+          ...(key === 'fast' ? { script: '镜头：fast\n时长：1800ms\n出场：师父\n对白：\n师父：开始了。',
+            scene: { cast: { '0': { characterId } } } } : { script: action.sheet.shots[0]!.script.replace('开场', key) }) })) } });
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: { missingRecordings: [3] } });
+      expect(earlyId).toBeTruthy();
+      expect(apply).toHaveBeenCalledTimes(2);
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      expect(receipt.voiceBatch).toMatchObject({ completedOrdinals: [1, 2], earlyShotKeys: ['fast', 'slow'], externalWaitMs: 0 });
+      const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      const shot = project.shots[1]!;
+      expect(shot.dialogues[0]).toMatchObject({ id: earlyId, characterId: project.characters[0]!.id,
+        speakerLayerId: shot.layers.find(layer => layer.source.kind === 'character')!.id });
+      const clip = shot.audioClips[0]!;
+      const asset = project.assets.find(item => item.id === clip.assetId)!;
+      expect(asset.sha256).toBe(createHash('sha256').update(wave).digest('hex'));
+      expect(clip.name).toBe(asset.name);
+    } finally { render.mockRestore(); apply.mockRestore(); }
+  });
+});
+
+it('reuses only matching voices after strict rejection and a later script revision', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, wave, restart }) => {
+    const requests: string[][] = [];
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+      requests.push(lines.map(row => row.text));
+      for (const [index, line] of lines.entries()) {
+        if (requests.length === 1 && line.text === '待补') continue;
+        const audio = Buffer.from(wave);
+        audio.writeUInt16LE(line.text.charCodeAt(0), 44);
+        await accept(index, audio);
+      }
+    });
+    const request = (change: string) => {
+      const texts = ['复用', change, '待补'];
+      const voiceBatch = { provider: 'windows-sapi' as const, voice: '本机', lines: texts.map((text, index) => ({
+        ordinal: index + 1, text, speaker: '旁白', voice: { rate: 0, pitch: 0 },
+      })) };
+      return { ...action, recordings: {}, voiceBatch, sheet: { ...action.sheet,
+        shots: texts.map((text, i) => ({ ...action.sheet.shots[0]!, key: 's' + i,
+          script: action.sheet.shots[0]!.script.replace('开场', '镜' + i).replace('开始了。', text) })) } };
+    };
+    try {
+      const first = randomUUID(), next = randomUUID();
+      await submit(first, request('旧稿'));
+      expect(await settle(first)).toMatchObject({ status: 'failed', gaps: { missingRecordings: [3] } });
+      await restart();
+      await submit(next, { ...request('新稿'), reusePreparationOperationId: first });
+      const result = await settle(next);
+      expect(result, JSON.stringify(result)).toMatchObject({ delivery: 'editable-project' });
+      expect(requests).toEqual([['复用', '旧稿', '待补'], ['新稿', '待补']]);
+      const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      expect(project.shots.map(shot => shot.dialogues[0]!.text)).toEqual(['复用', '新稿', '待补']);
+    } finally { render.mockRestore(); }
+  }, true);
 });

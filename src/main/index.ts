@@ -1,5 +1,6 @@
 import { EpisodeProductionService } from './services/EpisodeProductionService';
 import { ProductionCacheManager } from './services/ProductionCacheManager';
+import { createProductionAudioStores } from './services/production-audio-stores';
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem, tmpdir } from 'node:os';
@@ -23,7 +24,7 @@ import {
   type BrowserWindow,
   type IpcMainEvent,
 } from 'electron';
-import { lstat, mkdir, statfs, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, statfs, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { rendererDir } from './runtime-paths';
 import { pathToFileURL } from 'node:url';
@@ -50,7 +51,7 @@ import { FFmpegAdapter } from './services/FFmpegAdapter';
 import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
-import { registerAssetScheme, type StartingEditor } from './windows/start-editor';
+import { prepareEpisodeSession, registerAssetScheme, type StartingEditor } from './windows/start-editor';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import { resolveMediaToolPaths } from './services/production-resources';
@@ -287,6 +288,8 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
 
 let startingEditor: StartingEditor | undefined;
 let bindStartingDisplay: BindAssetDisplay | null | undefined;
+let episodeProduction: EpisodeProductionService | undefined;
+let drainingEpisode = false;
 let episodeWorker = app.commandLine.hasSwitch('episode-worker');
 export function useStartingEditor(start: StartingEditor, bindDisplay: BindAssetDisplay | null): void {
   startingEditor = start;
@@ -324,6 +327,7 @@ function bindEditorWindow(window: BrowserWindow, painted = false): void {
     arsenalForeground, recordForegroundInteraction, () => idleRendering?.stop());
   // Binding clears the previous editor's warmup. Queue the current one afterwards.
   if (painted) warm();
+  else if (episodeWorker) window.once('show', warm);
   else window.once('ready-to-show', warm);
   if (process.platform === 'win32') {
     // WM_FONTCHANGE invalidates cached subtitle rasters, including fallback glyphs.
@@ -397,7 +401,9 @@ function bindEditorWindow(window: BrowserWindow, painted = false): void {
       disposeProjectVideoResources();
     }
     if (unsavedCloseGuard) unsavedCloseGuard = null;
-    hiddenWindowManager.close();
+    if (!quitting && episodeProduction?.pendingExecution && process.platform !== 'darwin' &&
+        process.env.PANDA_STAGE_GATE_A !== '1' && !drainingEpisode) void finishEpisodeOnClose();
+    if (!episodeProduction?.pendingExecution) hiddenWindowManager.close();
     for (const helper of drawingHelpers) helper.close();
   });
 }
@@ -454,6 +460,9 @@ async function initialize(): Promise<void> {
   try {
     productionCache = new ProductionCacheManager({ rootDir: path.join(app.getPath('userData'), 'production-cache') });
   } catch { /* unavailable local cache */ }
+  if (productionCache) {
+    ffmpegAdapter.setPersistentAudioStores(createProductionAudioStores(productionCache));
+  }
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
     (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, (project, slot) => {
       const limit = Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS);
@@ -569,6 +578,7 @@ async function initialize(): Promise<void> {
       hiddenForSender(senderId).markFrameFailed(senderId, payload),
     markAacEncoded: (senderId, payload) =>
       hiddenForSender(senderId).markAacEncoded(senderId, payload),
+    acceptVideoSegment: (senderId, payload) => hiddenForSender(senderId).acceptVideoSegment(senderId, payload),
     markVideoBatchEncoded: (senderId, payload) =>
       hiddenForSender(senderId).markVideoBatchEncoded(senderId, payload),
     markPngBatchEncoded: (senderId, payload) =>
@@ -611,7 +621,11 @@ async function initialize(): Promise<void> {
   autosaveService = new AutosaveService({
     recoveryService,
     onSnapshotChange: (root, projectId, instanceId, revision) => {
-      idleRendering?.changed(root, projectId, instanceId, revision);
+      if (instanceId !== null) {
+        idleRendering?.autoScheduleOnOpen({ root, projectId, instanceId, revision });
+      } else {
+        idleRendering?.changed(root, projectId, instanceId, revision);
+      }
       arsenalForeground.projectChanged(root, projectId, instanceId);
       // Let the autosave acknowledgement leave first. Speculation is optional.
       if (instanceId !== null) setImmediate(() => {
@@ -764,6 +778,27 @@ async function initialize(): Promise<void> {
   exportPreparationService = new ExportPreparationService(preparationOptions);
   if (visualIntermediate) {
     const cacheVolume = path.dirname(path.dirname(visualIntermediate.checkpointDirectory));
+    const idlePrefsPath = path.join(app.getPath('userData'), 'idle-render-prefs.json');
+    let idleDefaultEnabled = true;
+    try {
+      const rawPrefs = await readFile(idlePrefsPath, 'utf8');
+      const parsedPrefs = JSON.parse(rawPrefs) as { enabled?: unknown };
+      if (typeof parsedPrefs.enabled === 'boolean') idleDefaultEnabled = parsedPrefs.enabled;
+    } catch { /* default enabled */ }
+    let idlePrefsWriteChain: Promise<void> = Promise.resolve();
+    const persistIdleEnabled = (enabled: boolean) => {
+      idlePrefsWriteChain = idlePrefsWriteChain
+        .then(async () => {
+          const tmpPath = `${idlePrefsPath}.${randomUUID()}.tmp`;
+          try {
+            await writeFile(tmpPath, JSON.stringify({ enabled }), 'utf8');
+            await rename(tmpPath, idlePrefsPath);
+          } catch {
+            await unlink(tmpPath).catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    };
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
@@ -783,8 +818,9 @@ async function initialize(): Promise<void> {
     }, visualReuse, {
       lowMemoryBytes: ADAPTIVE_IDLE_MEMORY_PAUSE_BYTES,
       recoverMemoryBytes: ADAPTIVE_IDLE_MEMORY_START_BYTES,
-      defaultEnabled: true,
+      defaultEnabled: idleDefaultEnabled,
       maxConsecutiveFailures: 2,
+      onUserEnabledChange: persistIdleEnabled,
     });
   }
   const queueReady = openQueue(projectService, exportService, exportFileSystem);
@@ -1528,6 +1564,7 @@ async function initialize(): Promise<void> {
       render: renderFlaFrameSequence.bind(null, { sequenceService: flaFrameSequenceService, sourceLookup: flaSessionSourceLookup }),
     } : undefined, flaEmbeddedVideoService ?? undefined);
   arsenalForeground.connect(blocked => libraryInspection.setQueueForegroundBlocked(blocked));
+  let openingSession: Promise<void> | undefined;
   let automation: Promise<() => void>;
   try {
     desktopExportJobs = createDesktopExportJobs(exportPreparationService, exportService, startFormalExport,
@@ -1535,6 +1572,10 @@ async function initialize(): Promise<void> {
       projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
+    episodeProduction = new EpisodeProductionService({ flaImportService,
+      partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
+        rasterizer: flaRasterizer, wallTimeMs: 110000 }),
+      rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache });
     automation = startDesktopAutomation({
       libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       libraryKnowledge: { directory: arsenalStorage.knowledgeDirectory, assertDirectory: arsenalStorage.assertKnowledgeDirectory,
@@ -1543,7 +1584,7 @@ async function initialize(): Promise<void> {
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
         analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
       ipcMain,
-      getWindow: () => mainWindow,
+      getWindow: () => openingSession ? null : mainWindow,
       userData: app.getPath('userData'),
       appVersion: app.getVersion(),
       directorReviews: performances,
@@ -1552,21 +1593,35 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       libraryVideo: libraryMedia,
       localDialogueRecognition,
+      ensureEpisodeSession: async () => {
+        if (openingSession) return openingSession;
+        if (!episodeWorker || mainWindow || quitting) return;
+        openingSession = prepareEpisodeSession(bindEditorWindow);
+        try { await openingSession; } finally { openingSession = undefined; }
+      },
       openEpisodeEditor: async () => {
-        if (!episodeWorker || mainWindow) return;
+        if (openingSession) await openingSession;
+        if (!(episodeWorker || drainingEpisode) || quitting) return;
+        if (mainWindow) {
+          if (episodeWorker && !mainWindow.isDestroyed()) {
+            // Adopt the same instance, including all unsaved work and Undo.
+            mainWindow.show();
+            episodeWorker = false;
+            void visualReuse.retryAfterWindowLoad();
+          }
+          return;
+        }
+        const wasWorker = episodeWorker;
         episodeWorker = false;
         try {
           await createApplicationWindows();
           void visualReuse.retryAfterWindowLoad();
         } catch (error) {
-          episodeWorker = true;
+          episodeWorker = wasWorker;
           throw error;
         }
       },
-      episodeProduction: new EpisodeProductionService({ flaImportService,
-        partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
-          rasterizer: flaRasterizer, wallTimeMs: 110000 }),
-        rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache }),
+      episodeProduction,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
@@ -1745,6 +1800,23 @@ app.on('window-all-closed', () => {
   if (episodeWorker) return;
   if (process.env.PANDA_STAGE_GATE_A === '1') return;
   if (process.platform !== 'darwin') {
+    // Closing an editor is not an explicit Quit. Let the original service
+    // finish publishing before releasing its helpers. Never restart a job.
+    if (episodeProduction?.pendingExecution) {
+      if (!drainingEpisode) void finishEpisodeOnClose();
+      return;
+    }
     app.quit();
   }
 });
+
+async function finishEpisodeOnClose() {
+  drainingEpisode = true;
+  try {
+    while (!quitting && !mainWindow && episodeProduction?.pendingExecution)
+      await episodeProduction.pendingExecution;
+  } finally {
+    drainingEpisode = false;
+    if (!quitting && !mainWindow && !episodeWorker) app.quit();
+  }
+}

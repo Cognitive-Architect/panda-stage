@@ -190,9 +190,13 @@ function isPositiveFinite(n: unknown): n is number {
  */
 export class IncrementalTtsService {
   /** Keep the batch-only local adapter in a single process; cache only its scoped WAV results. */
-  static async renderWindowsBatch(sheet: EpisodeSheet, directory: string, cache: ProductionCacheManager | undefined,
+  static async renderWindowsBatch(sheet: Pick<EpisodeSheet, 'name' | 'voice'> & {
+    shots: Pick<EpisodeSheet['shots'][number], 'speaker' | 'text' | 'spokenText' | 'voice' | 'thought'>[];
+  }, directory: string, cache: ProductionCacheManager | undefined,
     scope: string, assertAccess: () => void,
-    render: (lines: Array<{ text: string; rate: number; pitch: number }>) => Promise<void>, owner = sheet.name) {
+    render: (lines: Array<{ text: string; rate: number; pitch: number }>,
+      accept: (index: number, wave: Buffer) => Promise<void>) => Promise<void>, owner = sheet.name,
+    publish?: (file: string, wave: Buffer, inputIndices: number[]) => Promise<void>) {
     const version = 'sapi-zh-v1-' + release();
     const ordinals = new Map<string, number>();
     const lines: Array<{ text: string; rate: number; pitch: number }> = [];
@@ -209,8 +213,11 @@ export class IncrementalTtsService {
       }
       return ordinal;
     });
+    const inputIndices = lines.map(() => [] as number[]);
+    requestOrdinals.forEach((ordinal, input) => inputIndices[ordinal]!.push(input));
     const files: string[] = [];
     const missing: number[] = [];
+    const completed = new Set<number>();
     const descriptor = (key: string) => ({ key: 'sapi:' + key, category: 'tts-audio' as const,
       dependencyHash: key, authorizationScope: scope, pipelineVersion: version, deliverySpecHash: 'zh-CN/wav',
       projectId: owner, extension: 'wav' });
@@ -220,7 +227,9 @@ export class IncrementalTtsService {
       if (cached?.hit && completeWave(cached.bytes)) {
         assertAccess();
         files[index] = path.join(directory, 'reused-' + index + '.wav');
-        await writeFile(files[index]!, cached.bytes, { flag: 'wx' });
+        if (publish) await publish(files[index]!, cached.bytes, inputIndices[index]!);
+        else await writeFile(files[index]!, cached.bytes, { flag: 'wx' });
+        completed.add(index);
       } else {
         files[index] = path.join(directory, missing.length + '.wav');
         missing.push(index);
@@ -231,10 +240,21 @@ export class IncrementalTtsService {
     // Keep those successes even if a later line in the same process failed.
     let failed: { error: unknown } | undefined;
     if (missing.length) {
-      try { await render(missing.map(i => lines[i]!)); }
+      const keys = [...ordinals.keys()];
+      try {
+        await render(missing.map(i => lines[i]!), async (position, wave) => {
+          assertAccess();
+          const index = missing[position];
+          if (!publish || index === undefined || completed.has(index) || wave.length > 32 * 1024 * 1024 || !completeWave(wave)) return;
+          await publish(files[index]!, wave, inputIndices[index]!);
+          completed.add(index);
+          assertAccess();
+          await cache?.put(descriptor(keys[index]!), wave).catch(() => undefined);
+        });
+      }
       catch (error) { failed = { error }; }
     }
-    if (cache) {
+    if (cache && !publish) {
       for (const [key, index] of ordinals) {
         if (!missing.includes(index)) continue;
         assertAccess();
@@ -248,7 +268,7 @@ export class IncrementalTtsService {
       }
     }
     if (failed) throw failed.error;
-    return { requestOrdinals, requestCount: missing.length, recordings: requestOrdinals.map(i => files[i]!) };
+    return { requestOrdinals, requestCount: missing.length, completed, recordings: requestOrdinals.map(i => files[i]!) };
   }
 
   private readonly cacheDir: string;

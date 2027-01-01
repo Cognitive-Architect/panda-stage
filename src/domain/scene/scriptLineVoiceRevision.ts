@@ -10,7 +10,7 @@ import { assertUnchangedParticleDriverClocks, findParticleAnchoredToParts } from
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { followEffectCues, setEffectCueAudioTiming } from '../services/EffectCueService';
 import { followDialogueAnchors } from '../services/DialogueAnchorService';
-import { DialogueService } from '../services/DialogueService';
+import { DialogueService, type RecordingSteps } from '../services/DialogueService';
 import { applyRippleRangeEdit, resizeShotDurationNonDestructive } from '../services/TimelineIntelligenceService';
 import { planScriptLineRevision, type ScriptLineRevisionInput } from './scriptLineRevision';
 import { stableReceiptJson } from './stable-receipt-json';
@@ -182,7 +182,7 @@ export function scriptLinePerformanceAnchorOptions(project: Project, shotId: str
   });
 }
 
-function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoiceRevisionInput) {
+function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoiceRevisionInput, recordingSteps?: RecordingSteps) {
   const { shotId, dialogueId } = input;
   const revision = planScriptLineRevision(project, input);
   const shot = getShot(project, shotId), line = getLine(shot, dialogueId);
@@ -606,7 +606,8 @@ function planScriptLineVoiceRevisionCore(project: Project, input: ScriptLineVoic
         }
         const arranged = line.endMs <= line.startMs && input.recordingStartMs !== undefined
           ? dialogue.setTiming(baseForBind, { shotId, dialogueId, ...recordingTiming }) : baseForBind;
-        let next = dialogue.bindAudio(arranged, { shotId, dialogueId, assetId: asset.id, sourceStartMs, sourceEndMs,
+        let next = dialogue.bindAudio(arranged, { shotId, dialogueId, recordingSteps, assetId: asset.id, sourceStartMs, sourceEndMs,
+          timingPreviewOnly: recordingSteps ? undefined : true,
           recordingStartMs: input.recordingStartMs, durationPolicy: mode === 'keep' ? 'keep' : 'adjust', preserveClipSettings: true });
         let after = getShot(next, shotId), changed = getLine(after, dialogueId);
         // Keep the authored subtitle opening (or its explicitly independent
@@ -747,8 +748,8 @@ interface ScriptLineVoiceExtensionSummary {
 /** An extension is a separate explicitly approved candidate, not an automatic
  * fallback. Keep the formal shot/sequence editors as owners of duration and
  * occurrence placement; never rewrite a timed external relation. */
-function planScriptLineVoiceRevisionChoices(project: Project, input: ScriptLineVoiceRevisionInput) {
-  const base = planScriptLineVoiceRevisionCore(project, input);
+function planScriptLineVoiceRevisionChoices(project: Project, input: ScriptLineVoiceRevisionInput, recordingSteps?: RecordingSteps) {
+  const base = planScriptLineVoiceRevisionCore(project, input, recordingSteps);
   const choices: VoiceChoice[] = [...base.choices];
   // Increasing space cannot make a restricted source a legal recording.
   const recording = project.assets.find(row => row.id === base.assetId);
@@ -903,7 +904,7 @@ function planScriptLineVoiceRevisionChoices(project: Project, input: ScriptLineV
     // unapproved ranges do not become crossable just because the shot grows.
     const extended = planScriptLineVoiceRevisionCore(extendedProject, { ...input,
       ...(input.borrowableRanges === undefined ? {} : { borrowableRanges: [...input.borrowableRanges, { startMs: shot.durationMs, endMs: requiredEnd }] }),
-    });
+    }, recordingSteps);
     const candidate = extended.choices.find(choice => choice.mode === 'borrow-tail' && choice.project) ??
       extended.choices.find(choice => choice.mode === 'adjust' && choice.project);
     if (!candidate) {
@@ -988,8 +989,8 @@ export function scriptLineVoiceTimingImpact(base: Project, candidate: Project, s
   return rows;
 }
 
-export function planScriptLineVoiceRevision(project: Project, input: ScriptLineVoiceRevisionInput) {
-  const plan = planScriptLineVoiceRevisionChoices(project, input);
+export function planScriptLineVoiceRevision(project: Project, input: ScriptLineVoiceRevisionInput, recordingSteps?: RecordingSteps) {
+  const plan = planScriptLineVoiceRevisionChoices(project, input, recordingSteps);
   return { ...plan, choices: plan.choices.map(choice => ({ ...choice,
     timingImpact: choice.project ? scriptLineVoiceTimingImpact(project, choice.project, input.shotId, input.dialogueId) : undefined })) };
 }

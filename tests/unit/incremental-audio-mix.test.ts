@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { dialogueEnergy } from '../../src/main/services/analyze-mouth-pose-pcm';
 import { describe, expect, it, vi } from 'vitest';
 import type { ExportAudioMixPlan } from '../../src/shared/audio-mix-types';
 import { encodeStereoPcm16Wav, mixWavAudioPlanToStereoFloat32 } from '../../src/main/services/audio-inprocess-mixer';
@@ -244,4 +245,30 @@ describe('#2705 incremental audio mix, revision range coalescing, and skin-aware
     expect(scoped).toBeDefined();
     expect(typeof scoped).toBe('string');
   });
+});
+
+it('feeds one verified voice decode to silence, emphasis and the first full mix; a stale read never warms it', async () => {
+  const stereo = sineStereo(0.12, 300);
+  stereo.fill(0, 0, 3840);
+  for (let i = 3840; i < 7680; ++i) stereo[i] = stereo[i]! * .4;
+  const decode = vi.fn(async () => ({ stereo, sampleRate: 48000 as const, frameCount: stereo.length / 2 }));
+  const cache = new IncrementalAudioMixCache({ decodeNonWavToStereo48k: decode });
+  const digest = 'a'.repeat(64);
+  let checks = 0;
+  await expect(cache.prepareVoice('voice.mp3', digest, () => {
+    if (++checks === 2) throw Error('stale');
+  })).rejects.toThrow('stale');
+  const clip = await cache.prepareVoice('voice.mp3', digest, () => {});
+  expect(decode).toHaveBeenCalledTimes(2);
+  const samples = dialogueEnergy(clip!, 120);
+  expect(samples[0]).toEqual({ timeMs: 0, level: 0 });
+  expect(samples[1]!.level).toBeCloseTo(.4);
+  expect(samples[2]).toEqual({ timeMs: 80, level: 1 });
+  const mixed = await cache.mixPlan({ durationMs: 120, preserveSilentTail: true, clips: [{
+    clipId: CLIP_ID_1, assetId: ASSET_A1, sourcePath: 'delivered.mp3', startMs: 0, endMs: 120, sourceOffsetMs: 0,
+    volume: 1, role: 'dialogue',
+  }] }, { contentKeys: new Map([['delivered.mp3', digest]]) });
+  expect(mixed?.stats).toMatchObject({ decodedCacheHits: 1, decodedCacheMisses: 0 });
+  expect(mixed?.interleaved).toEqual(stereo);
+  expect(decode).toHaveBeenCalledTimes(2);
 });

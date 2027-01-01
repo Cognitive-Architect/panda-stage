@@ -1,6 +1,6 @@
 import { constants, lstatSync, mkdirSync, type BigIntStats } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, type OwnedFileIdentity, type OwnedTreeLedger } from './owned-directory';
-import { copyScopedSelectedSource } from './selected-source-version';
+import { copyScopedSelectedSource, selectedSourceVersion, verifyScopedSelectedSourceDigest } from './selected-source-version';
 import { randomUUID } from 'node:crypto';
 import {
   copyFile,
@@ -220,11 +220,25 @@ export class ProjectFileSystemService {
             if (!expectedSha256) throw new Error('Imported asset has no exact source digest.');
             const assertSource = (file: string) => { writeGuard(); publication.sourceLedger.assertFile(file); };
             assertSource(source);
-            const version = await copyScopedSelectedSource(source, target, assertSource, () => { writeGuard(); assertTargetParent(); }, {
-              expectedSha256, onOwnedFile: (file, identity) => publication.ledger.trackFile(file, identity),
-              onUnverifiedFile: file => publication.ledger.forgetFile(file),
-            });
-            publication.ledger.finalizeFile(target, version);
+            const guard = () => { writeGuard(); assertTargetParent(); };
+            const sourceProof = await verifyScopedSelectedSourceDigest(source, assertSource, expectedSha256);
+            if (!sourceProof.matches) throw new Error('Episode asset changed before publication.');
+            sourceProof.assertCurrentSync();
+            if (await publication.sourceLedger.transferFile(source, target, publication.ledger, guard)) {
+              // Verify the installed bytes after transfer. Never clean up a changed target.
+              try {
+                const proof = await verifyScopedSelectedSourceDigest(target, () => { guard(); publication.ledger.assertFile(target); }, expectedSha256);
+                if (!proof.matches) throw new Error('Installed episode asset differs from its imported version.');
+                proof.assertCurrentSync();
+                publication.ledger.finalizeFile(target, selectedSourceVersion(lstatSync(target, { bigint: true })));
+              } catch (error) { publication.ledger.forgetFile(target); throw error; }
+            } else {
+              const version = await copyScopedSelectedSource(source, target, assertSource, guard, {
+                expectedSha256, onOwnedFile: (file, identity) => publication.ledger.trackFile(file, identity),
+                onUnverifiedFile: file => publication.ledger.forgetFile(file),
+              });
+              publication.ledger.finalizeFile(target, version);
+            }
           } else await copyFile(source, target, constants.COPYFILE_EXCL);
         }
         catch (error) {

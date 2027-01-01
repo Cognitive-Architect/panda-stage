@@ -337,16 +337,108 @@ export interface FlaGraphicSurfaceRaster {
 
 const MAX_RENDER_EDGE = 4_096;
 const MAX_RENDER_PIXELS = 4_194_304;
+const MAX_SUPERSAMPLE_SCALE = 4;
 const MAX_COMPOSITE_DEPTH = 8;
+const MAX_RENDERED_CANVAS_CACHE_BYTES = 48 * 1024 * 1024;
+const MAX_RENDERED_CANVAS_CACHE_ENTRIES = 256;
+
+export interface FlaGraphicRenderOptions {
+  /** Crop the offscreen surface to visible drawable leaves (+ AA margin) on the anchored grid. */
+  readonly cropToVisible?: boolean;
+}
+
 interface RenderedCanvasCacheEntry {
+  readonly visual: EvaluatedFlaGraphicVisual;
+  readonly cacheKey: string;
+  readonly bytes: number;
   readonly imageSources: readonly (CanvasImageSource | undefined)[];
   readonly raster: FlaGraphicSurfaceRaster | null;
 }
 
-const renderedCanvasCache = new WeakMap<
-  EvaluatedFlaGraphicVisual,
-  Map<number, RenderedCanvasCacheEntry>
->();
+interface FlaVisualCacheBucket {
+  readonly byKey: Map<string, RenderedCanvasCacheEntry>;
+}
+
+const renderedCanvasCache = new WeakMap<EvaluatedFlaGraphicVisual, FlaVisualCacheBucket>();
+const renderedCanvasLru = new Map<RenderedCanvasCacheEntry, number>();
+let renderedCanvasCacheBytes = 0;
+
+function estimateRasterBytes(raster: FlaGraphicSurfaceRaster | null): number {
+  if (!raster) return 0;
+  return Math.max(0, raster.canvas.width * raster.canvas.height * 4);
+}
+
+function evictRenderedCanvasEntry(entry: RenderedCanvasCacheEntry): void {
+  const bytes = renderedCanvasLru.get(entry);
+  if (bytes === undefined) return;
+  renderedCanvasLru.delete(entry);
+  renderedCanvasCacheBytes = Math.max(0, renderedCanvasCacheBytes - bytes);
+  const bucket = renderedCanvasCache.get(entry.visual);
+  if (bucket?.byKey.get(entry.cacheKey) === entry) {
+    bucket.byKey.delete(entry.cacheKey);
+  }
+}
+
+function touchRenderedCanvasEntry(entry: RenderedCanvasCacheEntry): void {
+  const bytes = renderedCanvasLru.get(entry);
+  if (bytes === undefined) return;
+  renderedCanvasLru.delete(entry);
+  renderedCanvasLru.set(entry, bytes);
+}
+
+function storeRenderedCanvasEntry(
+  visual: EvaluatedFlaGraphicVisual,
+  cacheKey: string,
+  imageSources: readonly (CanvasImageSource | undefined)[],
+  raster: FlaGraphicSurfaceRaster | null,
+): void {
+  let bucket = renderedCanvasCache.get(visual);
+  if (!bucket) {
+    bucket = { byKey: new Map() };
+    renderedCanvasCache.set(visual, bucket);
+  }
+  const previous = bucket.byKey.get(cacheKey);
+  if (previous) evictRenderedCanvasEntry(previous);
+  // Never pin null/empty rasters in the strong LRU; keep them weak-only inside WeakMap.
+  if (!raster) {
+    bucket.byKey.set(cacheKey, { visual, cacheKey, bytes: 0, imageSources, raster: null });
+    return;
+  }
+  const bytes = estimateRasterBytes(raster);
+  if (bytes > MAX_RENDERED_CANVAS_CACHE_BYTES) return;
+  while (
+    renderedCanvasLru.size > 0 &&
+    (renderedCanvasCacheBytes + bytes > MAX_RENDERED_CANVAS_CACHE_BYTES ||
+      renderedCanvasLru.size >= MAX_RENDERED_CANVAS_CACHE_ENTRIES)
+  ) {
+    const oldest = renderedCanvasLru.keys().next().value;
+    if (!oldest) break;
+    evictRenderedCanvasEntry(oldest);
+  }
+  const entry: RenderedCanvasCacheEntry = { visual, cacheKey, bytes, imageSources, raster };
+  bucket.byKey.set(cacheKey, entry);
+  renderedCanvasLru.set(entry, bytes);
+  renderedCanvasCacheBytes += bytes;
+}
+
+export function clearFlaGraphicCanvasCache(): void {
+  for (const entry of [...renderedCanvasLru.keys()]) {
+    evictRenderedCanvasEntry(entry);
+  }
+  renderedCanvasCacheBytes = 0;
+}
+
+export function getFlaGraphicCanvasCacheStats(): {
+  readonly entries: number;
+  readonly totalBytes: number;
+  readonly maxBytes: number;
+} {
+  return {
+    entries: renderedCanvasLru.size,
+    totalBytes: renderedCanvasCacheBytes,
+    maxBytes: MAX_RENDERED_CANVAS_CACHE_BYTES,
+  };
+}
 
 function sourceSize(image: CanvasImageSource): { width: number; height: number } {
   if ('naturalWidth' in image && 'naturalHeight' in image) {
@@ -441,10 +533,17 @@ function applyGraphicColor(
   }
 }
 
-function boundedRasterScale(width: number, height: number, requestedScale: number): number {
+function boundedRasterScale(
+  width: number,
+  height: number,
+  requestedScale: number,
+  allowUpscale = false,
+): number {
   return Math.min(
-    Math.max(0.0001, requestedScale), 1,
-    MAX_RENDER_EDGE / width, MAX_RENDER_EDGE / height,
+    Math.max(0.0001, requestedScale),
+    allowUpscale ? MAX_SUPERSAMPLE_SCALE : 1,
+    MAX_RENDER_EDGE / width,
+    MAX_RENDER_EDGE / height,
     Math.sqrt(MAX_RENDER_PIXELS / Math.max(1, width * height)),
   );
 }
@@ -480,23 +579,23 @@ export function renderFlaGraphicSurface(
   visual: EvaluatedFlaGraphicVisual,
   images: FlaGraphicImageMap,
   requestedScale = 1,
+  options?: FlaGraphicRenderOptions,
 ): FlaGraphicSurfaceRaster | null {
+  const cropToVisible = options?.cropToVisible === true;
+  const cacheKey = `${requestedScale}:${cropToVisible ? 'c' : 'f'}`;
   const imageSources = visual.resourceAssetIds.map((assetId) => images.get(assetId));
-  let cacheByScale = renderedCanvasCache.get(visual);
-  const cached = cacheByScale?.get(requestedScale);
+  const bucket = renderedCanvasCache.get(visual);
+  const cached = bucket?.byKey.get(cacheKey);
   if (
     cached &&
     cached.imageSources.length === imageSources.length &&
     cached.imageSources.every((image, index) => image === imageSources[index])
   ) {
+    touchRenderedCanvasEntry(cached);
     return cached.raster;
   }
-  const raster = renderFlaGraphicCanvasUncached(visual, images, requestedScale);
-  if (!cacheByScale) {
-    cacheByScale = new Map();
-    renderedCanvasCache.set(visual, cacheByScale);
-  }
-  cacheByScale.set(requestedScale, { imageSources, raster });
+  const raster = renderFlaGraphicCanvasUncached(visual, images, requestedScale, cropToVisible);
+  storeRenderedCanvasEntry(visual, cacheKey, imageSources, raster);
   return raster;
 }
 
@@ -508,8 +607,9 @@ export function renderFlaGraphicCanvas(
   visual: EvaluatedFlaGraphicVisual,
   images: FlaGraphicImageMap,
   requestedScale = 1,
+  options?: FlaGraphicRenderOptions,
 ): FlaGraphicRaster | null {
-  const raster = renderFlaGraphicSurface(visual, images, requestedScale);
+  const raster = renderFlaGraphicSurface(visual, images, requestedScale, options);
   if (!raster) return null;
   if (typeof OffscreenCanvas !== 'undefined' && raster.canvas instanceof OffscreenCanvas) {
     return null;
@@ -521,6 +621,7 @@ function renderFlaGraphicCanvasUncached(
   visual: EvaluatedFlaGraphicVisual,
   images: FlaGraphicImageMap,
   requestedScale: number,
+  cropToVisible = false,
 ): FlaGraphicSurfaceRaster | null {
   if (typeof document === 'undefined' && typeof OffscreenCanvas === 'undefined') return null;
   if (!visual.structureFrame || !visual.layers) {
@@ -539,6 +640,8 @@ function renderFlaGraphicCanvasUncached(
   let contentTop = Infinity;
   let contentRight = -Infinity;
   let contentBottom = -Infinity;
+  let hasVectorOrText = false;
+  let hasNonAxisAlignedLeaf = false;
   let measureText: FlaStaticTextMeasurer | undefined;
   const textLayouts = new Map<EvaluatedFlaGraphicNode, FlaStaticTextLayoutResult>();
   const includeNodes = (nodes: readonly EvaluatedFlaGraphicNode[], visible = true): void => {
@@ -558,6 +661,9 @@ function renderFlaGraphicCanvasUncached(
         m: EvaluatedFlaGraphicNode['worldTransform'],
         corners: readonly [number, number][],
       ): void => {
+        if (m.b !== 0 || m.c !== 0 || !Number.isInteger(m.a) || !Number.isInteger(m.d)) {
+          hasNonAxisAlignedLeaf = true;
+        }
         for (const [x, y] of corners) {
           const worldX = m.a * x + m.c * y + m.tx;
           const worldY = m.b * x + m.d * y + m.ty;
@@ -575,6 +681,7 @@ function renderFlaGraphicCanvasUncached(
         }
       };
       if (node.staticText) {
+        hasVectorOrText = true;
         if (!measureText) {
           const measurementSurface = createFlaCanvas(1, 1);
           if (!measurementSurface) continue;
@@ -589,6 +696,7 @@ function renderFlaGraphicCanvasUncached(
         continue;
       }
       if (node.vectorVisual) {
+        hasVectorOrText = true;
         const bounds = unionFlaShapeRegionBounds(
           node.vectorVisual.regions,
           node.vectorVisual.residueStrokes,
@@ -617,6 +725,27 @@ function renderFlaGraphicCanvasUncached(
     }
   };
   includeNodes(visual.layers.flatMap((layer) => layer.nodes));
+  if (cropToVisible) {
+    if (!(contentRight > contentLeft && contentBottom > contentTop)) {
+      const emptySurface = createFlaCanvas(1, 1);
+      if (!emptySurface) return null;
+      return {
+        canvas: emptySurface.canvas,
+        visibleRect: null,
+        rect: {
+          x: -visual.canvas.width / 2,
+          y: -visual.canvas.height / 2,
+          width: 1,
+          height: 1,
+        },
+      };
+    }
+    const pad = hasVectorOrText ? 2 : hasNonAxisAlignedLeaf ? 1 : 0;
+    left = contentLeft - pad;
+    top = contentTop - pad;
+    right = contentRight + pad;
+    bottom = contentBottom + pad;
+  }
   // A subtree and the full frame can extend past different sides of the
   // authored canvas. Round only their raster edges on the same anchored grid.
   // Stretching a ceil-sized bitmap back into fractional bounds shifts details.
@@ -632,7 +761,7 @@ function renderFlaGraphicCanvasUncached(
     sourceWidth <= 0 ||
     sourceHeight <= 0
   ) return null;
-  const scale = boundedRasterScale(sourceWidth, sourceHeight, requestedScale);
+  const scale = boundedRasterScale(sourceWidth, sourceHeight, requestedScale, cropToVisible);
   if (!Number.isFinite(scale) || scale <= 0) return null;
   const width = Math.max(1, Math.ceil(sourceWidth * scale));
   const height = Math.max(1, Math.ceil(sourceHeight * scale));
@@ -640,13 +769,15 @@ function renderFlaGraphicCanvasUncached(
   if (!outputSurface) return null;
   const { canvas, context } = outputSurface;
 
+  const scaleX = width / sourceWidth;
+  const scaleY = height / sourceHeight;
   const rootTransform: [number, number, number, number, number, number] = [
-    scale,
+    scaleX,
     0,
     0,
-    scale,
-    -scale * left,
-    -scale * top,
+    scaleY,
+    -scaleX * left,
+    -scaleY * top,
   ];
   const visibleRect = contentRight > contentLeft && contentBottom > contentTop ? {
     x: contentLeft - visual.anchor.x - visual.canvas.width / 2,

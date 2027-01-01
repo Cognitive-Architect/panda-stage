@@ -681,7 +681,8 @@ export class ProjectService {
       guard?.();
       const project = snapshot();
       if (copyFrom) {
-        const paths = project.assets.map(asset => asset.relativePath);
+        // Publication may move each verified source file; logical aliases share that file.
+        const paths = [...new Set(project.assets.map(asset => asset.relativePath))];
         if (options?.writeGuard) await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths,
           options.requireAllAssets, options.allowMissingAsset, guard, options.publication);
         else await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths, options?.requireAllAssets, options?.allowMissingAsset);

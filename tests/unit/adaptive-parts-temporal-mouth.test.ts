@@ -962,6 +962,21 @@ it('loops a shared talking animation on the clip clock and restores the current 
   expect(at(380, shot).talkingAnimationElapsedMs).toBe('rest');
   expect(at(480, shot).mouthOverrideAssetId).toBe(MOUTH_OPEN_ASSET);
 
+  const stepped = { ...automatic, dialogues: automatic.dialogues.map(line => ({ ...line,
+    speechSteps: { kind: 'recording' as const, sha256: 'b'.repeat(64), steps: '0'.repeat(20) + '2'.repeat(10) },
+  })) };
+  expect(at(150, stepped, configuredRest, {}).talkingAnimationElapsedMs).toBe('rest');
+  expect(at(450, stepped, configuredRest, {}).talkingAnimationElapsedMs).toBe(350);
+  const muted = { ...stepped, audioClips: stepped.audioClips.map(clip => ({ ...clip, muted: true as const })) };
+  expect(at(450, muted, configuredRest, {}).talkingAnimationElapsedMs).toBe('rest');
+  const zero = { ...stepped, audioClips: stepped.audioClips.map(clip => ({ ...clip, volume: 0 })) };
+  expect(at(450, zero, configuredRest, {}).talkingAnimationElapsedMs).toBe('rest');
+  expect(at(480, { ...muted, timelineEvents: shot.timelineEvents }, configuredRest, {}).mouthOverrideAssetId).toBe(MOUTH_OPEN_ASSET);
+  const expressionOnly = { ...configuredRest, characters: configuredRest.characters.map(c => c.id !== setup.characterId ? c :
+    { ...c, talkingAnimationId: undefined, talkingAnimationPlayback: undefined,
+      expressionTalkingSources: { [setup.angryExprId]: { animationId, playback: { mode: 'loop' as const, firstFrame: 0, lastFrame: 1, restFrame: 0 } } } }) };
+  expect(at(190, stepped, expressionOnly, {}).talkingAnimationElapsedMs).toBe('rest');
+  expect(at(450, stepped, expressionOnly, {}).talkingAnimationElapsedMs).toBe(350);
   const shifted = { ...automatic, audioClips: automatic.audioClips.map(clip => ({
     ...clip, startMs: 400, endMs: 1_200, offsetMs: 400,
   })) };
@@ -1544,4 +1559,45 @@ it('keeps baked action frames separate from expression and mouth images across p
   expect(evaluateExportShotAtTime(edited, shot, 500).layers.find(layer => layer.id === layerId)?.characterAction).toBeUndefined();
   expect(collectExportPreparationMedia(edited).map(entry => entry.asset.id)).toContain(PART_BODY_ASSET);
   expect(listShotRuntimeImageAssets(edited, shot).map(asset => asset.id)).toContain(PART_BODY_ASSET);
+});
+
+it.each([1, 2, 3])('projects recorded silence, ordinary and stressed speech on %i native mouths', count => {
+  const { project, characterId, layerId } = buildPhaseBProject({ includeMouth: false });
+  const part = crypto.randomUUID(), rest = crypto.randomUUID(), open = crypto.randomUUID(), wide = crypto.randomUUID();
+  const target = { kind: 'mouth', partId: part };
+  const voice = crypto.randomUUID(), closed = crypto.randomUUID(), fringe = crypto.randomUUID();
+  const steps = '0000111122220000';
+  const current = ProjectSchema.parse({ ...project,
+    assets: [...project.assets, imageAsset(closed, '闭嘴', 100, 100), imageAsset(fringe, '前景', 200, 300)],
+    characters: project.characters.map(c => c.id !== characterId || c.mode !== 'adaptive-parts' ? c :
+      { ...c, faceBinding: { ...c.faceBinding, keepBase: true, replacePartIds: [part] },
+        parts: [...c.parts, makeWholePart(part, '嘴', closed, 100, 100, 2, 0, -15),
+          makeWholePart(crypto.randomUUID(), '前景', fringe, 200, 300, 3, 0, 0)],
+        mouthPoseSet: { driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, closed: rest,
+          open: count >= 2 ? open : rest, wide: count === 3 ? wide : rest, round: rest },
+          poses: [rest, open, wide].slice(0, count).map((id, i) => ({ id, target, name: '嘴' + i,
+            source: { kind: 'image', assetId: [closed, MOUTH_OPEN_ASSET, EXPR_SMILE_ASSET][i] } })) } }),
+    shots: project.shots.map(s => ({ ...s, dialogues: [{ id: crypto.randomUUID(), characterId, speakerLayerId: layerId,
+      voiceProfileId: project.characters.find(c => c.id === characterId)!.defaultVoiceProfileId, text: '快看', startMs: 0, endMs: 640, subtitleStyleId: s.defaultSubtitleStyleId,
+      audioClipId: voice, speechSteps: { kind: 'recording', steps, sha256: 'b'.repeat(64) } }],
+      audioClips: [{ id: voice, assetId: AUDIO_ASSET, name: '快看', startMs: 0, endMs: 640, role: 'dialogue' }] })),
+  });
+  const shot = current.shots[0]!;
+  const inspect = (time: number) => {
+    const frame = evaluateExportShotAtTime(current, shot, time);
+    const layer = frame.layers.find(l => l.id === layerId)!;
+    const preview = projectProductPreviewDialogue(current, shot, evaluateShotAtTime(shot, time, current));
+    expect(layer.mouthPose).toEqual(preview.layers.find(l => l.id === layerId)?.mouthPose);
+    const parts = resolveLayerVisualParts(current, shot, layer, time).parts;
+    const mouth = parts.find(p => p.partId === layerId + ':' + part)!;
+    expect(mouth.drawOrder).toBeLessThan(parts.at(-1)!.drawOrder);
+    return { id: layer.mouthPose?.id, height: mouth.imageTransform!.d };
+  };
+  const [a, b, c, d] = [40, 200, 360, 520].map(inspect);
+  expect([a!.id, b!.id, c!.id, d!.id]).toEqual([rest, count === 1 ? rest : open, count === 3 ? wide : count === 2 ? open : rest, rest]);
+  if (count === 1) {
+    expect(b!.height).toBeGreaterThan(a!.height);
+    expect(c!.height).toBeGreaterThan(b!.height);
+  }
+  if (count >= 2) expect(collectExportPreparationMedia(current).some(m => m.asset.id === MOUTH_OPEN_ASSET)).toBe(true);
 });

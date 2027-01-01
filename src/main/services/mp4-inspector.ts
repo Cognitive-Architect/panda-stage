@@ -1,5 +1,6 @@
 import { readH264Sequence } from '../../shared/h264-pskip';
 import { createHash } from 'node:crypto';
+import { crc32 } from 'node:zlib';
 
 export interface Mp4Box {
   readonly type: string;
@@ -42,6 +43,8 @@ export interface ParsedMp4VideoTrack {
   readonly totalSampleBytes: number;
   readonly moovBeforeMdat: boolean;
   readonly trackCount: number;
+  readonly videoTrackCount?: number;
+  readonly editListEntryCount?: number;
   readonly hasAudio: boolean;
 }
 
@@ -356,6 +359,7 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
   const traks = moovChildren.filter((b) => b.type === 'trak');
 
   let videoTrack: ParsedMp4VideoTrack | undefined;
+  let videoTrackCount = 0;
   let hasAudio = false;
 
   for (const trak of traks) {
@@ -371,6 +375,8 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
       continue;
     }
     if (handler !== 'vide') continue;
+    videoTrackCount++;
+    if (videoTrack) continue;
 
     const mdhd = findBox(mdiaChildren, 'mdhd');
     const minf = findBox(mdiaChildren, 'minf');
@@ -427,6 +433,11 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
       }
     }
 
+    const edtsBox = findBox(trakChildren, 'edts');
+    const elstBox = edtsBox ? findBox(iterateMp4Boxes(bytes, edtsBox.dataStart, edtsBox.dataEnd), 'elst') : undefined;
+    const editListEntryCount = elstBox && elstBox.dataStart + 8 <= elstBox.dataEnd
+      ? readU32(bytes, elstBox.dataStart + 4)
+      : 0;
     const editMediaTime = parseEditListMediaTime(bytes, trakChildren);
     const { samples, totalSampleBytes } = parseTrackSampleTable(bytes, stblChildren, editMediaTime);
 
@@ -448,12 +459,14 @@ export function parseMp4VideoFile(bytes: Uint8Array): ParsedMp4VideoTrack {
       totalSampleBytes,
       moovBeforeMdat,
       trackCount: traks.length,
+      videoTrackCount,
+      editListEntryCount,
       hasAudio,
     };
   }
 
   if (!videoTrack) throw new Error('MP4 does not contain a valid H.264 video track.');
-  return { ...videoTrack, hasAudio };
+  return { ...videoTrack, videoTrackCount, hasAudio };
 }
 
 /** Verify that an AVCC-framed H.264 sample contains at least one VCL NAL unit and every VCL NAL is type 5 (IDR). */
@@ -574,4 +587,42 @@ export function inspectIndependentMp4Bytes(
     ['time_base', `1/${track.timescale}`],
     ['width', track.width],
   ]);
+}
+
+function crc32HexLower(bytes: Uint8Array): string {
+  return (crc32(bytes) >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * In-process equivalent of `ffprobe -select_streams v:0 -show_entries ... -show_data_hash crc32`
+ * (#2722 Q17): builds the exact packet/stream CRC32 table in RAM (~5 ms vs ~500 ms spawning ffprobe).
+ * Returns undefined on any non-standard structure so callers cleanly fall back to ffprobe.
+ */
+export function buildInProcessMp4PictureTable(
+  bytes: Uint8Array,
+  expectedFrames: number,
+): string[] | undefined {
+  if (!Number.isSafeInteger(expectedFrames) || expectedFrames < 1) return undefined;
+  try {
+    const track = parseMp4VideoFile(bytes);
+    if (
+      track.codecTag !== 'avc1' ||
+      track.samples.length !== expectedFrames ||
+      (track.videoTrackCount !== undefined && track.videoTrackCount !== 1) ||
+      (track.editListEntryCount !== undefined && track.editListEntryCount > 1)
+    ) {
+      return undefined;
+    }
+    const rows = new Array<string>(expectedFrames + 1);
+    for (let i = 0; i < expectedFrames; i++) {
+      const s = track.samples[i]!;
+      const sampleBytes = bytes.subarray(s.offset, s.offset + s.size);
+      const flags = s.isSync ? 'K__' : '___';
+      rows[i] = `packet|${s.pts}|${s.dts}|${s.duration}|${s.size}|${flags}|CRC32:${crc32HexLower(sampleBytes)}`;
+    }
+    rows[expectedFrames] = `stream|h264|avc1|1/${track.timescale}|CRC32:${crc32HexLower(track.avcC)}`;
+    return rows;
+  } catch {
+    return undefined;
+  }
 }

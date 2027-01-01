@@ -1,21 +1,25 @@
-import { spawn } from 'node:child_process';
+import { renderLocalSpeech, speak } from './episode-local-voice';
+import { probeWavBytes } from './audio-inprocess-mixer';
+import { dialogueEnergy } from './analyze-mouth-pose-pcm';
+import type { FFmpegAdapter } from './FFmpegAdapter';
 import { IncrementalTtsService } from './IncrementalTtsService';
 import { cacheOwner } from './export-cache-budget';
 import type { ProductionCacheManager } from './ProductionCacheManager';
 import { lstatSync, mkdtempSync, realpathSync } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, OwnedTreeLedger } from './owned-directory';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { copyFile, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { EpisodeRequirementGapSchema, EpisodeShotGapSchema } from '../../shared/episode-compile-sheet';
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
-import { planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
+import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareEpisodeCast } from './EpisodeCompileCast';
 import { parseScriptPerformanceInput } from '../../domain/scene/scriptPerformanceInput';
 import { ProjectService } from './ProjectService';
 import { AtomicWriteCommitRejectedError, ProjectFileSystemService } from './ProjectFileSystemService';
-import { SelectedSourceAccessDenied, SelectedSourceChangedError, copyScopedSelectedSource, readScopedSelectedSourceBytes, verifyScopedSelectedSourceDigest } from './selected-source-version';
+import { selectedSourceVersion, withSelectedSourceDigest, SelectedSourceAccessDenied, SelectedSourceChangedError, copyScopedSelectedSource, readScopedSelectedSourceBytes, verifyScopedSelectedSourceDigest } from './selected-source-version';
 import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { AssetImportService } from './AssetImportService';
 import { MediaInspectionService } from './MediaInspectionService';
@@ -27,7 +31,7 @@ import type { AudioMetadataProbe } from './AssetMetadataService';
 import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor } from './episode-timeline';
 
-type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { audioProbe: AudioMetadataProbe; productionCache?: ProductionCacheManager };
+type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio'>>; productionCache?: ProductionCacheManager };
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
   receiptPath?: string; shotCount?: number; message?: string; operationId?: string;
   delivery?: 'editable-project' | 'editable-project-with-gaps'; saveStatus?: 'saved'; next?: string;
@@ -54,6 +58,7 @@ const recordingIssueSchema = z.object({ ordinal: z.int().positive(), shotId: z.u
 const compileGapsSchema = z.object({ missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
   unverifiedAuthorizationRefs: z.array(z.int().positive()).optional(), pendingDeliveryChecks: z.array(z.int().positive()).optional(),
   failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional(),
+  requirements: z.array(EpisodeRequirementGapSchema).optional(), shotIssues: z.array(EpisodeShotGapSchema).optional(),
   assetsDirectoryMissing: z.literal(true).optional() });
 type CompileGaps = z.infer<typeof compileGapsSchema>;
 type RecordingIssue = z.infer<typeof recordingIssueSchema>;
@@ -274,34 +279,41 @@ async function recoverCompile(destination: string, hash: string, operationId: st
     for (const evidence of verified.values()) { evidence.authorize(); evidence.assertCurrent?.(); }
     receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget(); assertAssets();
   };
-  // Verify direct images and the actor parts still referenced by saved shots,
+  // Verify images, actor parts and independent soundtrack clips referenced by saved shots,
   // without going back to the source library or using temporary preparation.
   const shotAssets = saved.project.shots.map(shot => ({ shotId: shot.id,
     ids: projectShotAssetClosure(saved.project, shot.id)!.assetIds }));
   const referenced = new Set(shotAssets.flatMap(shot => [...shot.ids]));
   const missingOriginalAssetIds = new Set<string>();
-  const missingImages: z.infer<typeof failedMediaSchema>[] = [];
+  const missingMedia: (z.infer<typeof failedMediaSchema> & { shotKeys?: string[] })[] = [];
+  const soundtracks = new Set(saved.project.shots.flatMap(shot =>
+    [...shot.audioClips, ...(shot.retainedBeyondDuration?.audioClips ?? [])]
+      .filter(clip => clip.role === 'sfx' || clip.role === 'bgm').map(clip => clip.assetId)));
   for (const row of prior.media) {
     if (!('assetId' in row)) continue;
-    if (assetsDirectoryMissing) { missingOriginalAssetIds.add(row.assetId); continue; }
+    if (assetsDirectoryMissing) missingOriginalAssetIds.add(row.assetId);
     if (!referenced.has(row.assetId)) continue;
     const asset = saved.project.assets.find(item => item.id === row.assetId);
-    if (asset?.kind !== 'image') continue;
+    if (asset?.kind !== 'image' && !(asset?.kind === 'audio' && soundtracks.has(asset.id))) continue;
     const { reason } = await verifyAsset(asset, row.sha256);
     if (!reason) continue;
-    const code = reason === 'missing' ? 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' : 'ASSET_CANVAS_IMAGE_READ_FAILED';
+    const code = asset.kind === 'audio'
+      ? reason === 'missing' ? 'ASSET_AUDIO_SOURCE_MISSING' : 'ASSET_AUDIO_READ_FAILED'
+      : reason === 'missing' ? 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' : 'ASSET_CANVAS_IMAGE_READ_FAILED';
     missingOriginalAssetIds.add(asset.id);
-    missingImages.push({ key: row.key ?? asset.id, sourceName: path.basename(row.sourceName ?? asset.relativePath), code });
+    const affected = new Set(shotAssets.filter(shot => shot.ids.has(asset.id)).map(shot => shot.shotId));
+    missingMedia.push({ key: row.key ?? asset.id, sourceName: path.basename(row.sourceName ?? asset.relativePath), code,
+      shotKeys: prior.shots.filter(shot => shot.shotId && affected.has(shot.shotId)).map(shot => shot.key) });
   }
   assertCurrent();
   const missingAssetShots = missingOriginalAssetIds.size ? new Set(shotAssets.filter(shot =>
     [...shot.ids].some(id => missingOriginalAssetIds.has(id))).map(shot => shot.shotId)) : undefined;
-  const hasNewGaps = recordingIssues.length > 0 || assetsDirectoryMissing || missingImages.length > 0;
+  const hasNewGaps = recordingIssues.length > 0 || assetsDirectoryMissing || missingMedia.length > 0;
   const gaps = hasNewGaps ? {
     ...prior.gaps, missingRecordings: [...new Set([...(prior.gaps?.missingRecordings ?? []), ...recordingIssues.map(row => row.ordinal)])].sort((a, b) => a - b),
     shotKeys: [...new Set([...(prior.gaps?.shotKeys ?? []), ...prior.shots.filter(row =>
       recordingIssues.some(issue => row.shotId === issue.shotId) || (row.shotId && missingAssetShots?.has(row.shotId))).map(row => row.key)])],
-    ...(missingImages.length && { failedMedia: [...(prior.gaps?.failedMedia ?? []), ...missingImages] }),
+    ...(missingMedia.length && { failedMedia: [...(prior.gaps?.failedMedia ?? []), ...missingMedia] }),
     ...(recordingIssues.length && { recordingIssues }), ...(assetsDirectoryMissing && { assetsDirectoryMissing: true as const }),
   } : prior.gaps;
   return { assertCurrent, progress: { status: 'completed', phase: '复用', operationId, projectId: saved.project.id, projectRoot: destination,
@@ -310,43 +322,43 @@ async function recoverCompile(destination: string, hash: string, operationId: st
 }
 
 
-// Keep every user-supplied string on stdin, outside the executable script.
-const speechScript = String.raw`$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-$inputData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd())) | ConvertFrom-Json
-$speaker = [System.Speech.Synthesis.SpeechSynthesizer]::new()
-try {
-  $speaker.SelectVoice($inputData.voice)
-  $index = 0
-  foreach ($line in $inputData.lines) {
-    $speech = [Security.SecurityElement]::Escape($line.text)
-    $pitch = if ($line.pitch -gt 0) { '+' + [string]$line.pitch } else { [string]$line.pitch }
-    $ssml = '<speak xmlns="http://www.w3.org/2001/10/synthesis" version="1.0" xml:lang="zh-CN"><prosody pitch="' + $pitch + '%">' + $speech + '</prosody></speak>'
-    $speaker.Rate = [int]$line.rate
-    $recording = [IO.Path]::Combine($inputData.directory, "$index.wav")
-    $speaker.SetOutputToWaveFile("$recording.part")
-    $speaker.SpeakSsml($ssml)
-    $speaker.SetOutputToNull()
-    [IO.File]::Move("$recording.part", $recording)
-    $index++
-  }
-} finally { $speaker.Dispose() }`;
-
-async function speak(sheet: EpisodeSheet, directory: string, cache: ProductionCacheManager | undefined, assertAccess: () => void, owner: string) {
-  const executable = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  // One SAPI process for all misses. Scope local reuse to this Windows user,
-  // authorized destination and voice installation, never to a remote provider.
+async function prepareLocalVoices(action: CompileSubmission, directory: string, cache: ProductionCacheManager | undefined,
+  owner: string, assertAccess: () => void, ledger: OwnedTreeLedger,
+  onReady: (file: string, digest: string, durationMs: number, ordinals: number[]) => Promise<void>) {
+  const batch = action.voiceBatch!;
+  const script = parseScriptPerformanceInput(action.sheet.shots.map(row => row.script).join('\n---\n'), []);
+  const lines = batch.lines.filter(line => !Object.hasOwn(action.recordings, line.ordinal));
+  const shots = lines.map(line => {
+    const actual = script.dialogues.find(row => row.ordinal === line.ordinal);
+    if (!actual || actual.speakerName !== line.speaker || actual.text !== line.text)
+      throw new EpisodeCompileRejected('本机配音授权与当前台词或说话人不一致。');
+    return { ...line, thought: action.sheet.shots[actual.blockIndex - 1]?.performance?.mode === 'thought' };
+  });
+  const versions = new Map<string, string>();
   const scope = createHash('sha256').update(pathKey(path.dirname(directory))).digest('hex');
-  return IncrementalTtsService.renderWindowsBatch(sheet, directory, cache, scope, assertAccess, async lines => {
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-        Buffer.from(speechScript, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
-      child.on('error', reject);
-      child.stdin.on('error', reject);
-      child.on('close', code => code === 0 ? resolve() : reject(Error('本地配音失败，请检查 Windows 中文语音。')));
-      child.stdin.end(Buffer.from(JSON.stringify({ directory, voice: sheet.voice, lines })).toString('base64'));
+  let localWaitMs = 0;
+  const result = await IncrementalTtsService.renderWindowsBatch({ name: action.name, voice: batch.voice, shots },
+    directory, cache, scope, assertAccess, async (missing, accept) => {
+      const start = performance.now();
+      await renderLocalSpeech(batch.voice, missing, accept, assertAccess);
+      localWaitMs = Math.round(performance.now() - start);
+    }, owner, async (file, bytes, inputs) => {
+      assertAccess();
+      const handle = await open(file, 'wx', 0o600);
+      try {
+        ledger.trackFile(file, await handle.stat({ bigint: true }));
+        assertAccess(); await handle.writeFile(bytes); await handle.sync();
+      } finally { await handle.close(); }
+      assertAccess(); ledger.assertFile(file);
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      versions.set(file, withSelectedSourceDigest(selectedSourceVersion(lstatSync(file, { bigint: true })), digest));
+      await onReady(file, digest, Math.floor(probeWavBytes(bytes).durationSeconds * 1000), inputs.map(i => lines[i]!.ordinal));
     });
-  }, owner);
+  const ready = lines.flatMap((line, i) => result.completed.has(result.requestOrdinals[i]!)
+    ? [{ ordinal: line.ordinal, file: result.recordings[i]! }] : []);
+  return { ready, versions, receipt: { provider: batch.provider, voice: batch.voice, localWaitMs,
+    lines: lines.length, distinct: new Set(result.requestOrdinals).size, cacheMisses: result.requestCount,
+    completedOrdinals: ready.map(row => row.ordinal), externalCalls: 0, externalWaitMs: 0 } };
 }
 
 /** Only a submitted key and the exact imported version can transfer a source
@@ -369,6 +381,10 @@ function bindPreparedMedia(sheet: CompileSubmission['sheet'], prepared: Awaited<
     for (const ref of row.references ?? []) {
       if (ref.kind === 'asset') ref.id = bindings.get(ref.id) ?? ref.id;
     }
+    for (const item of row.requirements ?? []) {
+      if (item.kind === 'background' && item.edit?.assetId)
+        item.edit.assetId = bindings.get(item.edit.assetId) ?? item.edit.assetId;
+    }
     for (const slot of [row.scene?.background, ...Object.values(row.scene?.props ?? {})]) {
       if (slot && slot !== 'skip' && slot.kind === 'image') slot.assetId = bindings.get(slot.assetId) ?? slot.assetId;
     }
@@ -388,6 +404,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
   const inputGuards: (() => void)[] = [];
   const stagedVersions = new Map<string, string>();
   const staged: string[] = [];
+  const preparedSources = new Map<string, string>();
   for (const source of Object.values(sheet.media)) {
     assertAccess();
     const directory = assertOwned ? mkdtempSync(path.join(root, '.input-')) : await mkdtemp(path.join(root, '.input-'));
@@ -400,7 +417,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
     try {
       const sourceGuard = assertInput ? (file: string, lexicalOnly: boolean) => { assertInput(); assertSourceAccess(file, lexicalOnly); } : assertSourceAccess;
       const version = await copyScopedSelectedSource(source, destination, sourceGuard, assertInput && assertOwned ? () => { assertOwned(); assertInput(); } : undefined,
-        ledger ? { onOwnedFile: (file, identity) => ledger.trackFile(file, identity), onUnverifiedFile: file => ledger.forgetFile(file) } : undefined);
+        ledger ? { retainDigest: true, onOwnedFile: (file, identity) => ledger.trackFile(file, identity), onUnverifiedFile: file => ledger.forgetFile(file) } : undefined);
       if (assertOwned) stagedVersions.set(destination, version);
     }
     catch (error) {
@@ -409,6 +426,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
       throw new Error('无法安全准备所选素材。', { cause: error });
     }
     staged.push(destination);
+    preparedSources.set(destination, source);
   }
   assertAccess();
   const created = assertOwned ? await new ProjectService().create(path.join(root, 'Assembly.pandastage'), { name: sheet.name }, assertAccess, undefined, ledger)
@@ -427,6 +445,19 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
     active = { ...active, project, revision: revision ?? active.revision + 1 };
   } });
   const importer = new AssetImportService({ projectService, audioProbe, knownAudioDurationMs,
+    ...(ledger && { preparedSources }),
+    ...(ledger && { transferPrepared: async (source: string, target: string, sha256: string) => {
+      if (!stagedVersions.has(source)) return false;
+      const guard = () => { assertImportedRoot(); assertAccess(); };
+      if (!await ledger.transferFile(source, target, ledger, guard)) {
+        // The ordinary asset importer publishes via link too; for a private
+        // assembly without asset hardlinks use the same exclusive copy as delivery.
+        await copyScopedSelectedSource(source, target, file => { guard(); ledger.assertFile(file); }, guard, {
+          expectedSha256: sha256, onOwnedFile: ledger.trackFile.bind(ledger), onUnverifiedFile: ledger.forgetFile.bind(ledger),
+        });
+      }
+      return true;
+    } }),
     ...(allowInvalidMedia ? { inspectionService: new MediaInspectionService(true) } : {}),
     ...(assertOwned ? { fileSystem: new AssetImportFileSystemService({}, {
       write: () => { assertImportedRoot(); assertInputs(); assertAccess(); }, cleanup: assertImportedRoot,
@@ -437,55 +468,72 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
   // Import each generated file only once. Map back by exact retained path,
   // not by the order in which the user sees separate shot/dialogue identities.
   const uniqueRecordings = [...new Set(recordings)];
-  const paths = [...uniqueRecordings, ...staged];
-  const ids: Array<string | undefined> = [];
-  const imports: { sourceName: string; status: string; code: string | null }[] = [];
-  for (let i = 0; i < paths.length; i += 100) {
-    assertImportedRoot(); assertInputs(); assertAccess();
-    const candidates = paths.slice(i, i + 100).map(sourcePath => ({
-      sourcePath, declaredMimeType: declaredMimeTypeForAssetPath(sourcePath) ?? 'application/octet-stream',
-      ...(stagedVersions.has(sourcePath) ? { expectedSourceVersion: stagedVersions.get(sourcePath) } : {}),
-    }));
-    const batch = await importer.importCandidates({ projectRoot: created.projectRoot,
-      project: active.project, baseRevision: active.revision, candidates }, undefined, assertOwned ? 1 : undefined).catch(error => {
-      assertAccess();
-      throw new Error('无法导入已准备的素材。', { cause: error });
-    });
-    assertImportedRoot(); assertAccess();
-    if (batch.results.length !== candidates.length) throw Error('素材导入回执缺少对应输入。');
-    for (const [index, result] of batch.results.entries()) {
-      if (result.inputIndex !== undefined && result.inputIndex !== index) throw Error('素材导入回执与对应输入不匹配。');
-      const id = result.asset?.id ?? result.duplicateOfAssetId;
-      // A formally inspected bad file can remain a named gap in an editable
-      // draft. Never downgrade a changed source, denied access, failed copy,
-      // save failure or unknown ownership to an ordinary missing asset.
-      if (!id && (!allowInvalidMedia || i + index < uniqueRecordings.length || result.status !== 'rejected' ||
-          !['ASSET_IMPORT_INVALID_CONTENT', 'ASSET_IMPORT_DECLARED_TYPE_MISMATCH', 'ASSET_IMPORT_UNSUPPORTED_TYPE'].includes(result.code ?? '')))
-        throw Error('无法导入 ' + result.sourceName);
-      ids.push(id ?? undefined);
-      imports.push({ sourceName: result.sourceName, status: result.status, code: result.code });
-    }
-  }
-  // A large import may exhaust the shared preview probe budget. Finish measuring
-  // those remaining clips before scheduling any dialogue or music.
-  for (const asset of active.project.assets) {
-    if (asset.kind === 'audio' && !asset.durationMs) {
+  const ingest = async (paths: string[], required: number) => {
+    const ids: Array<string | undefined> = [];
+    const imports: { sourceName: string; status: string; code: string | null }[] = [];
+    for (let i = 0; i < paths.length; i += 100) {
+      assertImportedRoot(); assertInputs(); assertAccess();
+      const candidates = paths.slice(i, i + 100).map(sourcePath => ({
+        sourcePath, declaredMimeType: declaredMimeTypeForAssetPath(sourcePath) ?? 'application/octet-stream',
+        ...(stagedVersions.has(sourcePath) ? { expectedSourceVersion: stagedVersions.get(sourcePath) } : {}),
+      }));
+      const batch = await importer.importCandidates({ projectRoot: created.projectRoot,
+        project: active.project, baseRevision: active.revision, candidates }, undefined, assertOwned ? 1 : undefined).catch(error => {
+        assertAccess();
+        throw new Error('无法导入已准备的素材。', { cause: error });
+      });
       assertImportedRoot(); assertAccess();
-      const timing = await audioProbe.probeAudioFile(path.join(created.projectRoot, asset.relativePath), AbortSignal.timeout(30000));
-      assertAccess();
-      asset.durationMs = Math.floor(timing.durationSeconds * 1000);
+      if (batch.results.length !== candidates.length) throw Error('素材导入回执缺少对应输入。');
+      for (const [index, result] of batch.results.entries()) {
+        if (result.inputIndex !== undefined && result.inputIndex !== index) throw Error('素材导入回执与对应输入不匹配。');
+        const id = result.asset?.id ?? result.duplicateOfAssetId;
+        // A formally inspected bad file can remain a named gap in an editable
+        // draft. Never downgrade a changed source, denied access, failed copy,
+        // save failure or unknown ownership to an ordinary missing asset.
+        if (!id && (!allowInvalidMedia || i + index < required || result.status !== 'rejected' ||
+            !['ASSET_IMPORT_INVALID_CONTENT', 'ASSET_IMPORT_DECLARED_TYPE_MISMATCH', 'ASSET_IMPORT_UNSUPPORTED_TYPE'].includes(result.code ?? '')))
+          throw Error('无法导入 ' + result.sourceName);
+        ids.push(id ?? undefined);
+        imports.push({ sourceName: result.sourceName, status: result.status, code: result.code });
+      }
     }
-  }
+    // A large import may exhaust the shared preview probe budget. Finish measuring
+    // those remaining clips before scheduling any dialogue or music.
+    for (const asset of active.project.assets) {
+      if (asset.kind === 'audio' && !asset.durationMs) {
+        assertImportedRoot(); assertAccess();
+        const timing = await audioProbe.probeAudioFile(path.join(created.projectRoot, asset.relativePath), AbortSignal.timeout(30000));
+        assertAccess();
+        asset.durationMs = Math.floor(timing.durationSeconds * 1000);
+      }
+    }
+    return { ids, imports };
+  };
+  const { ids, imports } = await ingest([...uniqueRecordings, ...staged], uniqueRecordings.length);
+  const ingestVoices = async (generated: Awaited<ReturnType<typeof prepareLocalVoices>>) => {
+    const inputs = [...new Set(generated.ready.map(row => row.file))];
+    for (const [file, version] of generated.versions) {
+      stagedVersions.set(file, version);
+      preparedSources.set(file, file);
+    }
+    const priorCount = active.project.assets.length;
+    const result = await ingest(inputs, inputs.length);
+    const byPath = new Map(inputs.map((file, index) => [file, result.ids[index]!]));
+    return { voices: generated.ready.map(row => byPath.get(row.file)!), added: active.project.assets.slice(priorCount) };
+  };
   const media = new Map(Object.keys(sheet.media).flatMap((key, i) => {
     const id = ids[i + uniqueRecordings.length];
     return id ? [[key, id] as const] : [];
   }));
   const voiceIds = new Map(uniqueRecordings.map((file, index) => [file, ids[index]!]));
   const voices = recordings.map(file => voiceIds.get(file)!);
-  return { projectRoot: created.projectRoot, project: active.project, voices, media, imports: imports.slice(uniqueRecordings.length), assertImportedRoot };
+  return { projectRoot: created.projectRoot, project: active.project, voices, media, ingestVoices, imports: imports.slice(uniqueRecordings.length), assertImportedRoot };
 }
 
 export class EpisodeProductionService {
+  private activeExecution?: Promise<void>;
+  get pendingExecution() { return this.activeExecution; }
+
   private jobs = new Map<string, { hash: string; progress: Progress; compile?: boolean; cancel?: boolean; scope?: CompileScope }>();
   constructor(private readonly services: Services) {}
 
@@ -693,7 +741,7 @@ export class EpisodeProductionService {
     const execute = request.name === 'episode.compile' && request.action.kind === 'submit'
       ? this.compileMixed(request.action, hash, operationId, progress, access, scope!, () => admitted.cancel, recovery!)
       : this.produce(action as Submission, hash, progress, access, legacy);
-    void execute.catch(async (error: unknown) => {
+    const settled = execute.catch(async (error: unknown) => {
       if (error instanceof StrictCompileRejected && scope && recovery && !progress.cleanupPending) {
         if (admitted.cancel) error = new EpisodeCancelled();
         else {
@@ -738,7 +786,10 @@ export class EpisodeProductionService {
       } else if (compile && !progress.cleanupPending) progress.message ??= error instanceof EpisodeCompileRejected ? error.message :
         error instanceof SelectedSourceChangedError ? '所选素材已变化或无法读取。' : '本地制作未完成，请核对素材和原操作。';
       else if (!compile) progress.message = error instanceof Error ? error.message.slice(0, 700) : '整集制作失败';
+    }).finally(() => {
+      if (this.activeExecution === settled) this.activeExecution = undefined;
     });
+    this.activeExecution = settled;
     return { ...progress };
   }
 
@@ -777,6 +828,30 @@ export class EpisodeProductionService {
     try {
       assertAccess();
       progress.phase = '导入和测量';
+      const preparationStart = performance.now();
+      let analysisMs = 0;
+      const analyzed = new Map<string, Promise<ReturnType<typeof dialogueEnergy>>>();
+      const probe = this.services.audioProbe;
+      const analyze = async (file: string, digest: string, durationMs: number) => {
+        if (!probe.prepareDialogueAudio || durationMs <= 0 || durationMs > 120_000) return;
+        const existing = analyzed.get(digest);
+        if (existing) { await existing; return; }
+        const prepare = probe.prepareDialogueAudio.bind(probe);
+        const task = (async () => {
+          const start = performance.now();
+          const guard = () => { assertAccess(); stageLedger.assertFile(file); };
+          const version = await verifyScopedSelectedSourceDigest(file, guard, digest);
+          if (!version.matches) throw new SelectedSourceChangedError();
+          const clip = await prepare(file, digest, version.assertCurrentSync, AbortSignal.timeout(30_000)).catch(() => null);
+          version.assertCurrentSync();
+          const levels = clip ? dialogueEnergy(clip, durationMs) : [];
+          analysisMs += performance.now() - start;
+          return levels;
+        })();
+        analyzed.set(digest, task);
+        await task;
+      };
+      const ingestStart = performance.now();
       const prepared = await importMedia(staging, { name, media }, [], this.services.audioProbe, assertAccess, assertSource, {
         assertOwned, ledger: stageLedger, allowInvalidMedia: true,
         knownAudioDurationMs: sha256 => {
@@ -786,6 +861,7 @@ export class EpisodeProductionService {
         },
       });
       assertAccess();
+      let ingestMs = Math.round(performance.now() - ingestStart);
       const cast = action.castSource && await prepareEpisodeCast(action.castSource, sheet, prepared, stageLedger,
         file => {
           assertAccess();
@@ -807,8 +883,40 @@ export class EpisodeProductionService {
         if (asset?.kind !== 'audio' || !asset.durationMs) throw new EpisodeCompileRejected('录音绑定不匹配有效对白或实测音长。');
         audio[Number(ordinal)] = asset.id;
       }
+      const bound = bindPreparedMedia(cast?.sheet ?? sheet, prepared);
+      // Each callback owns just its completed lines; only the final verified
+      // import can turn temporary audio references into publishable IDs.
+      const streamed = action.voiceBatch ? stageEpisodeVoices(prepared.project, bound, audio) : undefined;
+      let assemblyMs = 0;
+      const generated = action.voiceBatch ? await prepareLocalVoices(action, staging, this.services.productionCache,
+        cacheOwner(dest, operationId), assertAccess, stageLedger, async (file, digest, durationMs, ready) => {
+          await analyze(file, digest, durationMs);
+          assertAccess();
+          const started = performance.now();
+          streamed!.accept(ready, digest, durationMs);
+          assemblyMs += performance.now() - started;
+        }) : undefined;
+      if (generated) {
+        assertAccess();
+        const started = performance.now();
+        const result = await prepared.ingestVoices(generated);
+        assertAccess();
+        prepared.voices = result.voices;
+        prepared.project = { ...prepared.project, assets: [...prepared.project.assets, ...result.added] };
+        generated.ready.forEach(({ ordinal }, index) => { audio[ordinal] = prepared.voices[index]!; });
+        ingestMs += Math.round(performance.now() - started);
+      }
+      const levels: Record<number, ReturnType<typeof dialogueEnergy>> = {};
+      for (const [ordinal, assetId] of Object.entries(audio)) {
+        if (!assetId) continue;
+        const asset = prepared.project.assets.find(item => item.id === assetId);
+        if (asset?.kind !== 'audio' || !asset.durationMs || !asset.sha256) continue;
+        await analyze(path.join(prepared.projectRoot, asset.relativePath), asset.sha256, asset.durationMs);
+        const samples = await analyzed.get(asset.sha256);
+        if (samples?.length) levels[Number(ordinal)] = samples;
+      }
       progress.phase = '排镜';
-      const plan = planMixedEpisodeSheet(prepared.project, bindPreparedMedia(cast?.sheet ?? sheet, prepared), audio);
+      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media);
       const creation = plan.creation;
       if (!creation?.project || !creation.project.shots.length) throw new EpisodeCompileRejected('制作单无法生成合法镜头。');
       if (plan.receipt.shots.some(row => row.materialAuthorization.some(item => item.authorization === 'restricted'))) throw new EpisodeCompileRejected('制作单包含受限素材。');
@@ -824,7 +932,18 @@ export class EpisodeProductionService {
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
       const complete = plan.receipt.complete && !missingAudio && !failedMedia.length;
-      if (!complete) progress.gaps = { missingRecordings, ...(failedMedia.length && { failedMedia }),
+      const sourceCandidates = (ids?: readonly string[]) => {
+        if (!ids || !cast) return {};
+        const sourceActionIds = ids.flatMap(id => cast.sourceActionIds.get(id) ?? []);
+        return sourceActionIds.length ? { sourceActionIds } : {};
+      };
+      const requirements = plan.receipt.shots.flatMap(row => row.requirements.flatMap(item =>
+        item.message && (item.status === 'conflict' || item.status === 'unsupported')
+          ? [{ shotKey: row.key, key: item.key, message: item.message, ...sourceCandidates(item.candidates) }] : []));
+      const shotIssues = plan.receipt.shots.flatMap(row => (row.missingOrConflicts ?? [])
+        .filter(issue => issue.severity === 'error').map(issue => ({ shotKey: row.key, message: issue.message })));
+      if (!complete) progress.gaps = { missingRecordings, ...(requirements.length && { requirements }),
+        ...(shotIssues.length && { shotIssues }), ...(failedMedia.length && { failedMedia }),
         ...(plan.receipt.authorization.length && { unverifiedAuthorizationRefs: plan.receipt.authorization.map((_, index) => index + 1) }),
         ...(plan.receipt.deliveryChecks.length && { pendingDeliveryChecks: plan.receipt.deliveryChecks.map((_, index) => index + 1) }),
         shotKeys: plan.receipt.catalogSummary.blockedShotKeys };
@@ -838,16 +957,29 @@ export class EpisodeProductionService {
       });
       const delivery = complete ? 'editable-project' : 'editable-project-with-gaps';
       const receipt = { version: 2, hash, operationId, source: sheet.source, projectId: creation.project.id, delivery,
+        preparationMs: Math.round(performance.now() - preparationStart), ingestMs,
+        ...(generated && { voiceBatch: { ...generated.receipt, assemblyWorkMs: Math.round(assemblyMs),
+          earlyShotKeys: streamed!.stagedIds.filter(item => creation.project.shots.some(shot => shot.id === item.shotId &&
+            item.dialogueIds.every(id => shot.dialogues.some(line => line.id === id)))).map(item => item.key) } }),
+        audioPreparation: { analysisWorkMs: Math.round(analysisMs),
+          analyzedRecordings: (await Promise.all(analyzed.values())).filter(row => row.length).length,
+          lines: Object.entries(levels).map(([ordinal, samples]) => ({ ordinal: Number(ordinal),
+            audioAssetId: audio[Number(ordinal)], windowMs: 40, windows: samples.length,
+            silent: samples.filter(item => !item.level).length, emphasized: samples.filter(item => item.level >= .72).length })) },
         ...(cast && { cast: cast.cast, castSource: { projectId: action.castSource!.projectId, sha256: action.castSource!.sha256 } }),
         media: [...Object.keys(media).map((key, index) => {
           const result = prepared.imports[index]!;
           const id = prepared.media.get(key);
           if (!id) return { key, sourceName: result.sourceName, importStatus: result.status, code: result.code };
           const asset = prepared.project.assets.find(item => item.id === id)!;
-          return { key, assetId: id, sha256: asset.sha256, kind: asset.kind,
+          const recordingOrdinals = Object.entries(recordings).filter(([, value]) => value === key).map(([ordinal]) => Number(ordinal));
+          return { key, ...(recordingOrdinals.length && { recordingOrdinals }), assetId: id, sha256: asset.sha256, kind: asset.kind,
             ...(asset.sha256 && reused.has(asset.sha256) && { durationSourceOperationId: action.reusePreparationOperationId }),
             sourceName: result.sourceName, importStatus: result.status };
-        }), ...(cast?.media ?? [])],
+        }), ...[...new Set(prepared.voices)].map(assetId => ({ assetId, kind: 'audio',
+          sha256: prepared.project.assets.find(asset => asset.id === assetId)!.sha256,
+          recordingOrdinals: generated!.ready.filter((_, index) => prepared.voices[index] === assetId).map(row => row.ordinal),
+        })), ...(cast?.media ?? [])],
         shots: creation.shots, dialogues: creation.dialogues,
         issues: plan.receipt.shots.map((row, index) => ({ key: row.key, proposed: row.proposed,
           materialAuthorization: row.materialAuthorization, sceneIssues: row.missingOrConflicts,
@@ -859,7 +991,10 @@ export class EpisodeProductionService {
               ...(original?.kind === 'asset' && item.kind === 'asset' && original.id !== item.id &&
                 { sourceId: original.id, assetId: item.id }) };
           }),
-          requirements: row.requirements.map(item => ({ key: item.key, status: item.status })),
+          requirements: row.requirements.map(item => ({ key: item.key, kind: item.kind,
+            ...(item.candidates && { candidates: item.candidates, ...sourceCandidates(item.candidates) }),
+            status: item.status === 'candidate-bound' ? 'saved' : item.status, message: item.message })),
+          ...(row.held && { held: true, pendingDependencies: row.pendingDependencies }),
           performances: row.performances?.map(item => ({ directiveId: item.directiveId, status: item.status })),
           dialogues: row.dialogues?.map(item => ({ ordinal: item.ordinal, status: item.status })) })),
         gaps: progress.gaps, authorization: plan.receipt.authorization, deliveryChecks: plan.receipt.deliveryChecks,

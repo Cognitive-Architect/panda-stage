@@ -1,5 +1,6 @@
 import { contextBridge } from 'electron';
 import { ProjectSchema } from '../domain/models/project';
+import { ProjectSnapshotValidatorCache } from './project-snapshot-cache';
 import {
   ExportEncodeAacRequestSchema,
   ExportEncodeAacResultSchema,
@@ -49,6 +50,7 @@ interface FrameCanvas {
 declare const HTMLCanvasElement: { new(): FrameCanvas };
 
 const hiddenReady = invokeContract(hiddenInvoke.ready);
+const projectSnapshotCache = new ProjectSnapshotValidatorCache((raw) => ProjectSchema.parse(raw));
 
 const hiddenApi = Object.freeze({
   ready: () => hiddenReady({ role: 'hidden-renderer', loadedAtMs: Date.now() }),
@@ -65,7 +67,7 @@ const hiddenApi = Object.freeze({
         const parsed = HiddenExportLoadFormalRequestSchema.parse(payload);
         return {
           ...parsed,
-          project: ProjectSchema.parse(parsed.project),
+          project: projectSnapshotCache.parse(parsed.project),
         } as HiddenExportLoadFormalRequest;
       },
       callback,
@@ -181,11 +183,12 @@ const hiddenApi = Object.freeze({
         const parsed = ExportEncodeVideoBatchRequestSchema.parse(payload);
         return {
           ...parsed,
-          ...(parsed.project !== undefined ? { project: ProjectSchema.parse(parsed.project) } : {}),
+          ...(parsed.project !== undefined ? { project: projectSnapshotCache.parse(parsed.project) } : {}),
         } as ExportEncodeVideoBatchRequest;
       },
       callback,
     ),
+  videoSegment: invokeContract(hiddenInvoke.videoSegment),
   videoBatchEncoded: (rawPayload: ExportEncodeVideoBatchResult) => {
     sendValidated(
       IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT,
@@ -202,7 +205,7 @@ const hiddenApi = Object.freeze({
         const parsed = ExportEncodePngBatchRequestSchema.parse(payload);
         return {
           ...parsed,
-          project: ProjectSchema.parse(parsed.project),
+          project: projectSnapshotCache.parse(parsed.project),
         } as ExportEncodePngBatchRequest;
       },
       callback,

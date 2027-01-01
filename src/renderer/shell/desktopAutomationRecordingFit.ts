@@ -6,7 +6,7 @@ import { resolveEditorialAudioMix, type EditorialMixClip } from '../../domain/se
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { resolveDialogueVoiceParts } from '../../domain/selectors/dialogue-voice';
 import { matchDialogueAudioRows } from '../../domain/services/AutoSubtitleAudioService';
-import { DialogueService } from '../../domain/services/DialogueService';
+import { DialogueService, type RecordingSteps } from '../../domain/services/DialogueService';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
 
@@ -130,7 +130,8 @@ function incompleteEditorialRecordings(project: Project, shotId: string, recordi
   return blocked;
 }
 
-export function prepareEstimatedRecordingFit(project: Project, command: Schedule, assertAvailable: (id: string) => void) {
+export function prepareEstimatedRecordingFit(project: Project, command: Schedule, assertAvailable: (id: string) => void,
+  steps?: ReadonlyMap<string, RecordingSteps>) {
   const { shotId } = command;
   const original = project.shots.find(shot => shot.id === shotId);
   if (!original || command.startMs !== 0 ||
@@ -211,6 +212,8 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
         (after.endMs !== line.endMs && (anchors.some(anchor => anchor.edge === 'end') || cues.length > 0))) {
       return review('本句或相关镜头已有锁定、手修、待用录音或受影响的动作/声音锚点；保留原版。');
     }
+    if (line.speechSteps && !steps?.has(row.manualAudioAssetId))
+      return review('未能核对这句录音的完整口型，请检查录音版本、许可和时长。');
     const crossesCut = editedOccurrences.some(occurrence => [occurrence.sourceInMs, occurrence.sourceOutMs].some(
       cut => cut > line.startMs && Math.min(after.endMs, line.endMs) <= cut && cut < Math.max(after.endMs, line.endMs),
     ));
@@ -223,6 +226,7 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
     try {
       assertAvailable(row.manualAudioAssetId);
       const candidate = service.bindAudio(next, { shotId, dialogueId: line.id, assetId: row.manualAudioAssetId,
+        recordingSteps: line.speechSteps ? steps?.get(row.manualAudioAssetId) : undefined,
         sourceStartMs: match.sourceStartMs, sourceEndMs: match.sourceEndMs });
       const clipId = candidate.shots.find(shot => shot.id === shotId)?.dialogues.find(dialogue => dialogue.id === line.id)?.audioClipId;
       if (!clipId) return review('找不到本次补录的正式音轨。');

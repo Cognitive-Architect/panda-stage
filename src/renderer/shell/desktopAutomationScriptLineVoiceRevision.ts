@@ -8,6 +8,7 @@ import { DialogueService } from '../../domain/services/DialogueService';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { applyMouthPoseDraft, selectMouthPoseGeneration } from '../../domain/services/mouthPoses';
 import { assertUnchangedVoiceParticleDependencies, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineVoiceTimingImpact, type ScriptLineVoiceRevisionInput, type ScriptLineVoiceMode } from '../../domain/scene/scriptLineVoiceRevision';
+import { prepareRecordingSteps } from '../features/dialogue/recordingSpeechSteps';
 import { readClipOnset } from '../features/dialogue/clipOnset';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
@@ -22,10 +23,14 @@ export type ScriptLineSubtitleOpening = 'keep' | 'onset';
 export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSnapshot, input: ScriptLineVoiceRevisionInput,
   mode: ScriptLineVoiceMode, subtitleOpening: ScriptLineSubtitleOpening, api: NativeAudio, live: () => boolean, requestId: string) {
   if (!live()) throw new Error('工程已变化，请重新预览改稿影响。');
-  const plan = planScriptLineVoiceRevision(snapshot.project, input);
+  const sourceShot = snapshot.project.shots.find(row => row.id === input.shotId);
+  const pending = prepareRecordingSteps(snapshot, sourceShot, input.dialogueId, input.assetId, api);
+  const steps = pending && await pending;
+  if (!live()) throw new Error('工程已变化，请重新预览改稿影响。');
+  const plan = planScriptLineVoiceRevision(snapshot.project, input, steps);
   const choice = plan.choices.find(row => row.mode === mode);
   if (!choice?.project) throw new Error(choice?.blockers.join('；') || '未选择可用换录方案。');
-  const originalShot = snapshot.project.shots.find(row => row.id === input.shotId)!;
+  const originalShot = sourceShot!;
   // Every managed recording that the accepted native plan retimes must
   // still match its source bytes, whether or not its line has generated poses.
   const linkedAssets = (choice.borrowTail?.movedAudioClipIds ?? []).map(id => {

@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import type { Dialogue } from './dialogue';
+import type { resolveDialogueVoice } from '../selectors/dialogue-voice';
 
 export const SpeechPerformanceSchema = z.enum(['calm', 'excited', 'angry', 'nervous', 'quiet', 'thought', 'offscreen']);
 export type SpeechPerformance = z.infer<typeof SpeechPerformanceSchema>;
@@ -35,5 +37,19 @@ export function speechPerformanceMotion(performance?: SpeechPerformance, arrange
     case 'nervous': return { periodMs: 240, openMs: 100, headPercent: 70 };
     case 'quiet': return { periodMs: 440, openMs: 100, headPercent: 35 };
     default: return { periodMs: 320, openMs: 160, headPercent: 100 };
+  }
+}
+
+/** Non-periodic openings may fall entirely outside a legacy cycle sample. */
+export function* speechStepChanges(line: Dialogue, voice: ReturnType<typeof resolveDialogueVoice>) {
+  const data = line.speechSteps;
+  if (!voice || data?.kind !== 'recording' || data.sha256 !== voice.asset.sha256 || line.speechArrangement ||
+      line.speechPerformance || line.voiceSplice || isAutomaticSpeechDisabled(line) || voice.clip.muted || !voice.clip.volume) return;
+  const { offsetMs, playbackRate = 1 } = voice.clip;
+  for (let i = Math.floor(offsetMs / 40) + 1; i < data.steps.length; i++) {
+    if (data.steps[i] === data.steps[i - 1]) continue;
+    const time = voice.startMs + Math.ceil((40 * i - offsetMs) / playbackRate);
+    if (time >= voice.endMs) break;
+    yield time;
   }
 }

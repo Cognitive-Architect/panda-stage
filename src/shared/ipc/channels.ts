@@ -16,6 +16,7 @@ export const IPC_CHANNELS = Object.freeze({
   EXPORT_ENCODE_AAC: 'export:encode-aac',
   EXPORT_ENCODE_AAC_RESULT: 'export:encode-aac-result',
   EXPORT_ENCODE_VIDEO_BATCH: 'export:encode-video-batch',
+  EXPORT_VIDEO_SEGMENT: 'export:video-segment',
   EXPORT_ENCODE_VIDEO_BATCH_RESULT: 'export:encode-video-batch-result',
   EXPORT_ENCODE_PNG_BATCH: 'export:encode-png-batch',
   EXPORT_ENCODE_PNG_BATCH_RESULT: 'export:encode-png-batch-result',

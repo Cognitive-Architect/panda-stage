@@ -183,6 +183,12 @@ export const DialogueV22Schema = z
     subtitleRevealMs: SubtitleRevealMsSchema.optional(),
     speechPerformance: SpeechPerformanceSchema.optional(),
     speechArrangement: SpeechArrangementSchema.optional(),
+    // Source-relative automatic mouth levels, 40 ms per digit. Absent on legacy lines.
+    speechSteps: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('temporary') }),
+      z.strictObject({ kind: z.literal('recording'), sha256: z.hash('sha256'),
+        steps: z.string().min(1).max(90000).regex(/^[012]+$/u) }),
+    ]).optional(),
     autoSpeechDisabled: z.boolean().optional(),
     speechHeadPartIds: z.array(IdSchema).min(1).max(128).optional(),
     preparedAudio: PreparedDialogueAudioSchema.optional(),

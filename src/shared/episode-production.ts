@@ -48,6 +48,14 @@ const compileSubmission = z.strictObject({
   castSource: z.strictObject({ projectRoot: file, projectId: z.uuid(), sha256: z.hash('sha256') }).optional(),
   reusePreparationOperationId: z.uuid().optional(),
   media: z.record(localKey, file).refine(items => Object.keys(items).length <= MAX_EPISODE_PREPARATION_ITEMS),
+  // An explicit local-only grant scoped to individual script lines.
+  voiceBatch: z.strictObject({
+    provider: z.literal('windows-sapi'), voice: key,
+    lines: z.array(z.strictObject({
+      ordinal: z.int().min(1).max(9999), speaker: key, text: z.string().trim().min(1).max(8000),
+      spokenText: z.string().trim().min(1).max(8000).optional(), voice: profile,
+    })).min(1).max(MAX_EPISODE_PREPARATION_ITEMS).refine(rows => new Set(rows.map(row => row.ordinal)).size === rows.length),
+  }).optional(),
   recordings: z.record(z.string().regex(/^[1-9]\d{0,3}$/u), localKey).refine(items => Object.keys(items).length <= MAX_EPISODE_PREPARATION_ITEMS),
 }).refine(({ media, recordings }) => Object.values(recordings).every(key => Object.hasOwn(media, key)),
   'All explicit recording bindings must refer to submitted media keys.');

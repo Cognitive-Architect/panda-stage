@@ -289,7 +289,13 @@ export interface ResizeDialogueInput {
   timeMs: number;
 }
 
+export type RecordingSteps = Extract<NonNullable<Dialogue['speechSteps']>, { kind: 'recording' }>;
+
 export interface BindDialogueAudioInput {
+  /** Prepared locally, never supplied by a wire command. */
+  recordingSteps?: RecordingSteps;
+  /** Script-line timing choices only, never an adoptable recording. */
+  timingPreviewOnly?: true;
   shotId: string;
   dialogueId: string;
   assetId: string;
@@ -333,6 +339,11 @@ export function canTrimBoundAudioEdges(shot: Shot, dialogueId: string): boolean 
 }
 
 /** A single original recording, not a shared bound clip or one part of a splice. */
+function assertRecordingEditable(shot: Shot, dialogue: Dialogue) {
+  if (dialogue.speechSteps && resolveDialogueSpeakerLayer(shot, dialogue)?.locked)
+    throw Error('说话实例已锁定，保留原口型和配音。');
+}
+
 function independentRecordingClip(shot: Shot, dialogue: Dialogue): AudioClip | undefined {
   const clip = shot.audioClips.find(row => row.id === dialogue.audioClipId && row.role === 'dialogue');
   return !clip || dialogue.voiceSplice || shot.dialogues.some(row => row.id !== dialogue.id &&
@@ -582,6 +593,10 @@ export class DialogueService {
             ? existingClip.id
             : this.nextId(usedIds);
         const sameAsset = existingClip?.assetId === asset.id;
+        if (!sameAsset || existingClip.offsetMs !== offsetMs || existingClip.startMs !== startMs ||
+            existingClip.endMs !== audioEndMs) assertRecordingEditable(shot, existing);
+        if (existing.speechSteps && !sameAsset)
+          throw Error('阶梯对白请先通过单句配音绑定核对新录音口型。');
         const nextClip: AudioClip = {
           id: clipId,
           role: 'dialogue',
@@ -981,6 +996,7 @@ export class DialogueService {
     // Preserve an independently trimmed clip when the same asset is selected.
     const crop = input.sourceStartMs !== undefined || input.sourceEndMs !== undefined
       ? this.prepareSource(project, input) : undefined;
+    if (!sameAsset) assertRecordingEditable(shot, dialogue);
     if (existingClip && sameAsset) {
       return crop ? this.editBoundAudio(project, {
         shotId: shot.id, dialogueId: dialogue.id, startMs: input.recordingStartMs ?? existingClip.startMs,
@@ -988,6 +1004,11 @@ export class DialogueService {
       }) : project;
     }
 
+    const steps = input.recordingSteps;
+    if (steps && (steps.sha256 !== asset.sha256 || steps.steps.length !== Math.ceil(asset.durationMs! / 40)))
+      throw Error('口型与录音版本不符，请重新分析。');
+    if (dialogue.speechSteps && !steps && !input.timingPreviewOnly)
+      throw Error('阶梯对白请通过单句配音绑定或整句换录核对新录音口型。');
     const offsetMs = crop?.sourceStartMs ?? 0;
     const assetEnd = crop?.sourceEndMs ?? asset.durationMs!;
     const sourceLength = assetEnd - offsetMs;
@@ -1042,7 +1063,8 @@ export class DialogueService {
       audioClips: nextAudioClips,
       dialogues: shot.dialogues.map((candidate) =>
         candidate.id === dialogue.id
-          ? { ...candidate, ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : input.durationPolicy === 'keep' ? { audioDurationMode: 'manual' as const } : {}), audioClipId: clipId, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, candidate) }
+          ? { ...candidate, ...(candidate.speechSteps && { speechSteps: steps ?? { kind: 'temporary' as const } }),
+            ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : input.durationPolicy === 'keep' ? { audioDurationMode: 'manual' as const } : {}), audioClipId: clipId, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, candidate) }
           : candidate,
       ),
     });
@@ -1554,6 +1576,7 @@ export class DialogueService {
       throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '配音超出镜头范围，请调整播放起点、裁切范围或延长镜头。');
     }
     if (startMs === clip.startMs && endMs === clip.endMs && source.sourceStartMs === clip.offsetMs) return project;
+    assertRecordingEditable(shot, dialogue);
 
     const shared = shot.dialogues.some((other) => other.id !== dialogue.id && other.audioClipId === clip.id);
     const clipId = shared ? this.nextId(this.collectIds(project)) : clip.id;
@@ -1577,12 +1600,14 @@ export class DialogueService {
     const dialogue = this.dialogue(shot, dialogueId);
     if (dialogue.voiceSplice) throw new Error('请先撤回局部换录，再解除这条对白的录音。');
     if (!dialogue.audioClipId) return shot;
+    assertRecordingEditable(shot, dialogue);
 
     const clipId = dialogue.audioClipId;
     const dialogues: Dialogue[] = shot.dialogues.map((candidate) => {
       if (candidate.id !== dialogueId) return candidate;
       const unboundDialogue: Dialogue = { ...candidate };
       delete unboundDialogue.audioClipId;
+      if (unboundDialogue.speechSteps) unboundDialogue.speechSteps = { kind: 'temporary' };
       delete unboundDialogue.recordedVoiceProfileHash;
       return unboundDialogue;
     });
@@ -1930,7 +1955,10 @@ export class DialogueService {
     }
   }
 
-  private applyVoiceSelection(project: Project, line: Dialogue, input: VoiceSelection): Dialogue {
+  /** Shared pure dialogue-field transition for the service and new episode candidates.
+   * Callers that mutate existing shots must use update() and its edit guards.
+   */
+  applyVoiceSelection(project: Project, line: Dialogue, input: VoiceSelection): Dialogue {
     if (!line.characterId || line.speakerType === DIALOGUE_SPEAKER_NARRATOR) {
       throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '旁白不绑定角色声音。');
     }

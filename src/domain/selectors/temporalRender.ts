@@ -253,9 +253,11 @@ export function listShotRuntimeImageAssets(
     if (!characterIds.has(character.id) || !set) continue;
     const events = eventsByCharacter.get(character.id);
     const openId = independentMouthPair(character)?.open.id;
+    const stepped = shot.dialogues.some(line => line.characterId === character.id && line.speechSteps);
     for (const pose of set.poses) {
       const used = set.driveMode === 'mouth-poses'
-        ? pose.id === set.restPoseId || pose.id === openId || events?.has(pose.id)
+        ? pose.id === set.restPoseId || pose.id === openId || events?.has(pose.id) ||
+          stepped && (pose.id === set.analyzerMapping.open || pose.id === set.analyzerMapping.wide)
         : events?.get(pose.id) === true;
       if (!used) continue;
       for (const option of [pose, ...compatibleMouthOpenings(character, pose)]) {
@@ -418,6 +420,17 @@ export function projectShotMouth(
   return projectResolvedMouth(project, shot, evaluatedShot, active, activeDialogueId, dialogueSilence);
 }
 
+/** Never let recording evidence follow a re-recording, splice or explicit performance. */
+function steppedOpening({ line, voice }: FrameDialoguePerformance extends ReadonlyMap<string, infer P> ? P : never,
+  timeMs: number) {
+  const data = line.speechSteps;
+  if (!data || line.speechPerformance || line.speechArrangement || line.voiceSplice) return;
+  if (!voice) return data.kind === 'temporary' && !line.audioClipId ? (timeMs - line.startMs) % 320 < 160 ? 1 : 0 : undefined;
+  if (data.kind !== 'recording' || voice.asset.sha256 !== data.sha256) return;
+  if (voice.clip.muted || voice.clip.volume === 0) return 0;
+  return Number(data.steps[Math.floor(audioClipSourceTimeMs(voice.clip, timeMs) / 40)] ?? 0);
+}
+
 function projectResolvedMouth(
   project: Project,
   shot: Shot,
@@ -432,10 +445,15 @@ function projectResolvedMouth(
     (event) => event.type === 'mouth-cue' || event.type === 'mouth-pose',
   );
   const fallbackOpenLayers = new Set<string>();
+  const openings = new Map<string, number>();
+  for (const [layerId, performance] of activeByLayer) {
+    const opening = steppedOpening(performance, timeMs);
+    if (opening !== undefined) openings.set(layerId, opening);
+  }
   for (const [layerId, { line, voice }] of activeByLayer) {
     // Explicitly timed silent dialogue can rehearse with the existing
     // open/closed art. Do not reinterpret older legacy/no-source projections.
-    if (isAutomaticSpeechDisabled(line) || (!voice && (line.audioClipId || !line.audioDurationMode))) continue;
+    if (isAutomaticSpeechDisabled(line) || (!voice && (line.audioClipId || !line.audioDurationMode) && !openings.has(layerId))) continue;
     const startMs = voice?.clip.startMs ?? line.startMs;
     const silence = voice && dialogueSilence?.[voice.asset.id];
     if (line.voiceSplice && voice && silence?.sha256 === voice.asset.sha256 && silence?.intervals.some(([start, end]) => {
@@ -444,7 +462,7 @@ function projectResolvedMouth(
     })) continue;
     const character = project.characters.find(({ id }) => id === line.characterId);
     const motion = speechPerformanceMotion(line.speechPerformance, line.speechArrangement);
-    if ((timeMs - startMs) % motion.periodMs >= motion.openMs ||
+    if ((openings.has(layerId) ? !openings.get(layerId) : (timeMs - startMs) % motion.periodMs >= motion.openMs) ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (!character.mouthOpenAssetId && !character.mouthOpenVisualSource && !independentMouthPair(character))) continue;
     fallbackOpenLayers.add(layerId);
@@ -457,12 +475,13 @@ function projectResolvedMouth(
   // independent dedicated talking tracks elsewhere in the shot.
   const dedicatedByLayer = activeDialogueId === undefined ? activeByLayer
     : resolveFrameDialoguePerformance(project, speechShot, evaluatedShot);
-  for (const [layerId, { line, voice }] of dedicatedByLayer) {
+  for (const [layerId, performance] of dedicatedByLayer) {
+    const { line, voice } = performance;
     if (isAutomaticSpeechDisabled(line) || !line.characterId || !talkingCharacters.has(line.characterId) || !voice) continue;
     const { clip, asset } = voice;
     const analysis = dialogueSilence?.[asset.id];
     const sourceTime = audioClipSourceTimeMs(clip, timeMs);
-    const silent = Boolean(analysis && analysis.sha256 === asset.sha256 &&
+    const silent = steppedOpening(performance, timeMs) === 0 || Boolean(analysis && analysis.sha256 === asset.sha256 &&
       analysis.intervals.some(([start, end]) => sourceTime >= start && sourceTime < end));
     talkingClips.set(layerId, { clip, silent });
   }
@@ -510,6 +529,22 @@ function projectResolvedMouth(
     }
 
     const independent = independentMouthPair(layerCharacter);
+    const opening = openings.get(layer.id);
+    if (opening !== undefined && restPose && poseSet && !layerCharacter.talkingAnimationId &&
+        !layerCharacter.expressionTalkingSources) {
+      const mapped = poseSet.poses.find(p => p.id === poseSet.analyzerMapping[opening === 2 ? 'wide' : 'open']);
+      if (restPose.target.kind === 'mouth' && layerCharacter.mode === 'adaptive-parts' &&
+          layerCharacter.faceBinding?.keepBase && restPose.target.partId !== layerCharacter.faceBinding.targetPartId) {
+        changed = true;
+        if (!opening) return { ...layer, mouthPose: restPose };
+        if (independent) return { ...layer, mouthPose: mapped?.target.kind === 'mouth' &&
+          mapped.target.partId === restPose.target.partId && mapped.id !== restPose.id ? mapped : independent.open };
+        if (poseSet.poses.length === 1) return { ...layer, mouthPose: restPose, mouthHeight: opening === 2 ? 1.8 : 1.35 };
+      } else if (restPose.target.kind === 'face' && mapped?.target.kind === 'face' && mapped.id !== restPose.id) {
+        changed = true;
+        return { ...layer, mouthPose: opening ? mapped : restPose };
+      }
+    }
     if (cue !== 'none' && independent) {
       changed = true;
       return { ...layer, mouthPose: independent[cue] };
@@ -547,8 +582,15 @@ function projectResolvedMouth(
 
     if (cue === 'none' && voiceForLayer && !isAutomaticSpeechDisabled(voiceForLayer) &&
       !voiceForLayer.audioClipId && hasTalkingSource) {
-      changed = true;
-      return { ...layer, talkingAnimationElapsedMs: timeMs - voiceForLayer.startMs };
+      if (opening === 0) {
+        if (hasRestFrame()) {
+          changed = true;
+          return { ...layer, talkingAnimationElapsedMs: 'rest' };
+        }
+      } else {
+        changed = true;
+        return { ...layer, talkingAnimationElapsedMs: timeMs - voiceForLayer.startMs };
+      }
     }
     if (cue === 'none' && (talking || talkingTargets?.get(layerCharacter.id) === layer.id)) {
       if (talking && !talking.silent && hasTalkingSource) {
@@ -641,7 +683,8 @@ function projectResolvedHeadMotion(
   let changed = false;
   const layers = neutralShot.layers.map((layer) => {
     const performance = activeByLayer.get(layer.id);
-    if (!performance || isAutomaticSpeechDisabled(performance.line)) return layer;
+    if (!performance || isAutomaticSpeechDisabled(performance.line) ||
+        steppedOpening(performance, evaluatedShot.timeMs) !== undefined) return layer;
     const { line, startMs, endMs } = performance;
     const character = project.characters.find(({ id }) => id === line.characterId);
     const supportsHeadMotion =

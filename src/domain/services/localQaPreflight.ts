@@ -87,7 +87,7 @@ function computeEvaluatedVisualFingerprint(
   });
 }
 
-function selectRankedQaTimes(shot: Shot, maxSamplesPerShot: number): Array<[number, Set<string>]> {
+export function selectRankedQaTimes(shot: Shot, maxSamplesPerShot: number): Array<[number, Set<string>]> {
   const limit = Math.max(1, Math.min(16, Math.floor(maxSamplesPerShot)));
   const maxTime = Math.max(0, shot.durationMs - 1);
   const reasonsByTime = new Map<number, Set<string>>();

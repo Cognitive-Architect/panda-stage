@@ -16,7 +16,7 @@ const compress = promisify(deflateRaw);
 const decompress = promisify(inflateRaw);
 const maxFiles = 2048;
 const maxBytes = 64 * 1024 * 1024;
-const expiryMs = 24 * 60 * 60 * 1000;
+const abandonedWriteMs = 24 * 60 * 60 * 1000;
 const digestBytes = 32;
 const frameDigest = (name: string, bytes: Uint8Array) => createHash('sha256').update(name).update(bytes).digest();
 export const checkpointFileName = /^[0-9a-f]{64}-[0-9]{1,4}\.frame(?:\.[0-9a-f-]{36}\.pending)?$/u;
@@ -106,13 +106,13 @@ export class ExportFrameCheckpoint {
     // frame would exhaust the journal within the first few seconds.
     if (trackOnly) return checkpoint;
     const candidates: Array<{ name: string; info: CheckpointFile; modified: number }> = [];
-    const cutoff = Date.now() - expiryMs;
+    const cutoff = Date.now() - abandonedWriteMs;
     for await (const entry of await opendir(directory)) {
       if (!entry.isFile() || !checkpointFileName.test(entry.name)) continue;
       const file = path.join(directory, entry.name);
       const stat = await lstat(file).catch(() => undefined);
       if (!stat?.isFile() || stat.isSymbolicLink()) continue;
-      if (stat.mtimeMs < cutoff) {
+      if (entry.name.endsWith('.pending') && stat.mtimeMs < cutoff) {
         await unlink(file).catch(() => {});
       } else {
         candidates.push({ name: entry.name, info: { size: stat.size, device: stat.dev, inode: stat.ino }, modified: stat.mtimeMs });
