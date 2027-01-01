@@ -1050,12 +1050,13 @@ it.each(['scope', 'pages', 'overview'])('packages a multi-shot storyboard only f
     expect(delta.data).toMatchObject({ frameCount: 1, reusedShots: 1, fullReviewMs: null, pendingShots: [shotIds[1]] });
     const png = (await readFile(pngPath)).toString('base64');
     let shortened = false;
+    let canCompose = true;
     const requestStoryboard = vi.fn(async (cmd: import('../../src/shared/desktop-automation-api').DesktopFrameObservationCommand,
       _root: string, _connected: () => boolean, reauthorize: () => Promise<unknown>) => {
       expect(await reauthorize()).toBeUndefined();
       expect(cmd.storyboard?.map(row => row.shotId)).toEqual(sixShotIds.slice(1));
       return { ok: true, data: { kind: 'storyboard', session, revision: 10, pendingCount: shortened ? 1 : 0, capturedCount: 1,
-        overviewPngBase64: png, repeatFetchCount: 0, shots: sixShotIds.map((shotId, index) => ({
+        overviewPngBase64: canCompose ? png : undefined, repeatFetchCount: 0, shots: sixShotIds.map((shotId, index) => ({
           shotId, jobId: randomUUID(), index, frameIndex: index === 1 ? 11 : 12, outputPath: dir,
           capturedRevision: index === 2 ? 10 : 9,
           ...(shortened && index === 1 ? { status: 'pending', message: 'outside shot', frames: [] } :
@@ -1099,6 +1100,13 @@ it.each(['scope', 'pages', 'overview'])('packages a multi-shot storyboard only f
     expect(reply.isError).toBe(true);
     expect(reply.content[1].data).toBe(png);
     expect(JSON.parse(reply.content[0].text).data.retry).toEqual(hole.data.retry);
+    canCompose = false;
+    const unavailable = await invoke(['observe.storyboard', JSON.stringify(exactInputs)]);
+    expect(unavailable).toMatchObject({ code: 1, reply: { ok: false, code: 'UNAVAILABLE',
+      data: { allSucceeded: false, retry: exactInputs, missing: [{ shotId: sixShotIds[1], frameIndex: 11, message: 'outside shot' }] } } });
+    expect(unavailable.reply.data.shots[0]).toMatchObject({ jobId: expect.any(String), capturedRevision: 9 });
+    expect(JSON.stringify(unavailable)).not.toContain(dir);
+    canCompose = true;
     shortened = false;
     expect(await invoke(['observe.storyboard', JSON.stringify(hole.data.retry)])).toMatchObject({ code: 0, reply: { data: { allSucceeded: true } } });
   } finally { close(); await rm(dir, { recursive: true, force: true }); }

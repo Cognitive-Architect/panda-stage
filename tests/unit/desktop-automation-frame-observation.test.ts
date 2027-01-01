@@ -291,6 +291,8 @@ describe('formal desktop frame observation', () => {
       const first = await run();
       const key = (first.shots as { qa: { keys: string[] } }[])[0]!.qa.keys[0]!;
       const result = await run({ review: { key, verdict: 'fail' }, verifyOriginal: true });
+      expect(result.fullReviewMs).toEqual(expect.any(Number));
+      expect(result.fullReviewMs).toBeGreaterThanOrEqual(result.overviewReadyMs as number);
       expect(result).toMatchObject({ reusedCount: 2, aiObservationCount: 0, shots: [
         { qa: { pendingCount: 1, originalEvidence: { jobId: expect.any(String), sha256: expect.any(String) },
           followUp: { automaticEdit: false, repair: { reason: 'not-authorized' } } } }, {},
@@ -324,11 +326,14 @@ describe('formal desktop frame observation', () => {
       expect(await run(0, true)).toMatchObject({ reason: 'source-or-protection-unverified' });
       expect(readProject()).toBe(model);
       await unlink(path.join(root, 'assets/missing.png'));
+      replaceSnapshot(ProjectSchema.parse({ ...model, storyboardExceptions: [{ id: randomUUID(), directorApproved: true,
+        reason: '旧构图', issueCode: 'background-edge-gap', targets: [{ shotId: scope.shotId, inputFingerprint: '0'.repeat(64) }] }] }));
+      expect(await run(0, true, 9)).toMatchObject({ status: 'candidate', round: 1 });
       const id = randomUUID();
       replaceSnapshot(ProjectSchema.parse({ ...model, activeEditorialSequenceId: id, editorialSequences: [
         { id, name: '变速', occurrences: [{ id: randomUUID(), shotId: scope.shotId, sourceInMs: 100, sourceOutMs: 900, rate: 2 }] },
       ] }));
-      expect(await run(0, true, 9)).toMatchObject({ status: 'pending', reason: 'no-bound-comparison' });
+      expect(await run(0, true, 10)).toMatchObject({ status: 'pending', reason: 'no-bound-comparison' });
     }, false, false, undefined, undefined, model, false, () => 'renderer-1');
   });
 

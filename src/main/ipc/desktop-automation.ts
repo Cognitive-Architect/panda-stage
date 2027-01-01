@@ -71,7 +71,7 @@ import { z } from 'zod';
 import { ProductionSavedSlotSchema, ProductionScriptSchema, type ProductionSavedSlot, type ProductionScriptUnit } from '../../shared/structured-script-input';
 import { ProjectResourceImportChooseResponseSchema, type ProjectResourceImportChooseResponse } from '../../shared/project-resource-import-api';
 import { AssetImportResponseSchema, type AssetImportResponse } from '../../shared/asset-import-api';
-import { screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
+import { faceRepairHasException, screeningObservationPreflight, type createDesktopFrameObservationJobs, type ReadScreeningEvidence } from './desktop-automation-frame-observation';
 import type { createDesktopExportJobs } from './desktop-automation-export';
 import type { createDesktopFlaInspectionJobs } from './desktop-automation-fla';
 import { inspectDesktopLibrary, previewDesktopLibrary, readLibrarySvg, searchDesktopLibrary, searchDesktopLibraryMotion } from './desktop-automation-library';
@@ -800,7 +800,7 @@ export async function startDesktopAutomation(options: {
     if (!snapshot || snapshot.openInstanceId !== session.instanceId || snapshot.project.id !== session.projectId || snapshot.revision !== revision)
       throw new Error('当前工程快照已变。');
     if (focus.allowVerifiedRestore && (snapshot.project.shots.find(row => row.id === focus.shotId)?.preservePerformance ||
-        snapshot.project.storyboardExceptions?.some(item => item.targets.some(row => row.shotId === focus.shotId))))
+        await faceRepairHasException(root, snapshot.project, focus)))
       throw new Error('导演保留的表演或质检例外须先人工核对。');
     await verifyFaceRepairMedia(root, snapshot.project, focus);
     const latest = options.readLiveProjectSnapshot?.(root);

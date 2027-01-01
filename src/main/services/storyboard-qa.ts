@@ -24,6 +24,11 @@ export function captureStoryboardInputs(project: Parameters<typeof captureShotIn
   return { ...inputs, permissions: hash([...versions.keys()].map(id => evidence.get(id))) };
 }
 
+export function storyboardInputFingerprint(project: Parameters<typeof captureShotInputs>[0],
+  captureScope: string, basis: ReturnType<typeof captureStoryboardInputs>) {
+  return hash([captureScope, project.width, project.height, project.fps, basis]);
+}
+
 /** Reviewed keys are an explicit instruction to skip unchanged pictures, never an approval or edit grant. */
 export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>[0],
   cmd: DesktopFrameObservationCommand, times: readonly number[], captureScope: string,
@@ -36,7 +41,7 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
   const audioFingerprint = hash([shot.dialogues, shot.audioClips.map(clip => [clip, assets.get(clip.assetId)])]);
   // Match the same shot inputs used by final approval, regardless of which frames are retried.
   const basis = inputs ?? captureStoryboardInputs(project, shot);
-  const inputFingerprint = hash([captureScope, project.width, project.height, project.fps, basis]);
+  const inputFingerprint = storyboardInputFingerprint(project, captureScope, basis);
   const saved = (project.storyboardExceptions ?? []).flatMap(item => {
     const target = item.targets.find(row => row.shotId === shot.id);
     return target ? [createCreativeException({ ...item, ...target })] : [];

@@ -1,3 +1,4 @@
+import { areJsonValuesEqual } from '../../shared/json-value-equality';
 import { LayerService } from './LayerService';
 import { ProjectSchema, type Project } from '../models/project';
 import { assertShotEditable } from '../models/shotFinal';
@@ -16,8 +17,9 @@ export function editStoryboardException(project: Project, input: StoryboardExcep
   const saved = project.storyboardExceptions ?? [];
   const grant = typeof input === 'string' ? undefined : StoryboardExceptionSchema.parse(input);
   const id = grant?.id ?? input;
-  const others = saved.filter(row => row.id !== id);
-  if (!grant && others.length === saved.length) return project;
+  const index = saved.findIndex(row => row.id === id);
+  if (grant ? index >= 0 && areJsonValuesEqual(saved[index], grant) : index < 0) return project;
+  const others = saved.slice();
   if (grant) {
     if (grant.seriesId && grant.seriesId !== project.seriesTemplate?.spec.seriesId) throw new Error('系列与当前工程不符。');
     for (const target of grant.targets) {
@@ -26,8 +28,9 @@ export function editStoryboardException(project: Project, input: StoryboardExcep
         layer.source.kind === 'character' && layer.source.characterId === grant.characterId))
         throw new Error('未找到导演指定的镜头或角色。');
     }
-    others.push(grant);
-  }
+    if (index < 0) others.push(grant);
+    else others[index] = grant;
+  } else others.splice(index, 1);
   return ProjectSchema.parse({ ...project, storyboardExceptions: others, updatedAt: new Date().toISOString() });
 }
 

@@ -6,7 +6,7 @@ import { matchingIntentionalOcclusion } from '../../domain/services/ReviewMarkSe
 import { selectRankedQaTimes } from '../../domain/services/localQaPreflight';
 import { storyboardOverview } from '../services/storyboard-overview';
 import { DeltaVisualQaService, buildDeltaQaFrameKey, type CapturedQaFrame, type QaFrameTarget, type QaFrameVerdict } from '../services/DeltaVisualQaService';
-import { captureStoryboardInputs, planStoryboardQa } from '../services/storyboard-qa';
+import { captureStoryboardInputs, planStoryboardQa, storyboardInputFingerprint } from '../services/storyboard-qa';
 import { applyConfirmedEyeIntent, readEditorialEyeReview, readRehearsalPerformanceReview } from './desktop-automation-performance-review';
 import { mergeRasterWork } from '../../shared/export-production-check';
 import { projectReceiptView, type ReceiptMode } from '../../shared/receipt-mode';
@@ -855,6 +855,41 @@ async function observationSourceFile(root: string, relativePath: string): Promis
     const stat = source ? localStat(source) : null;
     if (source && stat?.isFile()) return { requestedPath: path.resolve(root, relativePath), path: source, stat };
   } catch { /* unverified source */ }
+}
+
+async function storyboardBasis(root: string, project: Project, shot: Shot,
+  cmd: Pick<ObservationCommand, 'output' | 'cameraMode' | 'region'>, jobId: string,
+  sources: Map<string, ObservationSourceFile | undefined>) {
+  const media = new Set<string>();
+  const inputs = captureStoryboardInputs(project, shot, asset => media.add(asset.relativePath));
+  for (const file of media) if (!sources.has(file)) sources.set(file, await observationSourceFile(root, file));
+  const witnesses = [...media].map(file => {
+    const stat = sources.get(file)?.stat;
+    return stat && [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String);
+  });
+  // Missing evidence must never match a previous approval.
+  const scope = JSON.stringify([project.id, cmd.output, cmd.cameraMode ?? 'static', cmd.region,
+    witnesses, witnesses.every(Boolean) ? null : jobId]);
+  return { scope, inputs };
+}
+
+export async function faceRepairHasException(root: string, project: Project,
+  focus: Pick<FaceRepairScope, 'shotId' | 'layerId'>, fingerprint?: string) {
+  const shot = project.shots.find(row => row.id === focus.shotId);
+  if (!shot) return true;
+  const source = shot.layers.find(layer => layer.id === focus.layerId)?.source;
+  const targets = (project.storyboardExceptions ?? []).flatMap(item => {
+    if (item.scope === 'series' && item.seriesId !== project.seriesTemplate?.spec.seriesId) return [];
+    if (item.scope === 'character' && (source?.kind !== 'character' || source.characterId !== item.characterId)) return [];
+    return item.targets.filter(row => row.shotId === shot.id);
+  });
+  if (!targets.length) return false;
+  if (!fingerprint) {
+    // Recheck against the formal storyboard.repair observation, never a caller-supplied digest.
+    const basis = await storyboardBasis(root, project, shot, { output: { width: 320, height: 180 } }, randomUUID(), new Map());
+    fingerprint = storyboardInputFingerprint(project, basis.scope, basis.inputs);
+  }
+  return targets.some(row => row.inputFingerprint === fingerprint);
 }
 
 function sameDirectoryIdentity(current: BigIntStats | null, original: BigIntStats): boolean {
@@ -2555,18 +2590,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             slotId: shot.id, shotId: shot.id, shotName: shot.name, shotTimeMs: time, visualFingerprint: child.jobId } });
           continue;
         }
-        const media = new Set<string>();
-        const inputs = captureStoryboardInputs(project, shot, asset => media.add(asset.relativePath));
-        for (const file of media) if (!sources.has(file)) sources.set(file, await observationSourceFile(root, file));
+        const { scope, inputs } = await storyboardBasis(root, project, shot, cmd, child.jobId, sources);
         if (!current()) return conflict();
-        const witnesses = [...media].map(file => {
-          const stat = sources.get(file)?.stat;
-          return stat && [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String);
-        });
-        // Approval is conditional on the same physical sources, not only on
-        // the asset metadata in Project. Missing evidence must never match.
-        const scope = JSON.stringify([project.id, cmd.output, cmd.cameraMode ?? 'static', cmd.region,
-          witnesses, witnesses.every(Boolean) ? null : child.jobId]);
         const plan = planStoryboardQa(project, { ...child, qa: row.qa }, [time], scope, inputs);
         const target = { ...plan.targets[0]!, slotId: row.shotId,
           visualFingerprint: createHash('sha256').update(JSON.stringify([plan.inputFingerprint, plan.targets[0]!.visualFingerprint,
@@ -2586,6 +2611,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const failures = new Map<string, string>();
       const originals = new Map<string, { jobId: string; sha256: string }>();
       const localReviewSlots = new Set(slots.filter(slot => slot.qa?.verifyOriginal).map(slot => slot.target.slotId));
+      const setupMs = performance.now() - started;
       const report = await delta.runBatch({
         localReviewSlots,
         reviewCaptured: async candidates => {
@@ -2688,7 +2714,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             candidateFixCount: Math.max(1, candidate?.choices.length ?? 0),
             isFinalized: project.shotFinals?.some(row => row.shotId === shot.id),
             isManualEdited: shot.preservePerformance, hasActiveCreativeException: plan.issues.some(issue => !!issue.exceptionId) ||
-              project.storyboardExceptions?.some(item => item.targets.some(row => row.shotId === shot.id)),
+              await faceRepairHasException(root, project, scope, plan.inputFingerprint),
             consecutiveRoundsUsed: budget.consumed,
           });
           if (!eligible.allowed) {
@@ -2737,7 +2763,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       return ok({ kind: 'storyboard', session: cmd.session, revision: baseline.revision, shots, overviewPngBase64,
         capturedCount: report.capturedCount, pendingCount: report.pendingCount, reusedCount: report.reusedCount,
         repeatFetchCount: report.repeatFetchCount, aiObservationCount: report.aiObservationCount,
-        overviewReadyMs: overviewPngBase64 ? Math.round(performance.now() - started) : null, fullReviewMs: null });
+        overviewReadyMs: overviewPngBase64 ? Math.round(setupMs + report.overviewReadyMs) : null,
+        fullReviewMs: localReviewSlots.size ? Math.round(setupMs + report.fullReviewMs) : null });
     } catch (error) {
       return current() ? fail('INVALID_REQUEST', error instanceof Error ? error.message : 'Invalid storyboard.') : conflict();
     } finally {

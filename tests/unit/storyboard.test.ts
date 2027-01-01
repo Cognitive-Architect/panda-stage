@@ -94,6 +94,7 @@ it('persists explicit series exceptions for the reviewed compositions only; revo
   expect(matches(editStoryboardException(project, { ...grant, targets: targets.slice(0, 1) }))).toEqual([true, false, false]);
   const saved = ProjectSchema.parse(JSON.parse(JSON.stringify(editStoryboardException(project, broad))));
   expect(matches(saved)).toEqual([true, true, false]);
+  expect(editStoryboardException(saved, broad)).toBe(saved);
   expect(matches(editStoryboardException(saved, grant.id))).toEqual([false, false, false]);
   expect(matches({ ...saved, seriesTemplate: undefined })).toEqual([false, false, false]);
   saved.shots[1]!.dialogues[0]!.text = '改稿';

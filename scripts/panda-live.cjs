@@ -1102,8 +1102,6 @@ async function runStoryboard(descriptor, input, folder) {
             row.frameIndex >= 0 && (!frameIndexesByShot[row.shotId] || frameIndexesByShot[row.shotId][0] === row.frameIndex))) {
         throw new Error('No same-version batch storyboard receipt.');
       }
-      if (!folder && !batch.overviewPngBase64) return { ok: false, code: 'UNAVAILABLE',
-        message: 'Inline composition unavailable; retry with --image-dir for original frames.' };
       if (!folder) {
         const missing = batch.shots.filter(row => row.status === 'pending')
           .map(({ shotId, frameIndex, message }) => ({ shotId, frameIndex, message }));
@@ -1111,12 +1109,14 @@ async function runStoryboard(descriptor, input, folder) {
         // event-selected frames to their original position on a retry.
         const retry = missing.length ? { session, expectedRevision, shotIds, qaByShot, output, region, cameraMode,
           frameIndexesByShot: Object.fromEntries(batch.shots.map(row => [row.shotId, [row.frameIndex]])) } : undefined;
-        return { ok: true, data: { ...batch, allSucceeded: !missing.length, missing, retry,
+        const data = { ...batch, allSucceeded: !!batch.overviewPngBase64 && !missing.length, missing, retry,
           shots: batch.shots.map(row => ({
             shotId: row.shotId, name: row.name, index: row.index, frameIndex: row.frameIndex, reasons: row.reasons,
             jobId: row.jobId, snapshotId: row.snapshotId, status: row.status, qa: row.qa,
             message: row.message, capturedRevision: row.capturedRevision,
-          })) } };
+          })) };
+        return batch.overviewPngBase64 ? { ok: true, data } : { ok: false, code: 'UNAVAILABLE', data,
+          message: 'Inline composition unavailable; retry with --image-dir for original frames.' };
       }
     }
   }
