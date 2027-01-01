@@ -9,6 +9,7 @@ import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import { planStoryboardQa } from '../../src/main/services/storyboard-qa';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { encodeStereoPcm16Wav } from '../../src/main/services/audio-inprocess-mixer';
@@ -276,6 +277,30 @@ describe('formal desktop frame observation', () => {
       if (mode === 'share') expect(b.frames).toEqual(a.frames);
       if (mode === 'cancel-first') expect(a.frames).toBeUndefined();
     }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('keeps shot exceptions and reviewed frames across shorter retries and unrelated imports', async () => {
+    await fixture(async ({ request }) => {
+      const source = buildProject();
+      const shotId = source.shots[0]!.id;
+      const bg = { ...source.assets[0]!, width: 480 };
+      const project = { ...source, assets: [bg, ...source.assets.slice(1)] };
+      const plan = (p: Project, timesMs: number[], qa?: DesktopFrameObservationCommand['qa']) =>
+        planStoryboardQa(p, { ...request, shotId, samples: { kind: 'times', timesMs }, qa }, timesMs, 'same-scope');
+      const { inputFingerprint } = plan(project, [42, 1251]);
+      const exceptions = [{ id: randomUUID(), issueCode: 'background-edge-gap', directorApproved: true as const,
+        reason: 'Intentional border', shotId, inputFingerprint }];
+      const full = plan(project, [42, 1251], { exceptions });
+      expect(full.issues).toContainEqual(expect.objectContaining({ exceptionId: exceptions[0]!.id }));
+      const qa = { exceptions, reviewedKeys: full.keys };
+      expect.soft(plan(project, [1251], qa).pendingCount).toBe(0);
+      const unrelated = { ...bg, id: randomUUID(), relativePath: 'unused.png' };
+      expect.soft(plan({ ...project, assets: [...project.assets, unrelated] }, [1251], qa))
+        .toMatchObject({ inputFingerprint, pendingCount: 0 });
+      const changed = plan(source, [1251], qa);
+      expect(changed.inputFingerprint).not.toBe(inputFingerprint);
+      expect(changed.pendingCount).toBe(1);
+    });
   });
 
   it('reuses only explicitly reviewed matching storyboard frames and asks for changed inputs again', async () => {

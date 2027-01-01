@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DesktopFrameObservationCommand } from '../../shared/desktop-automation-api';
 import { runLocalQaPreflight } from '../../domain/services/localQaPreflight';
+import { captureShotInputs } from '../../domain/services/ShotFinalService';
 import { createCreativeException, matchCreativeException } from '../../domain/services/creativeExceptions';
 import { DeltaVisualQaService } from './DeltaVisualQaService';
 
@@ -15,9 +16,8 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
   });
   const assets = new Map(project.assets.map(asset => [asset.id, asset.sha256]));
   const audioFingerprint = hash([shot.dialogues, shot.audioClips.map(clip => [clip, assets.get(clip.assetId)])]);
-  // A director's exception follows this shot and its source catalogue, not the
-  // subset of frames that happened to be missing from a previous request.
-  const inputFingerprint = hash([captureScope, { ...project, shots: [shot], updatedAt: undefined }]);
+  // Match the same shot inputs used by final approval, regardless of which frames are retried.
+  const inputFingerprint = hash([captureScope, project.width, project.height, project.fps, captureShotInputs(project, shot)]);
   const exceptions = (cmd.qa?.exceptions ?? []).filter(item => item.shotId === shot.id)
     .map(item => createCreativeException(item));
   const issues = report.spans.map(span => {
@@ -26,12 +26,14 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
     });
     return { ...span, ...(result.matched && { exceptionId: result.exception.id }) };
   });
-  const exceptionFingerprint = hash(issues.map(issue => [issue.issueId, issue.exceptionId]));
+  // Merged span endpoints and order depend on the other requested frames.
+  const exceptionKey = (time: number) => hash(issues.filter(issue => issue.sampleTimesMs.includes(time))
+    .map(issue => JSON.stringify([issue.code, issue.layerIds, issue.exceptionId])).sort());
   const reviewed = new Set(cmd.qa?.reviewedKeys);
   const targets = report.samples.map(sample => ({
     slotId: String(sample.timeMs), shotId: shot.id, shotName: shot.name, shotTimeMs: sample.timeMs,
     visualFingerprint: hash([captureScope, project.fps, sample.visualFingerprint]),
-    audioFingerprint, exceptionFingerprint,
+    audioFingerprint, exceptionFingerprint: exceptionKey(sample.timeMs),
   }));
   const { keyBySlot, changedSlots } = DeltaVisualQaService.planChanges(targets, (_, key) => reviewed.has(key));
   // Count fetching the same picture, even if the review decision changed.
