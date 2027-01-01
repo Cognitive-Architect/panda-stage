@@ -7,6 +7,7 @@ import type {
   ExportCancelResponse,
   ExportEncodeAacResult,
   ExportEncodeVideoBatchResult,
+  ExportVideoSegmentDelivery,
   ExportEncodePngBatchResult,
   ExportFrameFailed,
   ExportFrameTransportReady,
@@ -31,6 +32,7 @@ interface IpcHandlerDependencies {
   markFrameReady: (senderId: number, payload: ExportFrameTransportReady) => void;
   markFrameFailed: (senderId: number, payload: ExportFrameFailed) => void;
   markAacEncoded?: (senderId: number, payload: ExportEncodeAacResult) => void;
+  acceptVideoSegment?: (senderId: number, payload: ExportVideoSegmentDelivery) => Promise<boolean>;
   markVideoBatchEncoded?: (senderId: number, payload: ExportEncodeVideoBatchResult) => void;
   markPngBatchEncoded?: (senderId: number, payload: ExportEncodePngBatchResult) => void;
   startFormalExport?: (
@@ -101,6 +103,13 @@ export function registerIpcHandlers(
       message: 'pong',
       receivedAtMs: Date.now(),
     });
+  });
+
+  ipc.handle(hiddenInvoke.videoSegment, async (event, raw: unknown) => {
+    const senderId = event.sender.id;
+    assertChannelTrustedSender(event, dependencies.getHiddenWindow(senderId), hiddenInvoke.videoSegment.channel);
+    const payload = hiddenInvoke.videoSegment.request.parse(raw);
+    return hiddenInvoke.videoSegment.response.parse(await dependencies.acceptVideoSegment?.(senderId, payload) ?? false);
   });
 
   ipc.handle(hiddenInvoke.ready, (event, rawRequest: unknown) => {

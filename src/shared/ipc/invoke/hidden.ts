@@ -2,12 +2,15 @@ import { IPC_CHANNELS } from '../channels';
 import { HiddenReadyRequestSchema, HiddenReadyResponseSchema } from '../contracts';
 import type { InvokeContract } from '../invoke-contract';
 
-/**
- * The hidden export renderer's only request/response channel. Its other
- * channels are load/render/frame events with their own job correlation and stay
- * dedicated adapters; this one is a plain handshake.
- */
+import { z } from 'zod';
+import { ExportVideoSegmentDeliverySchema } from '../../export-types';
+
 export const hiddenInvoke = {
+  videoSegment: {
+    channel: IPC_CHANNELS.EXPORT_VIDEO_SEGMENT,
+    request: ExportVideoSegmentDeliverySchema,
+    response: z.boolean(),
+  },
   ready: {
     channel: IPC_CHANNELS.HIDDEN_READY,
     request: HiddenReadyRequestSchema,

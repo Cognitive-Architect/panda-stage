@@ -17,6 +17,7 @@ import type {
   ExportEncodeVideoBatchRequest,
   ExportEncodeVideoBatchResult,
   ExportEncodedVideoBatchSegment,
+  AcceptVideoSegment,
   ExportVideoBatchSegmentSpec,
   ProjectFrameScheduleEntry,
 } from '../../shared/export-types';
@@ -390,9 +391,12 @@ export async function runDirectWebCodecsBatch(options: {
   readonly solidClear: boolean;
   readonly media: ExportEncodeVideoBatchRequest['media'];
   readonly renderSettings: ExportRenderSettings;
+  readonly streamSegments?: boolean;
+  readonly shouldYield?: () => boolean;
   readonly encodeDirectVideoBatch: (
     request: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
     signal?: AbortSignal,
+    accept?: AcceptVideoSegment,
   ) => Promise<ExportEncodeVideoBatchResult>;
   readonly renderFallbackSegment?: (
     spec: ExportVideoBatchSegmentSpec,
@@ -750,6 +754,104 @@ export async function runDirectWebCodecsBatch(options: {
       pendingSaveTasks.push({ promise: run, bytes });
     };
 
+    const stageSegment = async (seg: ExportEncodedVideoBatchSegment, workers: number): Promise<string | undefined> => {
+      const item = slotAssignments[seg.segmentIndex];
+      if (!item || item.plan.count !== seg.totalFrames) return 'missing-batch-segment';
+      const muxStarted = performance.now();
+      const runs = unpackEncodedSegmentRuns(seg);
+      if (!runs) {
+        return 'invalid-batch-chunks';
+      }
+      const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
+      if (!expandedSamples || expandedSamples.length !== item.plan.count) {
+        return 'pskip-expansion-rejected';
+      }
+      const segMp4 = buildFaststartMp4({
+        video: {
+          width,
+          height,
+          fps,
+          timescale: fps * 1000,
+          avcC: seg.avcC,
+          samples: expandedSamples,
+        },
+      });
+      const segSig = inspectIndependentMp4Bytes(segMp4, {
+        fps,
+        width,
+        height,
+        frameCount: item.plan.count,
+        keyFrames: [0],
+      });
+      if (signature && signature !== segSig) {
+        return 'segment-avcc-mismatch';
+      }
+      signature ??= segSig;
+      saveAndRetainMs += performance.now() - muxStarted;
+
+      const keptInMem = keepInMemory(item.plan.name, segMp4);
+      const segPath = path.join(directory, item.plan.name);
+      paintedFrames += seg.paintedFrames;
+      discardedPaintedFrames += seg.discardedPass?.paintedFrames ?? 0;
+      discardedPaintMs += seg.discardedPass?.paintMs ?? 0;
+      discardedEncodeMs += seg.discardedPass?.encodeMs ?? 0;
+      uniqueFrames += seg.uniqueFrames;
+      pskipFrames += seg.totalFrames - seg.chunkSizes.length;
+      completedFrames += item.plan.count;
+      onProgress?.(completedFrames, paintedFrames, workers);
+
+      renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
+      const row = rows[item.plan.segmentIndex]!;
+      row.bytes = segMp4.byteLength;
+      if (row.bytes > SEGMENT_CACHE_BYTES) row.retention = 'size-limit';
+
+      const shouldRetain = Boolean(
+        privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES,
+      );
+      if (shouldRetain) remainingWrites--;
+      if (!keptInMem || shouldRetain) {
+        if (pendingSaveBytes + segMp4.byteLength > maxPendingSaveBytes) {
+          await waitForSaveBudget(segMp4.byteLength);
+        }
+        const needsDiskStaging = !keptInMem;
+        const slotIndex = item.slot;
+        const plan = item.plan;
+        enqueueSaveTask(segMp4.byteLength, async () => {
+          if (needsDiskStaging) {
+            signal.throwIfAborted();
+            await writeFile(segPath, segMp4);
+            writtenSegmentPaths.add(segPath);
+          }
+          if (shouldRetain && privateCache) {
+            const slotDir = path.join(privateCache, String(slotIndex));
+            if (await ownedFolder(slotDir)) {
+              const checkpoint = new EncodedExportCheckpoint(
+                slotDir,
+                plan.cacheKey,
+                SEGMENT_CACHE_BYTES,
+                cacheOwner,
+                plan.priority,
+              );
+              const retained = await checkpoint.retainBytes(segMp4, signal).catch(() => false);
+              row.retention = retained ? 'retained-written' : 'write-failed';
+              if (retained && checkpoint.verifiedDigest) options.verifiedSlot?.({
+                shotId: plan.shotId, key: plan.cacheKey, digest: checkpoint.verifiedDigest,
+                frames: plan.count, fromFrame: plan.from, slot: slotIndex,
+              }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
+              if (retained && idle && !signal.aborted && verifyRoute()) {
+                onRetainedIdleSegment?.({
+                  shotId: plan.shotId,
+                  fromFrame: plan.from,
+                  endFrameExclusive: plan.from + plan.count,
+                  source: 'retained',
+                });
+              }
+            }
+          }
+        });
+      }
+    };
+
     const encodeNext = async (batchStart: number, end: number) => {
       signal.throwIfAborted();
       const yieldPromise = beforeBatch?.();
@@ -763,8 +865,34 @@ export async function runDirectWebCodecsBatch(options: {
       // releasing those copies doesn't immediately trigger another reload.
       if (mode === 'balanced' && freemem() < 4 * 1024 ** 3) balancedLimit = 2;
       const cap = mode === 'quiet' ? 1 : mode === 'playback' ? 2 : mode === 'balanced' ? balancedLimit : maxWorkers;
-      const stride = idle ? Math.min(2, maxWorkers ?? 2) : mode === 'quiet' ? 1 : mode === 'playback' ? 4 : mode ? Math.max(16, (cap ?? 4) * 4) : end;
+      const streaming = options.streamSegments && !idle && (mode === 'balanced' || mode === 'full');
+      const stride = streaming ? 2048 : idle ? Math.min(2, maxWorkers ?? 2) : mode === 'quiet' ? 1 :
+        mode === 'playback' ? 4 : mode ? Math.max(16, (cap ?? 4) * 4) : end;
       const sliceSpecs = missingSpecs.slice(batchStart, Math.min(end, batchStart + stride));
+      const expected = new Set(sliceSpecs.map(s => s.segmentIndex));
+      const streamed = new Set<number>();
+      let accepting = true;
+      let yielding = false;
+      let failure: string | undefined;
+      let deliveryError: unknown;
+      let deliveries = Promise.resolve();
+      const accept: AcceptVideoSegment = async segment => {
+        if (!accepting || signal.aborted) return false;
+        // Serialize admission so simultaneous workers share the same byte budget.
+        deliveries = deliveries.then(async () => {
+          if (failure || deliveryError || signal.aborted) return;
+          if (!expected.delete(segment.segmentIndex)) { failure = 'unexpected-segment'; return; }
+          if (!verifyRoute()) { failure = 'route-changed'; return; }
+          if (pendingSaveError !== undefined) throw pendingSaveError;
+          failure = await stageSegment(segment, cap ?? maxWorkers ?? 1);
+          streamed.add(segment.segmentIndex);
+          if (pendingSaveBytes >= maxPendingSaveBytes) await waitForSaveBudget(1);
+          yielding ||= Boolean(options.shouldYield?.()) || mode !== options.drawingMode?.() ||
+            (mode === 'balanced' && balancedLimit > 2 && freemem() < 4 * 1024 ** 3);
+        }).catch(error => { deliveryError = error; });
+        await deliveries;
+        return !failure && !deliveryError && !signal.aborted && !yielding;
+      };
       const sendBatch = (continuationId?: string) => encodeDirectVideoBatch(
         {
           jobId,
@@ -778,18 +906,35 @@ export async function runDirectWebCodecsBatch(options: {
           ...(cap !== undefined ? { maxWorkers: cap } : {}),
           media: batchMedia,
           segments: sliceSpecs,
+          ...(streaming && { streamSegments: true as const }),
         },
         signal,
+        streaming ? accept : undefined,
       );
       const sentAt = performance.now();
-      let batchResult = await sendBatch(previousRequestId);
-      if (!batchResult.ok && previousRequestId && batchResult.fallbackReason === 'continuation-expired') {
-        batchResult = await sendBatch(undefined);
+      let batchResult: ExportEncodeVideoBatchResult;
+      try {
+        batchResult = await sendBatch(previousRequestId);
+        if (!batchResult.ok && !streamed.size && previousRequestId && batchResult.fallbackReason === 'continuation-expired') {
+          batchResult = await sendBatch(undefined);
+        }
+      } finally {
+        accepting = false;
+        await deliveries;
       }
+      signal.throwIfAborted();
+      if (deliveryError) throw deliveryError;
+      if (batchResult.ok) {
+        const count = streamed.size + batchResult.segments.length + (batchResult.unsupportedSegments?.length ?? 0);
+        if (yielding && count > 0 && count < sliceSpecs.length) sliceSpecs.length = count;
+        if ((batchResult.streamedCount ?? 0) !== streamed.size || count !== sliceSpecs.length ||
+            (streamed.size > 0 && sliceSpecs.filter(spec => streamed.has(spec.segmentIndex)).length !== streamed.size)) failure ??= 'missing-batch-segment';
+      }
+      if (failure) batchResult = { requestId: batchResult.requestId, jobId, ok: false, error: failure, fallbackReason: failure };
       const receivedAt = performance.now();
       dispatchWaitMs += receivedAt - sentAt;
       activeDispatchIntervals.push({ start: sentAt, end: receivedAt });
-      return { batchResult, sliceSpecs, sentAt, receivedAt };
+      return { batchResult, sliceSpecs, streamed, sentAt, receivedAt };
     };
 
     try {
@@ -810,7 +955,7 @@ export async function runDirectWebCodecsBatch(options: {
           })]);
           if (checked.status === 'rejected') throw checked.reason;
         }
-        const { batchResult, sliceSpecs, sentAt, receivedAt } = await encoding;
+        const { batchResult, sliceSpecs, streamed, sentAt, receivedAt } = await encoding;
         if (overlap && batchStart === 0) {
           restoreOverlapMs = Math.max(0, Math.min(verifiedAt, receivedAt) - sentAt);
         }
@@ -850,6 +995,7 @@ export async function runDirectWebCodecsBatch(options: {
           (batchResult.unsupportedSegments ?? []).map((u) => [u.segmentIndex, u.reason]),
         );
         for (const spec of sliceSpecs) {
+          if (streamed.has(spec.segmentIndex)) continue;
           signal.throwIfAborted();
           let seg = byIndex.get(spec.segmentIndex);
           const item = slotAssignments[spec.segmentIndex];
@@ -892,104 +1038,11 @@ export async function runDirectWebCodecsBatch(options: {
             await cleanupWrittenSegments();
             return { status: 'fallback', reason: 'missing-batch-segment' };
           }
-          const muxStarted = performance.now();
-          const runs = unpackEncodedSegmentRuns(seg);
-          if (!runs) {
+          const reason = await stageSegment(seg, batchResult.workerCount);
+          if (reason) {
             await drainPendingSaves();
             await cleanupWrittenSegments();
-            return { status: 'fallback', reason: 'invalid-batch-chunks' };
-          }
-          const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
-          if (!expandedSamples || expandedSamples.length !== item.plan.count) {
-            await drainPendingSaves();
-            await cleanupWrittenSegments();
-            return { status: 'fallback', reason: 'pskip-expansion-rejected' };
-          }
-          const segMp4 = buildFaststartMp4({
-            video: {
-              width,
-              height,
-              fps,
-              timescale: fps * 1000,
-              avcC: seg.avcC,
-              samples: expandedSamples,
-            },
-          });
-          const segSig = inspectIndependentMp4Bytes(segMp4, {
-            fps,
-            width,
-            height,
-            frameCount: item.plan.count,
-            keyFrames: [0],
-          });
-          if (signature && signature !== segSig) {
-            await drainPendingSaves();
-            await cleanupWrittenSegments();
-            return { status: 'fallback', reason: 'segment-avcc-mismatch' };
-          }
-          signature ??= segSig;
-          saveAndRetainMs += performance.now() - muxStarted;
-
-          const keptInMem = keepInMemory(item.plan.name, segMp4);
-          const segPath = path.join(directory, item.plan.name);
-          paintedFrames += seg.paintedFrames;
-          discardedPaintedFrames += seg.discardedPass?.paintedFrames ?? 0;
-          discardedPaintMs += seg.discardedPass?.paintMs ?? 0;
-          discardedEncodeMs += seg.discardedPass?.encodeMs ?? 0;
-          uniqueFrames += seg.uniqueFrames;
-          pskipFrames += seg.totalFrames - seg.chunkSizes.length;
-          completedFrames += item.plan.count;
-          onProgress?.(completedFrames, paintedFrames, batchResult.workerCount);
-
-          renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
-          const row = rows[item.plan.segmentIndex]!;
-          row.bytes = segMp4.byteLength;
-          if (row.bytes > SEGMENT_CACHE_BYTES) row.retention = 'size-limit';
-
-          const shouldRetain = Boolean(
-            privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES,
-          );
-          if (shouldRetain) remainingWrites--;
-          if (!keptInMem || shouldRetain) {
-            if (pendingSaveBytes + segMp4.byteLength > maxPendingSaveBytes) {
-              await waitForSaveBudget(segMp4.byteLength);
-            }
-            const needsDiskStaging = !keptInMem;
-            const slotIndex = item.slot;
-            const plan = item.plan;
-            enqueueSaveTask(segMp4.byteLength, async () => {
-              if (needsDiskStaging) {
-                signal.throwIfAborted();
-                await writeFile(segPath, segMp4);
-                writtenSegmentPaths.add(segPath);
-              }
-              if (shouldRetain && privateCache) {
-                const slotDir = path.join(privateCache, String(slotIndex));
-                if (await ownedFolder(slotDir)) {
-                  const checkpoint = new EncodedExportCheckpoint(
-                    slotDir,
-                    plan.cacheKey,
-                    SEGMENT_CACHE_BYTES,
-                    cacheOwner,
-                    plan.priority,
-                  );
-                  const retained = await checkpoint.retainBytes(segMp4, signal).catch(() => false);
-                  row.retention = retained ? 'retained-written' : 'write-failed';
-                  if (retained && checkpoint.verifiedDigest) options.verifiedSlot?.({
-                    shotId: plan.shotId, key: plan.cacheKey, digest: checkpoint.verifiedDigest,
-                    frames: plan.count, fromFrame: plan.from, slot: slotIndex,
-                  }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
-                  if (retained && idle && !signal.aborted && verifyRoute()) {
-                    onRetainedIdleSegment?.({
-                      shotId: plan.shotId,
-                      fromFrame: plan.from,
-                      endFrameExclusive: plan.from + plan.count,
-                      source: 'retained',
-                    });
-                  }
-                }
-              }
-            });
+            return { status: 'fallback', reason };
           }
         }
       }

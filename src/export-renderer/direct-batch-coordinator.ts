@@ -6,6 +6,7 @@ import {
   type ExportEncodeVideoBatchRequest,
   type ExportEncodeVideoBatchResult,
   type ExportEncodedVideoBatchSegment,
+  type AcceptVideoSegment,
 } from '../shared/export-types';
 import { canExpandAvccWithPSkip, expandAvccGopWithPSkip } from '../shared/h264-pskip';
 import type {
@@ -166,11 +167,11 @@ export class DirectBatchCoordinator {
     }
   }
 
-  async encodeBatch(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
-    return this.runSerialized(() => this.encodeBatchInternal(request));
+  async encodeBatch(request: ExportEncodeVideoBatchRequest, accept?: AcceptVideoSegment): Promise<ExportEncodeVideoBatchResult> {
+    return this.runSerialized(() => this.encodeBatchInternal(request, request.streamSegments ? accept : undefined));
   }
 
-  private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
+  private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest, accept?: AcceptVideoSegment): Promise<ExportEncodeVideoBatchResult> {
     this.pngMedia = undefined;
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
@@ -320,6 +321,8 @@ export class DirectBatchCoordinator {
     this.activeJobId = jobId;
 
     const results: ExportEncodedVideoBatchSegment[] = [];
+    let streamedCount = 0;
+    let yielding = false;
     const unsupportedSegments: Array<{ segmentIndex: number; reason: string }> = [];
     let totalPaintMs = 0;
     let totalEncodeMs = 0;
@@ -362,8 +365,9 @@ export class DirectBatchCoordinator {
             if (activeCount <= 0) finishAll();
             return;
           }
+          if (settled) return;
           const idx = nextQueueIndex++;
-          if (idx >= segments.length) {
+          if (yielding || idx >= segments.length) {
             const now = performance.now();
             if (firstWorkerIdleAt === null) firstWorkerIdleAt = now;
             lastWorkerIdleAt = now;
@@ -411,7 +415,7 @@ export class DirectBatchCoordinator {
             if (msg.type === 'segment-done') {
               totalPaintMs += msg.paintMs;
               totalEncodeMs += msg.encodeMs;
-              results.push({
+              const segment: ExportEncodedVideoBatchSegment = {
                 segmentIndex: msg.segmentIndex,
                 avcC: msg.avcC,
                 hardwareAccelerated: msg.hardwareAccelerated,
@@ -424,8 +428,19 @@ export class DirectBatchCoordinator {
                 chunkSizes: msg.chunkSizes,
                 chunkFlags: msg.chunkFlags,
                 chunkRepeatCounts: msg.chunkRepeatCounts,
-              });
-              dispatchNext(worker);
+              };
+              if (!accept) {
+                results.push(segment);
+                dispatchNext(worker);
+                return;
+              }
+              // One in-flight delivery per worker. Other workers may still advance.
+              void accept(segment).then(more => {
+                if (settled) return;
+                streamedCount++;
+                if (!more) yielding = true;
+                dispatchNext(worker);
+              }, () => abortPool({ error: 'Segment delivery failed.' }));
             }
           };
 
@@ -461,7 +476,7 @@ export class DirectBatchCoordinator {
           error: fail.error,
         };
       }
-      if (results.length + unsupportedSegments.length !== segments.length) {
+      if (!yielding && streamedCount + results.length + unsupportedSegments.length !== segments.length) {
         return {
           requestId,
           jobId,
@@ -497,6 +512,7 @@ export class DirectBatchCoordinator {
         encodeMs: totalEncodeMs,
         queueWaitMs,
         tailWaitMs,
+        ...(streamedCount && { streamedCount }),
         segments: results,
         ...(unsupportedSegments.length > 0 ? { unsupportedSegments } : {}),
       };

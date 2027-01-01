@@ -75,6 +75,7 @@ import {
   type ExportEncodePngBatchRequest,
   type ExportEncodePngBatchResult,
   type ExportEncodeVideoBatchRequest,
+  type AcceptVideoSegment,
   type ExportEncodeVideoBatchResult,
   type ExportFrameReady,
   type ExportJobPhase,
@@ -117,6 +118,7 @@ export interface FrameRenderer {
   readonly supportsRawRgba?: boolean;
   readonly supportsRgb24?: boolean;
   readonly directTargetOutput?: boolean;
+  readonly supportsSegmentStreaming?: boolean;
   readonly visualCacheIdentity?: string;
   loadProbe(request: ExportLoadProbeRequest): Promise<ExportProbeLoaded>;
   loadFormal?(request: ExportLoadFormalRequest): Promise<{ jobId: string; acknowledged: true }>;
@@ -142,6 +144,7 @@ export interface FrameRenderer {
   encodeDirectVideoBatch?(
     request: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
     signal?: AbortSignal,
+    acceptSegment?: AcceptVideoSegment,
   ): Promise<ExportEncodeVideoBatchResult>;
   encodeDirectPngBatch?(
     request: Omit<ExportEncodePngBatchRequest, 'requestId'>,
@@ -2827,6 +2830,8 @@ export class ExportService {
               solidClear,
               media: ExportService.formalImageMedia(input.media),
               renderSettings: settings,
+              streamSegments: this.renderer.supportsSegmentStreaming,
+              shouldYield: () => Boolean(this.foregroundRequest),
               encodeDirectVideoBatch: this.renderer.encodeDirectVideoBatch.bind(this.renderer),
               ...(!idle && this.renderer.loadFormal && this.renderer.renderFrame ? {
                 renderFallbackSegment: async (spec, _reason, _profile, segSignal) => {

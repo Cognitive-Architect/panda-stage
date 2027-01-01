@@ -188,6 +188,7 @@ const hiddenApi = Object.freeze({
       },
       callback,
     ),
+  videoSegment: invokeContract(hiddenInvoke.videoSegment),
   videoBatchEncoded: (rawPayload: ExportEncodeVideoBatchResult) => {
     sendValidated(
       IPC_CHANNELS.EXPORT_ENCODE_VIDEO_BATCH_RESULT,

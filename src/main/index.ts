@@ -573,6 +573,7 @@ async function initialize(): Promise<void> {
       hiddenForSender(senderId).markFrameFailed(senderId, payload),
     markAacEncoded: (senderId, payload) =>
       hiddenForSender(senderId).markAacEncoded(senderId, payload),
+    acceptVideoSegment: (senderId, payload) => hiddenForSender(senderId).acceptVideoSegment(senderId, payload),
     markVideoBatchEncoded: (senderId, payload) =>
       hiddenForSender(senderId).markVideoBatchEncoded(senderId, payload),
     markPngBatchEncoded: (senderId, payload) =>

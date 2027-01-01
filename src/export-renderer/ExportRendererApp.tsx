@@ -576,7 +576,10 @@ export function ExportRendererApp(): React.JSX.Element {
     });
     const removeEncodeVideoBatchListener = window.pandaStageHidden.onEncodeVideoBatch?.((request) => {
       const coordinator = directBatchRef.current ?? (directBatchRef.current = new DirectBatchCoordinator());
-      void coordinator.encodeBatch(request).then(
+      const deliver = window.pandaStageHidden.videoSegment;
+      void coordinator.encodeBatch(request, request.streamSegments && deliver
+        ? segment => deliver({ requestId: request.requestId, jobId: request.jobId, segment })
+        : undefined).then(
         (result) => window.pandaStageHidden.videoBatchEncoded?.(result),
         (err) => window.pandaStageHidden.videoBatchEncoded?.({
           requestId: request.requestId,
