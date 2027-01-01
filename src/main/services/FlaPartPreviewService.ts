@@ -2259,6 +2259,7 @@ export class FlaPartPreviewService {
       // Dense actors can embed the same bitmap and thousands of paths on
       // every cell. Only compact the full-frame fallback. The original
       // display list, part vectors, transforms and timeline stay editable.
+      let drawing = await retainGraphicDrawing(svgBytes, frameCount);
       if (actorPass && svgBytes.length * frameCount > FLA_IMPORT_LIMITS.maxSourceBytes &&
           finalWidth <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth && finalHeight <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight &&
           finalWidth * finalHeight <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels) {
@@ -2273,8 +2274,13 @@ export class FlaPartPreviewService {
           const size = `width="${finalWidth}" height="${finalHeight}"`;
           const compact = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" ${size}><image ${size} href="data:image/png;base64,${Buffer.from(raster.pngBytes).toString('base64')}"/></svg>`);
           if (compact.length < svgBytes.length) {
-            svgBytes = compact;
-            rasterizedFrames++;
+            // Repetitive SVG paths can deflate better than an embedded PNG.
+            const candidate = await retainGraphicDrawing(compact, frameCount);
+            if (candidate.storedBytes <= drawing.storedBytes) {
+              svgBytes = compact;
+              drawing = candidate;
+              rasterizedFrames++;
+            }
           }
         }
       }
@@ -2282,7 +2288,6 @@ export class FlaPartPreviewService {
       if (expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes || svgBytes.length > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {
         return { ok: false, code: 'RENDER_FAILED', message: `Graphic frame ${ordinal} exceeded the bounded SVG asset bytes.` };
       }
-      const drawing = await retainGraphicDrawing(svgBytes, frameCount);
       totalBytes += drawing.storedBytes;
       if (totalBytes > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {
         return { ok: false, code: 'RENDER_FAILED', message: 'The retained Graphic drawings exceed the snapshot memory budget.' };
