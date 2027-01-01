@@ -144,9 +144,12 @@ export class DeltaVisualQaService {
     readonly captureBatch: (
       targetsToCapture: readonly QaFrameTarget[],
     ) => Promise<ReadonlyMap<string, CapturedQaFrame>>;
+    /** Explicit local drill-down, including retained slots with newly reported suspicions.
+     * A technical check is not an AI observation or a new approval. */
+    readonly localReviewSlots?: ReadonlySet<string>;
     /**
      * Optional review callback for newly captured frames (thumbnails -> suspect high-res/audio drilldown).
-     * Never invoked for unchanged reused frames!
+     * Retained frames only on explicit request or when needed as context.
      */
     readonly reviewCaptured?: (
       captured: readonly { readonly target: QaFrameTarget; readonly frame: CapturedQaFrame }[],
@@ -246,10 +249,11 @@ export class DeltaVisualQaService {
     const reviewCandidates: Array<{ target: QaFrameTarget; frame: CapturedQaFrame }> = [];
     for (const target of options.targets) {
       const key = keyBySlot.get(target.slotId)!;
+      if (options.localReviewSlots && !options.localReviewSlots.has(target.slotId)) continue;
       const newlyCaptured = capturedMap.get(target.slotId);
       if (newlyCaptured) {
         reviewCandidates.push({ target, frame: newlyCaptured });
-      } else if (contextNeededSlots.has(target.slotId)) {
+      } else if (contextNeededSlots.has(target.slotId) || options.localReviewSlots?.has(target.slotId)) {
         const cached = this.cacheBySlot.get(target.slotId);
         // Never send stale pre-edit neighbor pixels if the neighbor itself changed and failed capture!
         if (cached && cached.compositeKey === key) {
@@ -261,7 +265,7 @@ export class DeltaVisualQaService {
     let aiObservationCount = 0;
     let reviewVerdicts = new Map<string, QaFrameVerdict>();
     if (options.reviewCaptured && reviewCandidates.length > 0) {
-      aiObservationCount = reviewCandidates.length;
+      aiObservationCount = options.localReviewSlots ? 0 : reviewCandidates.length;
       const map = await options.reviewCaptured(reviewCandidates);
       reviewVerdicts = new Map(map.entries());
     }

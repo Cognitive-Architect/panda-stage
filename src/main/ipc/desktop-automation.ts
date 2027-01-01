@@ -799,6 +799,9 @@ export async function startDesktopAutomation(options: {
     const snapshot = options.readLiveProjectSnapshot?.(root);
     if (!snapshot || snapshot.openInstanceId !== session.instanceId || snapshot.project.id !== session.projectId || snapshot.revision !== revision)
       throw new Error('当前工程快照已变。');
+    if (focus.allowVerifiedRestore && (snapshot.project.shots.find(row => row.id === focus.shotId)?.preservePerformance ||
+        snapshot.project.storyboardExceptions?.some(item => item.targets.some(row => row.shotId === focus.shotId))))
+      throw new Error('导演保留的表演或质检例外须先人工核对。');
     await verifyFaceRepairMedia(root, snapshot.project, focus);
     const latest = options.readLiveProjectSnapshot?.(root);
     if (!latest || latest.openInstanceId !== session.instanceId || latest.revision !== revision ||
@@ -3478,7 +3481,14 @@ export async function startDesktopAutomation(options: {
             socket.setTimeout(91_000);
             return frames.requestStoryboard(command, root, () => !socket.destroyed && !readyWindow.isDestroyed(),
               () => new Promise(resolve => readObservationScope(readyWindow, command.session, command.expectedRevision, scope =>
-                resolve(!scope.ok ? scope : scope.root === root ? undefined : failure('STALE_SESSION', 'The storyboard Project changed.')))));
+                resolve(!scope.ok ? scope : scope.root === root ? undefined : failure('STALE_SESSION', 'The storyboard Project changed.')))),
+              async focus => {
+                const directory = await repairBudget.locate({ root, projectId: command.session.projectId, shotId: focus.shotId,
+                  markerId: focus.expressionEventId, faceOccurrence: focus.occurrence?.occurrenceId ?? 'source',
+                  faceSequenceId: focus.occurrence?.sequenceId });
+                if (unconfirmedRepairStops.has(directory)) throw new Error('试修状态待核对。');
+                return repairBudget.read(directory);
+              });
           }
           return frames.request(command, root);
         });

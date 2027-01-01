@@ -226,3 +226,53 @@ it('ships an independently callable study skill that opens the same offline less
   expect(path.join(entry.to, route!)).toBe(path.join(lessons.to, 'director/learn.md'));
   expect(readFileSync(path.join(lessons.from, 'director/learn.md'), 'utf8').trim()).not.toBe('');
 });
+
+it('only submits the authorized native repair after the same paired comparison completed', async () => {
+  const uuid = () => crypto.randomUUID();
+  const session = { sessionId: uuid(), projectId: uuid(), instanceId: 1 };
+  const shotId = uuid(), setId = uuid(), jobId = uuid(), candidateId = uuid();
+  const expressionEventId = uuid(), originalSha256 = 'a'.repeat(64);
+  const input = { session, expectedRevision: 9, shotId, frameIndex: 5, contextShotId: uuid(), expressionEventId,
+    originalSha256, attemptId: uuid(), allowVerifiedRestore: true };
+  const source = { shotId, expressionEventId, originalSha256, layerId: uuid(), facePartId: uuid(), originalAssetId: uuid(),
+    range: { startFrame: 5, endFrame: 8 }, tier: 'continuous', durableLocalBudget: true, maxCostMinor: 0, maxAttempts: 2, maxElapsedMs: 60000 };
+  const original = { id: uuid(), version: 1 }, candidate = { id: candidateId, version: 1 };
+  const faceComparison = { kind: 'observe', setId, shotId, jobId, expectedRevision: 9, candidateIds: [original.id, candidate.id],
+    candidateVersions: [original, candidate], continuous: { startFrame: 4, endFrame: 9 }, output: { width: 640, height: 360 } };
+  const calls: string[] = [];
+  let revision = 10, timeoutAt = '';
+  const send = async (_descriptor: object, name: string, params: { action?: { kind: string } }) => {
+    DesktopAutomationSocketCommandSchema.parse({ ...params, name });
+    const op = params.action?.kind ?? name;
+    calls.push(op);
+    if (op === timeoutAt) {
+      if (op === 'repair-derive') throw Object.assign(new Error('Lost derive'), { code: 'ETIMEDOUT' });
+      return { ok: false, code: 'TIMEOUT', message: 'Lost confirmation', outcomeUnknown: true };
+    }
+    const results: Record<string, object> = {
+      'observe.frames': { session, revision: 9, shots: [{ shotId, frameIndex: 5,
+        qa: { faceCheck: { status: 'candidate', scope: source, round: 1 } } }] },
+      'repair-start': { status: 'repair-ready', setId, source: { ...source, markerId: expressionEventId }, durableBudget: { consumed: 0 } },
+      'repair-derive': { status: 'repair-candidate', candidate, faceComparison },
+      observe: { jobId }, 'job.status': { setId, shotId, jobId, revision, status: 'completed' },
+      confirm: { status: 'confirmed', changed: true },
+    };
+    return { ok: true, data: results[op] };
+  };
+  const run = (allowVerifiedRestore: boolean) => runInNewContext(readFileSync('scripts/panda-live.cjs', 'utf8') +
+    '\ncommand = send; repairStoryboard({}, input);', { require, module: { exports: {} }, input: { ...input, allowVerifiedRestore }, send });
+  expect(await run(false)).toMatchObject({ ok: false });
+  expect(calls).toEqual([]);
+  expect(await run(true)).toMatchObject({ data: { allSucceeded: false, jobId, setId, candidateId } });
+  expect(calls).not.toContain('confirm');
+  revision = 9;
+  calls.length = 0;
+  expect(await run(true)).toMatchObject({ data: { allSucceeded: true } });
+  expect(calls).toEqual(['observe.frames', 'repair-start', 'repair-derive', 'observe', 'job.status', 'confirm']);
+  timeoutAt = 'confirm';
+  expect(await run(true)).toMatchObject({ ok: false, outcomeUnknown: true, code: 'TIMEOUT', message: 'Lost confirmation',
+    data: { setId, jobId, candidateId, attemptId: input.attemptId, allSucceeded: false } });
+  timeoutAt = 'repair-derive';
+  expect(await run(true)).toMatchObject({ ok: false, outcomeUnknown: true, code: 'ETIMEDOUT', message: 'Lost derive',
+    data: { setId, attemptId: input.attemptId, allSucceeded: false } });
+});

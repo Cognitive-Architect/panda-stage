@@ -22,7 +22,10 @@ import { ExportVisualCache, isFrozenStill, isStillImageBytes } from '../services
 import { unchangedOffsetFrames, editorialCaptionReuseKey, editorialShotPoseProof, observationMotionProof, observationShotProof, flatMotionProof, type FlatShotProof } from './desktop-automation-flat-reuse';
 import { measureSilhouetteAlpha, summarizeSilhouetteCoverage } from './desktop-automation-silhouette';
 import { clipObservationPcmPrefix, measureObservationPcm16, readWaveMetadata } from '../../shared/wave-audio-metadata';
-import { compareFaceRepairFrames } from '../services/FaceRepairMediaProof';
+import { evaluateAutonomousRepairEligibility, MAX_AUTONOMOUS_REPAIR_ROUNDS } from '../../domain/services/autonomousRepairGate';
+import type { FaceRepairScope } from '../../shared/rehearsal-repair-api';
+import { faceRepairCaptureRange, faceRepairTargetsAt } from '../../domain/services/RehearsalFaceRepairPolicy';
+import { compareFaceRepairFrames, verifyFaceRepairMedia } from '../services/FaceRepairMediaProof';
 import type { RehearsalPlaybackSource, RehearsalPlaybackTail } from '../../shared/rehearsal-playback';
 import { captureRehearsalPixelPairs, summarizeRehearsalPixelPairs } from './desktop-automation-picture-evidence';
 import { auditNoteSourceKey, matchesAuditNoteSource, groupRehearsalAuditSources, readAuditAudioClock, readAuditJointPoints, readAuditSupportPoint, rehearsalAuditReport, type AuditAudioClock, type AuditSample, rehearsalAuditRanges } from '../../domain/services/rehearsalObservationAudit';
@@ -2502,7 +2505,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
   /** One authorization and one live baseline. The ordinary observation owner retains all
    * files and handles, including those reused after an unrelated edit. */
   async function requestStoryboard(cmd: ObservationCommand, root: string, connected = () => true,
-    reauthorize?: () => Promise<DesktopAutomationResult | undefined>): Promise<DesktopAutomationResult> {
+    reauthorize?: () => Promise<DesktopAutomationResult | undefined>,
+    readFaceBudget?: (scope: FaceRepairScope) => Promise<{ consumed: number; stopped?: string }>): Promise<DesktopAutomationResult> {
     const started = performance.now();
     const baseline = getSnapshot(root);
     if (!baseline || baseline.openInstanceId !== cmd.session.instanceId || baseline.project.id !== cmd.session.projectId)
@@ -2580,7 +2584,37 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       let overviewPngBase64: string | undefined;
       const failures = new Map<string, string>();
+      const originals = new Map<string, { jobId: string; sha256: string }>();
+      const localReviewSlots = new Set(slots.filter(slot => slot.qa?.verifyOriginal).map(slot => slot.target.slotId));
       const report = await delta.runBatch({
+        localReviewSlots,
+        reviewCaptured: async candidates => {
+          for (const { target } of candidates) {
+            const slot = slots.find(item => item.target.slotId === target.slotId)!;
+            if (!current()) break;
+            // The batch overview is never evidence for an edit. Retain the actual
+            // original frame under the native owner for a direct visual check.
+            let owner = owners.get(target.slotId);
+            if (!owner || owner.frames?.[0]?.width !== project.width || owner.frames[0].height !== project.height || cmd.region) {
+              const original = { ...slot.child, jobId: randomUUID(), region: undefined,
+                output: { width: project.width, height: project.height, transparent: cmd.output?.transparent } };
+              const result = request(original, root);
+              owner = result.ok ? jobs.get(original.jobId) : undefined;
+              if (!owner) continue;
+              await owner.completion;
+              if (!valid(owner)) continue;
+              held.add(owner);
+              comparisonUses.set(owner, (comparisonUses.get(owner) ?? 0) + 1);
+            }
+            const frame = owner.frames?.[0];
+            if (!frame || frame.width !== project.width || frame.height !== project.height) continue;
+            const size = owner.owned?.files.get(frame.path)?.size;
+            if (!size || size > 32n * 1024n * 1024n) continue;
+            const bytes = await readCapturedFrame(owner, frame.path, undefined, { offset: 0, length: Number(size) });
+            if (bytes) originals.set(target.slotId, { jobId: owner.id, sha256: createHash('sha256').update(bytes).digest('hex') });
+          }
+          return new Map<string, QaFrameVerdict>(); // Evidence only; no fabricated verdict.
+        },
         title: 'Storyboard', targets: slots.map(slot => slot.target),
         captureBatch: async targets => {
           const captured = new Map<string, CapturedQaFrame>();
@@ -2622,6 +2656,49 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         },
       });
       if (!current()) return conflict();
+      // Missing media can preclude a thumbnail. Only the formal bounded
+      // expression policy may propose an original; no write in observe.frames.
+      const checks = new Map<string, object>();
+      for (const { target, qa, plan } of slots) {
+        const probe = qa?.faceProbe;
+        if (!probe || !plan || !current()) continue;
+        const shot = project.shots.find(item => item.id === target.shotId)!;
+        const candidates = faceRepairTargetsAt(project, shot.id, target.shotTimeMs);
+        const candidate = candidates.length === 1 ? candidates[0] : undefined;
+        const focus = candidate?.scope;
+        if (!focus || focus.expressionEventId !== probe.expressionEventId || focus.originalSha256 !== probe.originalSha256) {
+          checks.set(shot.id, { status: 'pending', reason: candidates.length > 1 ? 'ambiguous-fix' : 'no-deterministic-fix' });
+          continue;
+        }
+        const occurrence = candidate?.choices[0];
+        const scope = { ...focus, maxAttempts: MAX_AUTONOMOUS_REPAIR_ROUNDS, protectedRanges: probe.protectedRanges,
+          ...(occurrence && { occurrence: { sequenceId: occurrence.sequenceId, occurrenceId: occurrence.occurrenceId } }) };
+        try {
+          if (!faceRepairCaptureRange(project, scope)) {
+            checks.set(shot.id, { status: 'pending', reason: 'no-bound-comparison' });
+            continue;
+          }
+          const budget = await readFaceBudget?.(scope);
+          if (!budget || budget.stopped) {
+            checks.set(shot.id, { status: 'pending', reason: budget?.stopped ?? 'budget-unverified' });
+            continue;
+          }
+          const eligible = evaluateAutonomousRepairEligibility({
+            issueId: probe.expressionEventId, authorized: probe.allowVerifiedRestore === true,
+            candidateFixCount: Math.max(1, candidate?.choices.length ?? 0),
+            isFinalized: project.shotFinals?.some(row => row.shotId === shot.id),
+            isManualEdited: shot.preservePerformance, hasActiveCreativeException: plan.issues.some(issue => !!issue.exceptionId) ||
+              project.storyboardExceptions?.some(item => item.targets.some(row => row.shotId === shot.id)),
+            consecutiveRoundsUsed: budget.consumed,
+          });
+          if (!eligible.allowed) {
+            checks.set(shot.id, { status: 'pending', reason: eligible.reason });
+            continue;
+          }
+          await verifyFaceRepairMedia(root, project, scope);
+          checks.set(shot.id, { status: 'candidate', scope, round: eligible.nextRound, requires: ['paired-frames-and-sound'] });
+        } catch { checks.set(shot.id, { status: 'pending', reason: 'source-or-protection-unverified' }); }
+      }
       const denied = await reauthorize?.();
       if (denied) return denied;
       if (!current() || [...held].some(owner => !valid(owner)) || [...sources.values()].some(source => source &&
@@ -2644,7 +2721,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
           snapshotId: owner?.snapshotId, capturedRevision: owner?.revision, status: entry.status,
           message: failures.get(entry.slotId), outputPath: owner?.outputPath, frames: frame ? [frame] : [],
           qa: { keys: frame ? [key] : [], inputFingerprint: plan?.inputFingerprint, issues: plan?.issues ?? [],
-            preflightMs: plan?.preflightMs, pendingCount: reviewed ? 0 : 1, verdict: entry.verdict,
+            preflightMs: plan?.preflightMs, pendingCount: reviewed && !needsContext ? 0 : 1, verdict: entry.verdict,
+            ...(qa?.verifyOriginal && { originalEvidence: originals.get(entry.slotId) ?? null }),
+            ...(qa?.faceProbe && { faceCheck: checks.get(entry.slotId) ?? { status: 'pending' } }),
             ...(needsContext && { followUp: {
               frameIndex, shotTimeMs: entry.shotTimeMs, required: ['original-picture', 'adjacent-sequence', 'synchronized-audio'],
               original: { ...scope, name: 'observe.frames', jobId: randomUUID(), shotId: entry.shotId, samples: child.samples,
@@ -2652,6 +2731,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               ...(span && { adjacentWithAudio: { ...scope, name: 'observe.clip', jobId: randomUUID(),
                 range: { startMs: Math.max(span.startMs, span.startMs + entry.shotTimeMs - 500),
                   endMs: Math.min(span.endMs, span.startMs + entry.shotTimeMs + 500) } }, requiresOutputPath: true }),
+              repair: checks.get(entry.slotId) ?? { status: 'pending', reason: 'not-authorized' },
               automaticEdit: false } }) } };
       });
       return ok({ kind: 'storyboard', session: cmd.session, revision: baseline.revision, shots, overviewPngBase64,

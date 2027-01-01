@@ -24,6 +24,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-out
 import { applyPngOffsets, extractPngOffsetContinuation, type ExportEncodePngBatchRequest, ExportLoadFormalRequestSchema, type ExportLoadFormalRequest, type ExportRenderFrameRequest } from '../../src/shared/export-types';
 import { buildProject, IDS } from './domain/testProject';
 import { RehearsalChangeSchema } from '../../src/shared/desktop-automation-rehearsal-api';
+import { buildFaceRepairFixture } from '../helpers/faceRepairFixture';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 
 const jobId = '10000000-0000-4000-8000-000000000100';
@@ -278,6 +279,57 @@ describe('formal desktop frame observation', () => {
       if (mode === 'share') expect(b.frames).toEqual(a.frames);
       if (mode === 'cancel-first') expect(a.frames).toBeUndefined();
     }, false, false, undefined, undefined, project, false, () => epoch);
+  });
+
+  it('rechecks a retained suspect using the formal original without accepting or editing it', async () => {
+    await fixture(async ({ request, observation, root, renders, readProject }) => {
+      const before = readProject();
+      const run = async (qa?: DesktopFrameObservationCommand['qa']) => data(await observation.requestStoryboard({
+        ...request, jobId: randomUUID(), qa, layerIds: undefined, samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: [{ shotId: IDS.shot, frameIndex: 1 }],
+      }, root));
+      const first = await run();
+      const key = (first.shots as { qa: { keys: string[] } }[])[0]!.qa.keys[0]!;
+      const result = await run({ review: { key, verdict: 'fail' }, verifyOriginal: true });
+      expect(result).toMatchObject({ reusedCount: 2, aiObservationCount: 0, shots: [
+        { qa: { pendingCount: 1, originalEvidence: { jobId: expect.any(String), sha256: expect.any(String) },
+          followUp: { automaticEdit: false, repair: { reason: 'not-authorized' } } } }, {},
+      ] });
+      expect(renders).toHaveLength(3);
+      expect(readProject()).toBe(before);
+    }, false, false, undefined, undefined, undefined, false, () => 'renderer-1');
+  });
+
+  it('checks the bounded native original and durable budget even when the face file is absent', async () => {
+    const png = encodeRgbaPng({ width: 640, height: 640, data: new Uint8Array(640 * 640 * 4).fill(255) });
+    const { project, scope } = buildFaceRepairFixture(createHash('sha256').update(png).digest('hex'));
+    const other = { ...project.shots[0]!, id: secondShotId, layers: [], backgroundLayerId: null,
+      timelineEvents: [], dialogues: [], audioClips: [] };
+    const model = ProjectSchema.parse({ ...project, shots: [...project.shots, other] });
+    await fixture(async ({ request, observation, root, readProject, replaceSnapshot }) => {
+      await mkdir(path.join(root, 'assets'));
+      await writeFile(path.join(root, 'assets/original.png'), png);
+      const run = async (consumed: number, approve?: true, expectedRevision = 8) => {
+        const result = data(await observation.requestStoryboard({
+          ...request, expectedRevision, jobId: randomUUID(), shotId: scope.shotId, layerIds: undefined, samples: { kind: 'frames', frameIndexes: [5] },
+          qa: { faceProbe: { expressionEventId: scope.expressionEventId, originalSha256: scope.originalSha256, allowVerifiedRestore: approve } },
+          storyboard: [{ shotId: secondShotId, frameIndex: 1 }],
+        }, root, undefined, undefined, async () => ({ consumed })));
+        return (result.shots as { qa: { faceCheck: unknown } }[])[0]!.qa.faceCheck;
+      };
+      expect(await run(0)).toMatchObject({ reason: 'not-authorized' });
+      expect(await run(1, true)).toMatchObject({ status: 'candidate', round: 2, scope: { expressionEventId: scope.expressionEventId } });
+      expect(await run(2, true)).toMatchObject({ reason: 'round-limit-reached' });
+      await writeFile(path.join(root, 'assets/missing.png'), png);
+      expect(await run(0, true)).toMatchObject({ reason: 'source-or-protection-unverified' });
+      expect(readProject()).toBe(model);
+      await unlink(path.join(root, 'assets/missing.png'));
+      const id = randomUUID();
+      replaceSnapshot(ProjectSchema.parse({ ...model, activeEditorialSequenceId: id, editorialSequences: [
+        { id, name: '变速', occurrences: [{ id: randomUUID(), shotId: scope.shotId, sourceInMs: 100, sourceOutMs: 900, rate: 2 }] },
+      ] }));
+      expect(await run(0, true, 9)).toMatchObject({ status: 'pending', reason: 'no-bound-comparison' });
+    }, false, false, undefined, undefined, model, false, () => 'renderer-1');
   });
 
   it('keeps six current storyboard slots, refreshes L20, fills a missing PNG and rejects interrupted capture', async () => {

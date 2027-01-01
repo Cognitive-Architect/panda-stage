@@ -523,6 +523,10 @@ const IntentBindingShape = {
 };
 
 const StoryboardQa = z.strictObject({
+    verifyOriginal: z.literal(true).optional(),
+    faceProbe: z.strictObject({ allowVerifiedRestore: z.literal(true).optional(), expressionEventId: z.uuid(), originalSha256: z.hash('sha256'),
+      protectedRanges: z.array(z.strictObject({ startFrame: z.int().nonnegative(), endFrame: z.int().nonnegative() })
+        .refine(row => row.startFrame <= row.endFrame)).max(24).optional() }).optional(),
     reviewedKeys: z.array(z.string().regex(/^[a-f0-9]{64}$/u)).max(MAX_OBSERVATION_SAMPLES).optional(),
     exceptions: z.array(z.strictObject({
       id: z.uuid(), shotId: z.uuid(), issueCode: z.string().min(1).max(64), directorApproved: z.literal(true),

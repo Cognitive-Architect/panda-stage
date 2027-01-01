@@ -704,6 +704,81 @@ function command(descriptor, name, params, timeout) {
   return call(port, { protocol, credential, command: { ...params, name } }, timeout);
 }
 
+// A write is a separate explicit command. Never promote a contact sheet, a
+// client's verdict or an unverified candidate to a native repair approval.
+async function repairStoryboard(descriptor, params) {
+  const { session, expectedRevision, shotId, frameIndex, contextShotId, expressionEventId,
+    originalSha256, attemptId, protectedRanges, allowVerifiedRestore } = params;
+  if (allowVerifiedRestore !== true || !Number.isSafeInteger(frameIndex) || frameIndex < 0 ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !shotId || !contextShotId ||
+      shotId === contextShotId || !expressionEventId || !originalSha256 || !attemptId)
+    return { ok: false, code: 'INVALID_REQUEST', message: 'An explicit bounded restore and its original identities are required.' };
+  const receiptIds = { shotId, attemptId, observationJobId: randomUUID() };
+  const send = async (name, args, timeout) => {
+    try {
+      const result = await command(descriptor, name, args, timeout);
+      return result.ok ? result : { ...result, data: { ...receiptIds, ...result.data, allSucceeded: false } };
+    } catch (error) {
+      return { ok: false, code: error.code ?? 'UNAVAILABLE', message: error.message, outcomeUnknown: true,
+        data: { ...receiptIds, allSucceeded: false } };
+    }
+  };
+  const check = await send('observe.frames', {
+    session, expectedRevision, jobId: receiptIds.observationJobId, shotId, samples: { kind: 'frames', frameIndexes: [frameIndex] },
+    qa: { faceProbe: { expressionEventId, originalSha256, protectedRanges, allowVerifiedRestore } },
+    storyboard: [{ shotId: contextShotId, frameIndex: 0 }], output: { width: 320, height: 180 },
+  }, 93_000);
+  if (!check.ok) return check;
+  const target = check.data.shots?.[0];
+  const probe = target?.qa?.faceCheck;
+  const scope = probe?.scope;
+  const pending = reason => ({ ok: true, data: { status: 'pending', reason, ...receiptIds, allSucceeded: false } });
+  if (check.data.session?.sessionId !== session.sessionId || check.data.session.projectId !== session.projectId ||
+      check.data.session.instanceId !== session.instanceId || check.data.revision !== expectedRevision ||
+      target?.shotId !== shotId || target.frameIndex !== frameIndex || probe?.status !== 'candidate' ||
+      scope?.shotId !== shotId || scope.expressionEventId !== expressionEventId || scope.originalSha256 !== originalSha256)
+    return pending(probe?.reason ?? 'no-verified-original');
+  const run = action => send('rehearsal', { session, action: { ...action, expectedRevision } });
+  const opened = await run({ kind: 'repair-start', scope: { ...scope, allowVerifiedRestore } });
+  if (!opened.ok) return opened;
+  const { setId, source, durableBudget } = opened.data;
+  receiptIds.setId = setId;
+  if (opened.data.status !== 'repair-ready' || !setId || source?.markerId !== expressionEventId ||
+      source.shotId !== shotId || source.originalSha256 !== originalSha256 || !durableBudget ||
+      durableBudget.stopped || durableBudget.consumed + 1 !== probe.round || probe.round > 2)
+    return pending('scope-or-budget-changed');
+  const trial = await run({ kind: 'repair-derive', setId, attemptId, attempt: { cause: 'restore-original-face' } });
+  if (!trial.ok) return trial;
+  if (trial.data.status !== 'repair-candidate') return { ...trial, data: { ...receiptIds, ...trial.data, allSucceeded: false } };
+  const { faceComparison, candidate } = trial.data;
+  Object.assign(receiptIds, { setId, candidateId: candidate?.id, jobId: faceComparison?.jobId });
+  if (faceComparison?.kind !== 'observe' || faceComparison.setId !== setId ||
+      faceComparison.shotId !== shotId || !candidate?.id || !faceComparison.jobId) return pending('no-bound-comparison');
+  const admitted = await run(faceComparison);
+  if (!admitted.ok) return admitted;
+  const jobId = faceComparison.jobId;
+  if (admitted.data.jobId !== jobId) return pending('comparison-changed');
+  const deadline = performance.now() + scope.maxElapsedMs;
+  while (performance.now() < deadline) {
+    const receipt = await send('job.status', { jobId });
+    if (!receipt.ok) return receipt;
+    if (receipt.data.jobId !== jobId || receipt.data.revision !== expectedRevision ||
+        receipt.data.setId !== setId || receipt.data.shotId !== shotId) break;
+    // Main independently checks actual neighboring PNGs and the synchronized
+    // soundtrack for this exact pair before one normal, undoable adoption.
+    if (receipt.data.status === 'completed') {
+      const result = await run({ kind: 'confirm', setId, candidateId: candidate.id,
+        repairApproval: true, faceComparisonJobId: jobId });
+      if (!result.ok) return result;
+      return { ...result, data: { ...receiptIds, ...result.data,
+        allSucceeded: result.data.status === 'confirmed' && result.data.changed === true } };
+    }
+    if (receipt.data.status !== 'running') break;
+    await new Promise(resolve => setTimeout(resolve, 300));
+  }
+  return pending('comparison-unconfirmed');
+}
+
 // Normalize before the 64 KiB decision, including for persistent streams.
 // Only the existing compilation transport may stage large V2 manifests.
 function normalizeEpisode(command) {
@@ -2038,6 +2113,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'help' && params.command === 'observe.storyboard') return { ok: true, data: storyboardHelp };
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
+  if (name === 'storyboard.repair') return repairStoryboard(descriptor, params);
   if (name === 'library.place') return placeLibrarySymbol(descriptor, params);
   const request = normalizeEpisode({ ...params, name });
   const episodeInput = isEpisodeSubmission(request);
