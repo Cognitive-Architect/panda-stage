@@ -1,25 +1,11 @@
-import { readFile } from 'node:fs/promises';
-import { initWasm, Resvg } from '@resvg/resvg-wasm';
+import { Resvg } from '@resvg/resvg-wasm';
+import { ensureResvgInitialized } from './resvg-runtime';
 import {
   FlaStaticSnapshotRasterizerError,
   type FlaStaticSnapshotRasterizeInput,
   type FlaStaticSnapshotRasterizeOutput,
   type FlaStaticSnapshotRasterizer,
 } from './fla-static-snapshot-render-session';
-
-let resvgReady: Promise<void> | undefined;
-
-async function ensureResvgInitialized(): Promise<void> {
-  if (!resvgReady) {
-    resvgReady = readFile(require.resolve('@resvg/resvg-wasm/index_bg.wasm'))
-      .then((bytes) => initWasm(new Uint8Array(bytes)))
-      .catch((error) => {
-        resvgReady = undefined;
-        throw error;
-      });
-  }
-  await resvgReady;
-}
 
 /**
  * Features where hidden Chromium canvas/SVG rendering must remain authoritative:

@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import JSZip from 'jszip';
 import { describe, expect, it, vi } from 'vitest';
 import type { EvaluatedFlaGraphicVisual } from '../../src/domain';
@@ -8,6 +11,7 @@ import {
 } from '../../src/domain/services/actorFaceCalibration';
 import { faceLabel, isFaceOccluder, nativeActionFaceFromVisual } from '../../src/domain/selectors/nativeActionFace';
 import { createResvgFlaRasterizer } from '../../src/main/services/fla-resvg-rasterizer';
+import { renderSvgPng } from '../../src/main/services/SafeImageConversionService';
 import { buildSvgForRenderTarget } from '../../src/main/services/fla-static-snapshot-svg-builder';
 
 function createUnfamiliarActorVisual(faceX: number, faceY: number, faceW: number, faceH: number): EvaluatedFlaGraphicVisual {
@@ -78,6 +82,18 @@ describe('#2708 windowless resvg rasterizer, linear gradient stroke lifting, and
     expect(res.pngBytes.byteLength).toBeGreaterThan(32);
     // PNG magic header: 89 50 4E 47
     expect(Array.from(res.pngBytes.subarray(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+
+    // Ordinary SVG import and FLA rendering share the process-wide WASM runtime.
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-resvg-'));
+    try {
+      const source = path.join(dir, 'still.svg');
+      const target = path.join(dir, 'still.png');
+      await writeFile(source, svg);
+      await expect(renderSvgPng(source, target, 64)).resolves.toEqual({ width: 64, height: 64 });
+      expect(await readFile(target)).toEqual(Buffer.from(res.pngBytes));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
 
     // SVG with <text> cleanly delegates to Chromium fallback (preserving font fidelity)
     const textSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><text x="4" y="32">Hi</text></svg>';

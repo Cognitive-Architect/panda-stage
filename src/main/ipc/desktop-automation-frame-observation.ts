@@ -2587,7 +2587,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       const epoch = readVisualEpoch?.();
       if (epoch) {
         job.stillEpoch = epoch;
-        job.stillScope = JSON.stringify([projectRoot, cmd.session.sessionId, snapshot.revision, snapshot.dirty, comparisonKey]);
+        job.stillScope = JSON.stringify([projectRoot, cmd.session.sessionId, snapshot.revision, snapshot.dirty, job.comparisonKey]);
         // An urgent still can arrive while another native lane owns the turn.
         // Keep the earliest compatible queued owner, not a chain of borrowers;
         // all consumers still independently freeze and verify actual bytes.

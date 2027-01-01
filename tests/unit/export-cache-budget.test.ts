@@ -20,7 +20,8 @@ it('shares a custom ceiling and accounts for voice-only projects before their fi
   const cache = new ExportCacheBudget(root, production);
   const policy = { profile: 'custom' as const, segmentMiB: 32, memoryMiB: 8, budgetMiB: 1024 };
   await cache.manage({ kind: 'configure', policy }, 'A');
-  expect(production.budgetBytes).toBe((1024 - 32 - 2 * 128 - 72) * 1024 ** 2);
+  // Segments, two tracks, frame checkpoints, one 4K visual snapshot and metadata.
+  expect(production.budgetBytes).toBe((1024 - 32 - 2 * 128 - 64 - 32 - 8) * 1024 ** 2);
   for (const owner of ['A', 'B']) {
     await production.put({ key: 'voice:' + owner, projectId: owner, category: 'tts-audio', authorizationScope: owner,
       deliverySpecHash: 'wav', dependencyHash: 'voice', pipelineVersion: '1', extension: 'wav' }, Buffer.alloc(96));
@@ -202,7 +203,7 @@ it('keeps a chapter-sized edition without spending the low-space reserve', async
   expect(await entry.retain(source, new AbortController().signal, true)).toBe(true);
   expect(await cache.manage({ kind: 'inspect' }, owner)).toMatchObject({ projectBytes: bytes });
   const plan = planCacheWrites({ profile: 'balanced' }, 512 * 1024 * 1024);
-  expect(plan).toMatchObject({ writable: true, trackWriteBytes: 92 * 1024 * 1024, writes: 0 });
+  expect(plan).toMatchObject({ writable: true, trackWriteBytes: 76 * 1024 * 1024, writes: 0 });
   const small = planCacheWrites({ profile: 'balanced' }, 456 * 1024 * 1024);
   expect(await entry.retain(source, new AbortController().signal, true, small.trackWriteBytes)).toBe(false);
   expect(await entry.available()).toBe(true);

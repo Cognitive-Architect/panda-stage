@@ -189,8 +189,9 @@ export async function readVerifiedExportMedia(candidate: ExportPreparationCandid
   const lazy = 'fit' in candidate.renderSettings;
   const concurrency = Math.min(8, Math.max(1, candidate.mediaManifest.length));
   let cursor = 0;
+  let failure: { error: unknown } | undefined;
   const runWorker = async () => {
-    while (cursor < candidate.mediaManifest.length) {
+    while (!failure && cursor < candidate.mediaManifest.length) {
       const idx = cursor++;
       const entry = candidate.mediaManifest[idx]!;
       const readBytes = async (): Promise<Uint8Array<ArrayBuffer>> => {
@@ -227,10 +228,10 @@ export async function readVerifiedExportMedia(candidate: ExportPreparationCandid
       }
     }
   };
-  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
-  if (media.length !== candidate.mediaManifest.length) {
-    throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-  }
+  // Snapshot cleanup may start as soon as this rejects. Let in-flight reads and
+  // repairs settle first, without dispatching more work after the first failure.
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker().catch(error => { failure ??= { error }; })));
+  if (failure) throw failure.error;
   return media;
 }
 

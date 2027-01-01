@@ -104,7 +104,7 @@ export function collectCompositionAudioOccurrences(project: Project, root: Shot)
     if (volume === 0) return;
     for (const clip of content.audioClips) {
       const bySource = assetDurations.get(clip.assetId);
-      const clipRate = clip.playbackRate ?? 1;
+      const { playbackRate: clipRate = 1, ...source } = clip;
       const localLast = Math.min(clip.endMs, bySource === undefined ? Infinity : clip.startMs + (bySource - clip.offsetMs) / clipRate);
       if (localLast <= clip.startMs) continue;
       const [incoming, outgoing] = linearInterval(clock, clip.startMs, localLast);
@@ -119,7 +119,7 @@ export function collectCompositionAudioOccurrences(project: Project, root: Shot)
       if (sourceEndMs <= offsetMs) continue;
       const playbackRate = Math.abs(clock.rate) * clipRate;
       const reverse = clock.rate < 0;
-      clips.push({ ...clip, id: occurrenceId(root.id, path, clip.id), startMs, endMs, offsetMs,
+      clips.push({ ...source, id: occurrenceId(root.id, path, clip.id), startMs, endMs, offsetMs,
         instancePath: path, volume: clip.muted ? 0 : Math.min(2, clip.volume * volume),
         ...(reverse || playbackRate !== 1 ? { playbackRate, sourceEndMs, ...(reverse ? { reverse: true as const } : {}) } : {}),
       });

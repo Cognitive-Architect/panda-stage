@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import { initWasm, Resvg } from '@resvg/resvg-wasm';
+import { Resvg } from '@resvg/resvg-wasm';
+import { ensureResvgInitialized } from './resvg-runtime';
 import { resolveMediaToolPaths } from './production-resources';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
 import { SelectedSourceChangedError } from './selected-source-version';
@@ -148,8 +149,6 @@ export function sanitizeAndValidateSvg(rawSvg: string): SafeSvgValidationResult 
   };
 }
 
-let ready: Promise<void> | undefined;
-
 // No network or filesystem resolver is provided to the SVG engine. Only the
 // host's fallback font is supplied, and only when the drawing contains text.
 async function localSvgFont(svg: string) {
@@ -167,8 +166,7 @@ export async function renderSvgPng(sourcePath: string, outputPath: string, maxEd
   // Some older exports omit the default namespace. Keep the original bytes untouched.
   const svg = sanitizedSvg.replace(/<svg\b[^>]*>/iu, root => /\sxmlns\s*=/iu.test(root)
     ? root : root.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"'));
-  ready ??= readFile(require.resolve('@resvg/resvg-wasm/index_bg.wasm')).then(bytes => initWasm(new Uint8Array(bytes)));
-  await ready;
+  await ensureResvgInitialized();
   const font = await localSvgFont(svg);
   signal?.throwIfAborted();
   const edge = Math.min(maxEdge, Math.max(width, height), MAX_SAFE_CONVERTED_IMAGE_DIM);

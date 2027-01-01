@@ -9,6 +9,7 @@ import {
 import { ENCODED_TRACK_BYTES, EncodedExportCheckpoint } from './export-encoded-checkpoint';
 import { checkpointFileName } from './export-frame-checkpoint';
 import { MAX_EXPORT_SEGMENT_COUNT } from '../../shared/export-production-check';
+import { MAX_RAW_EXPORT_FRAME_BYTES } from '../../shared/export-types';
 
 /** Two-second closed segments, with room for a ten-minute film and cuts
  * that fall between regular boundaries. Only derived files use these slots. */
@@ -20,7 +21,8 @@ export const segmentReadBatchSize = () => Math.max(1, Math.min(4, Math.floor(ava
 
 const MiB = 1024 * 1024;
 const reserve = 256 * MiB;
-const framesAndMetadata = (64 + 8) * MiB;
+// Frame checkpoints and visuals.bin (one raw image) coexist. Headers and indexes share 8 MiB.
+const framesAndMetadata = (64 + Math.ceil(MAX_RAW_EXPORT_FRAME_BYTES / MiB) + 8) * MiB;
 const defaultPolicy: ExportCachePolicy = { profile: 'balanced' };
 
 export function cacheOwner(root: string, projectId: string) {

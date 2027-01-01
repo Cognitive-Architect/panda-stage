@@ -20,7 +20,6 @@ import type { FlaImportService } from './FlaImportService';
 import type { FlaPartPreviewService } from './FlaPartPreviewService';
 import { FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitService';
 import { ProjectService } from './ProjectService';
-import { createResvgFlaRasterizer } from './fla-resvg-rasterizer';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
 import { buildSvgForRenderTarget, prepareFlaStaticSnapshotDisplaySource, stableRenderTargetId } from './fla-static-snapshot-svg-builder';
 
@@ -171,8 +170,7 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   }) ?? actor.parts.find(part => /^(脸|头)$/.test(part.displayName ?? ''));
   if (!face) throw Error('请校准脸底：' + input.name);
 
-  const { flaImportService } = input;
-  const rasterizer = createResvgFlaRasterizer({ fallback: input.rasterizer });
+  const { flaImportService, rasterizer } = input;
   const inspection = await flaImportService.inspectSource(input.faceLibraryPath, randomUUID(), undefined, undefined, input.assertSourceAccess);
   if (!inspection.ok) throw Error(inspection.error.message);
   const { sessionId } = inspection;

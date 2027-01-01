@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink, writeFile, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -201,6 +201,25 @@ describe('#2710 machine-wide 5GB production cache, reopen/cross-episode reuse, a
         }),
       ).toEqual({ hit: false, reason: 'corrupted' });
     }
+  });
+
+  it('keeps failed evictions accounted for and retries when space can be reclaimed', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-prod-occupied-'));
+    tempDirs.push(dir);
+    const manager = new ProductionCacheManager({ rootDir: dir, allowTempDirForTests: true });
+    manager.shareExportBudget(async () => ({ policy: { profile: 'balanced' }, reservedBytes: DEFAULT_PRODUCTION_CACHE_BYTES - 4 }));
+    const descriptor = { key: 'first', category: 'tts-audio' as const, projectId: 'episode',
+      authorizationScope: 'local', deliverySpecHash: 'wav', dependencyHash: 'one', pipelineVersion: '1' };
+    const first = await manager.put(descriptor, Buffer.alloc(4));
+    const occupied = path.join(dir, first.relativePath);
+    await rm(occupied);
+    await mkdir(occupied); // Non-recursive file removal must fail, even on a privileged runner.
+    const add = () => manager.put({ ...descriptor, key: 'second' }, Buffer.alloc(4));
+    await expect(add()).rejects.toThrow();
+    expect(manager.getMetrics()).toMatchObject({ entryCount: 1, totalBytes: 4, evictedCount: 0, evictedBytes: 0 });
+    await rm(occupied, { recursive: true });
+    await add();
+    expect(manager.getMetrics()).toMatchObject({ entryCount: 1, totalBytes: 4, evictedCount: 1, evictedBytes: 4 });
   });
 
   it('evicts low-recompute-cost stale entries first under budget pressure and computes honest prewarm vs net savings', async () => {

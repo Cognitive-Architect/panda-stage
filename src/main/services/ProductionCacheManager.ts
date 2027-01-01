@@ -318,12 +318,18 @@ export class ProductionCacheManager {
       }
       if (!await cacheDirectory(this.rootDir, path.dirname(fullPath), true)) throw Error('Unsafe cache bucket');
 
+      const previous = this.entries.get(descriptor.key);
       const tmp = `${fullPath}.${randomUUID()}.tmp`;
       try {
         await writeFile(tmp, payload);
+        const growth = payload.byteLength - (previous?.sizeBytes ?? 0);
+        if (!await this.enforceBudget(descriptor.key, growth)) throw Error('Production cache space is occupied');
+        if (previous && previous.relativePath !== relativePath) await this.removeObject(previous);
         await rename(tmp, fullPath);
       } catch (error) {
         await rm(tmp, { force: true }).catch(() => undefined);
+        // Some other entries may already have been evicted to make room.
+        await this.persistIndex();
         throw error;
       }
 
@@ -340,15 +346,7 @@ export class ProductionCacheManager {
         hitCount: 0,
       };
 
-      const previous = this.entries.get(descriptor.key);
-      if (previous && previous.relativePath !== relativePath) {
-        const prevFull = this.resolveSafeObjectPath(previous.relativePath);
-        if (prevFull && await cacheDirectory(this.rootDir, path.dirname(prevFull))) {
-          await rm(prevFull, { force: true }).catch(() => undefined);
-        }
-      }
       this.entries.set(descriptor.key, record);
-      await this.enforceBudget(descriptor.key);
       await this.persistIndex();
       return record;
     });
@@ -431,10 +429,17 @@ export class ProductionCacheManager {
     }
   }
 
-  private async enforceBudget(protectedKey?: string): Promise<void> {
-    let total = 0;
+  private async removeObject(rec: ProductionCacheRecord): Promise<void> {
+    const file = this.resolveSafeObjectPath(rec.relativePath);
+    if (!file || !await cacheDirectory(this.rootDir, path.dirname(file))) throw Error('Unsafe cache bucket');
+    await rm(file, { force: true });
+    this.entries.delete(rec.key);
+  }
+
+  private async enforceBudget(protectedKey?: string, growth = 0): Promise<boolean> {
+    let total = growth;
     for (const rec of this.entries.values()) total += rec.sizeBytes;
-    if (total <= this.maxBytes) return;
+    if (total <= this.maxBytes) return true;
 
     const now = Date.now();
     // Weighted LRU + recompute-cost eviction: lower retention score is evicted first.
@@ -450,15 +455,12 @@ export class ProductionCacheManager {
 
     for (const victim of candidates) {
       if (total <= this.maxBytes) break;
-      this.entries.delete(victim.key);
+      try { await this.removeObject(victim); } catch { continue; }
       total -= victim.sizeBytes;
       this.evictedCount += 1;
       this.evictedBytes += victim.sizeBytes;
-      const victimPath = this.resolveSafeObjectPath(victim.relativePath);
-      if (victimPath && await cacheDirectory(this.rootDir, path.dirname(victimPath))) {
-        await rm(victimPath, { force: true }).catch(() => undefined);
-      }
     }
+    return total <= this.maxBytes;
   }
 
   async usage(projectId: string) {
@@ -476,13 +478,10 @@ export class ProductionCacheManager {
     return this.serializeMutation(async () => {
       await this.open();
       let removed = 0;
-      for (const [key, rec] of this.entries) {
+      for (const rec of this.entries.values()) {
         if (projectId !== undefined && rec.projectId !== projectId) continue;
-        const file = this.resolveSafeObjectPath(rec.relativePath);
-        if (!file || !await cacheDirectory(this.rootDir, path.dirname(file))) continue;
-        await rm(file, { force: true });
+        await this.removeObject(rec);
         removed += rec.sizeBytes;
-        this.entries.delete(key);
       }
       await this.persistIndex();
       return removed;
