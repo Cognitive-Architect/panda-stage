@@ -694,8 +694,11 @@ it('rechecks the selected actor subfolder after reading through an authorized di
     expect(saved.shots[0]!.dialogues[0]).toMatchObject({ text: '继续。', audioClipId: saved.shots[0]!.audioClips[0]!.id });
 
     // A missing actor may leave its own line unscheduled, never a later narrator.
-    const spoken = { ...actual, name: '缺图对白', media: { voice: action.media.voice! },
-      recordings: { '1': 'voice', '2': 'voice' },
+    const narrator = path.join(source, '接下来.wav');
+    const narratorBytes = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+    await writeFile(narrator, narratorBytes);
+    const spoken = { ...actual, name: '缺图对白', media: { voice: action.media.voice!, narrator },
+      recordings: { '1': 'voice', '2': 'narrator' },
       sheet: { ...actual.sheet, shots: [
         { ...shot, script: shot.script + '\n对白：\n甲：留步。' },
         { ...action.sheet.shots[0]!, key: 'next', script: '镜头：继续\n对白：\n旁白：接下来。' },
@@ -703,7 +706,7 @@ it('rechecks the selected actor subfolder after reading through an authorized di
     const rejected = randomUUID();
     await submit(rejected, spoken);
     expect(await settle(rejected)).toMatchObject({ status: 'failed',
-      gaps: { shotKeys: ['first'] }, preparedMedia: [{ key: 'voice', kind: 'audio' }] });
+      gaps: { shotKeys: ['first'] }, preparedMedia: [{ key: 'voice', kind: 'audio' }, { key: 'narrator', kind: 'audio' }] });
     const partial = randomUUID();
     await submit(partial, { ...spoken, sheet: { ...spoken.sheet, productionMode: 'draft' } });
     const partialResult = await settle(partial);
@@ -713,6 +716,8 @@ it('rechecks the selected actor subfolder after reading through an authorized di
     const next = reopened.shots.find(item => item.dialogues.some(line => line.text === '接下来。'))!;
     expect(next.audioClips).toHaveLength(1);
     expect(next.dialogues[0]?.audioClipId).toBe(next.audioClips[0]?.id);
+    const bound = reopened.assets.find(asset => asset.id === next.audioClips[0]!.assetId)!;
+    expect(await readFile(path.join(partialResult.projectRoot, bound.relativePath))).toEqual(narratorBytes);
     expect(reopened.shots.flatMap(item => item.audioClips)).toHaveLength(1);
   });
 });
