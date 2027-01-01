@@ -358,7 +358,8 @@ async function runVideoEncoderPass(
   if (!cacheBackground) painter.clearBackground();
 
   // Prefer complete snapshots over the optional moving-camera scratch space.
-  const moving = !stationary && runs.length > 2 && !cfg.hardwareAccelerated;
+  // Enable direct motion raster on both software and hardware-hinted tracks (#2729).
+  const moving = !stationary && runs.length > 2;
   const bytesPerFrame = cfg.width * cfg.height * 4;
   const budget = MAX_RAW_EXPORT_FRAME_BYTES - (cacheBackground ? bytesPerFrame : 0);
   if (repeated * bytesPerFrame + MOTION_RASTER_BYTES > budget) motionRaster = undefined;
@@ -392,9 +393,31 @@ async function runVideoEncoderPass(
         if (raster && context) {
           try {
             if (painter.tryPaintBitmaps(context, run.model, options, raster)) {
-              localFrame = new VideoFrame(raster.pixels, {
-                format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
-              });
+              const i420 = raster.toI420();
+              if (i420) {
+                try {
+                  localFrame = new VideoFrame(i420, {
+                    format: 'I420',
+                    codedWidth: cfg.width,
+                    codedHeight: cfg.height,
+                    timestamp: 0,
+                    colorSpace: {
+                      primaries: 'bt709',
+                      transfer: 'bt709',
+                      matrix: 'smpte170m',
+                      fullRange: false,
+                    },
+                  });
+                } catch {
+                  localFrame = new VideoFrame(raster.pixels, {
+                    format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
+                  });
+                }
+              } else {
+                localFrame = new VideoFrame(raster.pixels, {
+                  format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
+                });
+              }
             }
           } catch { raster = undefined; }
         }

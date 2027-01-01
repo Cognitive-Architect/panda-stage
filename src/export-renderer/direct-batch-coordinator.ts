@@ -16,6 +16,7 @@ import type {
   DirectBatchWorkerOutMessage,
 } from './direct-batch.worker';
 import { rasterizeSvg } from '../renderer/stage/direct-painter/rasterizeSvg';
+import { EncoderTrackPolicy, type WebCodecsH264Candidate } from './encoder-track-policy';
 
 type AvcVideoEncoderConfig = VideoEncoderConfig & {
   avc?: { format: 'avc' | 'annexb' };
@@ -23,29 +24,21 @@ type AvcVideoEncoderConfig = VideoEncoderConfig & {
 
 const MAX_BATCH_WORKERS = 8;
 
+function currentEnvironmentFingerprint(): string {
+  if (typeof navigator === 'undefined') return 'node-default';
+  return `${navigator.userAgent}|cores:${navigator.hardwareConcurrency ?? 0}`;
+}
+
 async function selectWebCodecsH264Config(
   width: number,
   height: number,
   fps: number,
   bitrateKbps: number,
+  candidates: readonly WebCodecsH264Candidate[],
 ): Promise<DirectBatchWorkerEncoderConfig | null> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
   }
-  const level = selectH264LevelHex(width, height, fps);
-  const candidates: Array<{
-    codec: string;
-    hardwareAcceleration: 'prefer-hardware' | 'no-preference';
-    hardwareAccelerated: boolean;
-  }> = [
-    { codec: `avc1.6400${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    { codec: `avc1.4D00${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    { codec: `avc1.4200${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    // Prefer CAVLC-guaranteed Baseline ahead of High on software OpenH264 so
-    // H.264 P-Skip succeeds on the very first GOP with zero discarded passes.
-    { codec: `avc1.4200${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
-    { codec: `avc1.6400${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
-  ];
 
   for (const c of candidates) {
     const cfg: AvcVideoEncoderConfig = {
@@ -116,6 +109,7 @@ export class DirectBatchCoordinator {
     workerMediaByAsset: Map<string, { assetId: string; mimeType: string; bytes: Uint8Array }>;
   };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
+  private readonly trackPolicy = new EncoderTrackPolicy();
   private activeJobId: string | null = null;
   private cancelledJobs = new Set<string>();
   private serialChain: Promise<void> = Promise.resolve();
@@ -179,14 +173,19 @@ export class DirectBatchCoordinator {
       return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
     }
 
-    const cacheKey = `${renderSettings.width}x${renderSettings.height}@${renderSettings.fps}:${bitrateKbps}`;
+    const profileKey = `${renderSettings.width}x${renderSettings.height}@${renderSettings.fps}:${bitrateKbps}`;
+    const envFingerprint = currentEnvironmentFingerprint();
+    const level = selectH264LevelHex(renderSettings.width, renderSettings.height, renderSettings.fps);
+    const cacheKey = `${envFingerprint}|${profileKey}|hw:${this.trackPolicy.isHardwareDisabledForJob(jobId) ? 'off' : 'auto'}`;
     let encoderConfig = this.configCache.get(cacheKey);
     if (encoderConfig === undefined) {
+      const candidates = this.trackPolicy.getCandidates(level, envFingerprint, profileKey, jobId);
       encoderConfig = await selectWebCodecsH264Config(
         renderSettings.width,
         renderSettings.height,
         renderSettings.fps,
         bitrateKbps,
+        candidates,
       );
       this.configCache.set(cacheKey, encoderConfig);
     }
@@ -470,6 +469,18 @@ export class DirectBatchCoordinator {
 
       if (failure) {
         const fail = failure as { fallbackReason?: string; error: string };
+        // On runtime hardware failure mid-job (not user cancel and before streaming mixed avcC),
+        // demote hardware for this job and retry seamlessly on the software track (#2729 Q12).
+        if (
+          encoderConfig.hardwareAccelerated &&
+          streamedCount === 0 &&
+          !this.cancelledJobs.has(jobId) &&
+          !this.trackPolicy.isHardwareDisabledForJob(jobId)
+        ) {
+          this.trackPolicy.recordHardwareFailure(jobId, envFingerprint, profileKey, fail.fallbackReason ?? fail.error);
+          this.configCache.delete(cacheKey);
+          return this.encodeBatchInternal(request, accept);
+        }
         return {
           requestId,
           jobId,
@@ -485,6 +496,19 @@ export class DirectBatchCoordinator {
           ok: false,
           error: `Direct batch returned ${results.length + unsupportedSegments.length}/${segments.length} segments.`,
         };
+      }
+
+      const encodedFrameTotal = results.reduce((sum, s) => sum + s.totalFrames, 0);
+      if (encodedFrameTotal > 0 && totalEncodeMs > 0) {
+        const pskipSupported = results.every((s) => !s.discardedPass);
+        this.trackPolicy.recordSegmentPerformance({
+          env: envFingerprint,
+          profileKey,
+          hardwareAccelerated: encoderConfig.hardwareAccelerated,
+          frames: encodedFrameTotal,
+          encodeMs: totalEncodeMs,
+          pskipSupported,
+        });
       }
 
       results.sort((a, b) => a.segmentIndex - b.segmentIndex);
