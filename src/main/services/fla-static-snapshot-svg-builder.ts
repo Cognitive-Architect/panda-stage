@@ -107,6 +107,7 @@ import {
   adaptFlaXflDisplaySourceCooperatively,
   getFlaXflDirectChildren,
   currentFlaFrameBatch,
+  retainedFlaXflSlice,
   type FlaStaticSnapshotDisplaySourceExecution,
   type FlaStaticSnapshotDisplaySource,
 } from './fla-static-snapshot-display-list-adapter';
@@ -574,10 +575,17 @@ function parseShapeAt(block: string): ParsedShape {
   const batch = currentShapes();
   const existing = batch?.shapes.get(block);
   if (existing) return existing;
-  const shape = parseShapeBlock(block);
-  if (batch && !shape.issue && batch.chars + block.length <= 6 * 1024 * 1024 && batch.shapes.size < 8192) {
-    batch.shapes.set(block, shape);
-    batch.chars += block.length;
+  // Reuse the batch's exact source slice, including when the drawing is
+  // revisited in part-local coordinates. Distinct XML still pays in full.
+  const retained = batch && retainedFlaXflSlice(block);
+  const xml = retained ?? block;
+  const shape = parseShapeBlock(xml);
+  if (batch && !shape.issue && batch.shapes.size < 8192) {
+    const cost = retained === undefined ? xml.length : 0;
+    if (batch.chars + cost <= 6 * 1024 * 1024) {
+      batch.shapes.set(xml, shape);
+      batch.chars += cost;
+    }
   }
   return shape;
 }
@@ -2457,7 +2465,7 @@ export function stableRenderTargetId(bytes: Uint8Array, logicalTargetKey: string
   return renderTargetIdsForSource(bytes)(logicalTargetKey);
 }
 
-function renderTargetIdsForSource(bytes: Uint8Array) {
+export function renderTargetIdsForSource(bytes: Uint8Array) {
   const sourceDigest = crypto.createHash('sha256').update(bytes).update('\u0000', 'utf8');
   return (logicalKey: string) =>
     'fla-render-target-' + sourceDigest.copy().update(logicalKey, 'utf8').digest('hex');

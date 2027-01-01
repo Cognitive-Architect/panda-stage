@@ -1,10 +1,14 @@
-import { createFlaFrameCache } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
+import { createFlaFrameCache, getFlaXflDirectChildren } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
+import * as edges from '../../src/shared/fla-edge-decoder';
 import { deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildRenderableTargetCatalog,
   buildSvgForRenderTarget,
+  extractFlaGraphicShapeCoverage,
+  renderTargetIdsForSource,
+  stableRenderTargetId,
 } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../../src/main/services/fla-static-snapshot-media-resolver';
 import type { AnimationImportIR } from '../../src/shared/fla-import-api';
@@ -106,6 +110,38 @@ function mediaItem(width = 1, height = 1): AnimationImportIR['media'][number] {
 }
 
 describe('P0-C03 production target integration', () => {
+  it('reuses retained geometry beyond the standalone shape cache but never across batches (#2728)', () => {
+    const block = shape().replace('<DOMShape>', '<DOMShape>' + ' '.repeat(6 * 1024 * 1024));
+    const draw = (frameIndex: number) => extractFlaGraphicShapeCoverage({
+      shapeBlock: block, frameIndex, shapeId: 'part', renderTargetId: 'pose',
+    });
+    const decoder = vi.spyOn(edges, 'decodeFlaEdgeData');
+    try {
+      createFlaFrameCache()(() => {
+        getFlaXflDirectChildren(`<elements>${block}</elements>`, 'elements');
+        const first = draw(0);
+        expect(first).toHaveLength(1);
+        expect(draw(1)).toEqual(first);
+        expect(decoder).toHaveBeenCalledTimes(1);
+      });
+      createFlaFrameCache()(() => draw(0));
+      expect(decoder).toHaveBeenCalledTimes(2);
+    } finally {
+      decoder.mockRestore();
+    }
+  });
+
+  it('derives frame and part keys from one source snapshot without sharing a mutable digest (#2728)', () => {
+    const bytes = Buffer.from('actor');
+    const id = renderTargetIdsForSource(bytes);
+    const key = 'isolated-shape\u0000手';
+    const original = stableRenderTargetId(bytes, key);
+    expect(id('pose')).toBe(stableRenderTargetId(bytes, 'pose'));
+    bytes[0] = 0;
+    expect(id(key)).toBe(original);
+    expect(renderTargetIdsForSource(bytes)(key)).not.toBe(original);
+  });
+
   it('retains geometry across frames without reusing transforms, style changes or prior budget decisions', async () => {
     const bytes = await makeFla(shape(2, 3, 3, 4));
     const catalog = await buildRenderableTargetCatalog(bytes);

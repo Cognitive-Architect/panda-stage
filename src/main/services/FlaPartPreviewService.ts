@@ -99,6 +99,7 @@ import {
   planStaticScale9Placement,
   readFlaSourceFrameLabel,
   stableRenderTargetId,
+  renderTargetIdsForSource,
 } from './fla-static-snapshot-svg-builder';
 import {
   createFlaSelectedBitmapMediaLoader,
@@ -2116,8 +2117,8 @@ export class FlaPartPreviewService {
       ),
     );
     const frameCount = isSingleHeldSixtyFramePose ? 1 : rawFrameCount;
-    const renderTargetId = stableRenderTargetId(
-      source.bytes,
+    const targetIdFor = renderTargetIdsForSource(source.bytes);
+    const renderTargetId = targetIdFor(
       `graphic-symbol\u0000${descriptor.sourceLibraryItemName}\u0000${descriptor.userLabel}`,
     );
     // Resolve each authored frame before hydrating its exact bitmap instances
@@ -2468,7 +2469,7 @@ export class FlaPartPreviewService {
           if (!execution.shouldContinue()) return null;
           const renderedSubtree = buildSvgForResolvedDisplayList({
             displayList,
-            renderTargetId: stableRenderTargetId(source.bytes, renderTargetKey),
+            renderTargetId: targetIdFor(renderTargetKey),
             stageWidth: prepared.source.stageWidth,
             stageHeight: prepared.source.stageHeight,
             shapeBlocks: frameShapeBlocks,
@@ -2719,8 +2720,7 @@ export class FlaPartPreviewService {
               };
               const rendered = buildSvgForResolvedDisplayList({
                 displayList: shapeDisplayList,
-                renderTargetId: stableRenderTargetId(
-                  source.bytes,
+                renderTargetId: targetIdFor(
                   `shape-crop\u0000${node.shapeId}\u0000${node.sourceAddress ?? ''}`,
                 ),
                 stageWidth: prepared.source.stageWidth,
@@ -2829,7 +2829,7 @@ export class FlaPartPreviewService {
                       worldTransform: FLA_DISPLAY_LIST_IDENTITY_MATRIX, clipPaths: undefined,
                     }] }],
                   },
-                  renderTargetId: stableRenderTargetId(source.bytes, `isolated-shape\u0000${node.shapeId}`),
+                  renderTargetId: targetIdFor(`isolated-shape\u0000${node.shapeId}`),
                   stageWidth: prepared.source.stageWidth, stageHeight: prepared.source.stageHeight,
                   shapeBlocks: nodeShapeBlocks, resolveBitmapMedia: mediaLookup,
                 });
