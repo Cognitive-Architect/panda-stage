@@ -243,10 +243,11 @@ interface Pt {
 }
 
 /** Parses standard SVG path `d` syntax into absolute `M/L/Q/C/Z` commands. */
-export function parseSvgPathCommands(d: string): readonly FlaVectorPathCommand[] {
+export function parseSvgPathCommands(d: string, strict = false): readonly FlaVectorPathCommand[] {
   const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?/gu);
-  if (!tokens) return [];
+  if (!tokens || (strict && (!/^[Mm]/u.test(tokens[0]!) || /[^MLHVQCZmlhvqcz0-9Ee+.,\s-]/u.test(d)))) return [];
   const commands: FlaVectorPathCommand[] = [];
+  const invalid = () => strict ? [] : commands;
   let index = 0;
   let currentX = 0;
   let currentY = 0;
@@ -275,13 +276,13 @@ export function parseSvgPathCommands(d: string): readonly FlaVectorPathCommand[]
         continue;
       }
     }
-    if (!activeCommand) break;
+    if (!activeCommand) return invalid();
     const relative = activeCommand === activeCommand.toLowerCase();
     const op = activeCommand.toUpperCase();
     if (op === 'M' || op === 'L') {
       const x = nextNumber();
       const y = nextNumber();
-      if (x === null || y === null) break;
+      if (x === null || y === null) return invalid();
       const absX = relative ? currentX + x : x;
       const absY = relative ? currentY + y : y;
       commands.push({ type: op, x: absX, y: absY });
@@ -294,13 +295,13 @@ export function parseSvgPathCommands(d: string): readonly FlaVectorPathCommand[]
       }
     } else if (op === 'H') {
       const x = nextNumber();
-      if (x === null) break;
+      if (x === null) return invalid();
       const absX = relative ? currentX + x : x;
       commands.push({ type: 'L', x: absX, y: currentY });
       currentX = absX;
     } else if (op === 'V') {
       const y = nextNumber();
-      if (y === null) break;
+      if (y === null) return invalid();
       const absY = relative ? currentY + y : y;
       commands.push({ type: 'L', x: currentX, y: absY });
       currentY = absY;
@@ -309,7 +310,7 @@ export function parseSvgPathCommands(d: string): readonly FlaVectorPathCommand[]
       const cy = nextNumber();
       const x = nextNumber();
       const y = nextNumber();
-      if (cx === null || cy === null || x === null || y === null) break;
+      if (cx === null || cy === null || x === null || y === null) return invalid();
       const absCx = relative ? currentX + cx : cx;
       const absCy = relative ? currentY + cy : cy;
       const absX = relative ? currentX + x : x;
@@ -325,7 +326,7 @@ export function parseSvgPathCommands(d: string): readonly FlaVectorPathCommand[]
       const x = nextNumber();
       const y = nextNumber();
       if (c1x === null || c1y === null || c2x === null || c2y === null || x === null || y === null) {
-        break;
+        return invalid();
       }
       commands.push({
         type: 'C',
@@ -339,7 +340,7 @@ export function parseSvgPathCommands(d: string): readonly FlaVectorPathCommand[]
       currentX = relative ? currentX + x : x;
       currentY = relative ? currentY + y : y;
     } else {
-      break;
+      return invalid();
     }
   }
   return commands;
@@ -385,7 +386,7 @@ function readTagAttrs(tagText: string): ReadonlyMap<string, string> {
   return attrs;
 }
 
-function parseSvgTransformAttr(raw: string | undefined): AffineMatrix2D | null {
+export function parseSvgTransformAttr(raw: string | undefined): AffineMatrix2D | null {
   if (!raw) return null;
   let result: AffineMatrix2D | null = null;
   const opPattern = /(matrix|translate|scale)\s*\(([^)]+)\)/gu;
@@ -455,7 +456,7 @@ export function transformCommands(
   });
 }
 
-function splitSubpathContours(
+export function splitSubpathContours(
   commands: readonly FlaVectorPathCommand[],
 ): FlaVectorContour[] {
   const result: FlaVectorContour[] = [];

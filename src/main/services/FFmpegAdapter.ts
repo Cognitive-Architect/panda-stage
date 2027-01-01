@@ -566,7 +566,8 @@ export class FFmpegAdapter {
   async getResumeEncoderIdentity(): Promise<string | undefined> {
     // Limit disk reuse to a concrete installed executable, never an
     // ambiguous PATH lookup. File replacement selects a fresh checkpoint.
-    return this.installedIdentity(this.ffmpegPath, 'software-encoder-v2');
+    return this.installedIdentity(this.ffmpegPath, process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 === 'cavlc'
+      ? 'software-encoder-i420-cavlc-v1' : 'software-encoder-v2');
   }
 
   private readonly sessionEncoderId = randomUUID();
@@ -2700,13 +2701,16 @@ export class FFmpegAdapter {
 
   async encodeRawVideoStream(request: {
     rgb24?: boolean;
+    pixelFormat?: 'rgba' | 'rgb24' | 'yuv420p';
+    preset?: 'faster' | 'superfast';
+    cavlc?: boolean;
     outputPath: string; fps: number; frameCount: number; width: number; height: number;
     quality?: 'standard' | 'high' | 'compact'; videoBitrateKbps?: number; h264Encoder?: HardwareH264Encoder;
   }, input: Readable, signal?: AbortSignal): Promise<void> {
-    const { width, height, rgb24, ...encoding } = request;
+    const { width, height, rgb24, pixelFormat, ...encoding } = request;
     if (![width, height].every(size => Number.isInteger(size) && size >= 2 && size % 2 === 0) ||
         width * height * 4 > MAX_RAW_EXPORT_FRAME_BYTES) throw new Error('Unsupported RGBA video frame dimensions.');
-    return this.encodeVideoStream(encoding, input, signal, { width, height, rgb24 });
+    return this.encodeVideoStream(encoding, input, signal, { width, height, rgb24, pixelFormat });
   }
 
   /** Encode an already ordered, backpressured PNG stream into a task-owned staging file. */
@@ -2718,8 +2722,10 @@ export class FFmpegAdapter {
 
   async encodeIndependentMp4Segment(request: {
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact';
-    rawVideo?: { width: number; height: number; rgb24?: boolean };
+    rawVideo?: { width: number; height: number; rgb24?: boolean; pixelFormat?: 'rgba' | 'rgb24' | 'yuv420p' };
     videoBitrateKbps?: number;
+    preset?: 'faster' | 'superfast';
+    cavlc?: boolean;
     reordered?: boolean;
   }, input: Readable, signal: AbortSignal): Promise<void> {
     if (![8, 12, 15, 24, 25, 30, 48, 50, 60].includes(request.fps) || request.frameCount < 1 || request.frameCount > request.fps * 2 ||
@@ -3047,8 +3053,8 @@ export class FFmpegAdapter {
   }
 
   private async encodeVideoStream(request: {
-    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true; threads?: number;
-  }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number; rgb24?: boolean }): Promise<void> {
+    outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true; preset?: 'faster' | 'superfast'; cavlc?: boolean; threads?: number;
+  }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number; rgb24?: boolean; pixelFormat?: 'rgba' | 'rgb24' | 'yuv420p' }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
     const extension = path.extname(outputPath).toLowerCase();
     if (request.h264Encoder && (extension !== '.mp4' || !rawVideo ||
@@ -3079,16 +3085,19 @@ export class FFmpegAdapter {
     frameCount: number;
     gifLoop?: boolean;
     inputPipe?: boolean;
-    rawVideo?: { width: number; height: number; rgb24?: boolean };
+    rawVideo?: { width: number; height: number; rgb24?: boolean; pixelFormat?: 'rgba' | 'rgb24' | 'yuv420p' };
     videoBitrateKbps?: number;
     webmAlpha?: true;
     h264Encoder?: HardwareH264Encoder;
     quality?: 'standard' | 'high' | 'compact';
     independent?: true;
+    preset?: 'faster' | 'superfast';
+    cavlc?: boolean;
     reordered?: boolean;
     threads?: number;
   }, palettePath?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
+    const rawPixelFormat = request.rawVideo?.pixelFormat ?? (request.rawVideo?.rgb24 ? 'rgb24' : 'rgba');
     const input = [
       request.overwrite ? '-y' : '-n',
       '-hide_banner',
@@ -3097,7 +3106,7 @@ export class FFmpegAdapter {
       '-framerate',
       String(request.fps),
       ...(request.rawVideo
-        ? ['-f', 'rawvideo', '-pixel_format', request.rawVideo.rgb24 ? 'rgb24' : 'rgba', '-video_size', `${request.rawVideo.width}x${request.rawVideo.height}`, '-i', 'pipe:0']
+        ? ['-f', 'rawvideo', '-pixel_format', rawPixelFormat, '-video_size', `${request.rawVideo.width}x${request.rawVideo.height}`, '-i', 'pipe:0']
         : request.inputPipe
         ? ['-f', 'image2pipe', '-c:v', 'png', '-i', 'pipe:0']
         : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),
@@ -3120,10 +3129,14 @@ export class FFmpegAdapter {
       ];
     }
     const fixedPreset = request.independent && request.quality === 'standard' && request.videoBitrateKbps !== undefined;
+    const x264Preset = request.preset ?? (fixedPreset ? 'faster' : undefined);
+    const effectiveReordered = request.cavlc ? false : Boolean(request.reordered);
     // A short raw segment already has a bounded producer. Avoid a second
     // asynchronous queue at its tail. Keep rate-control lookahead unchanged.
-    const x264Params = fixedPreset && request.rawVideo
-      ? 'open-gop=0:scenecut=0:sync-lookahead=0' : 'open-gop=0:scenecut=0';
+    const x264Parts = ['open-gop=0', 'scenecut=0'];
+    if (request.cavlc) x264Parts.push('cabac=0', 'bframes=0');
+    if ((fixedPreset || request.cavlc) && request.rawVideo) x264Parts.push('sync-lookahead=0');
+    const x264Params = x264Parts.join(':');
     return [
       ...input,
       ...output,
@@ -3136,7 +3149,8 @@ export class FFmpegAdapter {
         '-tile-columns', '2',
         '-threads', String(request.threads ?? Math.min(8, Math.max(2, availableParallelism()))),
       ] : []),
-      ...(fixedPreset ? ['-preset', 'faster'] : []),
+      ...(!webm && !request.h264Encoder && request.cavlc ? ['-profile:v', 'baseline'] : []),
+      ...(!webm && !request.h264Encoder && x264Preset ? ['-preset', x264Preset] : []),
       ...(request.videoBitrateKbps !== undefined ? ['-b:v', String(request.videoBitrateKbps) + 'k'] : request.quality ? ['-crf', String(webm
         ? { high: 22, standard: 31, compact: 39 }[request.quality]
         : { high: 17, standard: 23, compact: 30 }[request.quality]),
@@ -3146,8 +3160,9 @@ export class FFmpegAdapter {
       ...(request.webmAlpha ? ['-auto-alt-ref', '0'] : []),
       '-r',
       String(request.fps),
-      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', request.reordered ? '3' : '0',
-        '-x264-params', x264Params, '-video_track_timescale', String(request.fps * 1000)] : []),
+      ...(request.independent ? ['-g', String(request.fps * 2), '-bf', effectiveReordered ? '3' : '0',
+        '-x264-params', x264Params, '-video_track_timescale', String(request.fps * 1000)]
+        : !webm && !request.h264Encoder && request.cavlc ? ['-bf', '0', '-x264-params', x264Params] : []),
       // Only the joined movie needs its index at the front. Avoid a second
       // pass over every private segment while the next input is waiting.
       ...(webm || request.independent ? [] : ['-movflags', '+faststart']),

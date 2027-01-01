@@ -44,13 +44,14 @@ export const FlaSourceIRSchema = z
     basename: z.string().trim().min(1).max(260),
     byteLength: z.number().int().nonnegative().max(FLA_IMPORT_LIMITS.maxSourceBytes),
     sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-    parser: z
-      .object({
+    parser: z.union([
+      z.strictObject({
         package: z.literal(FLA_PARSER_PACKAGE),
         entrypoint: z.literal(FLA_PARSER_ENTRYPOINT),
         commit: z.literal(FLA_PARSER_COMMIT),
-      })
-      .strict(),
+      }),
+      z.strictObject({ package: z.literal('saxes'), entrypoint: z.literal('parseFlaStructureSinglePass') }),
+    ]),
   })
   .strict();
 
@@ -302,6 +303,8 @@ export const FlaInspectionIRSchema = AnimationImportIRSchema.extend({
 export const FlaStructureIRSchema = AnimationImportIRSchema.extend({
   media: z.array(FlaBitmapMetadataIRSchema).max(FLA_IMPORT_LIMITS.maxMediaCount),
 });
+
+export type FlaStructureIR = z.infer<typeof FlaStructureIRSchema>;
 
 export const FlaImportErrorSchema = z
   .object({

@@ -1,5 +1,6 @@
+import { encoderFailure, openVideoEncoder } from './encoder-track-policy';
 import type { CameraView, Project, Shot } from '../domain';
-import { createMotionRaster, MOTION_RASTER_BYTES } from './motion-raster';
+import { createMotionRaster, motionRasterBudget } from './motion-raster';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
@@ -129,6 +130,10 @@ export type DirectBatchWorkerOutMessage =
       readonly discardedPass?: ExportEncodedVideoBatchSegment['discardedPass'];
       readonly paintMs: number;
       readonly encodeMs: number;
+      readonly conversionMs: number;
+      readonly backpressureMs: number;
+      readonly flushMs: number;
+      readonly pskipSupported?: boolean;
       readonly chunks: Uint8Array<ArrayBuffer>;
       readonly chunkSizes: number[];
       readonly chunkFlags: number[];
@@ -270,6 +275,9 @@ async function runVideoEncoderPass(
   paintedFrames: number;
   paintMs: number;
   encodeMs: number;
+  conversionMs: number;
+  backpressureMs: number;
+  flushMs: number;
 }> {
   const canvas = ensureSurface(cfg.width, cfg.height);
   const encodedChunks: Uint8Array[] = [];
@@ -281,7 +289,7 @@ async function runVideoEncoderPass(
   let lastChunkTimestampUs = Number.NEGATIVE_INFINITY;
   let hasTimestampReordering = false;
 
-  const encoder = new VideoEncoder({
+  const encoder = openVideoEncoder({
     output: (chunk, metadata) => {
       if (metadata?.decoderConfig?.description) {
         const desc = metadata.decoderConfig.description;
@@ -327,13 +335,14 @@ async function runVideoEncoderPass(
     latencyMode: 'realtime',
     avc: { format: 'avc' },
   };
-  encoder.configure(encoderConfig);
 
   const frameDurationUs = Math.round(1_000_000 / cfg.fps);
   let encodedIndex = 0;
   let paintedFrames = 0;
   let paintMs = 0;
   let encodeMs = 0;
+  let conversionMs = 0;
+  let backpressureMs = 0;
 
   // Keep only pictures referenced by a later non-adjacent run and restrict
   // retained GPU snapshots to the existing per-worker raw-frame byte budget.
@@ -358,17 +367,29 @@ async function runVideoEncoderPass(
   if (!cacheBackground) painter.clearBackground();
 
   // Prefer complete snapshots over the optional moving-camera scratch space.
-  const moving = !stationary && runs.length > 2 && !cfg.hardwareAccelerated;
+  // Enable direct motion raster on both software and hardware-hinted tracks (#2729).
+  const moving = !stationary && runs.length > 2;
   const bytesPerFrame = cfg.width * cfg.height * 4;
   const budget = MAX_RAW_EXPORT_FRAME_BYTES - (cacheBackground ? bytesPerFrame : 0);
-  if (repeated * bytesPerFrame + MOTION_RASTER_BYTES > budget) motionRaster = undefined;
+  const scratch = budget - repeated * bytesPerFrame;
+  const rasterBytes = motionRasterBudget(cfg.width, cfg.height);
+  if (scratch < rasterBytes) motionRaster = undefined;
   else if (moving) motionRaster ??= createMotionRaster(cfg.width, cfg.height);
   let raster = moving ? motionRaster : undefined;
   raster?.startSegment();
-  const maxRetained = Math.floor((budget - (motionRaster?.byteLength ?? 0)) / bytesPerFrame);
-  const context = raster && canvas.getContext('2d');
+  const freeBytes = budget - (motionRaster ? rasterBytes : 0);
+  let motionScene: ReturnType<DirectStagePainter['prepareMotionScene']>;
   let localFrame: VideoFrame | undefined;
   try {
+    try { encoder.configure(encoderConfig); }
+    catch (error) { throw encoderFailure(error); }
+    if (moving) {
+      const prepareT0 = performance.now();
+      motionScene = painter.prepareMotionScene(runs, freeBytes - repeated * bytesPerFrame);
+      paintMs += performance.now() - prepareT0;
+    }
+    const maxRetained = Math.floor((freeBytes - (motionScene?.byteLength ?? 0)) / bytesPerFrame);
+    const context = raster && canvas.getContext('2d');
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
       const run = runs[i]!;
@@ -382,6 +403,7 @@ async function runVideoEncoderPass(
         const paintT0 = performance.now();
         const options = {
           cacheBackground,
+          motionScene,
           camera: run.camera,
           directOutput: currentViewport,
           solidClear: currentSolidClear,
@@ -392,9 +414,31 @@ async function runVideoEncoderPass(
         if (raster && context) {
           try {
             if (painter.tryPaintBitmaps(context, run.model, options, raster)) {
-              localFrame = new VideoFrame(raster.pixels, {
-                format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
-              });
+              const isHd = cfg.width >= 1280 || cfg.height >= 720;
+              const conversionStart = performance.now();
+              const i420 = raster.toI420(isHd ? 'bt709' : 'bt601');
+              conversionMs += performance.now() - conversionStart;
+              if (i420) {
+                try {
+                  localFrame = new VideoFrame(i420, {
+                    format: 'I420',
+                    codedWidth: cfg.width,
+                    codedHeight: cfg.height,
+                    timestamp: 0,
+                    colorSpace: isHd
+                      ? { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false }
+                      : { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false },
+                  });
+                } catch {
+                  localFrame = new VideoFrame(raster.pixels, {
+                    format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
+                  });
+                }
+              } else {
+                localFrame = new VideoFrame(raster.pixels, {
+                  format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
+                });
+              }
             }
           } catch { raster = undefined; }
         }
@@ -413,7 +457,11 @@ async function runVideoEncoderPass(
       const submitCopies = usePSkip ? 1 : run.repeatCount;
       for (let copy = 0; copy < submitCopies; copy++) {
         if (cancelledJobId === jobId || encodeError) break;
-        await waitEncoderBackpressure(encoder);
+        if (encoder.encodeQueueSize >= 8) {
+          const waiting = performance.now();
+          await waitEncoderBackpressure(encoder);
+          backpressureMs += performance.now() - waiting;
+        }
         const encT0 = performance.now();
         const vf = new VideoFrame(retainedFrame ?? localFrame ?? canvas, {
           timestamp: Math.round((encodedIndex * 1_000_000) / cfg.fps),
@@ -421,6 +469,8 @@ async function runVideoEncoderPass(
         });
         try {
           encoder.encode(vf, { keyFrame: encodedIndex === 0 });
+        } catch (error) {
+          throw encoderFailure(error);
         } finally {
           vf.close();
         }
@@ -440,18 +490,19 @@ async function runVideoEncoderPass(
       throw new Error('Batch video encoding cancelled.');
     }
     const flushT0 = performance.now();
-    await encoder.flush();
-    encodeMs += performance.now() - flushT0;
-    if (encodeError) throw encodeError;
+    await encoder.flush().catch(error => { throw encoderFailure(error); });
+    const flushMs = performance.now() - flushT0;
+    encodeMs += flushMs;
+    if (encodeError) throw encoderFailure(encodeError);
     if (hasTimestampReordering) {
       throw Object.assign(
         new Error('WebCodecs VideoEncoder emitted out-of-order B-frame timestamps.'),
         { fallbackReason: 'b-frame-reordering' },
       );
     }
-    if (!avcC) throw new Error('WebCodecs VideoEncoder did not emit avcC decoderConfig.');
+    if (!avcC) throw encoderFailure('WebCodecs VideoEncoder did not emit avcC decoderConfig.');
     if (encodedChunks.length !== chunkRepeatCounts.length) {
-      throw new Error(
+      throw encoderFailure(
         `WebCodecs chunk count mismatch: emitted ${encodedChunks.length} vs expected ${chunkRepeatCounts.length}.`,
       );
     }
@@ -462,10 +513,11 @@ async function runVideoEncoderPass(
       chunkFlags,
       chunkRepeatCounts,
       paintedFrames,
-      paintMs,
-      encodeMs,
+      paintMs: Math.max(0, paintMs - conversionMs),
+      encodeMs, conversionMs, backpressureMs, flushMs,
     };
   } finally {
+    motionScene?.dispose();
     localFrame?.close();
     for (const frame of retained.values()) frame.close();
     try {
@@ -631,6 +683,9 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         }))));
       } catch { expands = false; }
     }
+    const discarded = tryPSkip && !expands ? {
+      conversionMs: pass.conversionMs, backpressureMs: pass.backpressureMs, flushMs: pass.flushMs,
+    } : undefined;
     let discardedPass: ExportEncodedVideoBatchSegment['discardedPass'];
     if (tryPSkip && !expands) {
       discardedPass = { paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
@@ -651,6 +706,10 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       ...(discardedPass && { discardedPass }),
       paintMs: pass.paintMs + (discardedPass?.paintMs ?? 0),
       encodeMs: pass.encodeMs + (discardedPass?.encodeMs ?? 0),
+      conversionMs: pass.conversionMs + (discarded?.conversionMs ?? 0),
+      backpressureMs: pass.backpressureMs + (discarded?.backpressureMs ?? 0),
+      flushMs: pass.flushMs + (discarded?.flushMs ?? 0),
+      ...(tryPSkip ? { pskipSupported: expands } : !avccSupportsPSkip ? { pskipSupported: false } : {}),
       chunks: packedChunks,
       chunkSizes: pass.chunkSizes,
       chunkFlags: pass.chunkFlags,

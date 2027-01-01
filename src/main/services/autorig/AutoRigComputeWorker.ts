@@ -18,6 +18,9 @@ function ownedBuffers(result: unknown): ArrayBuffer[] {
 
 parentPort?.on('message', async ({ kind, args }: { kind: keyof typeof compute; args: unknown[] }) => {
   try {
+    if (kind === 'fla-structure') {
+      args[2] = () => parentPort!.postMessage({ progress: true });
+    }
     const result = await Reflect.apply(compute[kind], undefined, args);
     parentPort!.postMessage({ ok: true, result }, ownedBuffers(result));
   } catch (error) {

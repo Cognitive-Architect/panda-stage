@@ -13,7 +13,7 @@ import { readClipOnset } from '../features/dialogue/clipOnset';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import { verifyCurrentAudioPins } from './desktopAutomationDialogueSplice';
+import { verifyCurrentAudioPins } from '../features/dialogue/verifyCurrentAudioPins';
 
 type NativeAudio = Pick<PandaStageBridge['assets'], 'readAudio' | 'analyzeMouthPoses' | 'cancelMouthPoseAnalysis' | 'analyzeDialogueSilence'>;
 export type ScriptLineSubtitleOpening = 'keep' | 'onset';

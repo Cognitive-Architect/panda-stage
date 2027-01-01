@@ -26,14 +26,57 @@ export interface DirectPaintFrameOptions {
   readonly camera?: CameraView | null;
   readonly solidClear?: boolean;
   readonly cacheBackground?: boolean;
+  readonly motionScene?: MotionScene;
   readonly backgroundColor?: string;
   readonly pixelRatio?: number;
+  /** Session-only preview vector/effect raster scale (<1 during heavy playback; ignored for directOutput). */
+  readonly previewRasterScale?: number;
   readonly showStageLabel?: boolean;
   readonly directOutput?: DirectExportViewport | null;
   readonly captions?: readonly ActiveSubtitleCaption[];
   readonly captionArea?: CaptionArea;
   readonly defaultAnchorY?: number;
   readonly occlusionSplit?: CharacterPropOcclusionSplit | null;
+}
+
+interface MotionPlane extends VisualLocalRect {
+  readonly context: OffscreenCanvasRenderingContext2D;
+  readonly count: number;
+}
+
+interface MotionScene {
+  get(layer: StageRenderLayer): MotionPlane | undefined;
+  readonly byteLength: number;
+  dispose(): void;
+}
+
+function plainBitmapPart(layer: StageRenderLayer) {
+  const { render, parts, visual } = layer;
+  const part = parts[0];
+  if (!render.visible || render.opacity !== 1 || visual?.kind !== 'ordinary-image' ||
+      layer.coverageMask || layer.visualEffects || visual.compositionCrop || visual.headGroup ||
+      layer.historyGroups?.length || !part || parts.length !== 1 || !part.render.visible || part.render.opacity !== 1 ||
+      part.bitmapSkin || part.flaGraphic || part.nestedGroup || part.compositionClips?.length || part.particleBatch ||
+      resolvePinWarpDrawPlan(layer, visual, { isBackground: render.isBackground }).kind !== 'plain') return;
+  return part;
+}
+
+// Compare the evaluated world geometry, never rounded screen coordinates. A
+// moving mouth, a depth change or an intervening prop splits the static run.
+function worldBitmap(layer: StageRenderLayer) {
+  if (layer.effectiveCameraSpace === 'screen' || layer.parentSpace) return;
+  const part = plainBitmapPart(layer);
+  if (!part) return;
+  const root = layer.render, local = part.render;
+  if (root.rotationDeg || root.skewX || root.skewY || local.rotationDeg || local.skewX || local.skewY ||
+      root.scaleX <= 0 || root.scaleY <= 0 || local.scaleX <= 0 || local.scaleY <= 0) return;
+  const bg = root.isBackground;
+  const x = root.x + root.scaleX * (bg ? -root.offsetX : local.x - local.offsetX * local.scaleX);
+  const y = root.y + root.scaleY * (bg ? -root.offsetY : local.y - local.offsetY * local.scaleY);
+  const width = root.scaleX * (bg ? root.width : local.scaleX * local.width);
+  const height = root.scaleY * (bg ? root.height : local.scaleY * local.height);
+  if (!(width > 0 && height > 0 && Number.isFinite(x + y + width + height))) return;
+  return { assetId: part.asset.id, depth: layer.effectiveDepth ?? 0, bg, x, y, width, height };
 }
 
 interface KonvaTransformLike {
@@ -119,8 +162,12 @@ function buildSinglePartRunKey(part: StageRenderPart): string {
   ]);
 }
 
-function quantizeTargetCacheScale(effectiveScale: number): number {
-  if (!Number.isFinite(effectiveScale) || effectiveScale <= 1.05) return 1;
+function quantizeTargetCacheScale(effectiveScale: number, allowSubUnity = false): number {
+  if (!Number.isFinite(effectiveScale)) return 1;
+  if (allowSubUnity && effectiveScale < 1) {
+    return Math.max(0.5, Math.ceil(effectiveScale * 4) / 4);
+  }
+  if (effectiveScale <= 1.05) return 1;
   return Math.min(4, Math.ceil(effectiveScale * 4) / 4);
 }
 
@@ -468,6 +515,92 @@ export class DirectStagePainter {
     );
   }
 
+  /** Bake adjacent, stationary bitmaps once in world space. Sources stay
+   * at native resolution and dynamic layers keep their exact
+   * place in the stack. A plan belongs only to these frozen worker models. */
+  prepareMotionScene(
+    runs: readonly { model: StageRenderModel; occlusionSplit?: CharacterPropOcclusionSplit | null }[],
+    budget: number,
+  ): MotionScene | undefined {
+    const first = runs[0]?.model;
+    if (!first || runs.length < 2 || !(budget > 0) || runs.some(({ occlusionSplit: split }) =>
+      split?.frontOverlaysAfterPropId.size || split?.hiddenPartIdsByCharacterId.size)) return;
+    const stable = first.layers.map((layer, index) => {
+      const tile = worldBitmap(layer);
+      if (!tile) return;
+      const image = this.imagesByAssetId.get(tile.assetId)?.image;
+      if (!image || !('width' in image) || typeof image.width !== 'number' || typeof image.height !== 'number' ||
+          !(image.width > 0 && image.height > 0)) return;
+      for (const { model } of runs) {
+        const item = model.layers[index];
+        if (!item || item.id !== layer.id) return;
+        const other = worldBitmap(item);
+        if (!other || other.bg !== tile.bg || other.depth !== tile.depth || other.assetId !== tile.assetId ||
+            other.x !== tile.x || other.y !== tile.y || other.width !== tile.width || other.height !== tile.height) return;
+      }
+      return { ...tile, image, sx: image.width / tile.width, sy: image.height / tile.height };
+    });
+    const planes = new Map<StageRenderLayer, MotionPlane>();
+    const surfaces: OffscreenCanvas[] = [];
+    let byteLength = 0;
+    for (let index = 0; index < stable.length;) {
+      const start = index++;
+      const head = stable[start];
+      if (!head) continue;
+      const tiles = [head];
+      let sx = head.sx, sy = head.sy;
+      let x = head.x, y = head.y, right = x + head.width, bottom = y + head.height;
+      while (index < stable.length) {
+        const tile = stable[index];
+        if (!tile || tile.bg || tile.depth !== head.depth || tile.sx !== head.sx || tile.sy !== head.sy) break;
+        // Odd/even sprite widths can separate pixel centres by half a
+        // texel. Double only that axis, retaining every original sample.
+        const dx = (tile.x - head.x) * head.sx, dy = (tile.y - head.y) * head.sy;
+        if (!Number.isInteger(dx * 2) || !Number.isInteger(dy * 2)) break;
+        // The raster verifies full, opaque coverage of its first bitmap.
+        // Do not extend or resample the original backdrop to fit a sprite.
+        if (head.bg && (!Number.isInteger(dx) || !Number.isInteger(dy) || tile.x < x || tile.y < y ||
+            tile.x + tile.width > right || tile.y + tile.height > bottom)) break;
+        if (!Number.isInteger(dx)) sx = 2 * head.sx;
+        if (!Number.isInteger(dy)) sy = 2 * head.sy;
+        x = Math.min(x, tile.x);
+        y = Math.min(y, tile.y);
+        right = Math.max(right, tile.x + tile.width);
+        bottom = Math.max(bottom, tile.y + tile.height);
+        tiles.push(tile);
+        index++;
+      }
+      if (tiles.length < 2) continue;
+      if (sx !== head.sx) x -= 0.5 / sx;
+      if (sy !== head.sy) y -= 0.5 / sy;
+      const w = Math.ceil((right - x) * sx), h = Math.ceil((bottom - y) * sy);
+      if (!(w >= 2 && h >= 2 && w * h * 4 <= budget - byteLength)) continue;
+      try {
+        const canvas = new OffscreenCanvas(w, h);
+        const local = canvas.getContext('2d', { willReadFrequently: true });
+        if (!local) continue;
+        for (const tile of tiles) local.drawImage(tile.image,
+          (tile.x - x) * sx, (tile.y - y) * sy, tile.width * sx, tile.height * sy);
+        if (local.isContextLost?.()) continue;
+        const plane = { context: local, count: tiles.length, x, y, width: w / sx, height: h / sy };
+        for (const { model } of runs) planes.set(model.layers[start]!, plane);
+        surfaces.push(canvas);
+        byteLength += w * h * 4;
+      } catch { /* Allocation unavailable: keep painting the original layers. */ }
+    }
+    if (surfaces.length) return {
+      byteLength,
+      get(layer) {
+        const plane = planes.get(layer);
+        return plane?.context.isContextLost?.() ? undefined : plane;
+      },
+      dispose() {
+        planes.clear();
+        for (const canvas of surfaces) canvas.width = canvas.height = 1;
+      },
+    };
+  }
+
   /** Feed plain bitmap layers to the software encoder in existing stage order.
    * Return false for the entire frame if any layer needs normal canvas drawing. */
   tryPaintBitmaps(
@@ -481,27 +614,30 @@ export class DirectStagePainter {
         Math.abs(view.scale * model.width - view.width) > 1e-6 ||
         Math.abs(view.scale * model.height - view.height) > 1e-6) return false;
 
-    // A rotated or layered foreground needs the full canvas. Resolve the
-    // whole stack before spending any time rasterizing its background.
+    // Resolve the whole stack before spending time rasterizing the background.
     const images: Parameters<typeof target.draw>[] = [];
-    for (const layer of model.layers) {
-      const { render, parts, visual } = layer;
+    for (let i = 0; i < model.layers.length; i++) {
+      const layer = model.layers[i]!;
+      const { render } = layer;
       if (!render.visible || render.opacity <= 0) continue;
-      const part = parts[0];
+      const part = plainBitmapPart(layer);
       const first = images.length === 0;
-      if (render.opacity !== 1 || render.isBackground !== first || visual?.kind !== 'ordinary-image' ||
-          layer.coverageMask || layer.visualEffects || visual.compositionCrop || visual.headGroup ||
-          !part || parts.length !== 1 || !part.render.visible || part.render.opacity !== 1 ||
-          part.bitmapSkin || part.flaGraphic ||
-          resolvePinWarpDrawPlan(layer, visual, { isBackground: first }).kind !== 'plain') return false;
-      const image = this.imagesByAssetId.get(part.asset.id)?.image;
+      if (!part || render.isBackground !== first) return false;
+      const plane = options.motionScene?.get(layer);
+      const image = plane?.context.canvas ?? this.imagesByAssetId.get(part.asset.id)?.image;
       const projection = resolveLayerCameraTransform(layer, options.camera ?? undefined, model.width, model.height);
       if (!image || !projection) return false;
       ctx.setTransform(view.scale, 0, 0, view.scale, 0, 0);
-      applyLayerTransform(ctx, projection, layer);
-      if (!first) applyKonvaTransform(ctx, part.render);
+      if (plane) {
+        applyKonvaTransform(ctx, projection);
+        ctx.translate(plane.x, plane.y);
+        i += plane.count - 1;
+      } else {
+        applyLayerTransform(ctx, projection, layer);
+        if (!first) applyKonvaTransform(ctx, part.render);
+      }
       const { a, b, c, d, e, f } = ctx.getTransform();
-      const bounds = first ? render : part.render;
+      const bounds = plane ?? (first ? render : part.render);
       if (b || c || a <= 0 || d <= 0) return false;
       images.push([image, e, f, a * bounds.width, d * bounds.height, first]);
     }
@@ -570,12 +706,42 @@ export class DirectStagePainter {
       ctx.fillRect(0, 0, model.width, model.height);
     }
     const occlusionSplit = options.occlusionSplit ?? null;
+    const previewRasterScale =
+      !directOutput &&
+      options.previewRasterScale !== undefined &&
+      Number.isFinite(options.previewRasterScale) &&
+      options.previewRasterScale > 0 &&
+      options.previewRasterScale < 1
+        ? options.previewRasterScale
+        : 1;
     const layerById = occlusionSplit && occlusionSplit.frontOverlaysAfterPropId.size > 0
       ? new Map(model.layers.map((item) => [item.id, item]))
       : null;
-    for (const layer of model.layers) {
+    for (let i = 0; i < model.layers.length; i++) {
+      const layer = model.layers[i]!;
+      const plane = options.motionScene?.get(layer);
+      if (plane) {
+        const projection = resolveLayerCameraTransform(layer, options.camera ?? undefined, model.width, model.height);
+        if (projection) {
+          ctx.save();
+          applyKonvaTransform(ctx, projection);
+          ctx.drawImage(plane.context.canvas, plane.x, plane.y, plane.width, plane.height);
+          ctx.restore();
+        }
+        i += plane.count - 1;
+        continue;
+      }
       const hiddenPartIds = occlusionSplit?.hiddenPartIdsByCharacterId.get(layer.id);
-      this.paintLayer(ctx, layer, model, options.camera ?? null, hiddenPartIds, undefined, options.cacheBackground);
+      this.paintLayer(
+        ctx,
+        layer,
+        model,
+        options.camera ?? null,
+        hiddenPartIds,
+        undefined,
+        options.cacheBackground,
+        previewRasterScale,
+      );
       const frontOverlays = occlusionSplit?.frontOverlaysAfterPropId.get(layer.id);
       if (frontOverlays && layerById) {
         for (const overlay of frontOverlays) {
@@ -592,6 +758,8 @@ export class DirectStagePainter {
             options.camera ?? null,
             undefined,
             `${charLayer.id}:thumb-front:${layer.id}`,
+            false,
+            previewRasterScale,
           );
         }
       }
@@ -663,6 +831,7 @@ export class DirectStagePainter {
     hiddenPartIds?: ReadonlySet<string>,
     cacheLayerIdOverride?: string,
     cacheBackground = false,
+    previewRasterScale = 1,
   ): void {
     const render = layer.render;
     if (!render.visible || render.opacity <= 0) return;
@@ -705,7 +874,10 @@ export class DirectStagePainter {
       Math.abs(projection.scaleX ?? 1) * Math.abs(render.scaleX),
       Math.abs(projection.scaleY ?? 1) * Math.abs(render.scaleY),
     );
-    const targetCacheScale = quantizeTargetCacheScale(effectiveScale);
+    const targetCacheScale = quantizeTargetCacheScale(
+      effectiveScale * previewRasterScale,
+      previewRasterScale < 1,
+    );
 
     const structuredVisual = layer.visual.flaGraphic;
     if (structuredVisual) {
@@ -737,7 +909,7 @@ export class DirectStagePainter {
               ctx.restore();
               return;
             }
-            const cacheKey = buildLocalEffectsCacheKey(layer, null);
+            const cacheKey = `s${targetCacheScale}:${buildLocalEffectsCacheKey(layer, null)}`;
             const cached = this.effectsPool.renderAndCacheLocal(cacheKey, rendered.rect, fx, (localCtx) => {
               localCtx.drawImage(
                 rendered.canvas,
@@ -746,7 +918,7 @@ export class DirectStagePainter {
                 rendered.rect.width,
                 rendered.rect.height,
               );
-            });
+            }, targetCacheScale);
             if (cached) {
               ctx.globalAlpha *= render.opacity;
               if (fx.blend && fx.blend !== 'normal') {

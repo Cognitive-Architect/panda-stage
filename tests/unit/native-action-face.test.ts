@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { prepareNativeActionLayers } from '../../src/domain/selectors/nativeActionLayers';
 import { nativeFaceRegion } from '../../src/domain/selectors/nativeFaceRegion';
 import { nativeActionFace, nativeActionFaceFromVisual } from '../../src/domain/selectors/nativeActionFace';
 import { evaluateFlaGraphicVisual } from '../../src/domain/evaluate-fla-graphic';
@@ -24,6 +25,21 @@ function frame(name: string, ...nodes: FlaGraphicStructureNode[]): FlaGraphicStr
 }
 
 describe('native action face placement', () => {
+  it('retains a moving hand between foreground runs and reuses only the same pose', () => {
+    const project = graphicFaceProject();
+    const definition = project.animations.find(isFlaGraphicDefinition)!;
+    const pose = frame('身体', shape('body'));
+    for (const name of ['底稿', '刘海', '抬手', '斗笠']) pose.layers.push({ name, nodes: [shape(name)] });
+    definition.structure!.frames[0] = pose;
+    const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' })!;
+    const prepared = prepareNativeActionLayers(visual, ['底稿'])!;
+    expect(prepared.counts).toEqual({ backStaticCount: 1, dynamicCount: 2, frontOccluderCount: 2 });
+    expect(prepared.front.map(run => run.layers?.map(layer => layer.name))).toEqual([['刘海'], ['抬手'], ['斗笠']]);
+    expect(prepareNativeActionLayers(visual, ['底稿'])).toBe(prepared);
+    const turned = { ...visual, layers: visual.layers!.filter(row => row.name !== '抬手') };
+    expect(prepareNativeActionLayers(turned, ['底稿'])?.counts.dynamicCount).toBe(1);
+  });
+
   it('fits the uncovered profile in face space before applying rotation, mirror and viewBox once', () => {
     const project = graphicFaceProject();
     const definition = project.animations.find(isFlaGraphicDefinition)!;

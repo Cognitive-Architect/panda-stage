@@ -5,6 +5,7 @@ import { applyMouthPoseDraft, selectMouthPoseGeneration } from '../../domain/ser
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { dialogueReceipt } from './desktopAutomationAudio';
+import { verifyCurrentAudioPins } from '../features/dialogue/verifyCurrentAudioPins';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 
 type Command = Extract<DesktopAutomationRendererRequest['command'], { name: 'dialogue.voice.splice.analyze' }>;
@@ -63,22 +64,6 @@ type Operation =
   | { kind: 'restore'; shotId: string; dialogueId: string }
   | { kind: 'original'; shotId: string; dialogueId: string };
 type NativeAudioReader = Pick<PandaStageBridge['assets'], 'readAudio'>;
-
-/** Check only named pinned recording bytes through the formal Main reader. */
-export async function verifyCurrentAudioPins(snapshot: EditorProjectSnapshot,
-  pins: readonly { assetId: string; sha256?: string }[], media: NativeAudioReader, live: () => boolean) {
-  const distinct = [...new Map(pins.map(row => [JSON.stringify([row.assetId, row.sha256]), row])).values()];
-  for (const pin of distinct) {
-    if (!live()) throw new Error('工程或会话已经改变。');
-    const row = snapshot.project.assets.find(asset => asset.id === pin.assetId);
-    if (!pin.sha256 || row?.kind !== 'audio' || row.sha256 !== pin.sha256) throw new Error('录音版本不符，不改写工程。');
-    editorProjectStore.assertAssetNotDeleting(pin.assetId);
-    const verified = await media.readAudio({ projectRoot: snapshot.projectRoot, assetId: pin.assetId, sha256: pin.sha256 });
-    if (!verified.ok || verified.assetId !== pin.assetId) throw new Error(`录音“${row.name}”已缺失、变动或无法核验，不改写工程。`);
-  }
-  if (!live()) throw new Error('素材核验后工程已改变，不改写工程。');
-  for (const pin of distinct) editorProjectStore.assertAssetNotDeleting(pin.assetId);
-}
 
 /** Shared physical-media gate for GUI and Agent. Official Main reader checks
  * project path, exact current asset UUID/hash, bytes, signature and stability. */

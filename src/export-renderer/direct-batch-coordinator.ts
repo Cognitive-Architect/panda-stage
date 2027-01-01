@@ -16,6 +16,7 @@ import type {
   DirectBatchWorkerOutMessage,
 } from './direct-batch.worker';
 import { rasterizeSvg } from '../renderer/stage/direct-painter/rasterizeSvg';
+import { encoderFailure, openVideoEncoder, EncoderTrackPolicy, type WebCodecsH264Candidate } from './encoder-track-policy';
 
 type AvcVideoEncoderConfig = VideoEncoderConfig & {
   avc?: { format: 'avc' | 'annexb' };
@@ -23,29 +24,46 @@ type AvcVideoEncoderConfig = VideoEncoderConfig & {
 
 const MAX_BATCH_WORKERS = 8;
 
+let cachedGpuRendererToken: string | undefined;
+
+function probeGpuRendererToken(): string {
+  if (cachedGpuRendererToken !== undefined) return cachedGpuRendererToken;
+  try {
+    if (typeof OffscreenCanvas !== 'undefined') {
+      const probe = new OffscreenCanvas(1, 1);
+      const gl = probe.getContext('webgl') ?? probe.getContext('webgl2');
+      if (gl) {
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        if (ext) {
+          const vendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? '');
+          const renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '');
+          cachedGpuRendererToken = `${vendor}/${renderer}`;
+          return cachedGpuRendererToken;
+        }
+      }
+    }
+  } catch {
+    // Headless / test environments without WebGL cleanly omit GPU token.
+  }
+  cachedGpuRendererToken = 'no-webgl';
+  return cachedGpuRendererToken;
+}
+
+function currentEnvironmentFingerprint(): string {
+  if (typeof navigator === 'undefined') return 'node-default';
+  return `${navigator.userAgent}|cores:${navigator.hardwareConcurrency ?? 0}|gpu:${probeGpuRendererToken()}`;
+}
+
 async function selectWebCodecsH264Config(
   width: number,
   height: number,
   fps: number,
   bitrateKbps: number,
+  candidates: readonly WebCodecsH264Candidate[],
 ): Promise<DirectBatchWorkerEncoderConfig | null> {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
   }
-  const level = selectH264LevelHex(width, height, fps);
-  const candidates: Array<{
-    codec: string;
-    hardwareAcceleration: 'prefer-hardware' | 'no-preference';
-    hardwareAccelerated: boolean;
-  }> = [
-    { codec: `avc1.6400${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    { codec: `avc1.4D00${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    { codec: `avc1.4200${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
-    // Prefer CAVLC-guaranteed Baseline ahead of High on software OpenH264 so
-    // H.264 P-Skip succeeds on the very first GOP with zero discarded passes.
-    { codec: `avc1.4200${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
-    { codec: `avc1.6400${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
-  ];
 
   for (const c of candidates) {
     const cfg: AvcVideoEncoderConfig = {
@@ -110,12 +128,15 @@ export class DirectBatchCoordinator {
     jobId: string;
     requestId: string;
     pool: Set<Worker>;
+    trackKey: string;
+    encoderConfig: DirectBatchWorkerEncoderConfig;
     project: NonNullable<ExportEncodeVideoBatchRequest['project']>;
     workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }>;
     rawMediaByAsset: Map<string, { mimeType: string; bytes: Uint8Array }>;
     workerMediaByAsset: Map<string, { assetId: string; mimeType: string; bytes: Uint8Array }>;
   };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
+  private readonly trackPolicy = new EncoderTrackPolicy();
   private activeJobId: string | null = null;
   private cancelledJobs = new Set<string>();
   private serialChain: Promise<void> = Promise.resolve();
@@ -179,17 +200,28 @@ export class DirectBatchCoordinator {
       return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
     }
 
-    const cacheKey = `${renderSettings.width}x${renderSettings.height}@${renderSettings.fps}:${bitrateKbps}`;
-    let encoderConfig = this.configCache.get(cacheKey);
-    if (encoderConfig === undefined) {
-      encoderConfig = await selectWebCodecsH264Config(
-        renderSettings.width,
-        renderSettings.height,
-        renderSettings.fps,
-        bitrateKbps,
+    const profileKey = `${renderSettings.width}x${renderSettings.height}@${renderSettings.fps}:${bitrateKbps}`;
+    const envFingerprint = currentEnvironmentFingerprint();
+    const level = selectH264LevelHex(renderSettings.width, renderSettings.height, renderSettings.fps);
+    const previous = this.videoPool;
+    const trackKey = `${envFingerprint}|${profileKey}`;
+    const chooseTrack = async () => {
+      // Performance evidence affects the next job. A frozen output must use the
+      // same configuration on resident workers, new workers and serial repairs.
+      const disabled = this.trackPolicy.isHardwareDisabledForJob(jobId);
+      if (!disabled && previous?.jobId === jobId && previous.trackKey === trackKey) return previous.encoderConfig;
+      const preference = disabled ? 'sw-only' : this.trackPolicy.shouldPreferSoftware(envFingerprint, profileKey) ? 'sw-first' : 'auto';
+      const key = `${trackKey}|${preference}`;
+      const cached = this.configCache.get(key);
+      if (cached !== undefined) return cached;
+      const config = await selectWebCodecsH264Config(
+        renderSettings.width, renderSettings.height, renderSettings.fps, bitrateKbps,
+        this.trackPolicy.getCandidates(level, envFingerprint, profileKey, jobId),
       );
-      this.configCache.set(cacheKey, encoderConfig);
-    }
+      this.configCache.set(key, config);
+      return config;
+    };
+    let encoderConfig = await chooseTrack();
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
       return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
@@ -206,10 +238,22 @@ export class DirectBatchCoordinator {
 
     // Encode a single Konva-rendered fallback segment WITHOUT discarding the live worker videoPool.
     if (request.rawSegment) {
-      return this.encodeRawFallbackSegment(requestId, jobId, request.rawSegment, encoderConfig);
+      try {
+        const result = await this.encodeRawFallbackSegment(requestId, jobId, request.rawSegment, encoderConfig);
+        if (!result.ok && result.fallbackReason === 'encoder-failed' && encoderConfig.hardwareAccelerated &&
+            !this.cancelledJobs.has(jobId)) {
+          this.trackPolicy.recordHardwareFailure(jobId, envFingerprint, profileKey, result.fallbackReason);
+          const software = await chooseTrack();
+          if (software && !this.cancelledJobs.has(jobId)) {
+            return await this.encodeRawFallbackSegment(requestId, jobId, request.rawSegment, software);
+          }
+        }
+        return result;
+      } finally {
+        this.cancelledJobs.delete(jobId);
+      }
     }
 
-    const previous = this.videoPool;
     this.videoPool = undefined;
 
     const canReusePrevious =
@@ -317,23 +361,28 @@ export class DirectBatchCoordinator {
       this.terminateWorkers(this.workers.slice(maxWorkers));
     }
     const workerCount = Math.max(1, Math.min(maxWorkers, segments.length));
-    const pool = this.ensureWorkers(workerCount);
+    let pool = this.ensureWorkers(workerCount);
     this.activeJobId = jobId;
 
     const results: ExportEncodedVideoBatchSegment[] = [];
     let streamedCount = 0;
+    const issued = new Set<number>();
+    const pending = new Set<Promise<void>>();
+    let deliveryFailed = false;
     let yielding = false;
     const unsupportedSegments: Array<{ segmentIndex: number; reason: string }> = [];
     let totalPaintMs = 0;
     let totalEncodeMs = 0;
-    let failure: { fallbackReason?: string; error: string } | null = null;
-    let nextQueueIndex = 0;
+    let conversionMs = 0, backpressureMs = 0, flushMs = 0;
+    type Failure = { fallbackReason?: string; error: string };
     const dispatchStartAt = performance.now();
     let firstWorkerDispatchedAt: number | null = null;
     let firstWorkerIdleAt: number | null = null;
     let lastWorkerIdleAt: number | null = null;
 
-    try {
+    const runPool = async (tasks: typeof segments, config: DirectBatchWorkerEncoderConfig): Promise<Failure | undefined> => {
+      let nextQueueIndex = 0;
+      let failure: Failure | undefined;
       await new Promise<void>((resolve) => {
         let activeCount = pool.length;
         let settled = false;
@@ -348,7 +397,7 @@ export class DirectBatchCoordinator {
           resolve();
         };
 
-        const abortPool = (err: { fallbackReason?: string; error: string }) => {
+        const abortPool = (err: Failure) => {
           if (!failure) failure = err;
           // Terminate active pool workers immediately on error/abort so no crashed worker
           // or in-flight WebCodecs encoder leaks stale work into a subsequent batch.
@@ -367,7 +416,7 @@ export class DirectBatchCoordinator {
           }
           if (settled) return;
           const idx = nextQueueIndex++;
-          if (yielding || idx >= segments.length) {
+          if (yielding || idx >= tasks.length) {
             const now = performance.now();
             if (firstWorkerIdleAt === null) firstWorkerIdleAt = now;
             lastWorkerIdleAt = now;
@@ -379,7 +428,7 @@ export class DirectBatchCoordinator {
           worker.postMessage({
             type: 'encode-segment',
             jobId,
-            segment: segments[idx]!,
+            segment: tasks[idx]!,
           } satisfies DirectBatchWorkerInMessage);
         };
 
@@ -398,6 +447,7 @@ export class DirectBatchCoordinator {
               return;
             }
             if (msg.type === 'segment-unsupported') {
+              issued.add(msg.segmentIndex);
               unsupportedSegments.push({
                 segmentIndex: msg.segmentIndex,
                 reason: msg.fallbackReason,
@@ -417,6 +467,9 @@ export class DirectBatchCoordinator {
             if (msg.type === 'segment-done') {
               totalPaintMs += msg.paintMs;
               totalEncodeMs += msg.encodeMs;
+              conversionMs += msg.conversionMs ?? 0;
+              backpressureMs += msg.backpressureMs ?? 0;
+              flushMs += msg.flushMs ?? 0;
               const segment: ExportEncodedVideoBatchSegment = {
                 segmentIndex: msg.segmentIndex,
                 avcC: msg.avcC,
@@ -431,25 +484,41 @@ export class DirectBatchCoordinator {
                 chunkFlags: msg.chunkFlags,
                 chunkRepeatCounts: msg.chunkRepeatCounts,
               };
+              // WebCodecs exposes the requested hint, not physical device identity.
+              if (config.hardwareAcceleration !== 'no-preference' && msg.chunkSizes?.length) {
+                this.trackPolicy.recordSegmentPerformance({
+                  env: envFingerprint, profileKey, hardwareAccelerated: msg.hardwareAccelerated,
+                  // Only real accepted encoder outputs, not the later expanded
+                  // hold duration. Include failed compression passes and stalls.
+                  frames: msg.chunkSizes.length, encodeMs: msg.encodeMs + (msg.backpressureMs ?? 0),
+                  pskipSupported: msg.pskipSupported,
+                });
+              }
+              issued.add(segment.segmentIndex);
               if (!accept) {
                 results.push(segment);
                 dispatchNext(worker);
                 return;
               }
-              // One in-flight delivery per worker. Other workers may still advance.
-              void accept(segment).then(more => {
-                if (settled) return;
+              // A different worker can fail before Main acknowledges this
+              // segment. Account for it before dispatch and drain on failure.
+              const delivery = Promise.resolve().then(() => accept(segment)).then(more => {
                 streamedCount++;
                 if (!more) yielding = true;
-                dispatchNext(worker);
-              }, () => abortPool({ error: 'Segment delivery failed.' }));
+                if (!settled) dispatchNext(worker);
+              }, () => {
+                deliveryFailed = true;
+                if (!settled) abortPool({ error: 'Segment delivery failed.' });
+              });
+              pending.add(delivery);
+              void delivery.then(() => pending.delete(delivery));
             }
           };
 
           // A serial continuation from the same frozen Main invocation may
           // skip loading media again. Warm workers from a prior job retain
           // byte-identical assets via retainIds; new workers load full media.
-          if (canReusePrevious && previous.pool.has(worker)) {
+          if (canReusePrevious && previous.encoderConfig === config && previous.pool.has(worker)) {
             dispatchNext(worker);
             continue;
           }
@@ -463,13 +532,38 @@ export class DirectBatchCoordinator {
             dialogueSilence: request.dialogueSilence,
             solidClear: request.solidClear,
             ...(canDeltaRetain ? { retainIds: reusableAssetIds, media: deltaMedia } : { media: workerMedia }),
-            encoderConfig,
+            encoderConfig: config,
           } satisfies DirectBatchWorkerInitMessage);
         }
       });
 
-      if (failure) {
-        const fail = failure as { fallbackReason?: string; error: string };
+      await Promise.all(pending);
+      if (deliveryFailed) return { error: 'Segment delivery failed.' };
+      if (this.cancelledJobs.has(jobId)) return { error: 'Batch video encoding cancelled.' };
+      return failure;
+    };
+
+    try {
+      let fail = await runPool(segments, encoderConfig);
+      if (fail && encoderConfig.hardwareAccelerated &&
+          ['encoder-failed', 'decoder-config-changed', 'b-frame-reordering'].includes(fail.fallbackReason ?? '')) {
+        this.trackPolicy.recordHardwareFailure(jobId, envFingerprint, profileKey, fail.fallbackReason!);
+        const remaining = segments.filter(s => !issued.has(s.segmentIndex));
+        const software = yielding ? undefined : await chooseTrack();
+        if (yielding && issued.size) {
+          // Foreground work takes priority. Return the completed subset now.
+          // Main will resume the missing indices on software with fresh workers.
+          pool = [];
+          fail = undefined;
+        } else if (software && remaining.length && !this.cancelledJobs.has(jobId)) {
+          // abortPool retired the failed workers. New ones receive full
+          // prepared media even when Main sent a continuation without bytes.
+          encoderConfig = software;
+          pool = this.ensureWorkers(Math.min(workerCount, remaining.length));
+          fail = await runPool(remaining, software);
+        }
+      }
+      if (fail) {
         return {
           requestId,
           jobId,
@@ -495,6 +589,7 @@ export class DirectBatchCoordinator {
           ? Math.max(0, lastWorkerIdleAt - firstWorkerIdleAt)
           : 0;
       this.videoPool = {
+        trackKey, encoderConfig,
         jobId,
         requestId,
         pool: new Set(pool),
@@ -514,6 +609,7 @@ export class DirectBatchCoordinator {
         encodeMs: totalEncodeMs,
         queueWaitMs,
         tailWaitMs,
+        conversionMs, backpressureMs, flushMs,
         ...(streamedCount && { streamedCount }),
         segments: results,
         ...(unsupportedSegments.length > 0 ? { unsupportedSegments } : {}),
@@ -559,7 +655,7 @@ export class DirectBatchCoordinator {
       let lastTs = Number.NEGATIVE_INFINITY;
       let reordered = false;
 
-      const encoder = new VideoEncoder({
+      const encoder = openVideoEncoder({
         output: (chunk, metadata) => {
           if (metadata?.decoderConfig?.description) {
             const desc = metadata.decoderConfig.description;
@@ -595,11 +691,12 @@ export class DirectBatchCoordinator {
         latencyMode: 'realtime',
         avc: { format: 'avc' },
       };
-      encoder.configure(cfg);
       const frameDurationUs = Math.round(1_000_000 / encoderConfig.fps);
       let encodedIndex = 0;
       const encStart = performance.now();
       try {
+        try { encoder.configure(cfg); }
+        catch (error) { throw encoderFailure(error); }
         for (const run of runs) {
           if (this.cancelledJobs.has(jobId) || encodeError) break;
           let bitmap: ImageBitmap | null = null;
@@ -628,6 +725,8 @@ export class DirectBatchCoordinator {
                   });
               try {
                 encoder.encode(vf, { keyFrame: encodedIndex === 0 });
+              } catch (error) {
+                throw encoderFailure(error);
               } finally {
                 vf.close();
               }
@@ -639,12 +738,12 @@ export class DirectBatchCoordinator {
           }
         }
         if (this.cancelledJobs.has(jobId)) throw new Error('Raw fallback encoding cancelled.');
-        await encoder.flush();
-        if (encodeError) throw encodeError;
-        if (reordered) throw new Error('WebCodecs emitted out-of-order B-frame timestamps.');
-        if (!avcC) throw new Error('WebCodecs did not emit avcC for raw fallback segment.');
+        await encoder.flush().catch(error => { throw encoderFailure(error); });
+        if (encodeError) throw encoderFailure(encodeError);
+        if (reordered) throw encoderFailure('WebCodecs emitted out-of-order B-frame timestamps.');
+        if (!avcC) throw encoderFailure('WebCodecs did not emit avcC for raw fallback segment.');
         if (encodedChunks.length !== chunkRepeatCounts.length) {
-          throw new Error(
+          throw encoderFailure(
             `WebCodecs raw fallback chunk count mismatch: emitted ${encodedChunks.length} vs expected ${chunkRepeatCounts.length}.`,
           );
         }
@@ -721,12 +820,11 @@ export class DirectBatchCoordinator {
         requestId,
         jobId,
         ok: false,
-        fallbackReason: 'raw-fallback-encode-failed',
+        fallbackReason: error instanceof Error && 'fallbackReason' in error ? 'encoder-failed' : 'raw-fallback-encode-failed',
         error: error instanceof Error ? error.message : String(error),
       };
     } finally {
       if (this.activeJobId === jobId) this.activeJobId = null;
-      this.cancelledJobs.delete(jobId);
     }
   }
 

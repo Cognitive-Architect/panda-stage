@@ -40,7 +40,7 @@ import type {
   PositionAuthoringCommitResult,
   PositionAuthoringSessionHandle,
 } from '../../stores/positionAuthoringSessionStore';
-import { canvasImageResourceKey } from './canvasImageResources';
+import { canvasImageForSource } from './canvasImageResources';
 import {
   FlaGraphicStructureProjection,
   type FlaGraphicStructureProjectionProps,
@@ -449,31 +449,26 @@ export function SelectableLayer({
     pinWarp?.committed,
   );
   const firstPart = visualParts[0];
-  const imageForPart = (
-    part: (typeof visualParts)[number],
-  ): HTMLImageElement | undefined => {
-    const assetId = part.assetId;
-    if (!assetId) return undefined;
-    return (
-      (visualSourceKeys
-        ? imagesByResourceKey?.get(
-            visualSourceKeys.get(assetId)
-              ? canvasImageResourceKey(
-                  assetId,
-                  visualSourceKeys.get(assetId)!,
-                )
-              : '',
-          )
-        : undefined) ??
-      images?.get(assetId) ??
-      (part === firstPart && assetId === render.assetId ? image : undefined)
-    );
+  const layerImage = (assetId: string) =>
+    canvasImageForSource(assetId, visualSourceKeys?.get(assetId), images, imagesByResourceKey);
+  const imageForPart = (part: (typeof visualParts)[number]) => {
+    if (!part.assetId) return undefined;
+    return layerImage(part.assetId) ??
+      (part === firstPart && part.assetId === render.assetId && !visualSourceKeys?.has(part.assetId) ? image : undefined);
+  };
+  const renderGraphic = (graphic: LayerVisualParts['flaGraphic']) => {
+    if (!graphic || !images) return null;
+    if (!visualSourceKeys?.size) return renderFlaGraphicCanvas(graphic, images);
+    const resources = new Map<string, HTMLImageElement>();
+    for (const id of graphic.resourceAssetIds) {
+      const source = layerImage(id);
+      if (source) resources.set(id, source);
+      else if (visualSourceKeys.has(id)) return null;
+    }
+    return renderFlaGraphicCanvas(graphic, resources);
   };
   const resolvedPartImages = visualParts.map((part) => {
-    const flaGraphicCanvas =
-      part.flaGraphic && images
-        ? renderFlaGraphicCanvas(part.flaGraphic, images)
-        : null;
+    const flaGraphicCanvas = renderGraphic(part.flaGraphic);
     return {
       part,
       image: imageForPart(part),
@@ -485,7 +480,7 @@ export function SelectableLayer({
       part.nestedGroup ? true : part.flaGraphic
         ? Boolean(flaGraphicCanvas) ||
           part.flaGraphic.resourceAssetIds.every(
-            (assetId) => !visual?.resources.required.some((r) => r.assetId === assetId) || images?.has(assetId),
+            (assetId) => !visual?.resources.required.some((r) => r.assetId === assetId) || layerImage(assetId),
           )
         : Boolean(partImage) || isGeometricParticleAppearance(part.particleBatch?.appearance),
   );
@@ -505,9 +500,7 @@ export function SelectableLayer({
   const animationVisual = visual?.parts.some(
     (part) => part.source.kind === 'animation-frame',
   ) ?? false;
-  const structuredCanvas = visual?.flaGraphic && images
-    ? renderFlaGraphicCanvas(visual.flaGraphic, images)
-    : null;
+  const structuredCanvas = renderGraphic(visual?.flaGraphic);
   const headGroup = visual?.headGroup ?? null;
   const headPartIds = new Set(headGroup?.partIds ?? []);
   // Motion handlers are rebuilt on each project revision. Only a selected

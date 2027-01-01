@@ -113,7 +113,7 @@ import { DirectorUnitBudgetError, planDesktopDirectorUnit } from './desktopAutom
 import { directorKeyConflictValues, directorReverseGroups, directorReviewSource, directorSelections, prepareDirectorReview, reverseDirectorReview } from './desktopAutomationDirector';
 import { executeDesktopRehearsal } from './desktopAutomationRehearsal';
 import { applyDesktopAction, applyDesktopActionSource } from './desktopAutomationActionSource';
-import { isAutoRigDesktopCommand } from './desktopAutomationAutoRig';
+import { isAutoRigDesktopCommand } from './desktopAutomationCommandSets';
 import { prepareDialogueSchedule } from './desktopAutomationSchedule';
 import { editFaceMotion, editPartMotion, prepareMotionMapping } from './desktopAutomationPartMotion';
 import { findBorrowableMotions } from '../../domain/services/CharacterMotionSources';

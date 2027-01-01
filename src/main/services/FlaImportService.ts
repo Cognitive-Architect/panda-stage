@@ -6,6 +6,7 @@ import {
   FlaStructureIRSchema,
   FLA_IMPORT_LIMITS,
   FlaBitmapMediaIRSchema,
+  type FlaStructureIR,
   type FlaDiagnostic,
   type FlaImportErrorCode,
   type FlaCancelResponse,
@@ -20,7 +21,6 @@ import {
 } from '../../shared/fla-import-api';
 import {
   flaErrorDiagnostics,
-  flaRecoveryFailureDiagnostics,
   flaZeroRasterDiagnostic,
 } from '../../shared/fla-import-diagnostics';
 import {
@@ -28,7 +28,6 @@ import {
   startFlaProfile,
 } from '../../shared/fla-performance-profile';
 import type { FlaAssetCommitSession } from './FlaAssetCommitService';
-import { isolateLargeFlaLibrary } from './fla-library-only';
 import { readFlaEmbeddedVideo } from './fla-native-video';
 import { SelectedSourceAccessDenied } from './selected-source-version';
 import type { FFmpegAdapter } from './FFmpegAdapter';
@@ -38,11 +37,9 @@ import {
   readFlaSourceBytes,
   type FlaPreflightResult,
 } from './fla-import-preflight-service';
-import {
-  classifyForFlaRecovery,
-  normalizeRecoveryCandidate,
-} from './fla-recovery-classifier.js';
-import type { FlaRecoveryClassification } from './fla-recovery-classifier.js';
+import type { ActorDisplaySource } from './fla-single-pass-structure';
+import { runAutoRigTask } from './autorig/AutoRigWorkerClient';
+import { preflightFlaWithRecovery } from './fla-preflight-with-recovery';
 import {
   FlaParserOperationError,
   FlaParserWindowManager,
@@ -60,6 +57,7 @@ interface ActiveInspection {
 type InspectionSession = Extract<FlaInspectionResponse, { ok: true }> & {
   workerSource: FlaWorkerStartRequest['source'];
   archiveEntries: FlaPreflightResult['entries'];
+  actorSource?: ActorDisplaySource;
   mediaLoad?: Promise<AnimationImportIR['media']>;
   hydratedMedia: Map<string, Promise<FlaBitmapMedia>>;
   hydratedBytes: number;
@@ -103,39 +101,44 @@ function operationErrorResponse(
   );
 }
 
-function initialTrace(
-  source: Awaited<ReturnType<typeof readFlaSourceBytes>>,
-): FlaInspectionTrace {
-  return {
-    ingestMode: 'strict',
-    recoveryApplied: false,
-    originalStrictResult: 'reject',
-    classifierState: 'REJECT',
-    recoveryAttempted: false,
-    postNormalizationStrictResult: 'not-run',
-    parserResult: 'not-run',
-    originalSourceSha256: source.sha256,
-    originalSourceByteLength: source.byteLength,
-  };
-}
-
-function candidateReason(classification: FlaRecoveryClassification): string | undefined {
-  return classification.reasonCodes.find((code) => code.startsWith('RECOVERY_'));
-}
-
 export class FlaImportService {
   private readonly parserWindowManager: FlaParserWindowManager;
+  private readonly defaultSinglePassStructure: boolean;
   private readonly sessions = new Map<string, InspectionSession>();
   private readonly sessionReleasedListeners = new Set<(sessionId: string) => void>();
   private active: ActiveInspection | null = null;
   private parserTail = Promise.resolve();
 
-  constructor(parserWindowManager = new FlaParserWindowManager()) {
+  constructor(
+    parserWindowManager = new FlaParserWindowManager(),
+    options?: { readonly singlePassStructure?: boolean },
+  ) {
     this.parserWindowManager = parserWindowManager;
+    this.defaultSinglePassStructure = options?.singlePassStructure ?? false;
+  }
+
+  private async inspectActor(preflight: FlaPreflightResult, roots: readonly string[] | undefined, signal: AbortSignal) {
+    const deadline = new AbortController();
+    const expire = () => deadline.abort(new FlaParserOperationError('PARSER_TIMEOUT', 'FLA structure parser timed out'));
+    const wall = setTimeout(expire, FLA_IMPORT_LIMITS.parserWallTimeMs);
+    const stalled = setTimeout(expire, FLA_IMPORT_LIMITS.noProgressWatchdogMs);
+    try {
+      const combined = AbortSignal.any([signal, deadline.signal]);
+      const result = await runAutoRigTask('fla-structure', [preflight, roots], {
+        signal: combined, onProgress: () => stalled.refresh(),
+      });
+      combined.throwIfAborted();
+      return result;
+    } finally {
+      clearTimeout(wall);
+      clearTimeout(stalled);
+    }
   }
 
   async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
-    scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void): Promise<FlaInspectionResponse> {
+    scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void,
+    inspectOptions?: { readonly singlePassStructure?: boolean; readonly actorSymbols?: readonly string[];
+      readonly onSample?: (stage: 'read' | 'preflight' | 'parse', rssBytes: number) => void }): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
     }
@@ -148,115 +151,16 @@ export class FlaImportService {
     try {
       const sourceReadStartedAt = startFlaProfile();
       const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion, assertSourceAccess);
+      inspectOptions?.onSample?.('read', process.memoryUsage.rss());
       finishFlaProfile('fla.source.file-read', sourceReadStartedAt, {
         requestId,
         byteLength: source.bytes.byteLength,
       });
-      const preflightStartedAt = startFlaProfile();
-      let preflight: FlaPreflightResult;
-      try {
-        preflight = await preflightFlaBytesAsync(source, abortController.signal);
-        trace = {
-          ...initialTrace(source),
-          originalStrictResult: 'pass',
-          classifierState: 'STRICT_VALID',
-        };
-      } catch (error) {
-        if (!(error instanceof FlaPreflightError) || abortController.signal.aborted) throw error;
-        const library = scope === 'library' && (error.code === 'XML_LIMIT_EXCEEDED' || error.code === 'MALFORMED_ARCHIVE')
-          ? await isolateLargeFlaLibrary(source.bytes, abortController.signal) : undefined;
-        if (library) {
-          trace = {
-            ...initialTrace(source),
-            classifierState: library.classification.state,
-            classifierReasonCodes: library.classification.reasonCodes,
-            recoveryAttempted: true,
-            recoveryReasonCode: 'LARGE_STAGE_LIBRARY_ONLY',
-            postNormalizationStrictResult: 'fail',
-          };
-          preflight = await preflightFlaBytesAsync({
-            bytes: library.bytes, basename: source.basename, sourcePath: source.sourcePath,
-          }, abortController.signal);
-          trace = { ...trace, ingestMode: 'library-only', recoveryApplied: true, postNormalizationStrictResult: 'pass' };
-        } else {
-          const classification = classifyForFlaRecovery(source.bytes);
-          trace = {
-            ...initialTrace(source),
-            classifierState: classification.state,
-            classifierReasonCodes: classification.reasonCodes,
-          };
-          if (classification.state !== 'RECOVERY_CANDIDATE') {
-            finishFlaProfile('fla.source.preflight', preflightStartedAt, {
-              requestId,
-              outcome: 'rejected',
-            });
-            return errorResponse(error.code, error.message, {
-              trace,
-              diagnostics: flaRecoveryFailureDiagnostics(classification.reasonCodes),
-            });
-          }
-
-          const normalized = normalizeRecoveryCandidate(source.bytes, classification);
-          trace = {
-            ...trace,
-            recoveryAttempted: true,
-            recoveryReasonCode: candidateReason(classification),
-          };
-          if (!normalized.applied) {
-            finishFlaProfile('fla.source.preflight', preflightStartedAt, {
-              requestId,
-              outcome: 'recovery-not-applied',
-            });
-            return errorResponse('MALFORMED_ARCHIVE', 'FLA compatibility recovery could not be prepared', {
-              trace,
-              diagnostics: flaRecoveryFailureDiagnostics([
-                ...classification.reasonCodes,
-                'RECOVERY_NORMALIZATION_NOT_APPLIED',
-              ]),
-            });
-          }
-
-          try {
-            // Recovery is permission to try a Panda-owned memory copy only.  The
-            // exact same strict production validator must accept that copy before
-            // any parser call is allowed.
-            preflight = await preflightFlaBytesAsync({
-              bytes: normalized.bytes, basename: source.basename, sourcePath: source.sourcePath,
-            }, abortController.signal);
-          } catch (postError) {
-            if (abortController.signal.aborted) throw postError;
-            trace = {
-              ...trace,
-              postNormalizationStrictResult: 'fail',
-            };
-            if (postError instanceof FlaPreflightError) {
-              finishFlaProfile('fla.source.preflight', preflightStartedAt, {
-                requestId,
-                outcome: 'recovery-strict-validation-failed',
-              });
-              return errorResponse(postError.code, postError.message, {
-                trace,
-                diagnostics: flaRecoveryFailureDiagnostics([
-                  ...classification.reasonCodes,
-                  'POST_NORMALIZATION_STRICT_VALIDATION_FAILED',
-                ]),
-              });
-            }
-            throw postError;
-          }
-          trace = {
-            ...trace,
-            ingestMode: 'compatibility-recovered',
-            recoveryApplied: true,
-            postNormalizationStrictResult: 'pass',
-          };
-        }
-      }
-      finishFlaProfile('fla.source.preflight', preflightStartedAt, {
-        requestId,
-        outcome: 'accepted',
-        byteLength: preflight.byteLength,
-      });
+      const checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope);
+      trace = checked.trace;
+      if (!checked.ok) return errorResponse(checked.error.code, checked.error.message, checked);
+      const { preflight } = checked;
+      inspectOptions?.onSample?.('preflight', process.memoryUsage.rss());
       if (abortController.signal.aborted) {
         return errorResponse('USER_CANCELLED', 'FLA inspection was cancelled', { trace });
       }
@@ -272,13 +176,36 @@ export class FlaImportService {
         },
       };
       const parserStartedAt = startFlaProfile();
-      const ir = await this.runParser(() => {
-        if (abortController.signal.aborted) {
-          throw new FlaParserOperationError('USER_CANCELLED', 'FLA inspection was cancelled');
+      const useSinglePass = inspectOptions?.singlePassStructure ?? this.defaultSinglePassStructure;
+      let ir: FlaStructureIR | undefined;
+      let actorSource: ActorDisplaySource | undefined;
+      if (useSinglePass) {
+        try {
+          active.stage = 'parser';
+          const parsed = await this.runParser(() =>
+            this.inspectActor(preflight, inspectOptions?.actorSymbols, abortController.signal));
+          ir = parsed.ir;
+          actorSource = parsed.actorSource;
+          inspectOptions?.onSample?.('parse', parsed.rssBytes);
+        } catch (singlePassError) {
+          if (abortController.signal.aborted || singlePassError instanceof FlaParserOperationError) throw singlePassError;
+          finishFlaProfile('fla.source.single-pass-fallback', parserStartedAt, {
+            requestId,
+            reason: singlePassError instanceof Error ? singlePassError.message : String(singlePassError),
+          });
+          ir = undefined;
         }
-        active.stage = 'parser';
-        return this.parserWindowManager.inspect(request);
-      });
+      }
+      if (!ir) {
+        ir = await this.runParser(() => {
+          if (abortController.signal.aborted) {
+            throw new FlaParserOperationError('USER_CANCELLED', 'FLA inspection was cancelled');
+          }
+          active.stage = 'parser';
+          return this.parserWindowManager.inspect(request);
+        });
+        inspectOptions?.onSample?.('parse', process.memoryUsage.rss());
+      }
       finishFlaProfile('fla.source.parser-inspect', parserStartedAt, {
         requestId,
         byteLength: preflight.byteLength,
@@ -310,6 +237,7 @@ export class FlaImportService {
         ...response,
         workerSource: request.source,
         archiveEntries: preflight.entries,
+        actorSource,
         hydratedMedia: new Map(),
         hydratedBytes: 0,
         hydratedPixels: 0,
@@ -371,6 +299,7 @@ export class FlaImportService {
         session.trace?.originalSourceSha256 ?? session.ir.source.sha256,
       sourceBytes: session.workerSource.bytes,
       archiveEntries: session.archiveEntries,
+      actorSource: session.actorSource,
       loadMedia: () => this.loadMedia(session),
       hydrateMedia: (mediaId) => this.hydrateMedia(session, mediaId),
     };

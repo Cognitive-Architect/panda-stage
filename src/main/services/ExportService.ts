@@ -1,3 +1,4 @@
+import { convertRgbaToI420 } from '../../shared/rgba-to-i420';
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -20,7 +21,7 @@ import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheck
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planEditorialMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
-  runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
+  runIndependentMp4, segmentSchedule, softwareSegmentEncoding, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
 } from './export-independent-mp4';
 import {
   directSegmentKey,
@@ -576,6 +577,7 @@ export class ExportService {
     const settings = candidate.renderSettings;
     const preference = process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH;
     if (preference === '0' || process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 === '0' ||
+        process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 === 'cavlc' ||
         process.env.PANDA_STAGE_O1_MEASURE_TRANSPORT === '1' || candidate.stageSize || candidate.actorDelivery ||
         this.renderer.directTargetOutput || typeof this.renderer.encodeDirectVideoBatch !== 'function' ||
         !('format' in settings) || settings.format !== 'mp4' || settings.width % 2 || settings.height % 2) return;
@@ -634,8 +636,8 @@ export class ExportService {
       ? await planDirectSegmentLayout(candidate, visual, frames, totalFrames, renderer, encoder, signal)
       : await planShotSegments(candidate, visual, frames, totalFrames, renderer, encoder, raw, signal);
     if (!layout) return unavailable('no-segment-plan');
-    // Only the raw FFmpeg route reorders B-frames and namespaces the corresponding segment keys.
-    const { matches } = await matchSegmentSlots(root, layout, !direct && raw, (await this.cacheBudget?.plan())?.slotLimit);
+    const encoding = softwareSegmentEncoding(!direct && raw, !!this.renderer.supportsRgb24, preference);
+    const { matches } = await matchSegmentSlots(root, layout, encoding, (await this.cacheBudget?.plan())?.slotLimit);
     const shared = direct && this.productionCache
       ? await this.productionCache.open().then(() => this.productionCache, () => undefined) : undefined;
     const segmentOwner = cacheOwner(candidate.projectRoot, project.id);
@@ -3103,7 +3105,9 @@ export class ExportService {
         // An editorial frame can use raw transport without granting the source
         // shot's whole-track cache authority over the resolved occurrence.
         const raw = editorialRaw || shotPayload === 'rgba';
-        const packed = raw && !!this.renderer.supportsRgb24;
+        const encoding = softwareSegmentEncoding(raw, raw && !!this.renderer.supportsRgb24,
+          shotPayload === 'rgba' && !editorialSegments ? segmentPreference : undefined);
+        const packed = !!encoding.rgb24;
         const reuse = createVisualReuse(packed);
         const route = JSON.stringify([this.visualIntermediate.rendererIdentity, rendererPath, ...(editorialRaw ? [packed ? 'rgb24' : 'rgba'] : [])]);
         const plan = encoder ? editorialSegments
@@ -3147,13 +3151,21 @@ export class ExportService {
               ...(this.previousSegmentReceipt?.owner === owner && { previousEvidence: this.previousSegmentReceipt.evidence }),
               layout: schedule.layout, directory: jobDirectory, outputPath: silentVideoPath, idle,
               cacheRoot: path.dirname(this.visualIntermediate.checkpointDirectory), cacheOwner: owner, cachePlan,
-              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, raw, rgb24 },
+              profile: { width: settings.width, height: settings.height, fps: settings.fps, quality, videoBitrateKbps, ...encoding },
               adapter: webm?.adapter ?? {
                 encodeIndependentMp4Segment: adapter.encodeIndependentMp4Segment!.bind(adapter),
                 inspectIndependentMp4: adapter.inspectIndependentMp4!.bind(adapter),
                 joinIndependentMp4Segments: adapter.joinIndependentMp4Segments!.bind(adapter),
               },
-              fs: this.fileSystem, signal, render: io => renderAttempt(io, schedule.frames),
+              fs: this.fileSystem, signal, render: io => renderAttempt(encoding.yuv420p ? {
+                ...io,
+                // Keep visual reuse in RGBA and convert only on a cache miss.
+                // The backpressured writer owns the output until drained.
+                write: (index, bytes) => {
+                  if (bytes instanceof RgbParts || bytes.byteLength !== rgbaFrameBytes) throw new Error('Expected RGBA frame.');
+                  return io.write(index, convertRgbaToI420(bytes, settings.width, settings.height));
+                },
+              } : io, schedule.frames),
               verifyRoute: () => Boolean(this.visualIntermediate?.active) && rendererPath === this.renderer.visualCacheIdentity &&
                 (!editorialSegments || !videoSupply?.getDiagnostics().length),
             });

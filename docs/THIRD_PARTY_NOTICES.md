@@ -4,6 +4,15 @@ This file records upstream sources that materially informed Panda Stage code.
 It is intentionally small: only sources with a concrete implementation or
 compatibility relationship belong here.
 
+## FFmpeg & Studio-Range YUV 4:2:0 Conversion (#2729)
+
+Formal media probing, muxing, audio rendering, and software H.264 (`libx264`,
+including `superfast` CAVLC Baseline segments) run in an external FFmpeg child
+process governed by [FFMPEG-NOTICE.txt](../resources/licenses/FFMPEG-NOTICE.txt).
+The moving-camera planar I420 converter in `src/shared/rgba-to-i420.ts`
+uses standard ITU-R BT.601 / BT.709 studio-range 8-bit integer matrix equations
+(matching Chromium / libyuv conventions) without embedding third-party code.
+
 ## FLA stage search
 
 Main uses [yauzl 3.4.0](https://github.com/thejoshwolfe/yauzl) and pend 1.2.0

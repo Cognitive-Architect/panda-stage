@@ -10,6 +10,7 @@ export function attachProductPreviewDirtyCanvas(
   scopeAtDraw: () => string | undefined,
   reportPaint: (paint: StageDirtyDraw) => void,
   coalescedEditorDraw?: () => boolean,
+  beforePaint?: () => void,
 ): () => void {
   const painter = new StageDirtyRectPainter();
   const canvas = layer.getNativeCanvasElement();
@@ -41,6 +42,8 @@ export function attachProductPreviewDirtyCanvas(
     // Konva toCanvas/cache may draw this node into a scratch surface.
     // Never clip the live canvas or record a baseline for that caller.
     if (alternate && alternate !== layer.getCanvas()) return draw.apply(layer, args);
+    // A changed backing size must be visible to the dirty-region planner.
+    beforePaint?.();
     const fonts = canvas.ownerDocument.fonts;
     if (fontGeneration !== fonts?.ready) {
       fontGeneration = fonts?.ready;

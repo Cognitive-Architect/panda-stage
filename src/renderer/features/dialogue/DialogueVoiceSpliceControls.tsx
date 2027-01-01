@@ -6,7 +6,7 @@ import {
   type DialogueVoiceSpliceInput, type DialogueVoiceSpliceMode,
 } from '../../../domain/services/DialogueVoiceSplice';
 import type { AudioAsset, Dialogue, Project, Shot } from '../../../domain/models';
-import { prepareVerifiedDialogueSplice } from '../../shell/desktopAutomationDialogueSplice';
+import type { prepareVerifiedDialogueSplice } from '../../shell/desktopAutomationDialogueSplice';
 import { ProductPreviewOverlay } from '../../shell/lazyWorkspaces';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 
@@ -71,13 +71,15 @@ export function DialogueVoiceSpliceControls({ snapshot, shot, dialogue, canEdit 
       setPlan(planDialogueVoiceSplice(snapshot.project, selection));
     });
   }
-  const performVerified = (work: (isCurrent: () => boolean) => Promise<void>) => {
+  const performVerified = (work: (isCurrent: () => boolean, prepare: typeof prepareVerifiedDialogueSplice) => Promise<void>) => {
     if (!live() || pending.current) return;
     const token = generation.current;
     const isCurrent = () => generation.current === token && live();
     pending.current = true;
     setBusy(true); setError('');
-    void work(isCurrent).catch(problem => {
+    void import('../../shell/desktopAutomationDialogueSplice').then(module => {
+      if (isCurrent()) return work(isCurrent, module.prepareVerifiedDialogueSplice);
+    }).catch(problem => {
       if (isCurrent()) setError(problem instanceof Error ? problem.message : '录音校验失败。');
     }).finally(() => {
       pending.current = false;
@@ -85,9 +87,9 @@ export function DialogueVoiceSpliceControls({ snapshot, shot, dialogue, canEdit 
     });
   };
   function tryMode(mode: Audition['mode']) {
-    performVerified(async isCurrent => {
+    performVerified(async (isCurrent, prepare) => {
       if (mode === 'original') {
-        const project = await prepareVerifiedDialogueSplice(snapshot, { kind: 'original', shotId: shot.id, dialogueId: dialogue.id },
+        const project = await prepare(snapshot, { kind: 'original', shotId: shot.id, dialogueId: dialogue.id },
           window.pandaStage.assets, isCurrent);
         if (!isCurrent()) return;
         const source = receipt?.original ?? clip;
@@ -96,7 +98,7 @@ export function DialogueVoiceSpliceControls({ snapshot, shot, dialogue, canEdit 
       }
       if (!plan) return;
       const choice = plan.choices.find(row => row.mode === mode);
-      const draft = await prepareVerifiedDialogueSplice(snapshot, { kind: 'apply', input: plan.input, mode }, window.pandaStage.assets, isCurrent);
+      const draft = await prepare(snapshot, { kind: 'apply', input: plan.input, mode }, window.pandaStage.assets, isCurrent);
       if (!isCurrent()) return;
       const last = choice?.parts.at(-1);
       if (last) setAudition({ project: draft, mode, startMs: plan.original.startMs, endMs: Math.max(plan.original.endMs, last.endMs) });
@@ -114,8 +116,8 @@ export function DialogueVoiceSpliceControls({ snapshot, shot, dialogue, canEdit 
       <button type="button" disabled={busy} onClick={() => tryMode('original')}>试听原录音</button>
       {receipt ? <>
         <p>已采用：{receipt.label} · {modes[receipt.mode]}。替换段可在「生成口型」按实录重算。手修不变。</p>
-        <button type="button" disabled={busy} onClick={() => performVerified(async isCurrent => {
-          const next = await prepareVerifiedDialogueSplice(snapshot, { kind: 'restore', shotId: shot.id, dialogueId: dialogue.id },
+        <button type="button" disabled={busy} onClick={() => performVerified(async (isCurrent, prepare) => {
+          const next = await prepare(snapshot, { kind: 'restore', shotId: shot.id, dialogueId: dialogue.id },
             window.pandaStage.assets, isCurrent);
           if (isCurrent()) editorProjectStore.updateProject(next, '撤回局部换录');
         })}>恢复原录音</button>
@@ -140,8 +142,8 @@ export function DialogueVoiceSpliceControls({ snapshot, shot, dialogue, canEdit 
           <p>{choice.changes.listener}；{choice.changes.camera}；{choice.changes.music}；{choice.changes.effects}。</p>
           {choice.blockers.map(text => <p key={text}>{text}</p>)}
           <button type="button" disabled={busy || !choice.canApply} onClick={() => tryMode(choice.mode)}>试听{modes[choice.mode]}</button>
-          <button type="button" disabled={busy || !choice.canApply} onClick={() => performVerified(async isCurrent => {
-            const next = await prepareVerifiedDialogueSplice(snapshot, { kind: 'apply', input: plan.input, mode: choice.mode },
+          <button type="button" disabled={busy || !choice.canApply} onClick={() => performVerified(async (isCurrent, prepare) => {
+            const next = await prepare(snapshot, { kind: 'apply', input: plan.input, mode: choice.mode },
               window.pandaStage.assets, isCurrent);
             if (isCurrent()) editorProjectStore.updateProject(next, '采用局部换录');
           })}>采用{modes[choice.mode]}</button>

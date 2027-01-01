@@ -21,35 +21,11 @@ import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { generateBitmapSkin } from '../features/properties/generateBitmapSkin';
 import { subscribeDesktopAutomationPause } from './desktopAutomationPause';
+import type { AutoRigDesktopCommand } from './desktopAutomationCommandSets';
+
+export type { AutoRigDesktopCommand };
 
 const bitmapSkinService = new CharacterBitmapSkinService();
-
-const AUTORIG_COMMANDS = [
-  'character.autorig.import.psd',
-  'character.autorig.prepare',
-  'character.autorig.inspect',
-  'character.autorig.edit',
-  'character.autorig.apply',
-  'character.skin.mesh.generate',
-  'motion.universal.list',
-  'motion.universal.capture',
-  'motion.universal.retarget.plan',
-  'motion.universal.retarget.apply',
-  'motion.universal.batch',
-  'motion.universal.delete',
-] as const satisfies readonly DesktopAutomationRendererRequest['command']['name'][];
-
-export type AutoRigDesktopCommand = Extract<
-  DesktopAutomationRendererRequest['command'], { name: (typeof AUTORIG_COMMANDS)[number] }
->;
-
-const AUTORIG_COMMAND_NAMES: ReadonlySet<string> = new Set(AUTORIG_COMMANDS);
-
-export function isAutoRigDesktopCommand(
-  command: DesktopAutomationRendererRequest['command'],
-): command is AutoRigDesktopCommand {
-  return AUTORIG_COMMAND_NAMES.has(command.name);
-}
 
 function fail(code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult {
   return { ok: false, code, message };

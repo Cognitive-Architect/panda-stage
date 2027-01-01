@@ -8,7 +8,7 @@ import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import type { PandaStageBridge } from '../../shared/ipc/panda-stage-bridge';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import { verifyCurrentAudioPins } from './desktopAutomationDialogueSplice';
+import { verifyCurrentAudioPins } from '../features/dialogue/verifyCurrentAudioPins';
 import { prepareScriptLineVoiceCandidate } from './desktopAutomationScriptLineVoiceRevision';
 import { DIALOGUE_SPEAKER_NARRATOR, ProjectSchema, type Project } from '../../domain';
 import { effectiveMuseAdaptationMode } from '../../domain/scene/museAdaptation';

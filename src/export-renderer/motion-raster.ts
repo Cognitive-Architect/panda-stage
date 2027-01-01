@@ -1,3 +1,5 @@
+import { convertRgbaToI420, type I420ColorMatrix } from '../shared/rgba-to-i420';
+export { convertRgbaToI420, type I420ColorMatrix } from '../shared/rgba-to-i420';
 import binary from './motion-raster.wasm?url&inline';
 
 interface RasterExports {
@@ -9,6 +11,13 @@ interface RasterExports {
 }
 
 export const MOTION_RASTER_BYTES = 20 * 1024 * 1024;
+
+// Reserve the lazy planar output before sharing the worker's remaining
+// bytes with reusable camera planes or retained frames.
+export function motionRasterBudget(width: number, height: number) {
+  return MOTION_RASTER_BYTES + ((width | height) & 1 ? 0 : width * height * 3 / 2);
+}
+
 let compiled: WebAssembly.Module | undefined;
 
 // Optional in-worker path. Only the final encoded AVC is sent to Main.
@@ -25,6 +34,7 @@ export function createMotionRaster(width: number, height: number) {
 class MotionRaster {
   readonly pixels: Uint8Array<ArrayBuffer>;
   private readonly memory: Uint8Array;
+  private i420Buffer?: Uint8Array<ArrayBuffer>;
   private sources = new WeakMap<CanvasImageSource, { offset: number; opaque: boolean }>();
   private next = 0;
   private canEvict = false;
@@ -36,7 +46,19 @@ class MotionRaster {
     this.clear();
   }
 
-  get byteLength() { return this.memory.byteLength; }
+  get byteLength() { return this.memory.byteLength + (this.i420Buffer?.byteLength ?? 0); }
+
+  /** Convert the current composited RGBA raster directly into a reusable planar I420 buffer. */
+  toI420(matrix: I420ColorMatrix = 'bt601'): Uint8Array<ArrayBuffer> | undefined {
+    if ((this.width & 1) !== 0 || (this.height & 1) !== 0 || this.width < 2 || this.height < 2) {
+      return undefined;
+    }
+    const size = (this.width * this.height * 3) >> 1;
+    if (!this.i420Buffer || this.i420Buffer.byteLength !== size) {
+      this.i420Buffer = new Uint8Array(size);
+    }
+    return convertRgbaToI420(this.pixels, this.width, this.height, this.i420Buffer, matrix);
+  }
 
   startSegment() { this.canEvict = true; }
 

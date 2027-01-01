@@ -3,6 +3,7 @@ import { isIndependentMouthPart } from '../../../domain/character-bone-pose';
 import { characterEndEffectorLayerStageMatrix } from '../../../domain/character-end-effector-lock';
 import { pointThroughContactMatrix } from '../../../domain/services/LayerContactMarkService';
 import { readCanvasControlColor } from './canvasControlColors';
+import { AdaptivePreviewQualityController, attachAdaptiveEditorCanvas } from './adaptivePreviewQuality';
 import { resolveCompositionDialogues } from '../../../domain/composition-playback';
 import { enterCompositionEditor } from '../../shell/compositionEditorContext';
 import './creativeStagePick.css';
@@ -32,7 +33,6 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type Konva from 'konva';
-import { attachProductPreviewDirtyCanvas } from '../../stage/product-preview-dirty-canvas';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { CharacterMotionGesture, selectedPartActionTarget } from './characterMotionGesture';
 import { CharacterPartRigidFallbackRequired } from '../../../domain/services/CharacterPartInstanceService';
@@ -488,6 +488,7 @@ export function CanvasStage({
   const stageHeight = compositionStage?.height ?? PROJECT_HEIGHT;
   const compositionViewportSize = useMemo(() => ({ width: stageWidth, height: stageHeight }), [stageWidth, stageHeight]);
   const konvaArtworkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const editorArtwork = useRef<ReturnType<typeof attachAdaptiveEditorCanvas> | null>(null);
   const directCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const directPainterRef = useRef<DirectStagePainter | null>(null);
   const prevDirectPlaybackActiveRef = useRef(false);
@@ -509,7 +510,13 @@ export function CanvasStage({
     const nativeCanvas = layer.getNativeCanvasElement();
     konvaArtworkCanvasRef.current = nativeCanvas;
     nativeCanvas.dataset.stageContent = 'true';
-    return attachProductPreviewDirtyCanvas(layer, () => 'editor', () => undefined, editorProjectStore.isPresentingBatch);
+    const artwork = attachAdaptiveEditorCanvas(layer, editorCanvasPixelRatio, editorProjectStore.isPresentingBatch);
+    editorArtwork.current = artwork;
+    return () => {
+      artwork.detach();
+      editorArtwork.current = null;
+      konvaArtworkCanvasRef.current = null;
+    };
   }, []);
   const snapshot = useSyncExternalStore(
     panelVisible ? editorProjectStore.subscribePresentation : skipSubscription,
@@ -3065,8 +3072,7 @@ export function CanvasStage({
       !characterBonePoseVisible &&
       !hasVisiblePlaceholderCharacter &&
       !hasVisibleContactMarks &&
-      coverageMaskClips.clips.size === 0 &&
-      !hasOcclusionSplits,
+      coverageMaskClips.clips.size === 0,
   );
   const directStagePlan = useMemo(() => {
     if (!directPlaybackEligible || !snapshot || !stageModel || !temporalCanvasModel) {
@@ -3083,13 +3089,14 @@ export function CanvasStage({
       imagesByResourceKey: imageState.imagesByResourceKey,
       visualSourceKeysByLayer: temporalCanvasModel.visualSourceKeysByLayer,
       hasCoverageMasks: false,
-      hasOcclusionSplits: false,
+      hasOcclusionSplits,
     });
     return plan.supported ? plan : null;
   }, [
     currentReadyImages,
     directPlaybackEligible,
     displayCamera,
+    hasOcclusionSplits,
     imageState.imagesByResourceKey,
     snapshot,
     stageHeight,
@@ -3100,8 +3107,13 @@ export function CanvasStage({
   const directPlaybackActive = directStagePlan !== null;
   const displaySized = directPlaybackActive && !dropPreview && !hasNonBackgroundVisualIssue && !missingBackground &&
     (playbackActive || !scopedArmChain || rigToolsSuspended);
+  const adaptivePreviewQualityRef = useRef<AdaptivePreviewQualityController | null>(null);
+  if (!adaptivePreviewQualityRef.current) {
+    adaptivePreviewQualityRef.current = new AdaptivePreviewQualityController();
+  }
   useEffect(() => {
     directPainterRef.current?.clearCaches(false);
+    adaptivePreviewQualityRef.current?.reset();
   }, [projectInstanceId, currentShotId]);
   useEffect(() => () => {
     directPainterRef.current?.dispose();
@@ -3111,17 +3123,26 @@ export function CanvasStage({
     toolbarTransform.scale > 0
       ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
       : editorCanvasPixelRatio;
-  const directPixelRatio = playbackActive && viewport.lightPlayback ? fullPixelRatio / 2 : fullPixelRatio;
+  const activeMotion = playbackActive || timelineScrubbing;
+  const editing = panelVisible && !activeMotion && Boolean(selectionGeometry?.manipulating ||
+    activePropertyPreview || activeOpacityPreview || activeDepthPreview || activeCharacterBonePreview);
+  useLayoutEffect(() => {
+    editorArtwork.current?.setEditing(editing);
+  }, [editing, projectInstanceId, currentShotId]);
+  if (!activeMotion) {
+    adaptivePreviewQualityRef.current.settle();
+  }
+  const adaptiveContext = { activeMotion, lightPlayback: Boolean(viewport.lightPlayback) };
   useLayoutEffect(() => {
     const canvas = directCanvasRef.current;
-    if (!playbackActive || !directPlaybackActive || !canvas) return;
+    if (!activeMotion || !directPlaybackActive || !canvas) return;
     const invalidate = () => { lastPlayback.current = null; };
     canvas.addEventListener('contextrestored', invalidate);
     return () => {
       canvas.removeEventListener('contextrestored', invalidate);
       invalidate();
     };
-  }, [playbackActive, directPlaybackActive, projectInstanceId, currentShotId]);
+  }, [activeMotion, directPlaybackActive, projectInstanceId, currentShotId]);
   useLayoutEffect(() => {
     const konvaCanvas = konvaArtworkCanvasRef.current;
     const directCanvas = directCanvasRef.current;
@@ -3129,19 +3150,29 @@ export function CanvasStage({
       if (konvaCanvas) delete konvaCanvas.dataset.stageContent;
       directCanvas.dataset.stageContent = 'true';
       const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
+      const controller = adaptivePreviewQualityRef.current!;
+      const directPixelRatio = controller.resolvePixelRatio(fullPixelRatio, adaptiveContext);
+      const previewRasterScale = controller.resolveRasterScale(adaptiveContext);
       const options = {
         camera: displayCamera ?? null,
         backgroundColor: displayCamera ? 'black' : '#111914',
+        cacheBackground: true,
         pixelRatio: directPixelRatio,
+        ...(previewRasterScale < 1 ? { previewRasterScale } : {}),
         captions: activeCaptions,
+        occlusionSplit: occlusionSplit ?? null,
       };
-      const frame = playbackActive && !timelineScrubbing ? editorPlaybackFrame(directStagePlan, options) : undefined;
+      const frame = activeMotion ? editorPlaybackFrame(directStagePlan, options) : undefined;
       const previous = lastPlayback.current;
       // A new paint callback also invalidates the old picture when fonts arrive.
       if (previous?.canvas !== directCanvas || previous.paint !== paint ||
           !sameEditorPlaybackFrame(previous.frame, frame)) {
         painter.syncBorrowedAssets(directStagePlan.borrowedImages);
+        const paintStartMs = performance.now();
         paint(painter, directCanvas, directStagePlan.model, options);
+        const paintDurationMs = performance.now() - paintStartMs;
+        // Record into the ref for subsequent frames without triggering a synchronous double-paint.
+        controller.recordFrameDuration(paintDurationMs, adaptiveContext);
       }
       lastPlayback.current = frame ? { canvas: directCanvas, paint, frame } : null;
     } else {
@@ -3153,7 +3184,7 @@ export function CanvasStage({
       }
     }
     prevDirectPlaybackActiveRef.current = directPlaybackActive;
-  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera, paint, playbackActive, timelineScrubbing]);
+  }, [activeCaptions, activeMotion, directPlaybackActive, directStagePlan, displayCamera, fullPixelRatio, occlusionSplit, paint, viewport.lightPlayback]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}

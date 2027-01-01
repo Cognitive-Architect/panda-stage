@@ -15,8 +15,10 @@ export type EpisodeActor = {
   }>;
 };
 
+export type MissingEpisodeExpression = { shot: string; role: string; expression: string };
+
 export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map<string, EpisodeActor>,
-  media: Map<string, string>, voices: string[]): Shot[] {
+  media: Map<string, string>, voices: string[], reportMissing?: (entry: MissingEpisodeExpression) => void): Shot[] {
   const assets = new Map(project.assets.map(asset => [asset.id, asset]));
   const style = project.subtitleStyles[0];
   if (!style) throw Error('工程缺少字幕样式');
@@ -58,8 +60,14 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
       const actor = cast.get(pl.role);
       const pose = actor?.poses[pl.pose];
       if (!actor || !pose?.actionId) throw Error(row.id + ' 找不到动作 ' + pl.pose);
-      const expressionId = pl.expression && actor.expressionIds[pl.expression];
-      if (pl.expression && !expressionId) throw Error(row.id + ' 找不到表情 ' + pl.expression);
+      const expressionId = pl.expression && Object.hasOwn(actor.expressionIds, pl.expression)
+        ? actor.expressionIds[pl.expression] : undefined;
+      if (pl.expression && !expressionId) {
+        // Keep the actor's own appearance and action. Callers that cannot
+        // report the substitution must not silently accept a changed shot.
+        if (!reportMissing) throw Error(row.id + ' 找不到表情 ' + pl.expression);
+        reportMissing({ shot: row.id, role: pl.role, expression: pl.expression });
+      }
       const { bounds, placement = { scale: 1, offsetX: 0, offsetY: 0 } } = pose;
       const scale = pl.height / (bounds.height * placement.scale);
       const x = pl.x - ((bounds.x + bounds.width / 2 - pose.width / 2) * placement.scale + placement.offsetX) * scale;

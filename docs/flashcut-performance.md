@@ -109,7 +109,7 @@
 | --- | --- | --- |
 | 一 | 01 连续导出与分段保存、02 声音编码与变速混音、03 统一缓存与后台准备、04 演员局部绘制 | 三句换录 ≤2.8 秒、重开全命中 ≤0.6 秒、原生分层出片 ≤45 秒。核对连续配乐、有效成果的校验以及前景遮挡 |
 | 二 | [05 本地生产服务与整集制作单](https://github.com/Cognitive-Architect/panda-stage/issues/2724)（[共用会话设计](adr/0005-shared-production-session.md)）、[06 素材入库与配音](https://github.com/Cognitive-Architect/panda-stage/issues/2725)、[07 新片演法与旧片转换](https://github.com/Cognitive-Architect/panda-stage/issues/2726)、[08 增量质检](https://github.com/Cognitive-Architect/panda-stage/issues/2727) | 第 8 镜导演要求和撤销重开、50 镜主要决策 2–4 轮、123 份素材入库 ≤0.4 秒、六帧总览 ≤0.4 秒、单镜补查 ≤0.1 秒。新演法另核观感及编辑能力 |
-| 三 | 09 FLA 单遍解析与演员装配、10 运镜直接计算与双轨编码、11 启动与工作台回放 | 四份原 FLA 加一名陌生演员冷装 ≤2.2 秒，原片冷画面 ≤14 秒、新片 ≤5 秒、原生分层出片 ≤20 秒、三句换录 ≤1.5 秒、冷启动 ≤0.9 秒、回放 ≥45 帧/秒。工作台刷新与正式成片 24 帧/秒分开记录 |
+| 三 | [09 FLA 单遍解析与演员装配](https://github.com/Cognitive-Architect/panda-stage/issues/2728)、[10 运镜直接计算与双轨编码](https://github.com/Cognitive-Architect/panda-stage/issues/2729)、[11 启动与工作台回放](https://github.com/Cognitive-Architect/panda-stage/issues/2730) | 四份原 FLA 加一名陌生演员冷装 ≤2.2 秒，原片冷画面 ≤14 秒、新片 ≤5 秒、原生分层出片 ≤20 秒、三句换录 ≤1.5 秒、冷启动 ≤0.9 秒、回放 ≥45 帧/秒。工作台刷新与正式成片 24 帧/秒分开记录 |
 
 - **Q35 · 每阶段一个共用母 PR（方案 C）。** 阶段内按施工票独立提交，标明增量和实际起止版本。各切片和返修独立复审，已有结论按影响范围复用。按 Q32 联合验收，适用检查通过后按授权合并并复核主线。合入、实机验证、性能达标、导演签收分别记录，达标一张关闭一张。镜头栏白屏修复 [#2717](https://github.com/Cognitive-Architect/panda-stage/pull/2717) 独立交付。
 - **Q36 · 规划发布与正式开工分开。** 准备阶段只提交本规范、术语、必要的架构决策和调查报告，创建施工票并更新总图，建立第一阶段草稿母 PR。产品施工待明确开工安排。[#2680](https://github.com/Cognitive-Architect/panda-stage/issues/2680) 待导演本人签收，[#2681](https://github.com/Cognitive-Architect/panda-stage/issues/2681) 长测继续暂停。发布规划不触发构建安装、导出、外部配音或付费。

@@ -33,6 +33,91 @@ function bitmap() {
 
 afterEach(() => vi.unstubAllGlobals());
 
+function movingScene() {
+  const { model } = singleImageModel();
+  const base = model.layers[0]!;
+  const images = ['background', 'body', 'mouth', 'hand', 'prop'].map(name => ({ ...bitmap(), name }) as unknown as ImageBitmap);
+  const painter = new DirectStagePainter();
+  images.forEach((image, i) => painter.setAssetBitmap(String(i), image));
+  const runs = [1, 1.00001, 1.1].map(zoom => ({
+    camera: { centerX: 960, centerY: 540, zoom },
+    model: {
+      ...model,
+      layers: images.map((_, i) => ({
+        ...base, id: String(i), effectiveDepth: 0,
+        render: { ...base.render, isBackground: i === 0, width: 80, height: 40, offsetX: 40, offsetY: 20,
+          x: 960 + (i === 4 ? 0.5 : 0), y: 540, scaleX: 1, scaleY: i === 2 ? zoom : 1 },
+        parts: [{ ...base.parts[0]!, asset: { ...base.asset, id: String(i) },
+          render: { ...base.parts[0]!.render, width: 80, height: 40, x: 0, y: 0, offsetX: 40, offsetY: 20,
+            scaleX: 1, scaleY: 1 } }],
+      })),
+    },
+  }));
+  class Surface {
+    constructor(public width: number, public height: number) {}
+    lost = false;
+    context = { canvas: this, drawImage: vi.fn(), isContextLost: () => this.lost };
+    getContext() { return this.context; }
+  }
+  vi.stubGlobal('OffscreenCanvas', Surface);
+  return { runs, images, painter };
+}
+
+it('reuses same-depth planes around a moving mouth, preserving subpixel zoom and foreground order', () => {
+  const { runs, images, painter } = movingScene();
+  const scene = painter.prepareMotionScene(runs, 64_000)!;
+  const { ctx, canvas } = frameTarget();
+  let sx = 1, sy = 1;
+  Object.assign(ctx, { rect: noop, setTransform: (a: number) => { sx = sy = a; },
+    scale: (x: number, y: number) => { sx *= x; sy *= y; }, getTransform: () => ({ a: sx, d: sy, e: 0, f: 0 }) });
+  const draw = vi.fn<(image: CanvasImageSource) => boolean>(() => true);
+  const directOutput = { width: 1920, height: 1080, x: 0, y: 0, scale: 1, fill: null };
+  const first = runs[0]!.model.layers;
+  const back = scene.get(first[0]!)!.context;
+  const front = scene.get(first[3]!)!.context;
+  expect(scene.byteLength).toBe((80 + 162) * 40 * 4);
+  for (const { model, camera } of runs) {
+    draw.mockClear();
+    expect(painter.tryPaintBitmaps(ctx as unknown as OffscreenCanvasRenderingContext2D,
+      model, { directOutput, camera, motionScene: scene }, { draw })).toBe(true);
+    expect(draw.mock.calls.map(args => args[0])).toEqual([back.canvas, images[2], front.canvas]);
+    expect(draw).toHaveBeenNthCalledWith(1, back.canvas, 0, 0, 80 * camera.zoom, 40 * camera.zoom, true);
+    expect(draw).toHaveBeenNthCalledWith(2, images[2], 0, 0, 80 * camera.zoom, 40 * camera.zoom ** 2, false);
+  }
+  expect(vi.mocked(back.drawImage).mock.calls.map(args => args[0])).toEqual(images.slice(0, 2));
+  expect(vi.mocked(front.drawImage).mock.calls.map(args => args[0])).toEqual(images.slice(3));
+  // A rotating prop can force ordinary Canvas2D. Lost planes must repaint in source order.
+  vi.spyOn(front, 'isContextLost').mockReturnValue(true);
+  painter.paintFrame(canvas, runs[1]!.model, { camera: runs[1]!.camera, motionScene: scene });
+  expect(ctx.drawImage.mock.calls.map(args => args[0])).toEqual([back.canvas, ...images.slice(2)]);
+  scene.dispose();
+  expect(back.canvas.width).toBe(1);
+  expect(scene.get(first[0]!)).toBeUndefined();
+  painter.dispose();
+});
+
+it('splits on depth, visibility, alpha, subpixel edits or occlusion and respects the worker budget', () => {
+  const { runs, painter } = movingScene();
+  const budget = 80 * 40 * 4;
+  expect(painter.prepareMotionScene(runs, budget - 1)).toBeUndefined();
+  const onlyBack = painter.prepareMotionScene(runs, budget)!;
+  expect(onlyBack.byteLength).toBe(budget);
+  onlyBack.dispose();
+  const occlusionSplit = { frontOverlaysAfterPropId: new Map(), hiddenPartIdsByCharacterId: new Map([['a', new Set(['b'])]]) };
+  expect(painter.prepareMotionScene([...runs, { ...runs[0]!, occlusionSplit }], 64_000)).toBeUndefined();
+  const layers = runs[1]!.model.layers;
+  layers[1]!.render.x += 0.00001;
+  layers[4]!.effectiveDepth = 1;
+  expect(painter.prepareMotionScene(runs, 64_000)).toBeUndefined();
+  layers[4]!.effectiveDepth = 0;
+  layers[4]!.render.opacity = 0.75;
+  expect(painter.prepareMotionScene(runs, 64_000)).toBeUndefined();
+  layers[4]!.render.opacity = 1;
+  layers[4]!.render.visible = false;
+  expect(painter.prepareMotionScene(runs, 64_000)).toBeUndefined();
+  painter.dispose();
+});
+
 it('keeps rotations, incomplete layers and overlays on the full canvas', () => {
   const { model, assetId } = singleImageModel();
   const layer = model.layers[0]!;
@@ -607,11 +692,12 @@ it('retries an incompatible encoded hold as ordinary CFR within that GOP, withou
     frameIndex, timeMs: 0, shotId: shot.id, shotLocalTimeMs: 0,
   }));
   const long = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 0, frames: frames(5) } });
-  expect(long).toMatchObject({ type: 'segment-done', totalFrames: 5,
+  expect(long).toMatchObject({ type: 'segment-done', totalFrames: 5, pskipSupported: false,
+    backpressureMs: expect.any(Number), conversionMs: expect.any(Number), flushMs: expect.any(Number),
     chunkRepeatCounts: [1, 1, 1, 1, 1], paintedFrames: 1, discardedPass: { paintedFrames: 1 } });
   expect(submitted).toEqual([[0], [0, 41667, 83333, 125000, 166667]]);
   const short = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 1, frames: frames(4) } });
-  expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, chunkRepeatCounts: [4], paintedFrames: 1 });
+  expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, pskipSupported: true, chunkRepeatCounts: [4], paintedFrames: 1 });
   expect(short).not.toHaveProperty('discardedPass');
   expect(submitted.at(-1)).toEqual([0]);
 

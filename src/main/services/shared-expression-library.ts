@@ -1,0 +1,312 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  commandsToSvgPathD, computeFlaShapeRegionBounds, parseSvgPathCommands, parseSvgTransformAttr,
+  splitSubpathContours, transformCommands, type FlaShapeBounds,
+} from '../../domain/fla-shape-vector';
+import type { ProductionCacheManager } from './ProductionCacheManager';
+import { preflightFlaWithRecovery } from './fla-preflight-with-recovery';
+import { readFlaSourceBytes } from './fla-import-preflight-service';
+import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
+import {
+  buildSvgForRenderTarget,
+  prepareFlaStaticSnapshotDisplaySource,
+  stableRenderTargetId,
+} from './fla-static-snapshot-svg-builder';
+import type { FlaStaticSnapshotDisplaySource } from './fla-static-snapshot-display-list-adapter';
+
+export interface CachedExpressionImage {
+  readonly key: string;
+  readonly width: number;
+  readonly height: number;
+  readonly pngBytes: Uint8Array;
+  readonly sha256: string;
+}
+
+export interface SharedExpressionLoadResult {
+  readonly sourceSha256: string;
+  readonly images: Readonly<Record<string, CachedExpressionImage>>;
+  readonly mouthPoses: Readonly<Partial<Record<'闭口' | '张口', CachedExpressionImage>>>;
+  readonly missing: readonly string[];
+}
+
+// Existing sheet aliases are source bindings, independent of actor and pose names.
+// A new library may use its own symbol names directly.
+const expressionSymbols = new Map([
+  ['m_smile', '尴尬'], ['m_smug', '1微笑'], ['m_shock', '女恐惧'], ['m_panic', '惊恐'],
+  ['m_evil', '狡诈'], ['m_furious', '1愤怒'], ['m_chad', '重复项目文件夹/无语'],
+  ['m_cry', '哭泣'], ['m_serious', '1自信'], ['m_pop_eyes', '大惊'], ['m_sweat', '流汗'],
+  ['m_deadpan', '撇嘴'], ['m_happy', '大乐'], ['f_laugh', '表情 大 乐了'], ['f_smug', '不屑'], ['f_deadpan', '无语'],
+]);
+
+type Fragment = { nodes: string; bounds: FlaShapeBounds };
+type FaceFrame = { eyes?: Fragment; mouth?: Fragment };
+type LibraryOptions = {
+  readonly names?: readonly string[];
+  readonly rasterizer: FlaStaticSnapshotRasterizer;
+  readonly productionCache?: ProductionCacheManager;
+  readonly cacheOwner?: string;
+  readonly assertSourceAccess?: (source: string, lexicalOnly: boolean) => void;
+  readonly signal?: AbortSignal;
+};
+
+function extent(items: readonly { bounds: FlaShapeBounds }[]) {
+  const x = Math.min(...items.map(p => p.bounds.x));
+  const y = Math.min(...items.map(p => p.bounds.y));
+  return { x, y,
+    width: Math.max(...items.map(p => p.bounds.x + p.bounds.width)) - x,
+    height: Math.max(...items.map(p => p.bounds.y + p.bounds.height)) - y };
+}
+
+function viewport(bounds: FlaShapeBounds) {
+  const pad = Math.max(bounds.width, bounds.height) * 0.04;
+  return [bounds.x - pad, bounds.y - pad, bounds.width + 2 * pad, bounds.height + 2 * pad].join(' ');
+}
+
+// The authored paths may be in different local spaces. Split in face space,
+// then keep each original transform and paint when rasterizing the two controls.
+function faceFragments(svg: string): FaceFrame {
+  if (/<(?:defs|image|g|use|text)\b/u.test(svg)) return {};
+  const paths: (Fragment & { contours: { d: string; bounds: FlaShapeBounds }[] })[] = [];
+  for (const [nodes] of svg.matchAll(/<path\b[^>]+>/gu)) {
+    const d = nodes.match(/\bd="([^"]+)"/u)?.[1];
+    if (!d) return {};
+    const commands = parseSvgPathCommands(d, true);
+    if (!commands?.length) return {};
+    const matrix = parseSvgTransformAttr(nodes.match(/\btransform="([^"]+)"/u)?.[1]);
+    const contours = splitSubpathContours(commands).map(contour => ({
+      d: commandsToSvgPathD(contour.commands),
+      bounds: computeFlaShapeRegionBounds({
+        contours: [{ ...contour, commands: transformCommands(contour.commands, matrix) }], strokes: [],
+      }),
+    }));
+    paths.push({ nodes, bounds: extent(contours), contours });
+  }
+  if (!paths.length) return {};
+  const box = extent(paths);
+  const lowerPaths = paths.filter(({ bounds: b }) =>
+    b.y + b.height / 2 > box.y + box.height * 0.72 && b.y > box.y + box.height / 2);
+  // A single paint path can contain both lip and detached chin contours.
+  // Keep the widest lower contour and its overlapping holes, teeth and tongue.
+  const lowerContours = lowerPaths.flatMap(p => p.contours);
+  const lip = lowerContours.reduce<(typeof lowerContours)[number] | undefined>((best, path) =>
+    !best || path.bounds.width > best.bounds.width ? path : best, undefined);
+  const mouth = lip ? lowerPaths.flatMap(path => {
+    const contours = path.contours.filter(({ bounds: b }) =>
+      b.y < lip.bounds.y + lip.bounds.height && b.y + b.height > lip.bounds.y &&
+      b.x < lip.bounds.x + lip.bounds.width && b.x + b.width > lip.bounds.x);
+    if (!contours.length) return [];
+    const nodes = contours.length === path.contours.length ? path.nodes :
+      path.nodes.replace(/\bd="[^"]+"/u, 'd="' + contours.map(c => c.d).join(' ') + '"');
+    return [{ nodes, bounds: extent(contours) }];
+  }) : [];
+  const lower = new Set(lowerPaths);
+  const eyes = paths.filter(p => !lower.has(p));
+  const fragment = (parts: Fragment[]) => parts.length
+    ? { nodes: parts.map(p => p.nodes).join(''), bounds: extent(parts) } : undefined;
+  return { eyes: fragment(eyes), mouth: fragment(mouth) };
+}
+
+interface ParsedLibraryEntry {
+  readonly sourceSha256: string;
+  readonly bytes: Uint8Array;
+  readonly displaySource: FlaStaticSnapshotDisplaySource;
+}
+
+const MAX_PARSED_LIBRARIES = 6;
+const MAX_EXPRESSION_BUNDLES = 16;
+
+/**
+ * Content-addressed shared expression library cache (#2728).
+ * Reads, preflights, and adapts shared expression `.fla` archives ONCE per SHA-256
+ * (bypassing hidden Chromium parser windows) and shares rasterized mouth/eye PNGs
+ * across all actors and episodes via in-memory LRU + `ProductionCacheManager`.
+ */
+export class SharedExpressionLibraryCache {
+  private readonly parsedBySha = new Map<string, ParsedLibraryEntry>();
+  private readonly bundlesByKey = new Map<string, SharedExpressionLoadResult>();
+  private archiveParses = 0;
+  private memoryHits = 0;
+
+  getStats(): { readonly archiveParses: number; readonly memoryHits: number } {
+    return { archiveParses: this.archiveParses, memoryHits: this.memoryHits };
+  }
+
+  clear(): void {
+    this.parsedBySha.clear();
+    this.bundlesByKey.clear();
+  }
+
+  private async getPreparedLibrary(
+    sourcePath: string,
+    assertSourceAccess?: (source: string, lexicalOnly: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<ParsedLibraryEntry> {
+    const abortSignal = signal ?? new AbortController().signal;
+    const source = await readFlaSourceBytes(sourcePath, abortSignal, undefined, assertSourceAccess);
+    const existing = this.parsedBySha.get(source.sha256);
+    if (existing) {
+      this.parsedBySha.delete(source.sha256);
+      this.parsedBySha.set(source.sha256, existing);
+      return existing;
+    }
+
+    const checked = await preflightFlaWithRecovery(source, abortSignal, randomUUID(), 'library');
+    if (!checked.ok) throw checked.error;
+    const { preflight } = checked;
+    const prepared = await prepareFlaStaticSnapshotDisplaySource(
+      preflight.bytes,
+      'preview',
+      { shouldContinue: () => !abortSignal.aborted, yieldToEventLoop: () => new Promise<void>(resolve => setImmediate(resolve)) },
+      preflight.entries,
+    );
+    abortSignal.throwIfAborted();
+    if (!prepared.ok) throw Error(prepared.message);
+
+    this.archiveParses += 1;
+    const entry: ParsedLibraryEntry = {
+      sourceSha256: source.sha256,
+      bytes: preflight.bytes,
+      displaySource: prepared.source,
+    };
+    while (this.parsedBySha.size >= MAX_PARSED_LIBRARIES) {
+      const oldest = this.parsedBySha.keys().next().value;
+      if (oldest === undefined) break;
+      this.parsedBySha.delete(oldest);
+    }
+    this.parsedBySha.set(source.sha256, entry);
+    return entry;
+  }
+
+  private async rasterizeFragment(options: {
+    readonly key: string;
+    readonly width: number;
+    readonly height: number;
+    readonly box: string;
+    readonly nodes: string;
+    readonly rasterizer: FlaStaticSnapshotRasterizer;
+    readonly productionCache?: ProductionCacheManager;
+    readonly cacheOwner?: string;
+  }): Promise<CachedExpressionImage> {
+    const { key, width, height, box, nodes, rasterizer, productionCache, cacheOwner } = options;
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" overflow="hidden" viewBox="' +
+      box +
+      '" width="' +
+      width +
+      '" height="' +
+      height +
+      '">' +
+      nodes +
+      '</svg>';
+    const hash = createHash('sha256').update(svg).digest('hex');
+    const descriptor = {
+      key: 'face:' + hash,
+      category: 'fla-raster' as const,
+      projectId: cacheOwner ?? 'shared-expression',
+      authorizationScope: 'authorized-local-svg',
+      deliverySpecHash: width + 'x' + height,
+      dependencyHash: hash,
+      pipelineVersion: 'expression-png-1',
+      recomputeCostMs: 120,
+      allowCrossEpisodeReuse: true,
+      extension: 'png',
+    };
+    const hit = await productionCache?.get(descriptor).catch(() => undefined);
+    const pngBytes = hit?.hit
+      ? Uint8Array.from(hit.bytes)
+      : (await rasterizer.rasterize({ requestId: randomUUID(), svg, width, height, pixelCount: width * height }))
+          .pngBytes;
+    if (!hit?.hit) {
+      await productionCache?.put(descriptor, pngBytes).catch(() => undefined);
+    }
+    const sha256 = createHash('sha256').update(pngBytes).digest('hex');
+    return { key, width, height, pngBytes, sha256 };
+  }
+
+  private putBundle(bundleKey: string, result: SharedExpressionLoadResult): void {
+    while (this.bundlesByKey.size >= MAX_EXPRESSION_BUNDLES) {
+      const oldest = this.bundlesByKey.keys().next().value;
+      if (oldest === undefined) break;
+      this.bundlesByKey.delete(oldest);
+    }
+    this.bundlesByKey.set(bundleKey, result);
+  }
+
+  async loadCoreExpressions(options: LibraryOptions & { readonly faceLibraryPath: string }) {
+    const library = await this.getPreparedLibrary(options.faceLibraryPath, options.assertSourceAccess, options.signal);
+    const symbols = library.displaySource.graphicSymbols;
+    const named = [...new Set(['开心', '狡猾', ...(options.names ?? [])])]
+      .filter(name => symbols.some(s => s.sourceLibraryItemName === name));
+    // Start with an animated expression to find independent mouth poses.
+    const animated = symbols.find(s => s.frameSpanIndex.layers.some(layer => layer.spans.length > 1));
+    if (animated && !symbols.some(s => named.includes(s.sourceLibraryItemName) && s.frameSpanIndex.layers.some(layer => layer.spans.length > 1))) {
+      named.unshift(animated.sourceLibraryItemName);
+    }
+    if (!named.length && symbols[0]) named.push(symbols[0].sourceLibraryItemName);
+    return this.loadExpressions(library, options, named, true);
+  }
+
+  async loadExtraExpressions(options: LibraryOptions & { readonly extraFaceLibraryPath: string }) {
+    const library = await this.getPreparedLibrary(options.extraFaceLibraryPath, options.assertSourceAccess, options.signal);
+    const names = options.names ?? [...expressionSymbols.keys()].filter(alias =>
+      library.displaySource.graphicSymbols.some(s => s.sourceLibraryItemName === expressionSymbols.get(alias)));
+    return this.loadExpressions(library, options, names, false);
+  }
+
+  private async loadExpressions(library: ParsedLibraryEntry, options: LibraryOptions, names: readonly string[], core: boolean) {
+    const bundleKey = JSON.stringify([library.sourceSha256, core, names]);
+    const cached = this.bundlesByKey.get(bundleKey);
+    if (cached) {
+      this.memoryHits += 1;
+      this.bundlesByKey.delete(bundleKey);
+      this.bundlesByKey.set(bundleKey, cached);
+      return cached;
+    }
+    const images: Record<string, CachedExpressionImage> = Object.create(null);
+    const mouthPoses: Record<string, CachedExpressionImage> = Object.create(null);
+    const missing: string[] = [];
+    const render = async (target: typeof images, key: string, fragment: Fragment, box: string, width: number, height: number) => {
+      options.signal?.throwIfAborted();
+      target[key] = await this.rasterizeFragment({
+        key, width, height, box, nodes: fragment.nodes, rasterizer: options.rasterizer,
+        productionCache: options.productionCache, cacheOwner: options.cacheOwner,
+      });
+    };
+    for (const name of names) {
+      const symbols = library.displaySource.graphicSymbols;
+      const symbol = symbols.find(s => s.sourceLibraryItemName === name) ??
+        symbols.find(s => s.sourceLibraryItemName === expressionSymbols.get(name));
+      if (!symbol) { missing.push(name); continue; }
+      const { sourceLibraryItemName, userLabel, frameCount } = symbol;
+      const keys = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans.map(span => span.index) : []);
+      const frames: FaceFrame[] = [];
+      const needMouth = core && !mouthPoses['闭口'];
+      const last = keys.reduce((highest, index) => Math.max(highest, index), 0);
+      for (const selectedFrameIndex of new Set(needMouth ? [0, last] : [last])) {
+        options.signal?.throwIfAborted();
+        const item = await buildSvgForRenderTarget(library.bytes, {
+          kind: 'graphic-symbol', sourceLibraryItemName, userLabel, selectedFrameIndex, frameCount,
+          renderTargetId: stableRenderTargetId(library.bytes, ['graphic-symbol', sourceLibraryItemName, userLabel].join('\0')),
+          compatibility: ['degraded'],
+        }, undefined, library.displaySource);
+        if (item.ok) frames.push(faceFragments(item.svg));
+      }
+      const mouths = frames.flatMap(frame => frame.mouth ? [frame.mouth] : [])
+        .sort((a, b) => a.bounds.height - b.bounds.height);
+      if (needMouth && mouths.length > 1 && mouths[0]!.nodes !== mouths[1]!.nodes) {
+        const box = viewport(extent(mouths));
+        await render(mouthPoses, '闭口', mouths[0]!, box, 144, 76);
+        await render(mouthPoses, '张口', mouths[1]!, box, 144, 76);
+      }
+      const eyes = frames.at(-1)?.eyes;
+      if (eyes) await render(images, name, eyes, viewport(eyes.bounds), 264, 164);
+      else missing.push(name);
+    }
+    if (core && !mouthPoses['闭口']) missing.push('口型');
+    const result: SharedExpressionLoadResult = { sourceSha256: library.sourceSha256, images, mouthPoses, missing };
+    this.putBundle(bundleKey, result);
+    return result;
+  }
+}
+
+export const sharedExpressionLibraryCache = new SharedExpressionLibraryCache();

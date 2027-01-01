@@ -4,7 +4,7 @@ import type { GenesisScriptSource } from '../../../domain/models/genesisScriptSo
 import { RecordingReviewRowSchema } from '../../../domain/models/genesisScriptSource';
 import { prepareRecordingDecision, recordingDecision, reviewDialogueRecording } from '../../shell/desktopAutomationRecordingReview';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
-import { verifyCurrentAudioPins } from '../../shell/desktopAutomationDialogueSplice';
+import { verifyCurrentAudioPins } from '../dialogue/verifyCurrentAudioPins';
 import { inspectDialogueAlignment } from '../../../shared/dialogue-alignment';
 import { localDialogueFailure } from '../../../shared/local-dialogue-timing';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
