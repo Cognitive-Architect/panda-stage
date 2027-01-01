@@ -277,34 +277,41 @@ async function recoverCompile(destination: string, hash: string, operationId: st
     for (const evidence of verified.values()) { evidence.authorize(); evidence.assertCurrent?.(); }
     receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget(); assertAssets();
   };
-  // Verify direct images and the actor parts still referenced by saved shots,
+  // Verify images, actor parts and independent soundtrack clips referenced by saved shots,
   // without going back to the source library or using temporary preparation.
   const shotAssets = saved.project.shots.map(shot => ({ shotId: shot.id,
     ids: projectShotAssetClosure(saved.project, shot.id)!.assetIds }));
   const referenced = new Set(shotAssets.flatMap(shot => [...shot.ids]));
   const missingOriginalAssetIds = new Set<string>();
-  const missingImages: z.infer<typeof failedMediaSchema>[] = [];
+  const missingMedia: (z.infer<typeof failedMediaSchema> & { shotKeys?: string[] })[] = [];
+  const soundtracks = new Set(saved.project.shots.flatMap(shot =>
+    [...shot.audioClips, ...(shot.retainedBeyondDuration?.audioClips ?? [])]
+      .filter(clip => clip.role === 'sfx' || clip.role === 'bgm').map(clip => clip.assetId)));
   for (const row of prior.media) {
     if (!('assetId' in row)) continue;
-    if (assetsDirectoryMissing) { missingOriginalAssetIds.add(row.assetId); continue; }
+    if (assetsDirectoryMissing) missingOriginalAssetIds.add(row.assetId);
     if (!referenced.has(row.assetId)) continue;
     const asset = saved.project.assets.find(item => item.id === row.assetId);
-    if (asset?.kind !== 'image') continue;
+    if (asset?.kind !== 'image' && !(asset?.kind === 'audio' && soundtracks.has(asset.id))) continue;
     const { reason } = await verifyAsset(asset, row.sha256);
     if (!reason) continue;
-    const code = reason === 'missing' ? 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' : 'ASSET_CANVAS_IMAGE_READ_FAILED';
+    const code = asset.kind === 'audio'
+      ? reason === 'missing' ? 'ASSET_AUDIO_SOURCE_MISSING' : 'ASSET_AUDIO_READ_FAILED'
+      : reason === 'missing' ? 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' : 'ASSET_CANVAS_IMAGE_READ_FAILED';
     missingOriginalAssetIds.add(asset.id);
-    missingImages.push({ key: row.key ?? asset.id, sourceName: path.basename(row.sourceName ?? asset.relativePath), code });
+    const affected = new Set(shotAssets.filter(shot => shot.ids.has(asset.id)).map(shot => shot.shotId));
+    missingMedia.push({ key: row.key ?? asset.id, sourceName: path.basename(row.sourceName ?? asset.relativePath), code,
+      shotKeys: prior.shots.filter(shot => shot.shotId && affected.has(shot.shotId)).map(shot => shot.key) });
   }
   assertCurrent();
   const missingAssetShots = missingOriginalAssetIds.size ? new Set(shotAssets.filter(shot =>
     [...shot.ids].some(id => missingOriginalAssetIds.has(id))).map(shot => shot.shotId)) : undefined;
-  const hasNewGaps = recordingIssues.length > 0 || assetsDirectoryMissing || missingImages.length > 0;
+  const hasNewGaps = recordingIssues.length > 0 || assetsDirectoryMissing || missingMedia.length > 0;
   const gaps = hasNewGaps ? {
     ...prior.gaps, missingRecordings: [...new Set([...(prior.gaps?.missingRecordings ?? []), ...recordingIssues.map(row => row.ordinal)])].sort((a, b) => a - b),
     shotKeys: [...new Set([...(prior.gaps?.shotKeys ?? []), ...prior.shots.filter(row =>
       recordingIssues.some(issue => row.shotId === issue.shotId) || (row.shotId && missingAssetShots?.has(row.shotId))).map(row => row.key)])],
-    ...(missingImages.length && { failedMedia: [...(prior.gaps?.failedMedia ?? []), ...missingImages] }),
+    ...(missingMedia.length && { failedMedia: [...(prior.gaps?.failedMedia ?? []), ...missingMedia] }),
     ...(recordingIssues.length && { recordingIssues }), ...(assetsDirectoryMissing && { assetsDirectoryMissing: true as const }),
   } : prior.gaps;
   return { assertCurrent, progress: { status: 'completed', phase: '复用', operationId, projectId: saved.project.id, projectRoot: destination,

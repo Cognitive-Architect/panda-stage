@@ -1669,3 +1669,34 @@ it.each(['unlink-failed', 'revoked-after-unlink'])('preserves unverified shared 
     if (!revoked) expect(await readFile(source, 'utf8')).toBe('modified');
   } finally { remove.mockRestore(); await rm(root, { recursive: true, force: true }); }
 });
+
+it.each(['sound', 'music'] as const)('rechecks the independent %s and its exact shot on restart and restoration', async kind => {
+  await withCompileRecoveryFixture(async ({ source, wave, action, submit, settle, status, restart }) => {
+    const sound = Buffer.from(wave);
+    sound.writeInt16LE(1234, 44);
+    const file = path.join(source, '独立.wav');
+    await writeFile(file, sound);
+    const sha256 = createHash('sha256').update(sound).digest('hex');
+    const id = randomUUID();
+    const row = action.sheet.shots[0]!;
+    await submit(id, { ...action, media: { ...action.media, fx: file }, recordings: { 1: 'voice', 2: 'voice' },
+      sheet: { ...action.sheet, shots: [{ ...row, fidelity: 'director', requirements: [
+        { key: 'fx', kind, detail: '独立音轨', required: true, edit: { sha256, startMs: 0, endMs: 400, volume: 1 } },
+      ] }, { ...row, key: 'second', script: row.script.replace('开场', '转场') }] } });
+    const original = await settle(id);
+    expect(original, JSON.stringify(original)).toMatchObject({ delivery: 'editable-project' });
+    const { project } = await new ProjectService().openReadOnly(original.projectRoot);
+    const asset = project.assets.find(item => item.sha256 === sha256)!;
+    const owned = path.join(original.projectRoot, asset.relativePath);
+    await rename(owned, owned + '.bak');
+    await restart();
+    const gaps = (code: string) => ({ delivery: 'editable-project-with-gaps', gaps: {
+      missingRecordings: [], shotKeys: ['first'], failedMedia: [{ key: 'fx', sourceName: '独立.wav', code }],
+    } });
+    expect(await status(id)).toMatchObject(gaps('ASSET_AUDIO_SOURCE_MISSING'));
+    await writeFile(owned, wave);
+    expect(await status(id)).toMatchObject(gaps('ASSET_AUDIO_READ_FAILED'));
+    await writeFile(owned, sound);
+    expect(await status(id)).toMatchObject({ delivery: 'editable-project' });
+  });
+});
