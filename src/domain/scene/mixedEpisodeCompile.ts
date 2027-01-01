@@ -390,7 +390,13 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       ...nestedImagePermissions(finalProject, finalShot),
     ] : [];
     const finalLayer = (id: string | null) => finalShot?.layers.find(layer => layer.id === id);
-    const nativeConfirmed = !update || nativeRow?.status === 'add' || nativeRow?.status === 'update' || nativeRow?.status === 'noop';
+    // A retained source can still prove its exact existing cut and unchanged
+    // scene values. Skipping its rename doesn't invalidate those identities.
+    const retainedCutSource = nativeRow?.status === 'retained' && move?.receipt.status === 'conflict' &&
+      requestedMove?.shotKey === row.key && !!originalShot && originalShot.id === row.targetShotId &&
+      !edits?.changedShotIds.includes(originalShot.id);
+    const nativeConfirmed = !update || retainedCutSource || nativeRow?.status === 'add' ||
+      nativeRow?.status === 'update' || nativeRow?.status === 'noop';
     const scene = sheet.shots[index]?.scene;
     const sameCandidateShot = !!finalShot && finalShot.id === block?.scene.createdShotId;
     const binding = (verified: boolean | undefined | null) => nativeConfirmed && finalShot && verified

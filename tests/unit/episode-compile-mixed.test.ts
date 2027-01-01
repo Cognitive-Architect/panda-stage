@@ -519,17 +519,27 @@ it.each(['stale order', 'missing cut', 'shared edit'])('keeps an independent dra
   const { before, run } = setup(reason === 'missing cut' ? {
     ...initial.project, editorialSequences: [{ ...sequence, occurrences: [first, middle] }],
   } : initial.project);
-  const a = reason === 'shared edit' ? { ...input.shots[0], script: '镜头：改甲\n时长：2000ms' } : input.shots[0];
+  const a = reason === 'shared edit' ? { ...input.shots[0], script: '镜头：改甲\n时长：2000ms',
+    scene: { durationMs: 2000 },
+    references: [{ ...input.shots[0]!.references![0], key: 'first', id: first.id }, ...input.shots[0]!.references!],
+  } : input.shots[0];
   const update = { ...input, shots: [a, { ...input.shots[1], script: '镜头：新乙\n时长：2000ms' }],
     moveOccurrence: reason === 'stale order' ? { ...input.moveOccurrence, expectedOrder: [middle.id, first.id, last.id] }
       : input.moveOccurrence };
   expect(run(update, 'apply')).toMatchObject({ ok: false });
   expect(store.getSnapshot()).toBe(before);
   const draft = { ...update, productionMode: 'draft' };
-  if (reason === 'shared edit') expect(run(draft)).toMatchObject({ ok: true, data: {
-    shots: [{ title: '甲', proposed: 'retained' }, { title: '新乙', proposed: 'update-candidate' }],
-    updateRows: [{ status: 'retained' }, { status: 'update' }],
-  } });
+  if (reason === 'shared edit') {
+    expect(run(draft)).toMatchObject({ ok: true, data: {
+      shots: [{ title: '甲', proposed: 'retained', references: [
+        { key: 'first', binding: 'candidate-bound' }, { key: 'again', binding: 'candidate-bound' },
+      ] }, { title: '新乙', proposed: 'update-candidate' }],
+      updateRows: [{ status: 'retained' }, { status: 'update' }],
+    } });
+    const wrong = { ...a, references: [{ ...a!.references![0], sequenceId: crypto.randomUUID() }, a!.references![1]] };
+    expect(run({ ...draft, shots: [wrong, draft.shots[1]] }, 'apply')).toMatchObject({ ok: false });
+    expect(store.getSnapshot()).toBe(before);
+  }
   expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', complete: false,
     occurrenceMove: { status: 'conflict' }, changedShotIds: [middle.shotId] } });
   const after = store.getSnapshot()!;
