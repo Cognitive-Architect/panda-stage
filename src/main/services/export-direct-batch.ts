@@ -39,6 +39,27 @@ import { buildFaststartMp4, concatIndependentMp4Files } from './mp4-muxer';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+const DEFAULT_MAX_IN_MEMORY_SEGMENT_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_PENDING_SAVE_BYTES = 32 * 1024 * 1024;
+
+function estimateSegmentWorkCost(plan: DirectBatchSegmentPlan, shotById: ReadonlyMap<string, Shot>): number {
+  const shot = shotById.get(plan.shotId);
+  let weight = 1;
+  if (shot) {
+    weight += Math.min(shot.layers.length, 16) * 0.12;
+    if (shot.camera && shot.camera.mode !== 'static') weight += 0.45;
+    for (const layer of shot.layers) {
+      if (layer.shotMotion && (layer.shotMotion.tracks.length > 0 || layer.shotMotion.graphicBasis || layer.shotMotion.adaptiveBasis)) {
+        weight += 0.15;
+      }
+      if (layer.source.kind === 'character') weight += 0.2;
+    }
+  } else if (plan.imageIds?.length) {
+    weight += Math.min(plan.imageIds.length, 16) * 0.08;
+  }
+  return plan.count * weight;
+}
+
 async function ownedFolder(folder: string): Promise<boolean> {
   try {
     await mkdir(folder, { recursive: true });
@@ -346,6 +367,8 @@ export async function runDirectWebCodecsBatch(options: {
   readonly jobId: string;
   readonly idle?: boolean;
   readonly maxWorkers?: number;
+  readonly maxPendingSaveBytes?: number;
+  readonly maxInMemorySegmentBytes?: number;
   readonly beforeBatch?: () => Promise<void> | undefined;
   readonly drawingMode?: () => 'quiet' | 'balanced' | 'full' | 'playback';
   readonly onRetainedIdleSegment?: (range: {
@@ -386,6 +409,8 @@ export async function runDirectWebCodecsBatch(options: {
     jobId,
     idle = false,
     maxWorkers,
+    maxPendingSaveBytes = DEFAULT_MAX_PENDING_SAVE_BYTES,
+    maxInMemorySegmentBytes = DEFAULT_MAX_IN_MEMORY_SEGMENT_BYTES,
     beforeBatch,
     onRetainedIdleSegment,
     input,
@@ -489,7 +514,18 @@ export async function runDirectWebCodecsBatch(options: {
   let completedFrames = 0;
   const restoredSet = new Set<number>();
   const writtenSegmentPaths = new Set<string>();
+  const inMemorySegments = new Map<string, Uint8Array>();
+  let inMemorySegmentBytes = 0;
+  const keepInMemory = (name: string, bytes: Uint8Array): boolean => {
+    if (layout.length <= 1) return false;
+    if (inMemorySegmentBytes + bytes.byteLength > maxInMemorySegmentBytes) return false;
+    inMemorySegments.set(name, bytes);
+    inMemorySegmentBytes += bytes.byteLength;
+    return true;
+  };
   const cleanupWrittenSegments = async () => {
+    inMemorySegments.clear();
+    inMemorySegmentBytes = 0;
     await Promise.all(
       Array.from(writtenSegmentPaths, (segPath) => unlink(segPath).catch(() => undefined)),
     );
@@ -530,8 +566,10 @@ export async function runDirectWebCodecsBatch(options: {
           item.plan.priority,
         );
         let size = 0;
+        let restoredBytes: Uint8Array | undefined;
         const restored = await checkpoint.restore(segPath, signal, false, bytes => {
           size = bytes.byteLength;
+          restoredBytes = bytes;
           const sig = inspectIndependentMp4Bytes(bytes, {
             fps,
             width,
@@ -544,6 +582,7 @@ export async function runDirectWebCodecsBatch(options: {
         });
         if (!restored) return;
         try {
+          if (restoredBytes) keepInMemory(item.plan.name, restoredBytes);
           if (!idle && checkpoint.verifiedDigest) options.verifiedSlot?.({
             shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
             frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
@@ -602,11 +641,30 @@ export async function runDirectWebCodecsBatch(options: {
   if (overlap) {
     for (const item of slotAssignments) if (!item.hit) enqueue(item.plan);
   } else await restore();
-  if (idle && options.idleOrder && options.idleOrder !== layout) {
-    const rank = new Map(options.idleOrder.map((row, index) => [row.segmentIndex, index]));
-    // Keep timeline indices, file names and mux order intact.
-    missingSpecs.sort((a, b) => rank.get(a.segmentIndex)! - rank.get(b.segmentIndex)!);
-  }
+  const shotById = new Map(input.candidate.project.shots.map((s) => [s.id, s]));
+  const planByIndex = new Map(layout.map((p) => [p.segmentIndex, p]));
+  const sortMissingSpecs = (startIndex: number) => {
+    if (missingSpecs.length - startIndex <= 1) return;
+    if (idle && options.idleOrder && options.idleOrder !== layout) {
+      const rank = new Map(options.idleOrder.map((row, index) => [row.segmentIndex, index]));
+      const tail = missingSpecs.slice(startIndex).sort((a, b) => rank.get(a.segmentIndex)! - rank.get(b.segmentIndex)!);
+      missingSpecs.splice(startIndex, tail.length, ...tail);
+      return;
+    }
+    if (!idle) {
+      // Longest-first (LPT) scheduling reduces straggler tail wait across workers while
+      // keeping segmentIndex, filenames, and final MP4 assembly order intact.
+      const tail = missingSpecs.slice(startIndex).sort((a, b) => {
+        const planA = planByIndex.get(a.segmentIndex);
+        const planB = planByIndex.get(b.segmentIndex);
+        const diff = (planB ? estimateSegmentWorkCost(planB, shotById) : b.frames.length) -
+          (planA ? estimateSegmentWorkCost(planA, shotById) : a.frames.length);
+        return Math.abs(diff) > 1e-6 ? diff : a.segmentIndex - b.segmentIndex;
+      });
+      missingSpecs.splice(startIndex, tail.length, ...tail);
+    }
+  };
+  sortMissingSpecs(0);
   let verifiedAt = performance.now();
   let restoreOverlapMs = 0;
   let paintedFrames = 0;
@@ -621,6 +679,11 @@ export async function runDirectWebCodecsBatch(options: {
   let paintMs = 0;
   let encodeMs = 0;
   let fallbackMs = 0;
+  let dispatchWaitMs = 0;
+  let saveAndRetainMs = 0;
+  let saveOverlapMs = 0;
+  let queueWaitMs = 0;
+  let batchTailWaitMs = 0;
   const fallbackSegments: Array<{
     readonly segmentIndex: number;
     readonly shotId: string;
@@ -629,7 +692,7 @@ export async function runDirectWebCodecsBatch(options: {
     readonly reason: string;
   }> = [];
 
-  // 2. Encode only missing segments. The idle plan still seals bounded batches.
+  // 2. Encode only missing segments with overlapped background retention under memory budget.
   if (missingSpecs.length > 0) {
     const selectMedia = () => {
       const selected = neededImages;
@@ -638,6 +701,51 @@ export async function runDirectWebCodecsBatch(options: {
     let batchMedia = selectMedia();
     let previousRequestId: string | undefined;
     let balancedLimit = 4;
+
+    // Bounded FIFO persistence pipeline so batch N's async disk retention overlaps batch N+1's worker encode.
+    let pendingSaveBytes = 0;
+    const pendingSaveWaiters: Array<() => void> = [];
+    const pendingSaveTasks: Array<{ promise: Promise<void>; bytes: number }> = [];
+    let saveChain: Promise<void> = Promise.resolve();
+    const activeDispatchIntervals: Array<{ start: number; end: number }> = [];
+    const activeSaveIntervals: Array<{ start: number; end: number }> = [];
+
+    const notifySaveWaiters = () => {
+      while (pendingSaveWaiters.length > 0 && pendingSaveBytes < maxPendingSaveBytes) {
+        pendingSaveWaiters.shift()?.();
+      }
+    };
+    const waitForSaveBudget = async (incomingBytes: number) => {
+      while (pendingSaveTasks.length > 0 && pendingSaveBytes + incomingBytes > maxPendingSaveBytes) {
+        await pendingSaveTasks[0]!.promise;
+      }
+    };
+    const drainPendingSaves = async () => {
+      while (pendingSaveTasks.length > 0) {
+        await pendingSaveTasks[0]!.promise;
+      }
+      await saveChain;
+    };
+    const enqueueSaveTask = (bytes: number, task: () => Promise<void>) => {
+      pendingSaveBytes += bytes;
+      const run = saveChain.then(async () => {
+        const t0 = performance.now();
+        try {
+          await task();
+        } finally {
+          const t1 = performance.now();
+          saveAndRetainMs += t1 - t0;
+          activeSaveIntervals.push({ start: t0, end: t1 });
+          pendingSaveBytes = Math.max(0, pendingSaveBytes - bytes);
+          const idx = pendingSaveTasks.findIndex((entry) => entry.promise === run);
+          if (idx >= 0) pendingSaveTasks.splice(idx, 1);
+          notifySaveWaiters();
+        }
+      });
+      saveChain = run.catch(() => undefined);
+      pendingSaveTasks.push({ promise: run, bytes });
+    };
+
     const encodeNext = async (batchStart: number, end: number) => {
       signal.throwIfAborted();
       const yieldPromise = beforeBatch?.();
@@ -674,178 +782,238 @@ export async function runDirectWebCodecsBatch(options: {
       if (!batchResult.ok && previousRequestId && batchResult.fallbackReason === 'continuation-expired') {
         batchResult = await sendBatch(undefined);
       }
-      return { batchResult, sliceSpecs, sentAt, receivedAt: performance.now() };
+      const receivedAt = performance.now();
+      dispatchWaitMs += receivedAt - sentAt;
+      activeDispatchIntervals.push({ start: sentAt, end: receivedAt });
+      return { batchResult, sliceSpecs, sentAt, receivedAt };
     };
 
-    for (let batchStart = 0; batchStart < missingSpecs.length;) {
-      const queued = missingSpecs.length;
-      const encoding = encodeNext(batchStart, queued);
-      if (overlap && batchStart === 0) {
-        // Drain both on error or cancellation before staging can be removed.
-        const [, checked] = await Promise.allSettled([encoding, restore().then(() => {
-          verifiedAt = performance.now();
-        })]);
-        if (checked.status === 'rejected') throw checked.reason;
-      }
-      const { batchResult, sliceSpecs, sentAt, receivedAt } = await encoding;
-      if (overlap && batchStart === 0) {
-        restoreOverlapMs = Math.max(0, Math.min(verifiedAt, receivedAt) - sentAt);
-      }
-      batchStart += sliceSpecs.length;
-      signal.throwIfAborted();
-      if (!verifyRoute()) {
-        await cleanupWrittenSegments();
-        return { status: 'fallback', reason: 'route-changed' };
-      }
-      if (!batchResult.ok) {
-        await cleanupWrittenSegments();
-        return {
-          status: 'fallback',
-          reason: batchResult.fallbackReason ?? batchResult.error,
-        };
-      }
-
-      // Only this invocation shares one frozen input, including its exact media.
-      // A failed checkpoint can require assets outside the original retake.
-      if (missingSpecs.length !== queued) {
-        previousRequestId = undefined;
-        batchMedia = selectMedia();
-      } else previousRequestId = batchResult.requestId;
-      workerCount = Math.max(workerCount, batchResult.workerCount);
-      hardwareAccelerated = batchResult.hardwareAccelerated;
-      codec = batchResult.codec;
-      paintMs += batchResult.paintMs;
-      encodeMs += batchResult.encodeMs;
-
-      const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
-      const unsupportedByIndex = new Map(
-        (batchResult.unsupportedSegments ?? []).map((u) => [u.segmentIndex, u.reason]),
-      );
-      for (const spec of sliceSpecs) {
+    try {
+      for (let batchStart = 0; batchStart < missingSpecs.length;) {
+        // Respect memory budget before dispatching the next batch.
+        if (pendingSaveBytes >= maxPendingSaveBytes) {
+          await waitForSaveBudget(1);
+        }
+        const queued = missingSpecs.length;
+        const encoding = encodeNext(batchStart, queued);
+        if (overlap && batchStart === 0) {
+          // Drain both on error or cancellation before staging can be removed.
+          const [, checked] = await Promise.allSettled([encoding, restore().then(() => {
+            verifiedAt = performance.now();
+          })]);
+          if (checked.status === 'rejected') throw checked.reason;
+        }
+        const { batchResult, sliceSpecs, sentAt, receivedAt } = await encoding;
+        if (overlap && batchStart === 0) {
+          restoreOverlapMs = Math.max(0, Math.min(verifiedAt, receivedAt) - sentAt);
+        }
+        batchStart += sliceSpecs.length;
         signal.throwIfAborted();
-        let seg = byIndex.get(spec.segmentIndex);
-        const item = slotAssignments[spec.segmentIndex];
-        if (!item) {
+        if (!verifyRoute()) {
+          await drainPendingSaves();
           await cleanupWrittenSegments();
-          return { status: 'fallback', reason: 'missing-batch-segment' };
+          return { status: 'fallback', reason: 'route-changed' };
         }
-        const unsupportedReason = unsupportedByIndex.get(spec.segmentIndex);
-        if (!seg && unsupportedReason) {
-          if (!options.renderFallbackSegment) {
+        if (!batchResult.ok) {
+          await drainPendingSaves();
+          await cleanupWrittenSegments();
+          return {
+            status: 'fallback',
+            reason: batchResult.fallbackReason ?? batchResult.error,
+          };
+        }
+
+        // Only this invocation shares one frozen input, including its exact media.
+        // A failed checkpoint can require assets outside the original retake.
+        if (missingSpecs.length !== queued) {
+          sortMissingSpecs(batchStart);
+          previousRequestId = undefined;
+          batchMedia = selectMedia();
+        } else previousRequestId = batchResult.requestId;
+        workerCount = Math.max(workerCount, batchResult.workerCount);
+        hardwareAccelerated = batchResult.hardwareAccelerated;
+        codec = batchResult.codec;
+        paintMs += batchResult.paintMs;
+        encodeMs += batchResult.encodeMs;
+        queueWaitMs += batchResult.queueWaitMs ?? 0;
+        batchTailWaitMs += batchResult.tailWaitMs ?? 0;
+
+        const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
+        const unsupportedByIndex = new Map(
+          (batchResult.unsupportedSegments ?? []).map((u) => [u.segmentIndex, u.reason]),
+        );
+        for (const spec of sliceSpecs) {
+          signal.throwIfAborted();
+          let seg = byIndex.get(spec.segmentIndex);
+          const item = slotAssignments[spec.segmentIndex];
+          if (!item) {
+            await drainPendingSaves();
             await cleanupWrittenSegments();
-            return { status: 'fallback', reason: unsupportedReason };
+            return { status: 'fallback', reason: 'missing-batch-segment' };
           }
-          const fallbackStarted = performance.now();
-          const fallbackSeg = await options.renderFallbackSegment(
-            spec,
-            unsupportedReason,
-            { codec: batchResult.codec, hardwareAccelerated: batchResult.hardwareAccelerated },
-            signal,
-          );
-          fallbackMs += performance.now() - fallbackStarted;
-          if (!fallbackSeg) {
+          const unsupportedReason = unsupportedByIndex.get(spec.segmentIndex);
+          if (!seg && unsupportedReason) {
+            if (!options.renderFallbackSegment) {
+              await drainPendingSaves();
+              await cleanupWrittenSegments();
+              return { status: 'fallback', reason: unsupportedReason };
+            }
+            const fallbackStarted = performance.now();
+            const fallbackSeg = await options.renderFallbackSegment(
+              spec,
+              unsupportedReason,
+              { codec: batchResult.codec, hardwareAccelerated: batchResult.hardwareAccelerated },
+              signal,
+            );
+            fallbackMs += performance.now() - fallbackStarted;
+            if (!fallbackSeg) {
+              await drainPendingSaves();
+              await cleanupWrittenSegments();
+              return { status: 'fallback', reason: unsupportedReason };
+            }
+            fallbackSegments.push({
+              segmentIndex: item.plan.segmentIndex,
+              shotId: item.plan.shotId,
+              fromFrame: item.plan.from,
+              endFrameExclusive: item.plan.from + item.plan.count,
+              reason: unsupportedReason,
+            });
+            seg = fallbackSeg;
+          }
+          if (!seg) {
+            await drainPendingSaves();
             await cleanupWrittenSegments();
-            return { status: 'fallback', reason: unsupportedReason };
+            return { status: 'fallback', reason: 'missing-batch-segment' };
           }
-          fallbackSegments.push({
-            segmentIndex: item.plan.segmentIndex,
-            shotId: item.plan.shotId,
-            fromFrame: item.plan.from,
-            endFrameExclusive: item.plan.from + item.plan.count,
-            reason: unsupportedReason,
+          const muxStarted = performance.now();
+          const runs = unpackEncodedSegmentRuns(seg);
+          if (!runs) {
+            await drainPendingSaves();
+            await cleanupWrittenSegments();
+            return { status: 'fallback', reason: 'invalid-batch-chunks' };
+          }
+          const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
+          if (!expandedSamples || expandedSamples.length !== item.plan.count) {
+            await drainPendingSaves();
+            await cleanupWrittenSegments();
+            return { status: 'fallback', reason: 'pskip-expansion-rejected' };
+          }
+          const segMp4 = buildFaststartMp4({
+            video: {
+              width,
+              height,
+              fps,
+              timescale: fps * 1000,
+              avcC: seg.avcC,
+              samples: expandedSamples,
+            },
           });
-          seg = fallbackSeg;
-        }
-        if (!seg) {
-          await cleanupWrittenSegments();
-          return { status: 'fallback', reason: 'missing-batch-segment' };
-        }
-        const runs = unpackEncodedSegmentRuns(seg);
-        if (!runs) {
-          await cleanupWrittenSegments();
-          return { status: 'fallback', reason: 'invalid-batch-chunks' };
-        }
-        const expandedSamples = expandAvccGopWithPSkip(seg.avcC, runs, 1000);
-        if (!expandedSamples || expandedSamples.length !== item.plan.count) {
-          await cleanupWrittenSegments();
-          return { status: 'fallback', reason: 'pskip-expansion-rejected' };
-        }
-        const segMp4 = buildFaststartMp4({
-          video: {
+          const segSig = inspectIndependentMp4Bytes(segMp4, {
+            fps,
             width,
             height,
-            fps,
-            timescale: fps * 1000,
-            avcC: seg.avcC,
-            samples: expandedSamples,
-          },
-        });
-        const segSig = inspectIndependentMp4Bytes(segMp4, {
-          fps,
-          width,
-          height,
-          frameCount: item.plan.count,
-          keyFrames: [0],
-        });
-        if (signature && signature !== segSig) {
-          await cleanupWrittenSegments();
-          return { status: 'fallback', reason: 'segment-avcc-mismatch' };
-        }
-        signature ??= segSig;
+            frameCount: item.plan.count,
+            keyFrames: [0],
+          });
+          if (signature && signature !== segSig) {
+            await drainPendingSaves();
+            await cleanupWrittenSegments();
+            return { status: 'fallback', reason: 'segment-avcc-mismatch' };
+          }
+          signature ??= segSig;
+          saveAndRetainMs += performance.now() - muxStarted;
 
-        const segPath = path.join(directory, item.plan.name);
-        await writeFile(segPath, segMp4);
-        writtenSegmentPaths.add(segPath);
-        paintedFrames += seg.paintedFrames;
-        discardedPaintedFrames += seg.discardedPass?.paintedFrames ?? 0;
-        discardedPaintMs += seg.discardedPass?.paintMs ?? 0;
-        discardedEncodeMs += seg.discardedPass?.encodeMs ?? 0;
-        uniqueFrames += seg.uniqueFrames;
-        pskipFrames += seg.totalFrames - seg.chunkSizes.length;
-        completedFrames += item.plan.count;
-        onProgress?.(completedFrames, paintedFrames, batchResult.workerCount);
+          const keptInMem = keepInMemory(item.plan.name, segMp4);
+          const segPath = path.join(directory, item.plan.name);
+          paintedFrames += seg.paintedFrames;
+          discardedPaintedFrames += seg.discardedPass?.paintedFrames ?? 0;
+          discardedPaintMs += seg.discardedPass?.paintMs ?? 0;
+          discardedEncodeMs += seg.discardedPass?.encodeMs ?? 0;
+          uniqueFrames += seg.uniqueFrames;
+          pskipFrames += seg.totalFrames - seg.chunkSizes.length;
+          completedFrames += item.plan.count;
+          onProgress?.(completedFrames, paintedFrames, batchResult.workerCount);
 
-        renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
-        const row = rows[item.plan.segmentIndex]!;
-        row.bytes = segMp4.byteLength;
-        if (row.bytes > SEGMENT_CACHE_BYTES) row.retention = 'size-limit';
-        // Retain into durable segment cache slot if eligible.
-        if (privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES) {
-          const slotDir = path.join(privateCache, String(item.slot));
-          if (await ownedFolder(slotDir)) {
-            remainingWrites--;
-            const checkpoint = new EncodedExportCheckpoint(
-              slotDir,
-              item.plan.cacheKey,
-              SEGMENT_CACHE_BYTES,
-              cacheOwner,
-              item.plan.priority,
-            );
-            const retained = await checkpoint.retain(segPath, signal).catch(() => false);
-            row.retention = retained ? 'retained-written' : 'write-failed';
-            if (retained && checkpoint.verifiedDigest) options.verifiedSlot?.({
-              shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
-              frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
-            }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
-            if (retained && idle && !signal.aborted && verifyRoute()) {
-              onRetainedIdleSegment?.({
-                shotId: item.plan.shotId,
-                fromFrame: item.plan.from,
-                endFrameExclusive: item.plan.from + item.plan.count,
-                source: 'retained',
-              });
+          renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
+          const row = rows[item.plan.segmentIndex]!;
+          row.bytes = segMp4.byteLength;
+          if (row.bytes > SEGMENT_CACHE_BYTES) row.retention = 'size-limit';
+
+          const shouldRetain = Boolean(
+            privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES,
+          );
+          if (shouldRetain) remainingWrites--;
+          if (!keptInMem || shouldRetain) {
+            if (pendingSaveBytes + segMp4.byteLength > maxPendingSaveBytes) {
+              await waitForSaveBudget(segMp4.byteLength);
             }
+            const needsDiskStaging = !keptInMem;
+            const slotIndex = item.slot;
+            const plan = item.plan;
+            enqueueSaveTask(segMp4.byteLength, async () => {
+              if (needsDiskStaging) {
+                signal.throwIfAborted();
+                await writeFile(segPath, segMp4);
+                writtenSegmentPaths.add(segPath);
+              }
+              if (shouldRetain && privateCache) {
+                const slotDir = path.join(privateCache, String(slotIndex));
+                if (await ownedFolder(slotDir)) {
+                  const checkpoint = new EncodedExportCheckpoint(
+                    slotDir,
+                    plan.cacheKey,
+                    SEGMENT_CACHE_BYTES,
+                    cacheOwner,
+                    plan.priority,
+                  );
+                  const retained = await checkpoint.retainBytes(segMp4, signal).catch(() => false);
+                  row.retention = retained ? 'retained-written' : 'write-failed';
+                  if (retained && checkpoint.verifiedDigest) options.verifiedSlot?.({
+                    shotId: plan.shotId, key: plan.cacheKey, digest: checkpoint.verifiedDigest,
+                    frames: plan.count, fromFrame: plan.from, slot: slotIndex,
+                  }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
+                  if (retained && idle && !signal.aborted && verifyRoute()) {
+                    onRetainedIdleSegment?.({
+                      shotId: plan.shotId,
+                      fromFrame: plan.from,
+                      endFrameExclusive: plan.from + plan.count,
+                      source: 'retained',
+                    });
+                  }
+                }
+              }
+            });
           }
         }
       }
+      await drainPendingSaves();
+      // Compute how much background save/retain time overlapped with worker batch dispatches.
+      for (const saveSpan of activeSaveIntervals) {
+        let overlapForSpan = 0;
+        for (const dispSpan of activeDispatchIntervals) {
+          const ov = Math.min(saveSpan.end, dispSpan.end) - Math.max(saveSpan.start, dispSpan.start);
+          if (ov > 0) overlapForSpan += ov;
+        }
+        saveOverlapMs += Math.min(saveSpan.end - saveSpan.start, overlapForSpan);
+      }
+    } catch (error) {
+      await drainPendingSaves().catch(() => undefined);
+      await cleanupWrittenSegments().catch(() => undefined);
+      throw error;
     }
 
-    // Materialize same-job repeated segments via zero-copy hard link.
+    // Materialize same-job repeated segments via zero-copy RAM alias or hard link.
     for (const pending of sameJobPendingLinks) {
-      const srcPath = path.join(directory, layout[pending.repeatOf]!.name);
-      const dstPath = path.join(directory, pending.plan.name);
-      await link(srcPath, dstPath);
-      writtenSegmentPaths.add(dstPath);
+      const masterName = layout[pending.repeatOf]!.name;
+      const masterMem = inMemorySegments.get(masterName);
+      if (masterMem) {
+        inMemorySegments.set(pending.plan.name, masterMem);
+      } else {
+        const srcPath = path.join(directory, masterName);
+        const dstPath = path.join(directory, pending.plan.name);
+        await link(srcPath, dstPath);
+        writtenSegmentPaths.add(dstPath);
+      }
       reused(pending.plan, 'same-job', rows[pending.repeatOf]!.bytes);
       encodedSegmentsReused++;
       encodedFramesReused += pending.plan.count;
@@ -883,6 +1051,7 @@ export async function runDirectWebCodecsBatch(options: {
       frameCounts: layout.map((s) => s.count),
       fps,
       outputPath,
+      inMemorySegments,
     }, signal);
     joinedAt = performance.now();
     const assembledSig = inspectIndependentMp4Bytes(assembledBytes, {
@@ -921,6 +1090,11 @@ export async function runDirectWebCodecsBatch(options: {
       directRestoreMs: Math.round(verifiedAt - started),
       ...(overlap && { directRestoreOverlapMs: Math.round(restoreOverlapMs) }),
       directEncodeAndRetainMs: Math.round(encodedAt - verifiedAt + restoreOverlapMs),
+      directDispatchWaitMs: Math.round(dispatchWaitMs),
+      directSaveAndRetainMs: Math.round(saveAndRetainMs),
+      directSaveOverlapMs: Math.round(saveOverlapMs),
+      directQueueWaitMs: Math.round(queueWaitMs),
+      directBatchTailWaitMs: Math.round(batchTailWaitMs),
       directJoinMs: Math.round(joinedAt - encodedAt),
       directCheckMs: Math.round(performance.now() - joinedAt),
       // These sums measure parallel worker work, not additive wall-clock phases.

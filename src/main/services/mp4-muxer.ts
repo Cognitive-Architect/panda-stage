@@ -644,14 +644,15 @@ export async function concatIndependentMp4Files(
     readonly frameCounts: readonly number[];
     readonly fps: number;
     readonly outputPath: string;
+    readonly inMemorySegments?: ReadonlyMap<string, Uint8Array>;
   },
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
   signal?.throwIfAborted();
   const segments = await Promise.all(
     request.names.map(async (name, i) => {
-      const filePath = path.join(request.directory, name);
-      const bytes = await readFile(filePath, { signal });
+      const memBytes = request.inMemorySegments?.get(name);
+      const bytes = memBytes ?? await readFile(path.join(request.directory, name), { signal });
       signal?.throwIfAborted();
       const parsed = parseMp4VideoFile(bytes);
       if (parsed.samples.length !== request.frameCounts[i]) {

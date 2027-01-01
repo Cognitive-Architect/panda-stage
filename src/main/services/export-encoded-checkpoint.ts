@@ -280,4 +280,62 @@ export class EncodedExportCheckpoint {
       if (ownsMarker) await unlink(pendingMarker).catch(() => {});
     }
   }
+
+  /** Retain already-verified in-memory bytes directly without re-reading from disk. */
+  async retainBytes(
+    bytes: Uint8Array,
+    signal: AbortSignal,
+    writeLimit = this.byteLimit,
+    approved?: Promise<boolean>,
+    precomputedDigest?: string,
+  ): Promise<boolean> {
+    this.checkedDigest = undefined;
+    const video = path.join(this.directory, 'silent.track');
+    const marker = path.join(this.directory, 'silent.json');
+    const temporary = video + '.pending';
+    const pendingMarker = marker + '.pending';
+    let ownsTemporary = false;
+    let ownsMarker = false;
+    try {
+      if (bytes.byteLength <= 0 || bytes.byteLength > Math.min(this.byteLimit, writeLimit)) {
+        return false;
+      }
+      for (const pending of [temporary, pendingMarker]) {
+        const old = await lstat(pending).catch(() => undefined);
+        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
+      }
+      signal.throwIfAborted();
+      const digest = precomputedDigest && validDigest.test(precomputedDigest)
+        ? precomputedDigest
+        : createHash('sha256').update(bytes).digest('hex');
+      const tempFd = await open(temporary, 'wx', 0o600);
+      ownsTemporary = true;
+      try {
+        await tempFd.writeFile(bytes, { signal });
+      } finally {
+        await tempFd.close();
+      }
+      if (approved && !(await approved)) return false;
+      signal.throwIfAborted();
+      const markerFd = await open(pendingMarker, 'wx', 0o600);
+      ownsMarker = true;
+      try {
+        await markerFd.writeFile(this.marker(digest, bytes.byteLength));
+      } finally {
+        await markerFd.close();
+      }
+      signal.throwIfAborted();
+      await rename(temporary, video);
+      ownsTemporary = false;
+      await rename(pendingMarker, marker);
+      ownsMarker = false;
+      this.checkedDigest = digest;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (ownsTemporary) await unlink(temporary).catch(() => {});
+      if (ownsMarker) await unlink(pendingMarker).catch(() => {});
+    }
+  }
 }
