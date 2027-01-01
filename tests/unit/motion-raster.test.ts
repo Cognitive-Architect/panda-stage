@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createMotionRaster, motionRasterBudget } from '../../src/export-renderer/motion-raster';
+import { createMotionRaster, MOTION_RASTER_BYTES } from '../../src/export-renderer/motion-raster';
 
 beforeEach(() => { vi.stubGlobal('OffscreenCanvas', Tile); });
 afterEach(() => vi.unstubAllGlobals());
@@ -13,12 +13,9 @@ function sprite(width: number, ...row: number[]) {
   return new Tile(width, 2, new Uint8ClampedArray([...row, ...row])) as unknown as OffscreenCanvas;
 }
 
-it('reserves the planar output before allocating any shared camera planes', () => {
+it('shares the fixed raster memory with camera pixels without a separate planar buffer', () => {
   const frame = createMotionRaster(1280, 720)!;
-  const reserved = motionRasterBudget(1280, 720);
-  expect(reserved).toBe(frame.byteLength + 1280 * 720 * 1.5);
-  frame.toI420('bt709');
-  expect(frame.byteLength).toBe(reserved);
+  expect(frame.pixels.buffer.byteLength).toBe(MOTION_RASTER_BYTES);
 });
 
 it('preserves sub-pixel camera motion, premultiplied edges and the final partial group of pixels', () => {

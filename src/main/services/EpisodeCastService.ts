@@ -24,6 +24,7 @@ import { ProjectService } from './ProjectService';
 import { prepareEpisodeActorParts } from './episode-actor-parts';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
 import { stableRenderTargetId } from './fla-static-snapshot-svg-builder';
+import { FLA_PART_PREVIEW_LIMITS } from '../../shared/fla-part-preview-api';
 import {
   sharedExpressionLibraryCache,
   type SharedExpressionLibraryCache,
@@ -82,20 +83,24 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
   const { projectRoot, flaImportService, partPreviewService } = input;
   const { sessionId, inspectionInfo, sourceSha256 } = await inspectActorSourceSinglePass(input, sample);
   const sampled: string[] = [];
-  const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0 };
+  const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0, rasterizedFrames: 0 };
   const baseRegions = new Map<string, FlaEditableShapeRegion>();
   try {
     const session = flaImportService.getSession(sessionId);
     if (!session?.sourceBytes) throw Error('原件会话已失效');
     const renderTargetId = stableRenderTargetId(session.sourceBytes, 'scene\u0000timeline\u00000');
-    const preview = await partPreviewService.preview({
-      format: 'fla-part-preview', version: 1, requestId: randomUUID(), sessionId, generation: 1,
-      purpose: 'graphic-instance', target: { renderTargetId, selectedFrameIndex: 0 },
-    });
-    if (!preview.ok) throw Error(preview.error.message);
-    if (preview.capability !== 'GRAPHIC_INSTANCES_READY') throw Error('原件未提供可拆的元件实例');
-    const plan = partPreviewService.getPlan(preview.planId, sessionId, 1);
-    if (!plan) throw Error('导入计划已失效');
+    const previewPlan = async (generation: number) => {
+      const preview = await partPreviewService.preview({
+        format: 'fla-part-preview', version: 1, requestId: randomUUID(), sessionId, generation,
+        purpose: 'graphic-instance', target: { renderTargetId, selectedFrameIndex: 0 },
+      });
+      if (!preview.ok) throw Error(preview.error.message);
+      if (preview.capability !== 'GRAPHIC_INSTANCES_READY') throw Error('原件未提供可拆的元件实例');
+      const current = partPreviewService.getPlan(preview.planId, sessionId, generation);
+      if (!current) throw Error('导入计划已失效');
+      return current;
+    };
+    let plan = await previewPlan(1);
     const original = await projectService.create(projectRoot, { name: input.name });
     let project = original.project;
     let revision = 0;
@@ -105,18 +110,27 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
     });
     const graphicActions: { name: string; animationId: string }[] = [];
     for (const [alias, symbol] of Object.entries(input.poses)) {
+      // Slow poses can outlive one preview. Re-plan on the same inspected
+      // session between poses, without reviving a cancelled or replaced plan.
+      // Committing the generated assets checks the plan again after drawing.
+      // Reserve a batch for drawing and another for validating and saving.
+      if (graphicActions.length && Date.parse(plan.expiresAt) - Date.now() <= 2 * FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs) {
+        if (!partPreviewService.getPlan(plan.planId, sessionId, plan.generation)) throw Error('导入计划已失效');
+        plan = await previewPlan(plan.generation + 1);
+      }
       const unit = plan.units.find(row => row.sourceSymbolId === symbol);
       if (!unit) throw Error('缺少姿势：' + symbol);
       const response = await commit.commit(
         {
           format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot: original.projectRoot,
           projectId: project.id, baseRevision: revision, openInstanceId: 1, startTimeMs: 0,
-          plan: { sessionId, planId: preview.planId, generation: 1, poseIdentity: preview.poseIdentity, unitId: unit.unitId },
+          plan: { sessionId, planId: plan.planId, generation: plan.generation, poseIdentity: plan.poseIdentity, unitId: unit.unitId },
         },
         { sampleSingleHeldFrameZero: true, onActorDrawing: result => {
           if (result.sampled) sampled.push(symbol);
           drawing.vectors += result.vectors;
           drawing.svgFallbacks += result.svgFallbacks;
+          drawing.rasterizedFrames += result.rasterizedFrames;
           drawing.reused += result.reused;
           // The base actor is split from pose zero only. Preserve complete
           // multi-paint shapes as artwork rather than extracting a single fill.
@@ -177,7 +191,7 @@ export interface EpisodeCastReceipt {
     readonly totalMs: number;
   };
   readonly inspection?: { parser: string; symbolCount: number; recovered: boolean; fallback: boolean };
-  readonly drawing?: { vectors: number; svgFallbacks: number; reused: number; editableParts: number };
+  readonly drawing?: { vectors: number; svgFallbacks: number; reused: number; editableParts: number; rasterizedFrames?: number };
   readonly missingFaceParts?: readonly string[];
   readonly endRssBytes?: number;
   readonly sampledPeakRssBytes?: number;

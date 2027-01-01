@@ -1,6 +1,6 @@
 import { encoderFailure, openVideoEncoder } from './encoder-track-policy';
 import type { CameraView, Project, Shot } from '../domain';
-import { createMotionRaster, motionRasterBudget } from './motion-raster';
+import { createMotionRaster, MOTION_RASTER_BYTES } from './motion-raster';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
@@ -372,12 +372,11 @@ async function runVideoEncoderPass(
   const bytesPerFrame = cfg.width * cfg.height * 4;
   const budget = MAX_RAW_EXPORT_FRAME_BYTES - (cacheBackground ? bytesPerFrame : 0);
   const scratch = budget - repeated * bytesPerFrame;
-  const rasterBytes = motionRasterBudget(cfg.width, cfg.height);
-  if (scratch < rasterBytes) motionRaster = undefined;
+  if (scratch < MOTION_RASTER_BYTES) motionRaster = undefined;
   else if (moving) motionRaster ??= createMotionRaster(cfg.width, cfg.height);
   let raster = moving ? motionRaster : undefined;
   raster?.startSegment();
-  const freeBytes = budget - (motionRaster ? rasterBytes : 0);
+  const freeBytes = budget - (motionRaster ? MOTION_RASTER_BYTES : 0);
   let motionScene: ReturnType<DirectStagePainter['prepareMotionScene']>;
   let localFrame: VideoFrame | undefined;
   try {
@@ -414,31 +413,15 @@ async function runVideoEncoderPass(
         if (raster && context) {
           try {
             if (painter.tryPaintBitmaps(context, run.model, options, raster)) {
-              const isHd = cfg.width >= 1280 || cfg.height >= 720;
+              // A single GOP can alternate between this raster and Canvas2D.
+              // Give WebCodecs RGB in both cases so its native conversion
+              // keeps one colour description for the entire segment. Mixing
+              // tagged I420 with canvas input can emit a second avcC mid-GOP.
               const conversionStart = performance.now();
-              const i420 = raster.toI420(isHd ? 'bt709' : 'bt601');
+              localFrame = new VideoFrame(raster.pixels, {
+                format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
+              });
               conversionMs += performance.now() - conversionStart;
-              if (i420) {
-                try {
-                  localFrame = new VideoFrame(i420, {
-                    format: 'I420',
-                    codedWidth: cfg.width,
-                    codedHeight: cfg.height,
-                    timestamp: 0,
-                    colorSpace: isHd
-                      ? { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false }
-                      : { primaries: 'smpte170m', transfer: 'smpte170m', matrix: 'smpte170m', fullRange: false },
-                  });
-                } catch {
-                  localFrame = new VideoFrame(raster.pixels, {
-                    format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
-                  });
-                }
-              } else {
-                localFrame = new VideoFrame(raster.pixels, {
-                  format: 'RGBA', codedWidth: cfg.width, codedHeight: cfg.height, timestamp: 0,
-                });
-              }
             }
           } catch { raster = undefined; }
         }

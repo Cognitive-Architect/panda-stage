@@ -322,6 +322,17 @@ describe('#2730 Direct-canvas parity for occlusion splits and native layered FLA
     if (!readyPlan.supported) return;
     expect(readyPlan.borrowedImages.get(resourceAssetId)).toBe(readyImg);
     expect(readyPlan.model.layers[0]?.parts[0]?.flaGraphic).toBe(flaGraphic);
+
+    // Native actors carry the full editable drawing. Keeping a held frame
+    // must not copy vector paths into the per-tick comparison.
+    const previous = editorPlaybackFrame(readyPlan, { pixelRatio: 1 });
+    expect(previous?.drawing).not.toContain('M -40 -40');
+    expect(sameEditorPlaybackFrame(previous, editorPlaybackFrame(readyPlan, { pixelRatio: 1 }))).toBe(true);
+    const layer = readyPlan.model.layers[0]!;
+    const changed = { ...readyPlan, model: { ...readyPlan.model, layers: [{ ...layer,
+      parts: [{ ...layer.parts[0]!, flaGraphic: { ...flaGraphic, frameOrdinal: 1 } }],
+    }] } };
+    expect(sameEditorPlaybackFrame(previous, editorPlaybackFrame(changed, { pixelRatio: 1 }))).toBe(false);
   });
 });
 

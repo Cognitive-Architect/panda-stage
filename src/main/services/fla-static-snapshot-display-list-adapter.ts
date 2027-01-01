@@ -378,6 +378,7 @@ function firstElementToken(xml: string, name?: string): XmlToken | null {
 // only. No display state, transforms, frame indices or failures are shared.
 type XflFrameCache = {
   rows: Map<string, { parent: string; children: readonly FlaXflElementBlock[] }>;
+  slices: Map<string, string>;
   chars: number;
   nodes: number;
 };
@@ -385,7 +386,7 @@ const frameCache = new AsyncLocalStorage<XflFrameCache>();
 
 // Separate IPC calls for the same hover may share a bounded, short-lived batch.
 export function createFlaFrameCache() {
-  const cache: XflFrameCache = { rows: new Map(), chars: 0, nodes: 0 };
+  const cache: XflFrameCache = { rows: new Map(), slices: new Map(), chars: 0, nodes: 0 };
   return <T>(work: () => T): T => frameCache.run(cache, work);
 }
 
@@ -394,9 +395,9 @@ export function currentFlaFrameBatch(): object | undefined {
 }
 
 export async function withFlaFrameCache<T>(work: () => Promise<T>): Promise<T> {
-  const cache: XflFrameCache = { rows: new Map(), chars: 0, nodes: 0 };
+  const cache: XflFrameCache = { rows: new Map(), slices: new Map(), chars: 0, nodes: 0 };
   try { return await frameCache.run(cache, work); }
-  finally { cache.rows.clear(); }
+  finally { cache.rows.clear(); cache.slices.clear(); }
 }
 
 /** Returns up to maxChildren immediate children, skipping each complete subtree. */
@@ -409,13 +410,19 @@ export function getFlaXflDirectChildren(
   if (!cache) return scanDirectChildren(elementXml, parentName, maxChildren);
   const held = cache.rows.get(elementXml);
   if (held?.parent === parentName) return held.children;
-  const children = scanDirectChildren(elementXml, parentName, maxChildren);
+  // Each child is already retained as a slice of its parent's XML. Parse
+  // that exact slice again without charging its bytes at every group depth.
+  const slice = cache.slices.get(elementXml);
+  const xml = slice ?? elementXml;
+  const chars = slice === undefined ? xml.length : 0;
+  const children = scanDirectChildren(xml, parentName, maxChildren);
   // When full, keep scanning normally. Explicit limits always use the scanner.
-  if (!held && children.length && cache.chars + elementXml.length <= 16 * 1024 * 1024 &&
+  if (!held && children.length && cache.chars + chars <= 16 * 1024 * 1024 &&
     cache.nodes + children.length <= 32_768) {
-    cache.chars += elementXml.length;
+    cache.chars += chars;
     cache.nodes += children.length;
-    cache.rows.set(elementXml, { parent: parentName, children });
+    cache.rows.set(xml, { parent: parentName, children });
+    for (const child of children) cache.slices.set(child.xml, child.xml);
   }
   return children;
 }
@@ -483,6 +490,11 @@ function nativeCameraEnabled(timelineXml: string): boolean {
   return !['false', '0'].includes(nextTagToken(timelineXml, 0)?.attributes.cameraLayerEnabled ?? '');
 }
 
+// The span index already owns the source frames. Keep the corresponding
+// immutable layer list with it, without retaining a separate global XML key.
+const indexedLayers = new WeakMap<FlaTimelineFrameSpanIndex<FlaXflElementBlock>,
+  { xml: string; layers: readonly FlaXflElementBlock[] }>();
+
 function timelineFrameSpanIndex(
   timelineXml: string,
 ): FlaStaticSnapshotDisplaySourceResult<FlaTimelineFrameSpanIndex<FlaXflElementBlock>> {
@@ -500,7 +512,10 @@ function timelineFrameSpanIndex(
       })),
     })),
   );
-  if (result.ok) return { ok: true, value: result.index };
+  if (result.ok) {
+    indexedLayers.set(result.index, { xml: timelineXml, layers });
+    return { ok: true, value: result.index };
+  }
   const code = result.code === 'FRAME_COUNT_LIMIT_EXCEEDED' ||
       result.code === 'FRAME_SPAN_BUDGET_EXCEEDED'
     ? 'BUDGET_EXCEEDED'
@@ -3285,7 +3300,8 @@ function buildGraphicFrameContext(
   const resolution = resolveFlaTimelineFrameSpan(frameSpanIndex, frameIndex);
   if (!resolution.ok) return fail('RENDER_FAILED', resolution.message);
 
-  const layers = layersForTimeline(timelineXml);
+  const indexed = indexedLayers.get(frameSpanIndex);
+  const layers = indexed?.xml === timelineXml ? indexed.layers : layersForTimeline(timelineXml);
   const layerHierarchy = layers.map((_, index) => sourceLayerHierarchy(layers, index));
   const stageViews = options?.sceneStage
     ? sceneStageViews(layers, layerHierarchy, frameSpanIndex, frameIndex, options.sceneStage, state,

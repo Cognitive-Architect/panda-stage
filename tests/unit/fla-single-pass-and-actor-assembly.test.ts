@@ -12,6 +12,7 @@ import {
   flaShapeIrToEditableRegions,
 } from '../../src/domain/fla-shape-ir';
 import { FlaStructureIRSchema } from '../../src/shared/fla-import-api';
+import { FLA_IMPORT_LIMITS } from '../../src/shared/fla-import-limits';
 import { preflightFlaBytesAsync } from '../../src/main/services/fla-import-preflight-service';
 import { parseFlaStructureSinglePass } from '../../src/main/services/fla-single-pass-structure';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
@@ -372,13 +373,37 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       if (!preview.ok) throw Error(preview.error.message);
       if (preview.capability !== 'GRAPHIC_INSTANCES_READY') throw Error('Expected actor preview');
       const unitId = part.getPlan(preview.planId, sessionId, 1)!.units.find(u => u.sourceSymbolId === 'pose')!.unitId;
-      const result = await part.buildGraphicDefinitionFrameBatch({ sessionId, planId: preview.planId, generation: 1,
+      const build = () => part.buildGraphicDefinitionFrameBatch({ sessionId, planId: preview.planId, generation: 1,
         poseIdentity: preview.poseIdentity, unitId }, { sampleSingleHeldFrameZero: true });
+      const result = await build();
       if (!result.ok) throw Error(result.message);
       expect(result.batch.frames).toHaveLength(count);
       for (const [index, exposure] of result.batch.frames.slice(start).entries()) {
         const color = ['#FF0000', '#00AA00', '#0000FF'][index % 3]!;
         expect(exposure.svg.toUpperCase()).toContain('FILL="' + color + '"');
+      }
+      if (count === 4) {
+        // Scale the budget to this fixture instead of inflating a 256 MiB actor.
+        const original = FLA_IMPORT_LIMITS.maxSourceBytes;
+        try {
+          Object.assign(FLA_IMPORT_LIMITS, { maxSourceBytes: Math.min(...result.batch.frames.map(f => f.byteLength)) * count - 1 });
+          const compact = await build();
+          if (!compact.ok) throw Error(compact.message);
+          expect(compact.batch.structure?.frames).toHaveLength(count);
+          expect(compact.batch.frames).toHaveLength(count);
+          expect(new Set(compact.batch.frames.map(f => f.sha256)).size).toBe(count);
+          for (const frame of compact.batch.frames) {
+            expect(frame.svg).toContain('data:image/png;base64,');
+            const source = result.batch.frames[frame.ordinal]!;
+            expect([frame.width, frame.height, frame.sourceViewport]).toEqual([source.width, source.height, source.sourceViewport]);
+          }
+          const spy = vi.spyOn(rasterizer, 'rasterize').mockRejectedValueOnce(Error('optional raster unavailable'));
+          const mixed = await build();
+          spy.mockRestore();
+          if (!mixed.ok) throw Error(mixed.message);
+          expect(mixed.batch.frames[0]!.sha256).toBe(result.batch.frames[0]!.sha256);
+          expect(mixed.batch.frames[1]!.svg).toContain('data:image/png;base64,');
+        } finally { Object.assign(FLA_IMPORT_LIMITS, { maxSourceBytes: original }); }
       }
     } finally { part.close(); }
   });
@@ -387,7 +412,9 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-actor-'));
     tempDirs.push(dir);
     const sourcePath = path.join(dir, 'source.fla'), faceLibraryPath = path.join(dir, 'face.fla');
-    const zip = await JSZip.loadAsync(await buildSampleFlaBytes({ symbols: [{ name: 'pose', duration: 2 }] }));
+    const zip = await JSZip.loadAsync(await buildSampleFlaBytes({ symbols: [{ name: 'pose', duration: 2 }, { name: 'turn' }] }));
+    const scene = await zip.file('DOMDocument.xml')!.async('string');
+    zip.file('DOMDocument.xml', scene.replace('</elements>', '<DOMSymbolInstance libraryItemName="turn" symbolType="graphic" loop="single frame"/></elements>'));
     const xml = await zip.file('LIBRARY/pose.xml')!.async('string');
     const face = xml.match(/<DOMLayer\b[\s\S]+?<\/DOMLayer>/u)![0];
     zip.file('LIBRARY/pose.xml', xml.replace(face, face.replace('脸', '抬手') + face + face.replace('脸', '身体')));
@@ -400,7 +427,10 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       return session?.sourceBytes ? { ...session, bytes: session.sourceBytes, sha256: session.ir.source.sha256,
         basename: session.ir.source.basename, media: session.ir.media } : null;
     } } });
-    const partPreviewService = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession });
+    // Model an expensive first pose without sleeping through the plan lifetime.
+    const partPreviewService = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession,
+      now: () => new Date(Date.now() - 179_000) });
+    const previews = vi.spyOn(partPreviewService, 'preview');
     const expressionLibraryCache = new SharedExpressionLibraryCache();
     const extraFaceLibraryPath = path.join(dir, 'extra.fla');
     const extra = await JSZip.loadAsync(await buildExpressionLibraryFla());
@@ -409,8 +439,11 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     await writeFile(extraFaceLibraryPath, await extra.generateAsync({ type: 'uint8array' }));
     for (const alias of ['sis_stand', 'unfamiliar']) {
       const actor = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer, flaImportService, partPreviewService,
-        name: '陌生演员', poses: { [alias]: 'pose' }, projectRoot: path.join(dir, alias + '.pandastage'),
+        name: '陌生演员', poses: { [alias]: 'pose', alternate: 'turn' }, projectRoot: path.join(dir, alias + '.pandastage'),
         expressionLibraryCache, extraFaceLibraryPath, expressionNames: ['f_smug', '张口'] });
+      expect(previews.mock.calls.map(([request]) => (request as { generation: number }).generation)).toEqual([1, 2]);
+      previews.mockClear();
+      expect(actor.project.animations).toHaveLength(2);
       expect(actor.expressionIds.f_smug).toBeTruthy();
       expect(actor.expressionIds['张口']).toBeTruthy();
       const character = actor.project.characters[0]!;
@@ -421,7 +454,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       expect(character.parts.some(p => p.visualSource?.kind === 'fla-graphic' && p.visualSource.regionVector)).toBe(true);
       expect(actor.mouthPartId).toBeTruthy();
       expect(actor.project.animations[0]?.frames).toHaveLength(2);
-      expect(actor.receipt.inspection).toMatchObject({ parser: 'saxes', symbolCount: 1, fallback: false });
+      expect(actor.receipt.inspection).toMatchObject({ parser: 'saxes', symbolCount: 2, fallback: false });
       expect(actor.receipt.drawing?.vectors).toBeGreaterThan(0);
       expect(actor.receipt.drawing?.reused).toBeGreaterThan(0);
       expect(actor.receipt.sampledPeakRssBytes).toBeGreaterThanOrEqual(actor.receipt.endRssBytes!);

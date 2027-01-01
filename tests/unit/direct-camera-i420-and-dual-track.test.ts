@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import { convertRgbaToI420, createMotionRaster } from '../../src/export-renderer/motion-raster';
+import { convertRgbaToI420 } from '../../src/shared/rgba-to-i420';
 import { EncoderTrackPolicy } from '../../src/export-renderer/encoder-track-policy';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { buildFaststartMp4, concatIndependentMp4Files } from '../../src/main/services/mp4-muxer';
@@ -84,17 +84,6 @@ describe('#2729: direct I420 camera synthesis, adaptive HW/SW dual-track policy 
     }
     const yPlane = i420.subarray(0, width * height);
     expect(computeSsim(yPlane, refY)).toBeGreaterThanOrEqual(0.9999);
-
-    // MotionRaster exposes reusable in-place I420 buffer on even sizes and returns undefined on odd sizes
-    const evenRaster = createMotionRaster(16, 16)!;
-    const firstI420 = evenRaster.toI420();
-    const secondI420 = evenRaster.toI420();
-    expect(firstI420).toBeDefined();
-    expect(firstI420!.byteLength).toBe(16 * 16 * 1.5);
-    expect(secondI420).toBe(firstI420); // zero per-frame allocation!
-
-    const oddRaster = createMotionRaster(15, 16)!;
-    expect(oddRaster.toI420()).toBeUndefined();
   });
 
   it('selects CAVLC Baseline first on HW, demotes HW mid-job on failure without startup speedtests, and resets on environment change', () => {

@@ -85,12 +85,20 @@ export function editorPlaybackFrame(plan: ReadyPlan, options: DirectPaintFrameOp
   const normalizedOptions = options.occlusionSplit
     ? { ...options, occlusionSplit: serializeOcclusionSplit(options.occlusionSplit) }
     : options;
-  return { drawing: JSON.stringify([shotId, width, height, poses, normalizedOptions]), images: plan.borrowedImages };
+  // Native drawings contain entire vector trees, often twice (visual and
+  // render part). They are immutable for the life of an evaluated snapshot.
+  // A new evaluation can conservatively repaint, even with the same asset ID.
+  const graphics: EvaluatedFlaGraphicVisual[] = [];
+  const drawing = JSON.stringify([shotId, width, height, poses, normalizedOptions], (key, value: unknown) =>
+    key === 'flaGraphic' && value ? graphics.push(value as EvaluatedFlaGraphicVisual) : value);
+  return { drawing, graphics, images: plan.borrowedImages };
 }
 
 type PlaybackFrame = ReturnType<typeof editorPlaybackFrame>;
 export function sameEditorPlaybackFrame(before: PlaybackFrame, after: PlaybackFrame) {
   if (!before || !after || before.drawing !== after.drawing || before.images.size !== after.images.size) return false;
+  if (before.graphics.length !== after.graphics.length ||
+      before.graphics.some((graphic, i) => graphic !== after.graphics[i])) return false;
   for (const [key, image] of after.images) if (before.images.get(key) !== image) return false;
   return true;
 }
