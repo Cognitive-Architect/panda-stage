@@ -22,6 +22,7 @@ import type {
   ProjectFrameScheduleEntry,
 } from '../../shared/export-types';
 import { expandAvccGopWithPSkip, type AvccUniqueFrameRun } from '../../shared/h264-pskip';
+import type { ProductionCacheManager } from './ProductionCacheManager';
 import type { FrozenExportInput } from './ExportPreparationService';
 import type { FrameFileSystem } from './FileSystemService';
 import { prepareRepeatFrame } from './export-repeat-frame';
@@ -39,6 +40,8 @@ import { inspectIndependentMp4Bytes } from './mp4-inspector';
 import { buildFaststartMp4, concatIndependentMp4Files } from './mp4-muxer';
 
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+export const directSegmentKey = (owner: string, key: string) => 'direct-segment:' + owner + ':' + key;
 
 const DEFAULT_MAX_IN_MEMORY_SEGMENT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_PENDING_SAVE_BYTES = 32 * 1024 * 1024;
@@ -386,6 +389,7 @@ export async function runDirectWebCodecsBatch(options: {
   readonly outputPath: string;
   readonly cacheRoot?: string;
   readonly cacheOwner?: string;
+  readonly productionCache?: ProductionCacheManager;
   readonly cachePlan?: { slotLimit: number; writes: number };
   readonly bitrateKbps: number;
   readonly solidClear: boolean;
@@ -447,6 +451,19 @@ export async function runDirectWebCodecsBatch(options: {
 
   // Match existing segment cache slots + detect same-job identical segments.
   const records = privateCache ? await readSegmentSlots(cacheRoot!) : [];
+  const shared = cacheOwner && options.productionCache
+    ? await options.productionCache.open().then(() => options.productionCache, () => undefined) : undefined;
+  const descriptor = (plan: DirectBatchSegmentPlan) => ({
+    key: directSegmentKey(cacheOwner!, plan.cacheKey), projectId: cacheOwner!, authorizationScope: cacheOwner!,
+    category: 'video-segment' as const, dependencyHash: plan.cacheKey, pipelineVersion: 'direct-segment-v1',
+    deliverySpecHash: [width, height, fps, bitrateKbps, solidClear].join('/'), extension: 'mp4',
+    allowCrossEpisodeReuse: false, recomputeCostMs: plan.count * (plan.priority ? 50 : 15),
+    isPreview: Boolean(input.candidate.scope && input.candidate.scope.kind !== 'project'),
+  });
+  const segmentLimit = shared ? Math.max(1, shared.budgetBytes) : SEGMENT_CACHE_BYTES;
+  let sharedWriteBytes = cachePlan ? Math.max(0, cachePlan.writes * SEGMENT_CACHE_BYTES) : segmentLimit;
+  // Prediction accounting uses a different namespace from legacy numbered slots.
+  const sharedSlot = (key: string) => -2 - parseInt(hash(key).slice(0, 12), 16);
   const compareSlots = (a: number, b: number) => {
     const left = records[a];
     const right = records[b];
@@ -465,6 +482,7 @@ export async function runDirectWebCodecsBatch(options: {
     hit: boolean;
     slot: number;
     repeatOf?: number;
+    sharedHit?: boolean;
   }> = [];
 
   for (const plan of layout) {
@@ -478,6 +496,10 @@ export async function runDirectWebCodecsBatch(options: {
       continue;
     }
     seenKeys.set(plan.cacheKey, plan.segmentIndex);
+    if (shared?.indexed(descriptor(plan).key, cacheOwner!)) {
+      slotAssignments.push({ plan, hit: true, slot: sharedSlot(plan.cacheKey), sharedHit: true });
+      continue;
+    }
     const slot = records.findIndex((rec, idx) => free.has(idx) && rec && rec.key === plan.cacheKey);
     if (slot >= 0) {
       free.delete(slot);
@@ -495,14 +517,14 @@ export async function runDirectWebCodecsBatch(options: {
 
   const renderedByShot = new Map<string, number>();
   const rows: SegmentEvidenceRow[] = slotAssignments.map(({ plan, slot, hit, repeatOf }) => {
-    const estimated = repeatOf !== undefined ? 'same-job' : hit ? 'retained' : slot >= 0 ? 'no-indexed-match' : 'slot-budget';
+    const estimated = repeatOf !== undefined ? 'same-job' : hit ? 'retained' : shared || slot >= 0 ? 'no-indexed-match' : 'slot-budget';
     return {
       shotId: plan.shotId, fromFrame: plan.from, endFrameExclusive: plan.from + plan.count,
       cacheIdentity: plan.cacheKey, estimated, outcome: 'encoded',
       redrawReason: estimated === 'same-job' ? 'repeat-link-unavailable' :
         estimated === 'retained' ? 'checkpoint-verification' : estimated,
-      retention: !plan.cacheable ? 'not-eligible' : !privateCache ? 'cache-unavailable' :
-        slot < 0 ? 'slot-budget' : 'write-budget',
+      retention: !plan.cacheable ? 'not-eligible' : !privateCache && !shared ? 'cache-unavailable' :
+        !shared && slot < 0 ? 'slot-budget' : 'write-budget',
     };
   });
   const reused = (plan: DirectBatchSegmentPlan, source: 'same-job' | 'retained', bytes?: number) => {
@@ -538,7 +560,7 @@ export async function runDirectWebCodecsBatch(options: {
   };
 
   // 1. Verify staged bytes and decoder configuration before claiming a hit.
-  const candidateRestores = slotAssignments.filter((item) => item.hit && item.slot >= 0 && privateCache);
+  const candidateRestores = slotAssignments.filter((item) => item.hit && (item.sharedHit || (item.slot >= 0 && privateCache)));
   const batchSize = segmentReadBatchSize();
   const missingSpecs: ExportVideoBatchSegmentSpec[] = [];
   // Continuations share one frozen media set. Use the union of every
@@ -559,41 +581,39 @@ export async function runDirectWebCodecsBatch(options: {
     while (candidateRestores.length) {
       signal.throwIfAborted();
       await Promise.all(candidateRestores.splice(0, batchSize).map(async (item) => {
-        const folder = path.join(privateCache!, String(item.slot));
-        if (!(await existingCacheFolder(folder))) return;
         const segPath = path.join(directory, item.plan.name);
-        const checkpoint = new EncodedExportCheckpoint(
-          folder,
-          item.plan.cacheKey,
-          SEGMENT_CACHE_BYTES,
-          cacheOwner,
-          item.plan.priority,
-        );
         let size = 0;
         let restoredBytes: Uint8Array | undefined;
-        const restored = await checkpoint.restore(segPath, signal, false, bytes => {
+        let digest: string | undefined;
+        const inspect = (bytes: Uint8Array) => {
+          const sig = inspectIndependentMp4Bytes(bytes, { fps, width, height, frameCount: item.plan.count, keyFrames: [0] });
+          if (signature && sig !== signature) throw new Error('Segment decoder mismatch.');
+          signature ??= sig;
           size = bytes.byteLength;
           restoredBytes = bytes;
-          const sig = inspectIndependentMp4Bytes(bytes, {
-            fps,
-            width,
-            height,
-            frameCount: item.plan.count,
-            keyFrames: [0],
-          });
-          if (!signature) signature = sig;
-          if (sig !== signature) throw new Error('Segment decoder mismatch.');
-        });
-        if (!restored) return;
+        };
+        if (item.sharedHit && shared) {
+          const hit = await shared.get(descriptor(item.plan)).catch(() => undefined);
+          if (!hit?.hit || signal.aborted) return;
+          try { inspect(hit.bytes); } catch { return; }
+          digest = hit.record.contentSha256;
+        } else {
+          const folder = path.join(privateCache!, String(item.slot));
+          if (!(await existingCacheFolder(folder))) return;
+          const checkpoint = new EncodedExportCheckpoint(folder, item.plan.cacheKey, SEGMENT_CACHE_BYTES, cacheOwner, item.plan.priority);
+          if (!await checkpoint.restore(segPath, signal, false, inspect)) return;
+          digest = checkpoint.verifiedDigest;
+        }
         try {
-          if (restoredBytes) keepInMemory(item.plan.name, restoredBytes);
-          if (!idle && checkpoint.verifiedDigest) options.verifiedSlot?.({
-            shotId: item.plan.shotId, key: item.plan.cacheKey, digest: checkpoint.verifiedDigest,
+          const inRam = restoredBytes && keepInMemory(item.plan.name, restoredBytes);
+          if (item.sharedHit && restoredBytes && !inRam) await writeFile(segPath, restoredBytes, { signal, flag: 'wx' });
+          if (!item.sharedHit || !inRam) writtenSegmentPaths.add(segPath);
+          if (!idle && digest) options.verifiedSlot?.({
+            shotId: item.plan.shotId, key: item.plan.cacheKey, digest,
             frames: item.plan.count, fromFrame: item.plan.from, slot: item.slot,
           }, 'read');
           reused(item.plan, 'retained', size);
           restoredSet.add(item.plan.segmentIndex);
-          writtenSegmentPaths.add(segPath);
           encodedSegmentsReused++;
           encodedFramesReused += item.plan.count;
           completedFrames += item.plan.count;
@@ -618,12 +638,14 @@ export async function runDirectWebCodecsBatch(options: {
       if (item.repeatOf !== undefined) {
         if (restoredSet.has(item.repeatOf)) {
           try {
-            const linkedPath = path.join(directory, item.plan.name);
-            await link(
-              path.join(directory, layout[item.repeatOf]!.name),
-              linkedPath,
-            );
-            writtenSegmentPaths.add(linkedPath);
+            const master = layout[item.repeatOf]!.name;
+            const bytes = inMemorySegments.get(master);
+            if (bytes) inMemorySegments.set(item.plan.name, bytes);
+            else {
+              const linkedPath = path.join(directory, item.plan.name);
+              await link(path.join(directory, master), linkedPath);
+              writtenSegmentPaths.add(linkedPath);
+            }
             reused(item.plan, 'same-job', rows[item.repeatOf]!.bytes);
             restoredSet.add(item.plan.segmentIndex);
             encodedSegmentsReused++;
@@ -803,12 +825,13 @@ export async function runDirectWebCodecsBatch(options: {
       renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
       const row = rows[item.plan.segmentIndex]!;
       row.bytes = segMp4.byteLength;
-      if (row.bytes > SEGMENT_CACHE_BYTES) row.retention = 'size-limit';
-
-      const shouldRetain = Boolean(
-        privateCache && item.plan.cacheable && item.slot >= 0 && remainingWrites > 0 && segMp4.byteLength <= SEGMENT_CACHE_BYTES,
-      );
-      if (shouldRetain) remainingWrites--;
+      if (row.bytes > segmentLimit) row.retention = 'size-limit';
+      const shouldRetain = item.plan.cacheable && row.bytes <= segmentLimit && (shared
+        ? sharedWriteBytes >= row.bytes : Boolean(privateCache && item.slot >= 0 && remainingWrites > 0));
+      if (shouldRetain) {
+        if (shared) sharedWriteBytes -= row.bytes;
+        else remainingWrites--;
+      }
       if (!keptInMem || shouldRetain) {
         if (pendingSaveBytes + segMp4.byteLength > maxPendingSaveBytes) {
           await waitForSaveBudget(segMp4.byteLength);
@@ -822,31 +845,29 @@ export async function runDirectWebCodecsBatch(options: {
             await writeFile(segPath, segMp4);
             writtenSegmentPaths.add(segPath);
           }
-          if (shouldRetain && privateCache) {
+          if (!shouldRetain) return;
+          let digest: string | undefined;
+          if (shared) {
+            if (signal.aborted) return;
+            const stored = await shared.put(descriptor(plan), segMp4).catch(() => undefined);
+            digest = stored?.contentSha256;
+          } else if (privateCache) {
             const slotDir = path.join(privateCache, String(slotIndex));
             if (await ownedFolder(slotDir)) {
-              const checkpoint = new EncodedExportCheckpoint(
-                slotDir,
-                plan.cacheKey,
-                SEGMENT_CACHE_BYTES,
-                cacheOwner,
-                plan.priority,
-              );
-              const retained = await checkpoint.retainBytes(segMp4, signal).catch(() => false);
-              row.retention = retained ? 'retained-written' : 'write-failed';
-              if (retained && checkpoint.verifiedDigest) options.verifiedSlot?.({
-                shotId: plan.shotId, key: plan.cacheKey, digest: checkpoint.verifiedDigest,
-                frames: plan.count, fromFrame: plan.from, slot: slotIndex,
-              }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
-              if (retained && idle && !signal.aborted && verifyRoute()) {
-                onRetainedIdleSegment?.({
-                  shotId: plan.shotId,
-                  fromFrame: plan.from,
-                  endFrameExclusive: plan.from + plan.count,
-                  source: 'retained',
-                });
-              }
+              const checkpoint = new EncodedExportCheckpoint(slotDir, plan.cacheKey, SEGMENT_CACHE_BYTES, cacheOwner, plan.priority);
+              if (await checkpoint.retainBytes(segMp4, signal).catch(() => false)) digest = checkpoint.verifiedDigest;
             }
+          }
+          row.retention = digest ? 'retained-written' : 'write-failed';
+          if (digest) options.verifiedSlot?.({
+            shotId: plan.shotId, key: plan.cacheKey, digest,
+            frames: plan.count, fromFrame: plan.from, slot: shared ? sharedSlot(plan.cacheKey) : slotIndex,
+          }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
+          if (digest && idle && !signal.aborted && verifyRoute()) {
+            onRetainedIdleSegment?.({
+              shotId: plan.shotId, fromFrame: plan.from,
+              endFrameExclusive: plan.from + plan.count, source: 'retained',
+            });
           }
         });
       }
@@ -1137,7 +1158,7 @@ export async function runDirectWebCodecsBatch(options: {
       : { ...range, outcome: 'reused', source: outcome });
   }
   const segmentEvidence: ExportSegmentEvidence = {
-    targetVideoBitrateKbps: bitrateKbps, segmentByteLimit: SEGMENT_CACHE_BYTES,
+    targetVideoBitrateKbps: bitrateKbps, segmentByteLimit: segmentLimit,
     profileKey: hash([renderSettings, bitrateKbps, solidClear]), segments: rows,
   };
   return {

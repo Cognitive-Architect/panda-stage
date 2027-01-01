@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -10,6 +10,7 @@ import {
   runDirectWebCodecsBatch,
   type DirectBatchSegmentPlan,
 } from '../../src/main/services/export-direct-batch';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { inspectIndependentMp4Bytes, parseMp4VideoFile } from '../../src/main/services/mp4-inspector';
 import { ProjectSnapshotValidatorCache } from '../../src/preload/project-snapshot-cache';
@@ -313,6 +314,63 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
         expect(tightRes.status).toBe('completed');
         expect(retainOverlappedWithBatch2).toBe(false);
 
+        // Main accepts out-of-order deliveries and resumes the undispatched suffix after a foreground turn.
+        const streamedDir = path.join(root, 'streamed');
+        await mkdir(streamedDir);
+        const dispatched: number[][] = [];
+        const streamed = await runDirectWebCodecsBatch({
+          ...tightOptions, directory: streamedDir, cacheRoot: undefined,
+          outputPath: path.join(root, 'out-streamed.mp4'), streamSegments: true,
+          drawingMode: () => 'balanced', shouldYield: () => dispatched.length === 1,
+          encodeDirectVideoBatch: async (req, signal, accept) => {
+            expect(req.streamSegments).toBe(true);
+            const encoded = await tightOptions.encodeDirectVideoBatch(req, signal);
+            if (!encoded.ok) return encoded;
+            const sent = dispatched.length ? encoded.segments.reverse() : encoded.segments.slice(0, 2).reverse();
+            dispatched.push(sent.map(segment => segment.segmentIndex));
+            for (const seg of sent) expect(await accept!(seg)).toBe(dispatched.length > 1);
+            return { ...encoded, segments: [], streamedCount: sent.length };
+          },
+        });
+        expect(dispatched).toHaveLength(2);
+        expect(streamed).toMatchObject({ status: 'completed', totalFrames: 120, closedStarts: [0, 12, 24, 48, 96] });
+        expect(await readFile(path.join(root, 'out-streamed.mp4'))).toEqual(Buffer.from(outBytes));
+
+        // No private slots: reopen the machine cache and serve the actual MP4 segments.
+        const sharedDir = path.join(root, 'shared');
+        const sharedOptions = {
+          ...tightOptions, cacheRoot: undefined, cachePlan: { slotLimit: 0, writes: 8 },
+          directory: jobDir, outputPath: path.join(root, 'shared-1.mp4'),
+          productionCache: new ProductionCacheManager({ rootDir: sharedDir, allowTempDirForTests: true }),
+        };
+        await runDirectWebCodecsBatch(sharedOptions);
+        const reopened = await runDirectWebCodecsBatch({
+          ...sharedOptions, outputPath: path.join(root, 'shared-2.mp4'),
+          productionCache: new ProductionCacheManager({ rootDir: sharedDir, allowTempDirForTests: true }),
+          encodeDirectVideoBatch: async () => { throw Error('Unexpected redraw'); },
+        });
+        expect(reopened).toMatchObject({ status: 'completed', encodedFramesReused: 120 });
+        expect(await readFile(path.join(root, 'shared-2.mp4'))).toEqual(Buffer.from(outBytes));
+
+        const cache = sharedOptions.productionCache;
+        const hit = await cache.get({
+          key: 'direct-segment:' + sharedOptions.cacheOwner + ':' + sharedOptions.layout[0]!.cacheKey,
+          projectId: sharedOptions.cacheOwner!, authorizationScope: sharedOptions.cacheOwner!,
+          dependencyHash: sharedOptions.layout[0]!.cacheKey, pipelineVersion: 'direct-segment-v1',
+          deliverySpecHash: '320/180/24/1500/true',
+        });
+        expect(hit.hit).toBe(true);
+        if (!hit.hit) throw Error('Missing verified segment');
+        await writeFile(path.join(sharedDir, hit.record.relativePath), Buffer.alloc(hit.bytes.length));
+        const repaired = await runDirectWebCodecsBatch({
+          ...sharedOptions, outputPath: path.join(root, 'shared-repair.mp4'),
+          encodeDirectVideoBatch: async (req, signal) => {
+            expect(req.segments.map(s => s.segmentIndex)).toEqual([0]);
+            return tightOptions.encodeDirectVideoBatch(req, signal);
+          },
+        });
+        expect(repaired).toMatchObject({ status: 'completed', encodedFramesReused: 108 });
+
         // Fail the first staging write with other segments already queued.
         const broken = path.join(root, 'write-error');
         await mkdir(path.join(broken, layout[3]!.name), { recursive: true });
@@ -463,6 +521,25 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
         expect(init.retainIds).toEqual(['bg']);
         expect(init.mediaIds).toEqual(['head', 'mouth']);
       }
+
+      // A slow acknowledgement must not park the other worker at segment 16.
+      const received: number[] = [];
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      const streaming = await coordinator.encodeBatch({
+        requestId: '00000000-0000-4000-8000-000000000103',
+        jobId: '00000000-0000-4000-8000-000000000203',
+        project: baseProject, cameraMode: 'static', renderSettings, bitrateKbps: 1500,
+        maxWorkers: 2, media: [], streamSegments: true,
+        segments: Array.from({ length: 17 }, (_, segmentIndex) => ({ ...segs[0]!, segmentIndex })),
+      }, async segment => {
+        if (!segment.segmentIndex) await blocked;
+        received.push(segment.segmentIndex);
+        if (segment.segmentIndex === 16) release();
+        return true;
+      });
+      expect(received).toEqual([...Array.from({ length: 16 }, (_, i) => i + 1), 0]);
+      expect(streaming).toMatchObject({ ok: true, streamedCount: 17, segments: [] });
     } finally {
       (globalThis as unknown as Record<string, unknown>).Worker = origWorker;
       (globalThis as unknown as Record<string, unknown>).VideoEncoder = origVideoEncoder;

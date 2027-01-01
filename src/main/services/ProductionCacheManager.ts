@@ -392,6 +392,12 @@ export class ProductionCacheManager {
     });
   }
 
+  /** Scheduling hint only. A usable hit still requires get() and the consumer's checks. */
+  indexed(key: string, owner: string): boolean {
+    const record = this.entries.get(key);
+    return record?.projectId === owner && record.authorizationScope === owner;
+  }
+
   async get(query: {
     readonly key: string;
     readonly projectId: string;

@@ -23,6 +23,7 @@ import {
   runIndependentMp4, segmentSchedule, supportsIndependentMp4, type SegmentDecoderProof, type RetainedIdleSegment, type VerifiedSegmentSlot,
 } from './export-independent-mp4';
 import {
+  directSegmentKey,
   planDirectBatchSegments,
   planDirectSegmentLayout,
   runDirectPngSequenceBatch,
@@ -634,12 +635,15 @@ export class ExportService {
     if (!layout) return unavailable('no-segment-plan');
     // Only the raw FFmpeg route reorders B-frames and namespaces the corresponding segment keys.
     const { matches } = await matchSegmentSlots(root, layout, !direct && raw, (await this.cacheBudget?.plan())?.slotLimit);
+    const shared = direct && this.productionCache
+      ? await this.productionCache.open().then(() => this.productionCache, () => undefined) : undefined;
+    const segmentOwner = cacheOwner(candidate.projectRoot, project.id);
     const ranges: Extract<ExportReuseEstimate, { status: 'estimated' }>['ranges'] = [];
     const shotNames = new Map(shots.map(shot => [shot.id, shot.name]));
     let encoderInputFrames = 0;
     layout.forEach(({ from, count, shotId }, i) => {
       const { hit, miss } = matches[i]!;
-      if (hit) return;
+      if (hit || shared?.indexed(directSegmentKey(segmentOwner, layout[i]!.cacheKey), segmentOwner)) return;
       encoderInputFrames += count;
       const last = ranges.at(-1);
       if (last && last.shotId === shotId && last.endFrameExclusive === from && last.reason === miss) last.endFrameExclusive += count;
@@ -2825,6 +2829,7 @@ export class ExportService {
                 ? path.dirname(this.visualIntermediate.checkpointDirectory)
                 : undefined,
               cacheOwner: owner,
+              productionCache: this.visualIntermediate?.active ? this.productionCache : undefined,
               cachePlan,
               bitrateKbps: directBitrateKbps,
               solidClear,
