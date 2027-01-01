@@ -18,14 +18,15 @@ const SESSION_FILENAME = /^desktop-automation-([a-f0-9-]{36})\.json$/u;
 
 // Keep three seconds past Main's deadline for the final receipt, including
 // the two-minute batch budget for Graphic drawings or sequence publication.
-function commandTimeoutMs(name, action) {
+function commandTimeoutMs({ name, action, mode }) {
+  if (name === 'episode.compile' && mode === 'create') return 123_000;
   if (name === 'library.shelf' && ['relocate', 'backup', 'restore'].includes(action?.type)) return 63_000;
   if (name === 'fla.graphic.import' || name === 'fla.sequence.import') return 120_000 + 23_000;
   if (name === 'project.open' || name === 'project.save') return 63_000;
   return name === 'dialogue.alignment.inspect' ? 68_000 : 23_000;
 }
 
-function call(port, request, timeout = commandTimeoutMs(request.command.name, request.command.action)) {
+function call(port, request, timeout = commandTimeoutMs(request.command)) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: '127.0.0.1', port });
     socket.setEncoding('utf8');
@@ -111,7 +112,7 @@ function streamTransport(descriptor) {
       const connected = Boolean(socket);
       const link = socket ?? connect();
       return new Promise((resolve, reject) => {
-        const timeoutMs = (wait ?? 0) + commandTimeoutMs(command.name, command.action);
+        const timeoutMs = (wait ?? 0) + commandTimeoutMs(command);
         const timer = setTimeout(() => disconnect(link, Object.assign(new Error('Desktop command timed out.'), { code: 'ETIMEDOUT' })), timeoutMs);
         let connectMs;
         const trace = transport => ({

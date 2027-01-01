@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
+import { Socket } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { realpathSync, rmSync, symlinkSync } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -7,11 +10,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
+import { CharacterService } from '../../src/domain/services/CharacterService';
+import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { EpisodeCompileCreateCommand } from '../../src/shared/episode-production';
 import { OwnedTreeLedger } from '../../src/main/services/owned-directory';
@@ -494,6 +500,446 @@ async function withCompileRecoveryFixture(check: (fixture: {
     await check({ root, output, source, wave, action, submit, status, settle, restart, call, shelf });
   } finally { await stop?.(); shelf.close(); await rm(root, { recursive: true, force: true }); }
 }
+
+it('keeps both ends open for full delivery verification and restores the stream idle timeout', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, submit, settle }) => {
+    const operationId = randomUUID();
+    await submit(operationId, action);
+    expect(await settle(operationId)).toMatchObject({ status: 'completed' });
+    const file = path.join(root, (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!);
+    const { data: { sessionId } } = await (await desktopAutomationSocket(file))('session.info');
+    const { runDesktopAutomationCli } = createRequire(import.meta.url)('../../scripts/panda-live.cjs');
+    const command = { name: 'episode.compile', mode: 'create', operationId, sessionId, action: { kind: 'status' } };
+    const input = new PassThrough(), output = new PassThrough();
+    let replies = '';
+    output.on('data', chunk => { replies += chunk.toString(); });
+    const socket = vi.spyOn(Socket.prototype, 'setTimeout');
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      input.end([command, { name: 'session.info' }].map((cmd, i) =>
+        JSON.stringify({ id: String(i), command: cmd }) + '\n').join(''));
+      await runDesktopAutomationCli(['--session-file', file, 'stream'], output, input);
+      expect(replies.trim().split('\n').map(line => JSON.parse(line).result)).toMatchObject([
+        { ok: true, data: { status: 'completed', projectRoot: expect.any(String) } }, { ok: true, data: { sessionId } },
+      ]);
+      const long = socket.mock.calls.findIndex(([ms]) => ms === 121_000);
+      expect(long).toBeGreaterThanOrEqual(0);
+      expect(socket.mock.calls.some(([ms], i) =>
+        i > long && ms === 21_000 && socket.mock.contexts[i] === socket.mock.contexts[long])).toBe(true);
+      expect(timers.mock.calls.some(([, ms]) => ms === 123_000)).toBe(true);
+    } finally { socket.mockRestore(); timers.mockRestore(); }
+  });
+});
+
+it('binds explicit media keys and versions to real new IDs without granting rights or guessing by name', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle }) => {
+    const id = randomUUID(), voiceId = randomUUID();
+    const digest = async (key: string) => createHash('sha256').update(await readFile(action.media[key]!)).digest('hex');
+    const image = { kind: 'image' as const, assetId: id };
+    const references = [{ key: 'bg', kind: 'asset' as const, id, sha256: await digest('bg') },
+      { key: 'voice', kind: 'asset' as const, id: voiceId, sha256: await digest('voice') }];
+    const first = { ...action.sheet.shots[0]!, references, scene: { background: image } };
+    const next = { key: 'next', fidelity: first.fidelity, script: '镜头：后景\n道具：背景', scene: { props: { '0': image } } };
+    const sheet = { ...action.sheet, productionMode: 'draft' as const, shots: [first, next] };
+    const op = randomUUID();
+    await submit(op, { ...action, sheet });
+    const delivered = await settle(op);
+    expect(delivered).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps' });
+    const { project } = await new ProjectService().openReadOnly(delivered.projectRoot);
+    const mapped = project.assets.find(asset => asset.kind === 'image')!.id;
+    const audio = project.assets.find(asset => asset.kind === 'audio')!.id;
+    expect(mapped).not.toBe(id);
+    expect(project.shots.map(shot => shot.layers.map(layer => layer.source))).toEqual([
+      [expect.objectContaining({ assetId: mapped })], [expect.objectContaining({ assetId: mapped })],
+    ]);
+    expect(project.shots[0]!.audioClips[0]?.assetId).toBe(audio);
+    const receipt = JSON.parse(await readFile(delivered.receiptPath, 'utf8'));
+    expect(receipt.issues[0].references).toMatchObject([
+      { key: 'bg', sourceId: id, assetId: mapped, status: 'authorization-required' },
+      { key: 'voice', sourceId: voiceId, assetId: audio, status: 'authorization-required' },
+    ]);
+    const wrong = randomUUID();
+    await submit(wrong, { ...action, name: '版本不符', sheet: { ...sheet, shots: [
+      { ...first, references: [{ ...references[0]!, sha256: '0'.repeat(64) }] },
+      { ...next, references: [{ ...references[0]!, key: 'absent' }] },
+    ] } });
+    const partial = await settle(wrong);
+    expect(partial).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps' });
+    expect((await new ProjectService().openReadOnly(partial.projectRoot)).project.shots.map(shot => shot.layers)).toEqual([[], []]);
+    const strict = randomUUID();
+    await submit(strict, { ...action, name: '授权未知', sheet: { ...sheet, productionMode: 'strict' } });
+    expect(await settle(strict)).toMatchObject({ status: 'failed', gaps: { shotKeys: ['first'] } });
+  });
+});
+
+it('imports an explicitly cast actor from an exact local project and reopens without borrowing its files', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, submit, settle, restart, status, output }) => {
+    const library = path.join(source, '演员库.pandastage');
+    const { project } = await new ProjectService().create(library, { name: '演员库' });
+    const png = await readFile(action.media.bg!), assetId = randomUUID();
+    const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+    const relativePath = 'assets/actor.png';
+    await writeFile(path.join(library, relativePath), png);
+    const actors = new CharacterService();
+    const first = actors.create({ ...project, assets: [{ id: assetId, name: '原画', relativePath, kind: 'image', mimeType: 'image/png',
+      width: png.readUInt32BE(16), height: png.readUInt32BE(20), sha256: digest(png), usage: 'character', keywords: [] }] },
+    { name: '甲', expressions: [{ name: '严肃', assetId }] });
+    const selected = first.characters[0]!;
+    if (selected.mode !== 'single-image') throw Error('Expected an expression.');
+    const pair = actors.create(first, { name: '乙', expressions: [{ name: '默认', assetId }] });
+    const restricted = recordPartSourceEvidence(pair, assetId, digest(png),
+      { use: 'external-distribution', decision: 'restricted', basis: '限内部使用' });
+    const libraryJson = JSON.stringify(restricted);
+    await writeFile(path.join(library, 'project.json'), libraryJson);
+    const castSource = { projectRoot: library, projectId: project.id, sha256: digest(libraryJson) };
+    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n出场：甲\n对白：\n旁白：开始了。',
+      references: [{ key: 'lead', kind: 'character' as const, id: selected.id },
+        { key: 'assembly', kind: 'assembly' as const, id: selected.id, characterId: selected.id }],
+      scene: { cast: { '0': { characterId: selected.id, expressionId: selected.defaultExpressionId } } } };
+    const actual = { ...action, castSource, media: { voice: action.media.voice! }, sheet: { ...action.sheet, shots: [shot] } };
+    const stale = randomUUID();
+    await submit(stale, { ...actual, name: '旧版本', castSource: { ...castSource, sha256: '0'.repeat(64) } });
+    expect(await settle(stale)).toMatchObject({ status: 'failed' });
+    expect(await readdir(output)).toHaveLength(0);
+    const wrongAssembly = randomUUID();
+    await submit(wrongAssembly, { ...actual, name: '错误装配', sheet: { ...actual.sheet, shots: [
+      { ...shot, references: [{ key: 'assembly', kind: 'assembly', id: pair.characters[1]!.id, characterId: selected.id }] },
+    ] } });
+    expect(await settle(wrongAssembly)).toMatchObject({ status: 'failed', gaps: { shotKeys: ['first'] } });
+    const id = randomUUID();
+    expect(await submit(id, actual)).toMatchObject({ status: 'running' });
+    const result = await settle(id);
+    expect(result).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    const blocked = JSON.stringify(recordPartSourceEvidence(restricted, assetId, digest(png),
+      { use: 'project-use', decision: 'restricted', basis: '该图禁止使用' }));
+    await writeFile(path.join(library, 'project.json'), blocked);
+    const denied = randomUUID();
+    await submit(denied, { ...actual, name: '禁用演员', castSource: { ...castSource, sha256: digest(blocked) } });
+    expect(await settle(denied)).toMatchObject({ status: 'failed', gaps: { shotKeys: ['first'] } });
+    expect(await readdir(output)).toEqual([path.basename(result.projectRoot)]);
+    await rename(library, library + '.offline');
+    const reopened = (await new ProjectService().openReadOnly(result.projectRoot)).project;
+    expect(reopened.characters.map(item => item.name)).toEqual(['甲']);
+    const actor = reopened.characters[0]!;
+    expect(actor.id).not.toBe(selected.id);
+    if (actor.mode !== 'single-image') throw Error('Expected a copied expression.');
+    expect(actor.defaultExpressionId).not.toBe(selected.defaultExpressionId);
+    expect(reopened.shots[0]!.layers[0]!.source).toMatchObject({ characterId: actor.id, expressionId: actor.defaultExpressionId });
+    const image = reopened.assets.find(asset => asset.kind === 'image')!;
+    expect(image.id).not.toBe(assetId);
+    expect(readImageSourceEvidence(reopened, image.id, 'external-distribution').status).toBe('restricted');
+    expect(readImageSourceEvidence(reopened, image.id, 'project-use').status).toBe('unknown');
+    expect(await readFile(path.join(result.projectRoot, image.relativePath))).toEqual(png);
+    const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+    expect(receipt.cast).toMatchObject([{ sourceId: selected.id, characterId: actor.id }]);
+    expect(receipt.issues[0].references[1]).toMatchObject({ key: 'assembly', status: 'resolved', binding: 'candidate-bound',
+      sourceId: selected.id, assemblyId: actor.id });
+    expect(JSON.stringify(receipt)).not.toContain(library);
+    await restart();
+    expect(await submit(id, actual)).toMatchObject({ status: 'completed', projectId: reopened.id });
+    await rm(path.join(result.projectRoot, image.relativePath));
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { shotKeys: ['first'], failedMedia: [expect.objectContaining({ code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING' })] } });
+  });
+}, 15000);
+
+it('rechecks the selected actor subfolder after reading through an authorized directory alias', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, submit, settle, output, shelf }) => {
+    const root = path.join(source, '角色.pandastage');
+    const { project } = await new ProjectService().create(root, { name: '角色' });
+    const shared = path.join(root, 'assets', 'shared'), group = path.join(root, 'assets', 'team');
+    await mkdir(shared); await mkdir(group); await symlink(shared, path.join(group, 'alias'), 'junction');
+    const png = await readFile(action.media.bg!), assetId = randomUUID();
+    await writeFile(path.join(shared, 'actor.png'), png);
+    const actorProject = new CharacterService().create({ ...project, assets: [{ id: assetId, name: '原画',
+      relativePath: 'assets/team/alias/actor.png', kind: 'image', mimeType: 'image/png',
+      width: png.readUInt32BE(16), height: png.readUInt32BE(20), usage: 'character', keywords: [],
+      sha256: createHash('sha256').update(png).digest('hex') }] },
+    { name: '甲', expressions: [{ name: '默认', assetId }] });
+    const data = JSON.stringify(actorProject), characterId = actorProject.characters[0]!.id;
+    await writeFile(path.join(root, 'project.json'), data);
+    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n出场：甲', scene: { cast: { '0': { characterId } } } };
+    const actual = { ...action, media: {}, recordings: {}, sheet: { ...action.sheet, shots: [shot] },
+      castSource: { projectRoot: root, projectId: project.id, sha256: createHash('sha256').update(data).digest('hex') } };
+    const inspect = MediaInspectionService.prototype.inspect;
+    let revoked = false;
+    const probe = vi.spyOn(MediaInspectionService.prototype, 'inspect').mockImplementationOnce(async function (
+      this: MediaInspectionService, ...args) {
+      const result = await inspect.apply(this, args);
+      const outside = path.join(path.dirname(source), 'outside');
+      await mkdir(outside);
+      await shelf.setAgentAccess(outside, { level: 3 });
+      await rename(path.join(group, 'alias'), path.join(group, 'old'));
+      await symlink(outside, path.join(group, 'alias'), 'junction');
+      revoked = true;
+      return result;
+    });
+    try {
+      const id = randomUUID();
+      await submit(id, actual);
+      const delivered = await settle(id);
+      expect(revoked, JSON.stringify(delivered)).toBe(true);
+      expect(delivered).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+      expect(await readdir(output)).toHaveLength(0);
+    } finally { probe.mockRestore(); }
+    await rename(path.join(root, 'assets'), path.join(root, 'assets.offline'));
+    const draft = randomUUID();
+    await submit(draft, { ...actual, name: '缺图演员', media: { voice: action.media.voice! }, recordings: action.recordings,
+      sheet: { ...actual.sheet, productionMode: 'draft', shots: [{ ...shot, script: shot.script + '\n对白：\n旁白：继续。' }] } });
+    const result = await settle(draft);
+    expect(result).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps: { shotKeys: ['first'] } });
+    const saved = (await new ProjectService().openReadOnly(result.projectRoot)).project;
+    expect(saved.characters).toHaveLength(0);
+    expect(saved.shots[0]!.dialogues[0]).toMatchObject({ text: '继续。', audioClipId: saved.shots[0]!.audioClips[0]!.id });
+
+    // A missing actor may leave its own line unscheduled, never a later narrator.
+    const narrator = path.join(source, '接下来.wav');
+    const narratorBytes = await readFile('tests/fixtures/assets/熊猫 声音.wav');
+    await writeFile(narrator, narratorBytes);
+    const spoken = { ...actual, name: '缺图对白', media: { voice: action.media.voice!, narrator },
+      recordings: { '1': 'voice', '2': 'narrator' },
+      sheet: { ...actual.sheet, shots: [
+        { ...shot, script: shot.script + '\n对白：\n甲：留步。' },
+        { ...action.sheet.shots[0]!, key: 'next', script: '镜头：继续\n对白：\n旁白：接下来。' },
+      ] } };
+    const rejected = randomUUID();
+    await submit(rejected, spoken);
+    expect(await settle(rejected)).toMatchObject({ status: 'failed',
+      gaps: { shotKeys: ['first'] }, preparedMedia: [{ key: 'voice', kind: 'audio' }, { key: 'narrator', kind: 'audio' }] });
+    const partial = randomUUID();
+    await submit(partial, { ...spoken, sheet: { ...spoken.sheet, productionMode: 'draft' } });
+    const partialResult = await settle(partial);
+    expect(partialResult).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { shotKeys: ['first'] } });
+    const reopened = (await new ProjectService().openReadOnly(partialResult.projectRoot)).project;
+    const next = reopened.shots.find(item => item.dialogues.some(line => line.text === '接下来。'))!;
+    expect(next.audioClips).toHaveLength(1);
+    expect(next.dialogues[0]?.audioClipId).toBe(next.audioClips[0]?.id);
+    const bound = reopened.assets.find(asset => asset.id === next.audioClips[0]!.assetId)!;
+    expect(await readFile(path.join(partialResult.projectRoot, bound.relativePath))).toEqual(narratorBytes);
+    expect(reopened.shots.flatMap(item => item.audioClips)).toHaveLength(1);
+  });
+});
+
+it('checks a shared source directory on each guard without rescanning every sibling during each read', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, submit, settle, shelf }) => {
+    const permission = vi.spyOn(shelf, 'canOperateLexical');
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, media: { ...action.media, second: action.media.bg! } });
+      const result = await settle(id);
+      expect(result.status).toBe('completed');
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      expect(receipt.media.map((item: { key: string }) => item.key)).toEqual(['bg', 'voice', 'second']);
+      expect(receipt.media[2].assetId).toBe(receipt.media[0].assetId);
+      const scopes = permission.mock.calls.filter(([file, level, , subtree]) => file === source && level === 4 && subtree);
+      const individual = permission.mock.calls.filter(([file]) => file === action.media.voice);
+      expect(individual.length).toBeGreaterThan(0);
+      expect(scopes.length).toBeGreaterThan(individual.length);
+    } finally { permission.mockRestore(); }
+  });
+});
+
+it('falls back to allowed siblings when the same directory contains a restricted file', async () => {
+  await withCompileRecoveryFixture(async ({ action, source, output, wave, submit, settle, shelf }) => {
+    await shelf.setAgentAccess(source, { level: 5 });
+    // A restricted directory has been replaced by a file at its exact name.
+    const restricted = path.join(source, 'private.wav');
+    await mkdir(restricted);
+    await shelf.setAgentAccess(restricted, { level: 3 });
+    await rename(restricted, path.join(source, 'old'));
+    await writeFile(restricted, wave);
+    // setAgentAccess stores the physical directory. On Windows, TEMP may
+    // still use its 8.3 alias. Check both spellings without opening the leaf
+    // during the lexical checks, and submit the original input unchanged.
+    const directory = await fsPromises.realpath(source);
+    expect(shelf.canOperateLexical(directory, 4, undefined, true)).toBe(false);
+    expect(shelf.canOperateLexical(path.join(directory, 'private.wav'), 4)).toBe(false);
+    expect(shelf.canOperate(source, 4, undefined, true)).toBe(false);
+    expect(shelf.canOperate(restricted, 4)).toBe(false);
+    const allowed = randomUUID();
+    await submit(allowed, action);
+    expect(await settle(allowed)).toMatchObject({ status: 'completed' });
+    const denied = randomUUID();
+    await submit(denied, { ...action, name: '受限', media: { ...action.media, voice: restricted } });
+    expect(await settle(denied)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(await readdir(output)).toEqual([action.name + '.pandastage']);
+  });
+});
+
+it.each(['downgrade', 'project-only', 'retarget'])('rechecks a prepared source after a child permission or path change: %s', async change => {
+  await withCompileRecoveryFixture(async ({ root, source, output, action, wave, submit, settle, shelf }) => {
+    await shelf.setAgentAccess(source, { level: 5 });
+    const child = path.join(source, 'voices'), blocked = path.join(root, 'blocked');
+    const alias = path.join(root, 'selected');
+    await mkdir(child); await mkdir(blocked);
+    await writeFile(path.join(child, 'line.wav'), wave);
+    await writeFile(path.join(blocked, 'line.wav'), wave);
+    await shelf.setAgentAccess(blocked, { level: 3 });
+    if (change === 'retarget') await symlink(child, alias, 'junction');
+    const voice = path.join(change === 'retarget' ? alias : child, 'line.wav');
+    const original = AssetImportService.prototype.importCandidates;
+    const importing = vi.spyOn(AssetImportService.prototype, 'importCandidates').mockImplementationOnce(async function (this: AssetImportService, ...args) {
+      if (change === 'retarget') {
+        await rm(alias, { force: true });
+        await symlink(blocked, alias, 'junction');
+      } else {
+        await shelf.setAgentAccess(child, change === 'project-only' ? { level: 4, projectId: randomUUID() } : { level: 3 });
+      }
+      return original.apply(this, args);
+    });
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, media: { ...action.media, voice } });
+      expect(await settle(id)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+      expect(importing).toHaveBeenCalledOnce();
+      expect(shelf.canOperateLexical(action.media.bg!, 4)).toBe(true);
+      expect(await readdir(output)).toEqual([]);
+    } finally { importing.mockRestore(); }
+  });
+});
+
+it('recovers a full 512-source preparation at the same limit used for submission', async () => {
+  await withCompileRecoveryFixture(async ({ root, action, output }) => {
+    const operationId = randomUUID(), hash = 'a'.repeat(64);
+    const preparedMedia = Array.from({ length: 512 }, (_, i) => ({
+      key: 'voice' + i, kind: 'audio' as const, sha256: createHash('sha256').update(String(i)).digest('hex'), durationMs: 1000 + i,
+    }));
+    const media = Object.fromEntries(preparedMedia.map(item => [item.key, action.media.voice!]));
+    const recordings = Object.fromEntries(preparedMedia.map((item, i) => [i + 1, item.key]));
+    const command = { name: 'episode.compile', mode: 'create', sessionId: randomUUID(), operationId,
+      action: { ...action, media, recordings, castSource: { projectRoot: root, projectId: randomUUID(), sha256: hash },
+        reusePreparationOperationId: randomUUID() } };
+    expect(EpisodeCompileCreateCommand.safeParse(command).success).toBe(true);
+    expect(EpisodeCompileCreateCommand.safeParse({ ...command, action: { ...command.action,
+      media: { ...media, extra: action.media.voice } } }).success).toBe(false);
+    const store = createProductionRecoveryStore(root).episodeCompile;
+    await store.reserve({ version: 1, operationId, hash, destination: output, kind: 'compile' });
+    await store.retainRejected(operationId, hash, output, { preparedMedia, gaps: { missingRecordings: [], shotKeys: ['first'] } });
+    const reopened = await createProductionRecoveryStore(root).episodeCompile.read(operationId);
+    expect(reopened?.rejected?.preparedMedia).toEqual(preparedMedia);
+  });
+});
+
+it('recalls a strict rejection and reuses only measured recordings of the exact version after restart', async () => {
+  await withCompileRecoveryFixture(async ({ source, action, submit, settle, restart, status, output }) => {
+    const voice = path.join(source, '旁白.mp3'), bytes = await readFile('tests/fixtures/assets/熊猫 声音.mp3');
+    const media = { ...action.media, voice };
+    await writeFile(voice, bytes);
+    const probe = vi.spyOn(FFmpegAdapter.prototype, 'probeAudioFile');
+    try {
+      const original = randomUUID(), strict = { ...action, media, recordings: {} };
+      await submit(original, strict);
+      const failed = await settle(original);
+      expect(failed).toMatchObject({ status: 'failed', gaps: { missingRecordings: [1] }, preparedMedia: [
+        { key: 'bg', kind: 'image' },
+        { key: 'voice', kind: 'audio', sha256: createHash('sha256').update(bytes).digest('hex'), durationMs: expect.any(Number) },
+      ] });
+      expect(JSON.stringify(failed)).not.toContain('assetId');
+      expect(probe).toHaveBeenCalledOnce();
+      expect(await status(original)).toMatchObject(failed);
+      expect(await submit(original, strict)).toMatchObject(failed);
+      expect(await readdir(output)).toHaveLength(0);
+      await restart();
+      expect(await status(original)).toMatchObject(failed);
+      const fixed = { ...action, media, reusePreparationOperationId: original };
+      const next = randomUUID();
+      await submit(next, fixed);
+      const saved = await settle(next);
+      expect(saved).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+      expect(probe).toHaveBeenCalledOnce();
+      const receipt = JSON.parse(await readFile(saved.receiptPath, 'utf8'));
+      expect(receipt.media[1]).toMatchObject({ key: 'voice', durationSourceOperationId: original });
+      await restart();
+      // The corrected job now occupies the original intended name.
+      expect(await status(original)).toMatchObject(failed);
+      await writeFile(voice, Buffer.concat([bytes, Buffer.alloc(1)]));
+      const changed = randomUUID();
+      await submit(changed, { ...fixed, name: '新录音' });
+      const second = await settle(changed);
+      expect(second.status).toBe('completed');
+      expect(probe).toHaveBeenCalledTimes(2);
+      const updated = JSON.parse(await readFile(second.receiptPath, 'utf8'));
+      expect(updated.media[1]).not.toHaveProperty('durationSourceOperationId');
+      expect(updated.media[1].sha256).not.toBe(receipt.media[1].sha256);
+    } finally { probe.mockRestore(); }
+  });
+}, 15000);
+
+it('identifies a failed performance on the correct shot in both rejected and draft receipts', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, restart, status }) => {
+    const shot = action.sheet.shots[0]!;
+    const sheet = { ...action.sheet, shots: [{ ...shot, script: shot.script + '\n表演：\n1｜瞬移' }] };
+    const id = randomUUID();
+    await submit(id, { ...action, sheet });
+    const gaps = { missingRecordings: [], shotKeys: [shot.key] };
+    expect(await settle(id)).toMatchObject({ status: 'failed', gaps });
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'failed', gaps });
+    const draft = randomUUID();
+    await submit(draft, { ...action, sheet: { ...sheet, productionMode: 'draft' } });
+    const saved = await settle(draft);
+    expect(saved).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps });
+    expect(JSON.parse(await readFile(saved.receiptPath, 'utf8')).issues).toMatchObject([
+      { key: shot.key, performances: [{ directiveId: expect.any(String), status: 'issue' }] },
+    ]);
+  });
+});
+
+it('rechecks read access before returning a rejected receipt through cancel', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, restart, call, shelf }) => {
+    const id = randomUUID();
+    await submit(id, { ...action, recordings: {} });
+    expect(await settle(id)).toMatchObject({ status: 'failed', preparedMedia: expect.any(Array) });
+    await shelf.setAgentAccess(output, { level: 5, projectId: randomUUID() });
+    const cancel = () => call('episode.compile', { mode: 'create', operationId: id, action: { kind: 'cancel' } });
+    const denied = { status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' };
+    const live = await cancel();
+    expect(live).toMatchObject(denied);
+    expect(live).not.toHaveProperty('preparedMedia');
+    await restart();
+    expect(await cancel()).toMatchObject(denied);
+  });
+});
+
+it('identifies unverified global checks on a strict sheet even when every shot is ready', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, restart, status, output }) => {
+    const strict = { ...action, sheet: { ...action.sheet, authorizationRefs: ['待核授权'], deliveryChecks: ['逐帧', '声画同步'] } };
+    const id = randomUUID();
+    await submit(id, strict);
+    const gaps = { missingRecordings: [], shotKeys: [], unverifiedAuthorizationRefs: [1], pendingDeliveryChecks: [1, 2] };
+    expect(await settle(id)).toMatchObject({ status: 'failed', gaps });
+    await restart();
+    const prior = await status(id);
+    expect(prior).toMatchObject({ status: 'failed', gaps });
+    expect(JSON.stringify(prior)).not.toContain('待核授权');
+    expect(await readdir(output)).toHaveLength(0);
+    const next = randomUUID();
+    await submit(next, { ...strict, sheet: { ...strict.sheet, productionMode: 'draft' } });
+    expect(await settle(next)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps });
+    await restart();
+    expect(await status(next)).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps });
+  });
+});
+
+it('requires read permission on the preparation record even for an allowed new output', async () => {
+  await withCompileRecoveryFixture(async ({ root, output, action, submit, settle, restart, status, shelf }) => {
+    const original = randomUUID(), next = randomUUID(), target = path.join(root, 'second');
+    await mkdir(target);
+    await submit(original, { ...action, recordings: {} });
+    expect(await settle(original)).toMatchObject({ status: 'failed', preparedMedia: expect.any(Array) });
+    await restart();
+    await shelf.setAgentAccess(output, { level: 3 });
+    await shelf.setAgentAccess(target, { level: 5 });
+    expect(await status(original)).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    await submit(next, { ...action, parentDirectory: target, reusePreparationOperationId: original });
+    const denied = await settle(next);
+    expect(denied).toMatchObject({ status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' });
+    expect(denied).not.toHaveProperty('preparedMedia');
+    expect(await readdir(target)).toHaveLength(0);
+  });
+});
 
 it('keeps a compile operation bound to its original delivery after a service restart', async () => {
   await withCompileRecoveryFixture(async ({ output, action, submit, settle, status, restart, shelf }) => {

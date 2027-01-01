@@ -9,7 +9,8 @@ import { captureGenesisScriptSource } from '../../src/domain/scene/genesisScript
 import { ShotService } from '../../src/domain/services/ShotService';
 import { DialogueService } from '../../src/domain/services/DialogueService';
 import { ProjectSchema } from '../../src/domain/models/project';
-import { buildProject, IDS } from './domain/testProject';
+import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
+import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 
 const sessionId = crypto.randomUUID();
 function setup(project = buildProject()) {
@@ -157,6 +158,33 @@ it('reports exact asset-version and repeated editorial occurrence identities wit
     { key: 'first', id: a, status: 'resolved' }, { key: 'second', id: b, status: 'resolved' },
     { key: 'wrong', status: 'missing' }, { key: 'asset', status: 'version-conflict' },
   ] }] } });
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('binds a local assembly only to its exact character definition in the final candidate', () => {
+  const base = buildProjectWithAnimation();
+  const skin = { id: crypto.randomUUID(), name: '备用', expressionImages: { [IDS.expressionNormal]: IDS.assetChar2 } };
+  const project = ProjectSchema.parse({ ...base, characters: [{ ...base.characters[0], skins: [skin] }] });
+  const version = project.assets.find(asset => asset.id === IDS.assetChar)!.sha256!;
+  const { sheet, run, before } = setup(recordPartSourceEvidence(project, IDS.assetChar, version,
+    { use: 'external-distribution', decision: 'restricted', basis: '限内部使用' }));
+  const assembly = { kind: 'assembly', key: 'actor', id: IDS.character, characterId: IDS.character };
+  const row = { key: 'scene', fidelity: 'structured', script: '镜头：开场\n时长：2000ms\n出场：熊猫',
+    scene: { cast: { 0: { characterId: IDS.character } } }, references: [assembly] };
+  const request = { ...sheet, deliveryChecks: [], shots: [row] };
+  expect(run(request)).toMatchObject({ ok: true, data: { strictReady: true, changed: false, shots: [{
+    references: [{ ...assembly, status: 'resolved', binding: 'candidate-bound' }],
+    materialAuthorization: [{ role: 'nested-image', authorization: 'unknown' }],
+  }] } });
+  expect(run({ ...request, shots: [{ ...row, references: [
+    { ...assembly, id: skin.id }, { ...assembly, key: 'foreign', id: crypto.randomUUID() },
+    { ...assembly, key: 'missing', characterId: crypto.randomUUID() },
+  ] }] })).toMatchObject({ ok: true, data: { strictReady: false, shots: [{ references: [
+    { status: 'unsupported', binding: 'unverified' }, { status: 'unsupported', binding: 'unverified' },
+    { status: 'missing', binding: 'unverified' },
+  ] }] } });
+  expect(run({ ...request, shots: [{ ...sheet.shots[0], references: [assembly] }] })).toMatchObject({
+    ok: true, data: { strictReady: false, shots: [{ references: [{ status: 'resolved', binding: 'unverified' }] }] } });
   expect(store.getSnapshot()).toBe(before);
 });
 
@@ -319,6 +347,79 @@ it('blocks strict readiness for each explicitly restricted current image even wi
   expect(store.getSnapshot()).toBe(before);
 });
 
+it.each(['actor', 'animation'])('blocks a restricted image used inside a planned %s before preview', kind => {
+  const base = buildProjectWithAnimation();
+  const version = base.assets.find(asset => asset.id === IDS.assetChar)!.sha256!;
+  const { run, sheet, before, preview } = setup(recordPartSourceEvidence(base, IDS.assetChar, version,
+    { use: 'project-use', decision: 'restricted', basis: '本镜无使用许可' }));
+  const row = kind === 'actor'
+    ? { script: '镜头：人物\n时长：2000ms\n出场：熊猫' }
+    : { script: '镜头：动画\n时长：2000ms\n道具：动画',
+      scene: { props: { 0: { kind: 'animation', animationId: IDS.animation } } } };
+  const result = run({ ...sheet, deliveryChecks: [], previewShotKey: 'chosen',
+    shots: [{ key: 'chosen', fidelity: 'script-cast', ...row }] });
+  expect(result).toMatchObject({ ok: true, data: { complete: false, strictReady: false, changed: false,
+    previewed: false, previewBlockedReason: 'restricted-material', shots: [{ proposed: 'add-candidate',
+      materialAuthorization: [{ role: 'nested-image', assetId: IDS.assetChar, version, authorization: 'restricted' }] }] } });
+  expect(preview).not.toHaveBeenCalled();
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('checks used expressions per shot and keeps unselected actor artwork out of the preview decision', () => {
+  const base = buildProjectWithAnimation(), version = 'b'.repeat(64);
+  const saved = recordPartSourceEvidence({ ...base, assets: base.assets.map(asset =>
+    asset.id === IDS.assetChar2 ? { ...asset, sha256: version } : asset) }, IDS.assetChar2, version,
+  { use: 'project-use', decision: 'restricted', basis: '此表情未许可' });
+  const { run, sheet, before, preview } = setup(saved);
+  const appearance = (key: string, expressionId: string) => ({ key, fidelity: 'structured',
+    script: '镜头：' + key + '\n时长：2000ms\n出场：熊猫', scene: { cast: { 0: { characterId: IDS.character, expressionId } } } });
+  const normal = appearance('normal', IDS.expressionNormal), other = appearance('other', IDS.expressionAngry);
+  const request = { ...sheet, deliveryChecks: [], previewShotKey: normal.key, shots: [normal] };
+  expect(run(request)).toMatchObject({ ok: true, data: { previewed: true, strictReady: true,
+    shots: [{ materialAuthorization: [{ role: 'nested-image', assetId: IDS.assetChar, authorization: 'unknown' }] }] } });
+  const mixed = { ...request, shots: [normal, other] };
+  expect(run(mixed)).toMatchObject({ ok: true, data: { strictReady: false, previewed: true } });
+  expect(run({ ...mixed, previewShotKey: other.key })).toMatchObject({ ok: true,
+    data: { strictReady: false, previewed: false, previewBlockedReason: 'restricted-material' } });
+  expect(preview).toHaveBeenCalledTimes(2);
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('rechecks a retained actor before previewing or applying a draft update', () => {
+  const script = '镜头：原名\n时长：2000ms\n出场：熊猫';
+  const base = captureGenesisScriptSource(planScriptPerformance({ ...buildProjectWithAnimation(), shots: [] }, script))!;
+  const version = base.assets.find(asset => asset.id === IDS.assetChar)!.sha256!;
+  const saved = recordPartSourceEvidence(base, IDS.assetChar, version,
+    { use: 'project-use', decision: 'restricted', basis: '原演员图片已限制使用' });
+  const { run, sheet, before, preview } = setup(saved);
+  const request = { ...sheet, operation: 'update', productionMode: 'draft', expectedSourceOperationId: null,
+    update: { sourceId: saved.genesisScriptSources![0]!.id }, deliveryChecks: [], previewShotKey: 'update',
+    shots: [{ key: 'update', fidelity: 'script-cast', targetShotId: saved.shots[0]!.id, script: script.replace('原名', '新名') }] };
+  expect(run(request)).toMatchObject({ ok: true, data: { executionSupported: false, previewed: false,
+    previewBlockedReason: 'restricted-material', shots: [{ materialAuthorization: [{ assetId: IDS.assetChar, authorization: 'restricted' }] }] } });
+  expect(run(request, 'apply')).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+  expect(preview).not.toHaveBeenCalled();
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('checks current bitmap versions inside a Graphic and bounds repeated permission evidence', () => {
+  const original = graphicFaceProject(), version = 'f'.repeat(64);
+  const project = recordPartSourceEvidence({ ...original, assets: original.assets.map(asset =>
+    asset.id === IDS.assetChar2 ? { ...asset, sha256: version } : asset) }, IDS.assetChar2, version,
+  { use: 'project-use', decision: 'restricted', basis: '动画中的位图受限' });
+  const { run, sheet, preview } = setup(project);
+  const request = { ...sheet, deliveryChecks: [], previewShotKey: 'graphic', shots: [{ key: 'graphic', fidelity: 'structured',
+    script: '镜头：图形\n时长：2000ms\n背景：动画', scene: { background: { kind: 'graphic', animationId: FACE_GRAPHIC_ID } } }] };
+  expect(run(request)).toMatchObject({ ok: true, data: { previewed: false, previewBlockedReason: 'restricted-material',
+    shots: [{ materialAuthorization: expect.arrayContaining([expect.objectContaining({
+      assetId: IDS.assetChar2, version, role: 'nested-image', authorization: 'restricted' })]) }] } });
+  expect(preview).not.toHaveBeenCalled();
+  const changed = { ...project, assets: project.assets.map(asset =>
+    asset.id === IDS.assetChar2 ? { ...asset, sha256: 'e'.repeat(64) } : asset) };
+  expect(setup(changed).run(request)).toMatchObject({ ok: true, data: { previewed: true,
+    shots: [{ materialAuthorization: [{ role: 'nested-image', authorization: 'unknown', omittedCount: 1 }] }] } });
+});
+
 it('uses current recording permission on the actual automatically matched dialogue audio', () => {
   const seed = buildProject();
   const audio = { id: crypto.randomUUID(), kind: 'audio' as const, name: '1_熊猫', relativePath: 'assets/audio/line.wav',
@@ -331,7 +432,8 @@ it('uses current recording permission on the actual automatically matched dialog
       script: '镜头：录音许可测试\n时长：3000ms\n出场：熊猫\n对白：\n熊猫：你好。' }] });
   expect(result).toMatchObject({ ok: true, data: { complete: false, strictReady: false, changed: false, previewed: false,
     shots: [{ proposed: 'add-candidate', references: [], sceneBindings: [],
-      materialAuthorization: [{ role: 'audio', assetId: audio.id, authorization: 'restricted' }] }] } });
+      materialAuthorization: [{ role: 'audio', assetId: audio.id, authorization: 'restricted' },
+        { role: 'nested-image', assetId: IDS.assetChar, authorization: 'unknown' }] }] } });
   expect(preview).not.toHaveBeenCalled();
   expect(store.getSnapshot()).toBe(before);
 });
