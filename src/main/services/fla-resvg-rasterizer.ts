@@ -54,6 +54,27 @@ export function createResvgFlaRasterizer(
           return await fallback.rasterize(input);
         }
 
+        // Use the same renderer's native build only for internally composed
+        // full frames. One frame in flight, with WASM as the portable path.
+        if (input.actorFallback && process.platform === 'win32' && process.arch === 'x64') {
+          try {
+            const { renderAsync } = await import('@resvg/resvg-js');
+            const image = await renderAsync(input.svg, {
+              font: { loadSystemFonts: false },
+              fitTo: { mode: 'width', value: input.width },
+            });
+            if (cancelledIds.delete(input.requestId)) {
+              throw new FlaStaticSnapshotRasterizerError('RENDER_CANCELLED', 'Rasterization cancelled.');
+            }
+            if (image.width === input.width && image.height === input.height) {
+              return { width: image.width, height: image.height,
+                pixelCount: image.width * image.height, pngBytes: image.asPng() };
+            }
+          } catch (error) {
+            if (error instanceof FlaStaticSnapshotRasterizerError) throw error;
+            // A missing platform binary or unsupported drawing can still use WASM.
+          }
+        }
         try {
           await ensureResvgInitialized();
           if (cancelledIds.delete(input.requestId)) {

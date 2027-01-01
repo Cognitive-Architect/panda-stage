@@ -70,6 +70,8 @@ import {
 } from '../../shared/fla-performance-profile';
 
 export interface FlaStaticSnapshotRasterizeInput {
+  /** Internally composed, bounded fallback of a dense actor frame only. */
+  actorFallback?: boolean;
   /** End-to-end request identity: RenderSession preview requestId. */
   requestId: string;
   svg: string;
