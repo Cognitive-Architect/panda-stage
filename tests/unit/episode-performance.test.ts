@@ -42,7 +42,10 @@ function compile(protectProp = false, conflictingSpeech = false) {
   const plan = planMixedEpisodeSheet(project, sheet, { 1: audioId, 2: audioId, 3: audioId, 4: audioId, 5: null },
     { 1: levels, 2: levels, 3: levels, 4: levels });
   if (conflictingSpeech) {
-    expect(plan.creation).toBeUndefined();
+    expect(plan.receipt).toMatchObject({ complete: false, catalogSummary: { blockedShotKeys: ['shot3'] } });
+    expect(plan.receipt.shots[3]).toMatchObject({ held: true, requirements: [{ status: 'held' }] });
+    expect(plan.creation!.project.shots[3]!.dialogues[0]!.voiceContext).toBeUndefined();
+    expect(plan.creation!.project.shots[0]!.camera?.keys).toHaveLength(2);
     expect(JSON.stringify(plan.receipt)).toContain('整镜心声要求与明确说话要求冲突');
     return project;
   }

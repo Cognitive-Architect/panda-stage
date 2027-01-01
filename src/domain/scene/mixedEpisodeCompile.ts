@@ -285,7 +285,9 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   // The underlying script adapter uses block positions only inside this submitted
   // input. Existing identity is always supplied explicitly; never infer it from order or name.
   const rawMapped = plan?.blocks.length === sheet.shots.length ? plan : undefined;
-  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, problems);
+  // A performance instruction can fail locally without invalidating the script.
+  const performanceProblems: typeof problems = [];
+  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, performanceProblems);
   if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
   let updatePlan: EpisodeUpdatePlan | undefined;
   const planUpdate = (selected = update?.selected) => {
@@ -365,6 +367,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const initial = (update ? updatePlan?.project : mapped?.candidateProject) ?? project;
   const director = rows.map((_, i) => evaluate(initial, i));
   const held = new Set(rows.filter((_, i) => director[i]!.blocked).map(row => row.key));
+  for (const issue of performanceProblems) if (issue.shotKey) held.add(issue.shotKey);
   const ready = new Set<string>();
   const settleDependencies = () => {
     ready.clear();
@@ -418,6 +421,15 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   }
   // Project every row and preview from the same plan that will be applied.
   let finalProject = update ? appliedMove?.project ?? edits?.project ?? updatePlan?.project : mapped?.candidateProject;
+  // Direction is speculative until requirements and dependencies settle. Use
+  // the original script candidate for held rows, including the Genesis baseline.
+  if (!update && finalProject && rawMapped?.candidateProject && held.size) {
+    const withheldIds = new Set(rawMapped.blocks.flatMap((block, i) =>
+      held.has(rows[i]!.key) ? [block.scene.createdShotId] : []));
+    const originalShots = rawMapped.candidateProject.shots;
+    finalProject = { ...finalProject, shots: finalProject.shots.map((shot, i) =>
+      withheldIds.has(shot.id) ? originalShots[i]! : shot) };
+  }
   const extraChanges: string[] = [];
   let unsafe = false;
   if (finalProject) for (const [i, row] of rows.entries()) {
@@ -569,7 +581,8 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       references, sceneBindings, materialAuthorization, proposed,
       ...(nativeRow ? { nativeUpdateStatus: nativeRow.status, nativeUpdateDetails: nativeRow.details ?? [] } : {}),
       ...(block ? { title: finalShot?.name ?? block.scene.shotName, durationMs: finalShot?.durationMs ?? block.finalDurationMs,
-        missingOrConflicts: block.scene.issues,
+        missingOrConflicts: [...block.scene.issues, ...performanceProblems.filter(issue => issue.shotKey === row.key)
+          .map(({ message }) => ({ scope: 'block' as const, severity: 'error' as const, message }))],
         mapping: { basis: update ? 'scratch-proposal' : 'creation-candidate',
           ...(originalShot && finalShot ? { formalTarget: { shotId: originalShot.id,
             layers: finalShot.layers.map(layer => ({

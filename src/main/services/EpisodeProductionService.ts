@@ -941,6 +941,7 @@ export class EpisodeProductionService {
                 { sourceId: original.id, assetId: item.id }) };
           }),
           requirements: row.requirements.map(item => ({ key: item.key, kind: item.kind,
+            ...(item.candidates && { candidates: item.candidates }),
             status: item.status === 'candidate-bound' ? 'saved' : item.status, message: item.message })),
           ...(row.held && { held: true, pendingDependencies: row.pendingDependencies }),
           performances: row.performances?.map(item => ({ directiveId: item.directiveId, status: item.status })),

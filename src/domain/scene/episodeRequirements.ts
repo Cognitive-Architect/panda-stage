@@ -8,6 +8,7 @@ import { defaultLayerVisualEffects } from '../models/layerVisualEffects';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { assertShotEditable } from '../models/shotFinal';
+import { recordingVoiceProfileMatches } from '../selectors/dialogueVoiceProfile';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { AudioClipService } from '../services/AudioClipService';
 import { upsertCharacterActionEvent } from '../services/CharacterActionEventService';
@@ -24,7 +25,13 @@ import { stableReceiptJson } from './stable-receipt-json';
 type Row = EpisodeCompileMixedSheet['shots'][number];
 type Block = ReturnType<typeof planScriptPerformance>['blocks'][number];
 type Target = string | { cast: number } | { prop: number };
-type Receipt = EpisodeRequirement & { status: 'unsupported' | 'candidate-bound' | 'conflict' | 'held'; message?: string };
+type Receipt = EpisodeRequirement & { status: 'unsupported' | 'candidate-bound' | 'conflict' | 'held'; message?: string; candidates?: string[] };
+
+class AmbiguousAction extends Error {
+  constructor(readonly candidates: string[]) {
+    super('动作同名，请确认唯一动作编号。');
+  }
+}
 
 function exact<T>(matches: T[], message: string): T {
   if (matches.length !== 1) throw Error(message);
@@ -122,8 +129,9 @@ function editRequirement(project: Project, shot: Shot, item: EpisodeRequirement,
       const actor = layer.source.kind === 'character' ? layer.source.characterId : undefined;
       const { action, startMs, endMs } = item.edit;
       const actions = project.characters.find(c => c.id === actor)?.actions ?? [];
-      const selected = exact(actions.filter(a => typeof action === 'string' ? a.id === action : a.name.normalize('NFKC') === action.name.normalize('NFKC')),
-        '动作缺失或同名，请确认唯一动作编号。');
+      const matches = actions.filter(a => typeof action === 'string' ? a.id === action : a.name.normalize('NFKC') === action.name.normalize('NFKC'));
+      if (matches.length > 1) throw new AmbiguousAction(matches.map(a => a.id));
+      const selected = exact(matches, '动作缺失，请确认唯一动作编号。');
       const overlap = shot.timelineEvents.filter(event => event.type === 'character-action' &&
         event.layerId === layer.id && event.startMs < endMs && event.endMs > startMs);
       if (overlap.length === 1 && overlap[0]?.type === 'character-action' && overlap[0].actionId === selected.id &&
@@ -165,8 +173,18 @@ function editRequirement(project: Project, shot: Shot, item: EpisodeRequirement,
         if (!isNarratorDialogue(line)) throw Error('请在剧本明确指定旁白。');
         return project;
       }
-      if (line.audioClipId || line.preparedAudio || line.voiceSplice) throw Error('保留原录音，请走换录流程。');
+      if (isNarratorDialogue(line)) throw Error('旁白不绑定角色声音。');
       claim((item.kind === 'voice' ? 'profile:' : 'context:') + line.id);
+      if (line.audioClipId || line.preparedAudio || line.voiceSplice) {
+        if (item.kind === 'voice') {
+          const profile = project.voiceProfiles.find(p => p.id === line.voiceProfileId && p.characterId === line.characterId);
+          if (!profile || profile.id !== item.edit.voiceProfileId || !recordingVoiceProfileMatches(line, profile))
+            throw Error('原录音声线与要求不符或未确认；保留原录音，请走换录流程。');
+        } else if ((line.voiceContext ?? 'speech') !== item.kind) {
+          throw Error('原录音说话方式与要求不符；保留原录音，请走换录流程。');
+        }
+        return project;
+      }
       return dialogue.update(project, { shotId, dialogueId: line.id, ...(item.kind === 'voice'
         ? { voiceProfileId: item.edit.voiceProfileId } : { voiceContext: item.kind }) });
     }
@@ -226,7 +244,8 @@ export function planEpisodeRequirements(project: Project, row: Row, shotId: stri
       candidate = editRequirement(candidate, shot, item, block, !!original, claimed);
       return { ...item, status: 'candidate-bound' };
     } catch (error) {
-      return { ...item, status: 'conflict', message: error instanceof Error ? error.message : '要求未满足。' };
+      return { ...item, status: 'conflict', ...(error instanceof AmbiguousAction && { candidates: error.candidates }),
+        message: error instanceof Error ? error.message : '要求未满足。' };
     }
   });
   const after = candidate.shots.find(s => s.id === shotId);

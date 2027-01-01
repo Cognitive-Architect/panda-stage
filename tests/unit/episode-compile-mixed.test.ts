@@ -1002,7 +1002,8 @@ it('binds the seven shot-eight fields to editable native data and rejects an amb
       }).map(([kind, edit]) => ({ key: kind, kind, required: true, detail: kind, edit })) }] });
   const failed = mixedEpisode.planMixedEpisodeSheet(source, sheet({ name: '转头A' }), {});
   expect(failed.receipt.strictReady).toBe(false);
-  expect(failed.receipt.shots[0]!.requirements[2]).toMatchObject({ status: 'conflict', message: expect.stringContaining('同名') });
+  expect(failed.receipt.shots[0]!.requirements[2]).toMatchObject({ status: 'conflict', message: expect.stringContaining('同名'),
+    candidates: source.characters[0]!.actions!.map(a => a.id) });
   expect(failed.creation?.project.shots[0]!.camera).toBeUndefined();
   const result = mixedEpisode.planMixedEpisodeSheet(source, sheet(action.id), {});
   expect(result.receipt.shots[0]!.requirements.map(r => [r.status, r.message])).toEqual(Array(7).fill(['candidate-bound', undefined]));
@@ -1093,4 +1094,44 @@ it('withholds dependent draft edits when a resolved occurrence has stale orderin
   expect(saved.editorialSequences).toEqual(before.project.editorialSequences);
   expect(saved.shots[1]).toEqual(before.project.shots[1]);
   expect(saved.shots[2]!.name).toBe('丙改');
+});
+
+it.each([false, true])('isolates held camera work before capturing draft and source (invalid duration: %s)', invalid => {
+  const row = (key: string) => ({ key, fidelity: 'director', script: '镜头：' + key + '\n时长：3000ms', performance: { camera: 'push' } });
+  const sheet = EpisodeCompileMixedSheetSchema.parse({ version: 2, source: { key: 'episode', version: '1' },
+    operation: 'create', productionMode: 'draft', authorizationRefs: [], deliveryChecks: [],
+    shots: [invalid ? { ...row('a'), performance: { camera: 'push', durationMs: 10000 } } :
+      { ...row('a'), requirements: [{ key: 'missing', kind: 'action', detail: '待选', required: true }] },
+      { ...row('b'), dependsOn: ['a'] }, row('c')] });
+  const base = { ...buildProject(), shots: [] };
+  const plan = mixedEpisode.planMixedEpisodeSheet(base, sheet, {});
+  expect(plan.receipt).toMatchObject({ catalogSummary: { readyShotKeys: ['c'], blockedShotKeys: ['a', 'b'] },
+    shots: [{ held: true }, { held: true, pendingDependencies: ['a'] }, {}] });
+  const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.creation!.project)));
+  expect(reopened.shots.map(s => s.camera?.keys.length)).toEqual([undefined, undefined, 2]);
+  expect(reopened.genesisScriptSources![0]!.shots.map(s => JSON.parse(s.snapshot).camera?.keys.length)).toEqual([undefined, undefined, 2]);
+  expect(mixedEpisode.planMixedEpisodeSheet(base, { ...sheet, productionMode: 'strict' }, {}).receipt.strictReady).toBe(false);
+});
+
+it.each(['speech', 'thought'])('keeps matching recorded %s and profile; refuses incompatible retakes', context => {
+  const audioId = crypto.randomUUID();
+  const project = buildProject();
+  const base = ProjectSchema.parse({ ...project, shots: [], assets: [...project.assets, {
+    id: audioId, kind: 'audio', name: '录音', relativePath: 'assets/recording.wav', sha256: 'e'.repeat(64),
+    mimeType: 'audio/wav', durationMs: 1200 }] });
+  const line = { ordinal: 1 };
+  const plan = (kind: string, profile: string) => mixedEpisode.planMixedEpisodeSheet(base, EpisodeCompileMixedSheetSchema.parse({
+    version: 2, source: { key: 'episode', version: '1' }, operation: 'create', productionMode: 'strict',
+    authorizationRefs: [], deliveryChecks: [], shots: [{ key: 'a', fidelity: 'director',
+      script: '镜头：正说\n时长：3000ms\n出场：熊猫\n对白：\n熊猫：你好。',
+      scene: { cast: { 0: { characterId: IDS.character } } }, ...(context === 'thought' && { performance: { mode: 'thought' } }),
+      requirements: [{ kind, key: 'context', required: true, detail: kind, edit: { line } },
+        { kind: 'voice', key: 'voice', required: true, detail: '声线', edit: { line, voiceProfileId: profile } }] }] }), { 1: audioId });
+  const matched = plan(context, IDS.voiceProfile);
+  expect(matched.receipt.strictReady, JSON.stringify(matched.receipt.shots[0]?.requirements)).toBe(true);
+  expect(matched.creation!.project.shots[0]!.audioClips[0]).toMatchObject({ assetId: audioId, endMs: 1200 });
+  const mismatch = plan(context, crypto.randomUUID());
+  expect(mismatch.receipt.shots[0]!.requirements[1]).toMatchObject({ status: 'conflict', message: expect.stringContaining('声线') });
+  expect(mismatch.creation!.project.shots[0]!.audioClips[0]!.assetId).toBe(audioId);
+  if (context === 'speech') expect(plan('thought', IDS.voiceProfile).receipt.strictReady).toBe(false);
 });

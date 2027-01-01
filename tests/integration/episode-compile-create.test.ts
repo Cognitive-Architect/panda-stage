@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { expect, it, vi } from 'vitest';
+import { buildProjectWithAnimation } from '../unit/domain/testProject';
 import { CharacterService } from '../../src/domain/services/CharacterService';
 import { readImageSourceEvidence, recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
@@ -590,16 +591,29 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     const actors = new CharacterService();
     const first = actors.create({ ...project, assets: [{ id: assetId, name: '原画', relativePath, kind: 'image', mimeType: 'image/png',
       width: png.readUInt32BE(16), height: png.readUInt32BE(20), sha256: digest(png), usage: 'character', keywords: [] }] },
-    { name: '甲', expressions: [{ name: '严肃', assetId }] });
+    { name: '甲', expressions: [{ name: '严肃', assetId }, { name: '意外', assetId }] });
     const selected = first.characters[0]!;
     if (selected.mode !== 'single-image') throw Error('Expected an expression.');
     const pair = actors.create(first, { name: '乙', expressions: [{ name: '默认', assetId }] });
-    const restricted = recordPartSourceEvidence(pair, assetId, digest(png),
+    const animation = buildProjectWithAnimation().animations![0]!;
+    const gesture = { id: randomUUID(), name: '转头A', animationId: animation.id, placement: { offsetX: 0, offsetY: 0, scale: 1 } };
+    const restricted = recordPartSourceEvidence({ ...pair,
+      animations: [{ ...animation, frames: animation.frames.map(frame => ({ ...frame, assetId, sha256: digest(png) })) }],
+      characters: pair.characters.map(c => c.id === selected.id ? { ...c, actions: [
+        gesture, { ...gesture, id: randomUUID(), name: '转头Ａ' },
+      ] } : c) }, assetId, digest(png),
       { use: 'external-distribution', decision: 'restricted', basis: '限内部使用' });
     const libraryJson = JSON.stringify(restricted);
     await writeFile(path.join(library, 'project.json'), libraryJson);
     const castSource = { projectRoot: library, projectId: project.id, sha256: digest(libraryJson) };
-    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n出场：甲\n对白：\n旁白：开始了。',
+    const shot = { ...action.sheet.shots[0]!, script: '镜头：接手\n时长：3000ms\n出场：甲\n对白：\n甲：开始了。',
+      requirements: [
+        { key: 'spoken', kind: 'speech' as const, required: true, detail: '正说', edit: { line: { ordinal: 1 } } },
+        { key: 'reply', kind: 'reaction' as const, required: true, detail: '意外',
+          edit: { layer: { cast: 0 }, timeMs: 1000, expressionId: selected.expressions[1]!.id } },
+        { key: 'turn', kind: 'action' as const, required: true, detail: '转头',
+          edit: { layer: { cast: 0 }, startMs: 0, endMs: 500, action: gesture.id } },
+      ],
       references: [{ key: 'lead', kind: 'character' as const, id: selected.id },
         { key: 'assembly', kind: 'assembly' as const, id: selected.id, characterId: selected.id }],
       scene: { cast: { '0': { characterId: selected.id, expressionId: selected.defaultExpressionId } } } };
@@ -631,6 +645,10 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     expect(actor.id).not.toBe(selected.id);
     if (actor.mode !== 'single-image') throw Error('Expected a copied expression.');
     expect(actor.defaultExpressionId).not.toBe(selected.defaultExpressionId);
+    expect(reopened.shots[0]!.timelineEvents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'expression', expressionId: actor.expressions.find(e => e.name === '意外')!.id }),
+      expect.objectContaining({ type: 'character-action', actionId: actor.actions!.find(a => a.name === '转头A')!.id }),
+    ]));
     expect(reopened.shots[0]!.layers[0]!.source).toMatchObject({ characterId: actor.id, expressionId: actor.defaultExpressionId });
     const image = reopened.assets.find(asset => asset.kind === 'image')!;
     expect(image.id).not.toBe(assetId);

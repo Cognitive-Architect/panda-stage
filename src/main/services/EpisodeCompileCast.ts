@@ -96,6 +96,23 @@ export async function prepareEpisodeCast(source: NonNullable<Submission['castSou
         if (local) ref.characterId = local;
       }
     }
+    // Resolve against the original cast slots, before replacing their owner IDs.
+    for (const request of row.requirements ?? []) {
+      if (request.kind === 'voice' && request.edit) {
+        request.edit.voiceProfileId = candidate.voiceProfileIdMap.get(request.edit.voiceProfileId) ?? request.edit.voiceProfileId;
+      }
+      if (request.kind !== 'expression' && request.kind !== 'reaction' && request.kind !== 'action') continue;
+      const layer = request.edit?.layer;
+      if (!layer || typeof layer === 'string' || !('cast' in layer)) continue;
+      const owner = row.scene?.cast?.[layer.cast];
+      if (!owner || owner === 'skip') continue;
+      if (request.kind === 'action') {
+        if (request.edit && typeof request.edit.action === 'string')
+          request.edit.action = candidate.characterActionIdMaps.get(owner.characterId)?.get(request.edit.action) ?? request.edit.action;
+      } else if (request.edit) {
+        request.edit.expressionId = candidate.characterExpressionIdMaps.get(owner.characterId)?.get(request.edit.expressionId) ?? request.edit.expressionId;
+      }
+    }
     for (const slot of Object.values(row.scene?.cast ?? {})) {
       if (slot === 'skip') continue;
       if (slot.expressionId) slot.expressionId = candidate.characterExpressionIdMaps.get(slot.characterId)?.get(slot.expressionId) ?? slot.expressionId;

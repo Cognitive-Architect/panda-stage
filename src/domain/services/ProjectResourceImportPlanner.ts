@@ -223,6 +223,8 @@ export interface BuiltProjectResourceImportCandidate {
   animationIdMap: Map<string, string>;
   characterIdMap: Map<string, string>;
   characterExpressionIdMaps: Map<string, Map<string, string>>;
+  characterActionIdMaps: Map<string, Map<string, string>>;
+  voiceProfileIdMap: Map<string, string>;
   characterMouthPoseIdMaps: Map<string, Map<string, string>>;
   nameConflicts: Array<{
     kind: 'character' | 'animation';
@@ -3607,6 +3609,8 @@ export function buildImportedProjectCandidate(options: {
     animationIdMap,
     characterIdMap,
     characterExpressionIdMaps,
+    characterActionIdMaps,
+    voiceProfileIdMap,
     characterMouthPoseIdMaps,
     nameConflicts,
   };
