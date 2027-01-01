@@ -170,6 +170,8 @@ export interface EvaluatedLayer {
   mouthOverrideAssetId?: string | null;
   mouthOpen?: boolean;
   mouthPose?: MouthPose;
+  /** Local height ratio for an independent, single-image mouth only. */
+  mouthHeight?: number;
   /** After a pose fails to load, preserve this native Part even when it has no bitmap ID. */
   mouthFallbackPartId?: string;
   /** Transient named Character action replacing the base Character visual. */

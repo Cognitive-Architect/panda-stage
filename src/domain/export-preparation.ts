@@ -1,4 +1,4 @@
-import { isAutomaticSpeechDisabled, speechPerformanceMotion, type SpeechPerformance, type SpeechArrangement } from './models/speechPerformance';
+import { isAutomaticSpeechDisabled, speechPerformanceMotion, speechStepChanges, type SpeechPerformance, type SpeechArrangement } from './models/speechPerformance';
 import type { ExportAudioGroup } from './selectors/editorialMix';
 import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -23,7 +23,7 @@ import { resolveDialogueVoice } from './selectors/dialogue-voice';
 import { resolveLayerVisualParts } from './selectors/visualParts';
 import { resolveBackgroundVisualDimensions } from './selectors/canvasLayers';
 import { findTalkingAnimation, listCharacterTalkingSources, listTalkingAnimationImageIds, resolveCharacterFaceSource, resolveTalkingAnimationFace } from './selectors/characterFaceSource';
-import { audioClipGain } from './audio-contract';
+import { audioClipGain, audioClipSourceTimeMs } from './audio-contract';
 import {
   scanAssetReferences,
   type AssetReference,
@@ -274,6 +274,22 @@ function addShotVisualAssets(
     visualTimes.add((voice ?? dialogue).startMs);
     visualTimes.add((voice ?? dialogue).endMs);
   }
+  // Include one representative of each actual opening per authored state.
+  const boundaries = [...visualTimes].sort((a, b) => a - b);
+  for (const { dialogue, voice } of voices) {
+    if (!voice || dialogue.speechSteps?.kind !== 'recording') continue;
+    const seen = new Set<string>();
+    let next = 0;
+    for (const time of speechStepChanges(dialogue, voice)) {
+      while (next < boundaries.length && boundaries[next]! <= time) {
+        seen.clear();
+        next++;
+      }
+      const value = dialogue.speechSteps.steps[Math.floor(audioClipSourceTimeMs(voice.clip, time) / 40)]!;
+      if (!seen.has(value)) visualTimes.add(time);
+      seen.add(value);
+    }
+  }
   for (const timeMs of visualTimes) {
     const evaluatedShot = evaluatePreparedShotAtTime(prepareShotCached(project, shot), timeMs);
     const projected = projectShotMouth(project, shot, evaluatedShot);
@@ -369,7 +385,7 @@ function addShotVisualAssets(
         if (asset?.kind === 'image') addUsage(entries, asset, fallbackUsage, true);
       }
     }
-    const visibleDuringMouthOpen = characterVisibleDuringMouthOpen(
+    const visibleDuringMouthOpen = !!dialogue.speechSteps || characterVisibleDuringMouthOpen(
       project,
       shot,
       mouthTiming,

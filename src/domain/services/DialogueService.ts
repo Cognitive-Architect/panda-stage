@@ -1930,7 +1930,10 @@ export class DialogueService {
     }
   }
 
-  private applyVoiceSelection(project: Project, line: Dialogue, input: VoiceSelection): Dialogue {
+  /** Shared pure dialogue-field transition for the service and new episode candidates.
+   * Callers that mutate existing shots must use update() and its edit guards.
+   */
+  applyVoiceSelection(project: Project, line: Dialogue, input: VoiceSelection): Dialogue {
     if (!line.characterId || line.speakerType === DIALOGUE_SPEAKER_NARRATOR) {
       throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '旁白不绑定角色声音。');
     }

@@ -117,6 +117,8 @@ const ShotFields = z
     /** Transient ordinary-render/editor adapter, never a saved project Shot. */
     projectedCompositionId: IdSchema.optional(),
     direction: ShotDirectionSchema.optional(),
+    /** Explicit creative exception to subsequent bulk speech conversion. */
+    preservePerformance: z.literal(true).optional(),
     storyboard: ShotStoryboardSchema.optional(),
     reviewMarks: z.array(ReviewMarkSchema).refine(rows => new Set(rows.map(row => row.id)).size === rows.length).optional(),
     defaultSubtitleStyleId: IdSchema,

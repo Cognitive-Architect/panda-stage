@@ -62,6 +62,12 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     script: DesktopScriptInputSchema,
     // Native Genesis explicit slot bindings for this one input block.
     scene: GenesisSceneOverridesSchema.valueType.optional(),
+    performance: z.strictObject({
+      mode: z.enum(['ordinary', 'thought', 'continuous', 'protected']).optional(),
+      camera: z.enum(['still', 'push', 'slow-push', 'punch', 'setup']).optional(),
+      durationMs: z.int().positive().optional(), zoom: z.number().gt(1).max(2).optional(),
+    }).refine(d => !(d.mode === 'protected' && d.camera) &&
+      (!(d.durationMs || d.zoom) || !!d.camera && d.camera !== 'still'), 'Invalid push settings.').optional(),
     targetShotId: z.uuid().nullable().optional(),
     references: z.array(reference).max(128).refine(distinct, 'Duplicate reference key.').optional(),
     expectedShotDigest: z.hash('sha256').optional(),
@@ -76,6 +82,8 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
       sheet.shots.some(row => row.targetShotId)))
     ctx.addIssue({ code: 'custom', path: ['operation'], message: 'Create cannot target existing shots or a saved source.' });
   if (sheet.operation === 'update') sheet.shots.forEach((row, index) => {
+    if (row.performance) ctx.addIssue({ code: 'custom', path: ['shots', index, 'performance'],
+      message: 'Performance defaults apply to creation only. Preview legacy conversion in Shot Takes.' });
     if (row.targetShotId === undefined)
       ctx.addIssue({ code: 'custom', path: ['shots', index, 'targetShotId'], message: 'Choose exact saved Shot ID or null for new.' });
   });

@@ -95,6 +95,8 @@ export interface ScriptPerformanceOverrides {
   readonly scene?: ScenePlanOverrides;
   /** Quick workspace: valid lines without a voice or explicit duration enter the formal pending lane. */
   readonly pendingUnvoiced?: boolean;
+  /** New episode drafts may time ordinary, unrecorded speech using the native rehearsal estimate. */
+  readonly rehearseUnvoicedBlocks?: readonly number[];
   /** Quick workspace: keep draft row addresses during a temporary header error. */
   readonly retainInvalidHeaderDrafts?: boolean;
   /** Explicit subtitle duration in ms, only for rows without audio. */
@@ -855,7 +857,8 @@ function planScriptPerformanceStyle(
 
       const match = audioMatchByDraftRowId.get(draftRowId) ?? null;
       const explicitTiming = overrides.dialogueDurationByDraftRowId?.[draftRowId] !== undefined;
-      if (!match?.ready && (overrides.pendingUnvoiced ? !explicitTiming : !canScheduleUnvoicedDialogue(match))) {
+      const rehearse = line.characterId && overrides.rehearseUnvoicedBlocks?.includes(blockIndex) && canScheduleUnvoicedDialogue(match);
+      if (!match?.ready && !rehearse && (overrides.pendingUnvoiced ? !explicitTiming : !canScheduleUnvoicedDialogue(match))) {
         let formalId: string | null = null;
         if (overrides.pendingUnvoiced) {
           const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
