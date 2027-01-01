@@ -191,6 +191,8 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 严格单因缺项停止且暂存清理完成后，可按原编号取回 `failed`、`gaps` 和 `preparedMedia`。整单缺项在 `gaps.unverifiedAuthorizationRefs` 和 `gaps.pendingDeliveryChecks` 分别列出未核授权及未执行交付检查在原单中的序号，均从 1 开始。准备记录只保留已导入素材的短键、类型、版本和已测音长，不保留临时资产编号。原号重交仍返回这次结果。补齐后用新编号，在 `action.reusePreparationOperationId` 指明原编号。须有原目标的读取权限并重新提供授权源文件。新单仍核对实读版本，只有内容相同且需要再次探测的录音才能沿用原音长，交付回执对应项以 `durationSourceOperationId` 标明。换录会重新测量，PCM 沿用本次文件实读时长。未确认结果、已取消和已交付的任务均不能用作这类准备记录。
 
+`media` 和 `recordings` 各支持最多 512 项，退回时可保留全部 512 条准备记录。表演无法执行或说话人缺件时，`gaps.shotKeys` 标出受影响的镜头。草稿的 `issues` 按镜头列出表演编号与状态。说话人未能出场的录音仍是独立素材，不自动移给下一句。实际排入的每句都要核对录音绑定，查询或取消时读取回执都需要当前读取权限。
+
 创建单中已有素材编号时，用 `references` 中 `kind:"asset"` 的 `key` 对应 `media` 的同一短键，`id` 和 `sha256` 分别给出原素材 ID 和版本。只有实际导入的版本一致，才会将该编号映射到本单新工程的图片背景、图片道具及引用。相同编号可跨镜复用，互相冲突的声明保留缺项。交付回执在对应引用下记录 `sourceId` 和 `assetId`。录音仍按 `recordings` 逐句指定。映射不授予使用许可，许可未知的显式引用仍会让严格单停止发布。
 
 整集创建单可通过 `episode.compile --params-file`、标准输入或常驻 `stream` 提交，原始 UTF-8 参数/行最多 256 KiB；超过 60 KiB 的创建参数通过既有 `production.stage` 分块上传完整 `action` JSON（素材仍为受控路径引用，不上传文件字节），使用 `session:{sessionId,purpose:"episode.compile.create"}`、原 `operationId`、块数与摘要绑定，在认证 wire 的 `episode.compile` 创建分支以 `action:{kind:"submit-staged",digest}` 受理。创建 Scope 与 editor production Scope 不可混用，仍共享原先 64 KiB wire、24 KiB 原始块、8 份/16 块、256 KiB/份、5 分钟有效期的上传限制；完整严格 UTF-8/JSON、SHA-256 和原创建 Schema 核验后才交正式创建服务。断线先用原编号查状态，未受理可重传完整原单，已受理原操作仍按原恢复合同核对。

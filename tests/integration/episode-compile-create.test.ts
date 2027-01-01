@@ -692,6 +692,28 @@ it('rechecks the selected actor subfolder after reading through an authorized di
     const saved = (await new ProjectService().openReadOnly(result.projectRoot)).project;
     expect(saved.characters).toHaveLength(0);
     expect(saved.shots[0]!.dialogues[0]).toMatchObject({ text: '继续。', audioClipId: saved.shots[0]!.audioClips[0]!.id });
+
+    // A missing actor may leave its own line unscheduled, never a later narrator.
+    const spoken = { ...actual, name: '缺图对白', media: { voice: action.media.voice! },
+      recordings: { '1': 'voice', '2': 'voice' },
+      sheet: { ...actual.sheet, shots: [
+        { ...shot, script: shot.script + '\n对白：\n甲：留步。' },
+        { ...action.sheet.shots[0]!, key: 'next', script: '镜头：继续\n对白：\n旁白：接下来。' },
+      ] } };
+    const rejected = randomUUID();
+    await submit(rejected, spoken);
+    expect(await settle(rejected)).toMatchObject({ status: 'failed',
+      gaps: { shotKeys: ['first'] }, preparedMedia: [{ key: 'voice', kind: 'audio' }] });
+    const partial = randomUUID();
+    await submit(partial, { ...spoken, sheet: { ...spoken.sheet, productionMode: 'draft' } });
+    const partialResult = await settle(partial);
+    expect(partialResult).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps',
+      gaps: { shotKeys: ['first'] } });
+    const reopened = (await new ProjectService().openReadOnly(partialResult.projectRoot)).project;
+    const next = reopened.shots.find(item => item.dialogues.some(line => line.text === '接下来。'))!;
+    expect(next.audioClips).toHaveLength(1);
+    expect(next.dialogues[0]?.audioClipId).toBe(next.audioClips[0]?.id);
+    expect(reopened.shots.flatMap(item => item.audioClips)).toHaveLength(1);
   });
 });
 
@@ -839,6 +861,42 @@ it('recalls a strict rejection and reuses only measured recordings of the exact 
     } finally { probe.mockRestore(); }
   });
 }, 15000);
+
+it('identifies a failed performance on the correct shot in both rejected and draft receipts', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, restart, status }) => {
+    const shot = action.sheet.shots[0]!;
+    const sheet = { ...action.sheet, shots: [{ ...shot, script: shot.script + '\n表演：\n1｜瞬移' }] };
+    const id = randomUUID();
+    await submit(id, { ...action, sheet });
+    const gaps = { missingRecordings: [], shotKeys: [shot.key] };
+    expect(await settle(id)).toMatchObject({ status: 'failed', gaps });
+    await restart();
+    expect(await status(id)).toMatchObject({ status: 'failed', gaps });
+    const draft = randomUUID();
+    await submit(draft, { ...action, sheet: { ...sheet, productionMode: 'draft' } });
+    const saved = await settle(draft);
+    expect(saved).toMatchObject({ status: 'completed', delivery: 'editable-project-with-gaps', gaps });
+    expect(JSON.parse(await readFile(saved.receiptPath, 'utf8')).issues).toMatchObject([
+      { key: shot.key, performances: [{ directiveId: expect.any(String), status: 'issue' }] },
+    ]);
+  });
+});
+
+it('rechecks read access before returning a rejected receipt through cancel', async () => {
+  await withCompileRecoveryFixture(async ({ output, action, submit, settle, restart, call, shelf }) => {
+    const id = randomUUID();
+    await submit(id, { ...action, recordings: {} });
+    expect(await settle(id)).toMatchObject({ status: 'failed', preparedMedia: expect.any(Array) });
+    await shelf.setAgentAccess(output, { level: 5, projectId: randomUUID() });
+    const cancel = () => call('episode.compile', { mode: 'create', operationId: id, action: { kind: 'cancel' } });
+    const denied = { status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4' };
+    const live = await cancel();
+    expect(live).toMatchObject(denied);
+    expect(live).not.toHaveProperty('preparedMedia');
+    await restart();
+    expect(await cancel()).toMatchObject(denied);
+  });
+});
 
 it('identifies unverified global checks on a strict sheet even when every shot is ready', async () => {
   await withCompileRecoveryFixture(async ({ action, submit, settle, restart, status, output }) => {

@@ -345,7 +345,9 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     row.references.some(ref => ref.status === 'restricted');
   const isShotBlocked = (row: typeof shots[number]) =>
     !['add-candidate', 'update-candidate', 'no-change'].includes(row.proposed) ||
-    hasRestriction(row) ||
+    hasRestriction(row) || !!row.missingOrConflicts?.length ||
+    row.dialogues?.some(item => item.status !== 'scheduled') ||
+    row.performances?.some(item => item.status === 'issue') ||
     row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
     row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
     row.requirements.some(requirement => requirement.required);

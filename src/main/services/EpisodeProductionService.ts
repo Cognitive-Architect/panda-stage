@@ -659,9 +659,10 @@ export class EpisodeProductionService {
     const job = this.jobs.get(operationId);
     if (job && !!job.compile !== compile) return { status: 'conflict', message: '此编号已用于另一份制作单。' };
     if (compile && job?.scope) {
-      const level = action.kind === 'cancel' ? 5 : 4;
       try {
-        job.scope.assertGrant(access, level);
+        // Cancel also returns the current receipt, including rejected preparation data.
+        if (action.kind === 'cancel') job.scope.assertGrant(access, 5);
+        job.scope.assertGrant(access, 4);
         if (job.progress.preparedMedia) job.scope.assertParent();
         else job.scope.assertCurrent();
       }
@@ -816,6 +817,9 @@ export class EpisodeProductionService {
       for (const [ordinal, assetId] of Object.entries(audio)) {
         if (!assetId) continue;
         const row = creation.dialogues.find(row => row.ordinal === Number(ordinal));
+        // An unplaced speaker leaves a gap, not a clip to bind. Keep the recording
+        // available for correction, while verifying every actual binding below.
+        if (row && row.status !== 'scheduled' && !row.audioClipId) continue;
         const clip = creation.project.shots.find(shot => shot.id === row?.shotId)?.audioClips.find(clip => clip.id === row?.audioClipId);
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
@@ -823,10 +827,7 @@ export class EpisodeProductionService {
       if (!complete) progress.gaps = { missingRecordings, ...(failedMedia.length && { failedMedia }),
         ...(plan.receipt.authorization.length && { unverifiedAuthorizationRefs: plan.receipt.authorization.map((_, index) => index + 1) }),
         ...(plan.receipt.deliveryChecks.length && { pendingDeliveryChecks: plan.receipt.deliveryChecks.map((_, index) => index + 1) }),
-        shotKeys: plan.receipt.shots.filter(row =>
-          row.proposed !== 'add-candidate' || row.requirements.some(item => item.required) ||
-          row.sceneBindings.some(item => item.binding !== 'candidate-bound') || row.references.some(item => item.binding !== 'candidate-bound') ||
-          !!row.missingOrConflicts?.length || row.dialogues?.some(item => item.status !== 'scheduled')).map(row => row.key) };
+        shotKeys: plan.receipt.catalogSummary.blockedShotKeys };
       if (sheet.productionMode === 'strict' && !complete) throw new StrictCompileRejected({
         gaps: progress.gaps!,
         preparedMedia: [...prepared.media].flatMap(([key, id]) => {
@@ -859,6 +860,7 @@ export class EpisodeProductionService {
                 { sourceId: original.id, assetId: item.id }) };
           }),
           requirements: row.requirements.map(item => ({ key: item.key, status: item.status })),
+          performances: row.performances?.map(item => ({ directiveId: item.directiveId, status: item.status })),
           dialogues: row.dialogues?.map(item => ({ ordinal: item.ordinal, status: item.status })) })),
         gaps: progress.gaps, authorization: plan.receipt.authorization, deliveryChecks: plan.receipt.deliveryChecks,
         saveStatus: 'saved', next: 'open-editor' };
