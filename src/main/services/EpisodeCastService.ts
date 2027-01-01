@@ -112,7 +112,9 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
     for (const [alias, symbol] of Object.entries(input.poses)) {
       // Slow poses can outlive one preview. Re-plan on the same inspected
       // session between poses, without reviving a cancelled or replaced plan.
-      if (graphicActions.length && Date.parse(plan.expiresAt) - Date.now() <= FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs) {
+      // Committing the generated assets checks the plan again after drawing.
+      // Reserve a batch for drawing and another for validating and saving.
+      if (graphicActions.length && Date.parse(plan.expiresAt) - Date.now() <= 2 * FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs) {
         if (!partPreviewService.getPlan(plan.planId, sessionId, plan.generation)) throw Error('导入计划已失效');
         plan = await previewPlan(plan.generation + 1);
       }

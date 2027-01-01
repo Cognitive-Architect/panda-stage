@@ -429,7 +429,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     } } });
     // Model an expensive first pose without sleeping through the plan lifetime.
     const partPreviewService = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession,
-      now: () => new Date(Date.now() - 4 * 60_000) });
+      now: () => new Date(Date.now() - 179_000) });
     const previews = vi.spyOn(partPreviewService, 'preview');
     const expressionLibraryCache = new SharedExpressionLibraryCache();
     const extraFaceLibraryPath = path.join(dir, 'extra.fla');
