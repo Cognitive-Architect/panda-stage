@@ -746,6 +746,7 @@ export async function runDirectWebCodecsBatch(options: {
       const group = buffered.splice(0);
       enqueueSaveTask(bufferedBytes, async () => {
         for (const item of group) await item.stage();
+        signal.throwIfAborted();
         const written = await shared.putMany(group).catch(() => []);
         for (const [i, item] of group.entries()) item.complete(written[i]?.contentSha256);
       });

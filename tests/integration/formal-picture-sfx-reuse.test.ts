@@ -401,6 +401,16 @@ it.each(['shot', 'sequence', 'voice', 'reopened', 'protected'] as const)('reuses
         expect(inFlight).toHaveBeenCalledTimes(1);
         expect(drained).toBe(true);
       } finally { inFlight.mockRestore(); failed.mockRestore(); }
+
+      const independent = vi.spyOn(adapter, 'renderFormalMp4Soundtrack').mockRejectedValueOnce(new Error('mix unavailable'));
+      const combined = vi.spyOn(adapter, 'muxAudioMix');
+      try {
+        const fallback = await deliver('combined-preview', changed, impact1);
+        expect(fallback.result.probe.hasAudio).toBe(true);
+        expect(combined.mock.calls.at(-1)?.[3]).toMatchObject({
+          isPreview: true, parallel: false, waitForTurn: expect.any(Function),
+        });
+      } finally { independent.mockRestore(); combined.mockRestore(); }
     }
     if (kind === 'sequence') {
       const recut = ProjectSchema.parse({ ...project, editorialSequences: project.editorialSequences?.map(item => ({

@@ -371,6 +371,16 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
         });
         expect(repaired).toMatchObject({ status: 'completed', encodedFramesReused: 108 });
 
+        const controller = new AbortController();
+        const cancelCache = new ProductionCacheManager({
+          rootDir: path.join(root, 'cancelled-cache'), allowTempDirForTests: true,
+        });
+        await expect(runDirectWebCodecsBatch({
+          ...sharedOptions, productionCache: cancelCache, signal: controller.signal,
+          onProgress: completed => { if (completed > 0) controller.abort(new Error('cancelled by editor')); },
+        })).rejects.toThrow('cancelled by editor');
+        expect(cancelCache.getMetrics().entryCount).toBe(0);
+
         // Fail the first staging write with other segments already queued.
         const broken = path.join(root, 'write-error');
         await mkdir(path.join(broken, layout[3]!.name), { recursive: true });

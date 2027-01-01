@@ -1049,10 +1049,11 @@ export class FFmpegAdapter {
     rawRequest: MuxAudioMixRequest,
     signal?: AbortSignal,
     preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
+    timing?: SoundtrackTiming,
   ): Promise<MuxAudioMixResult> {
     const request = MuxAudioMixRequestSchema.parse(rawRequest);
     const videoPath = path.resolve(request.videoPath);
-    return { ...await this.renderAudioMix(request, videoPath, signal, false, undefined, preparedProbes), videoPath };
+    return { ...await this.renderAudioMix(request, videoPath, signal, false, timing, preparedProbes), videoPath };
   }
 
   async renderFormalMp4Soundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal,
@@ -1077,7 +1078,8 @@ export class FFmpegAdapter {
     if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.wav') {
       throw new Error('Observation soundtrack requires a non-empty plan and a WAV output.');
     }
-    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false, undefined, preparedProbes);
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false,
+      { isPreview: true, parallel: false, intervals: {} }, preparedProbes);
   }
 
   /** Isolated editorial buses and full mix share a fixed PCM clock, including empty buses. */

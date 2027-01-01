@@ -209,6 +209,7 @@ export interface FullProbeMediaAdapter {
     request: MuxAudioMixRequest,
     signal?: AbortSignal,
     preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
+    timing?: import('./export-aac-segments').SoundtrackTiming,
   ): Promise<unknown>;
   probeVideo: FFmpegAdapter['probeVideo'];
   setAacEncoder?: FFmpegAdapter['setAacEncoder'];
@@ -2445,6 +2446,17 @@ export class ExportService {
       };
       // The mix reads only frozen audio, independent of picture restore,
       // rendering and fallback. Do not overwrite a reusable edition here.
+      const soundTiming: import('./export-aac-segments').SoundtrackTiming = {
+        isPreview: Boolean(input.candidate.scope && input.candidate.scope.kind !== 'project'),
+        parallel: false, intervals,
+        canStartEncoders: () => !this.foregroundOwnsRenderer && !this.foregroundWork?.(active.submittedAt),
+        // Only wait on actual foreground activity, never a request awaiting this job.
+        waitForTurn: async signal => {
+          while (this.foregroundOwnsRenderer || this.foregroundWork?.(active.submittedAt)) {
+            await delay(100, undefined, { signal });
+          }
+        },
+      };
       const soundtrackSource = path.join(mediaDirectory, 'verified-soundtrack.mp4');
       const hasSoundtrack = !!(audioMixPlan && !restoredEdition && adapter.attachVerifiedSoundtrack &&
         await currentEdition()?.restoreSoundtrack(soundtrackSource, signal));
@@ -2458,17 +2470,8 @@ export class ExportService {
         mixing = (async () => {
           try {
             await adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, mixSignal, {
-              isPreview: Boolean(input.candidate.scope && input.candidate.scope.kind !== 'project'),
+              ...soundTiming,
               parallel: deferRenderer === true && availableParallelism() >= 6 && record.drawing?.mode !== 'quiet',
-              canStartEncoders: () => !this.foregroundOwnsRenderer && !this.foregroundWork?.(active.submittedAt),
-              // A queued observation can itself need the video lane to drain. Only wait
-              // on actual foreground activity, never on a request awaiting this job.
-              waitForTurn: async signal => {
-                while (this.foregroundOwnsRenderer || this.foregroundWork?.(active.submittedAt)) {
-                  await delay(100, undefined, { signal });
-                }
-              },
-              intervals,
             }, preparedProbes);
             return mixed;
           } catch {
@@ -3406,7 +3409,7 @@ export class ExportService {
           if (!preparedSoundtrack) {
             await measure('muxMs', () => adapter.muxAudioMix!({
               videoPath: silentVideoPath, audioMixPlan, outputPath: deliveryPath, overwrite: false,
-            }, signal, preparedProbes), 'audio-composition');
+            }, signal, preparedProbes, soundTiming), 'audio-composition');
           }
         }
         this.throwIfCancelled(active);
