@@ -982,16 +982,23 @@ describe('ExportService', () => {
     }
   });
 
-  it('serves an awaited frame before direct encoding, then makes delivery progress before serving another', async () => {
+  it.each(['submit', 'edit', 'playback'] as const)('serves an awaited frame, then shares direct workers after %s', async activity => {
+    let workers: number | undefined;
     const requests: string[] = [];
     const renderer = Object.assign(new MemoryRenderer(), {
-      encodeDirectVideoBatch: (async ({ jobId }) => {
+      encodeDirectVideoBatch: (async ({ jobId, maxWorkers }) => {
+        workers = maxWorkers;
         requests.push(jobId);
         return { requestId: crypto.randomUUID(), jobId, ok: false, error: 'exercise fallback' };
       }) satisfies NonNullable<FrameRenderer['encodeDirectVideoBatch']>,
     });
     const fs = new MemoryFileSystem();
-    const service = new ExportService(renderer, fs, new MemoryMediaAdapter(fs));
+    const submitted = performance.now();
+    const service = new ExportService(renderer, fs, new MemoryMediaAdapter(fs),
+      undefined, undefined, undefined, undefined, undefined, (since = -Infinity) => {
+        if (submitted > since || activity === 'edit') return 'editing';
+        return activity === 'playback' ? 'playback' : undefined;
+      });
     const input = { candidate: {
       project: buildProject(), projectRoot: '/project', cameraMode: 'static',
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false }, 'mp4'),
@@ -1007,6 +1014,8 @@ describe('ExportService', () => {
       release();
       release = await service.acquireForegroundRenderer(new AbortController().signal);
       expect(requests).toEqual([job.jobId]);
+      if (activity === 'submit') expect(workers).toBeGreaterThan(1); // Low memory can cap balanced at two.
+      else expect(workers).toBe(activity === 'edit' ? 1 : 2);
       expect(renderer.requests.length).toBeGreaterThan(0);
     } finally {
       service.cancelJob(job.jobId);

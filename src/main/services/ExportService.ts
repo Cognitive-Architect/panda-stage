@@ -2700,7 +2700,8 @@ export class ExportService {
               ...(idle ? { maxWorkers: 1 } : {
                 drawingMode: () => {
                   const mode = record.drawing!.mode;
-                  const foreground = this.foregroundWork?.();
+                  // As with audio, yield to playback and edits after dispatch, not the submission itself.
+                  const foreground = this.foregroundWork?.(startedAt);
                   if (mode === 'quiet' || foreground === 'editing') return 'quiet';
                   if (foreground === 'playback') return 'playback';
                   return mode;
