@@ -1,10 +1,11 @@
-import { constants, mkdirSync } from 'node:fs';
+import { constants, lstatSync, mkdirSync, type BigIntStats } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, type OwnedFileIdentity, type OwnedTreeLedger } from './owned-directory';
 import { copyScopedSelectedSource } from './selected-source-version';
 import { randomUUID } from 'node:crypto';
 import {
   copyFile,
   link,
+  lstat,
   mkdir,
   open,
   readFile,
@@ -16,6 +17,12 @@ import path from 'node:path';
 import { resolveProjectAssetPath } from './project-asset-path';
 
 export const PROJECT_FILE_NAME = 'project.json' as const;
+
+function projectVersion(file: BigIntStats, expectedInode?: bigint): string | undefined {
+  if (!file.isFile() || (expectedInode !== undefined && (!file.ino || file.ino !== expectedInode))) return;
+  return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join('/');
+}
+
 export const PROJECT_DIRECTORIES = [
   'assets',
   'cache',
@@ -124,13 +131,17 @@ export class ProjectFileSystemService {
     }
   }
 
-  /** Only enable snapshot reuse if this is still the file we atomically installed. */
+  /** Only reuse a cached snapshot for the exact file we installed. */
   async projectFileVersion(projectRoot: string, expectedInode?: bigint): Promise<string | undefined> {
     try {
-      const file = await stat(this.projectFilePath(projectRoot), { bigint: true });
-      if (!file.isFile() || !file.ino || (expectedInode !== undefined && file.ino !== expectedInode)) return;
-      return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join('/');
+      return projectVersion(await lstat(this.projectFilePath(projectRoot), { bigint: true }), expectedInode);
     } catch { return undefined; } // Fall through to the normal read and its error handling.
+  }
+
+  /** Synchronous, like the other guards immediately before atomic replacement. */
+  matchesProjectVersion(projectRoot: string, version: string): boolean {
+    try { return projectVersion(lstatSync(this.projectFilePath(projectRoot), { bigint: true })) === version; }
+    catch { return false; }
   }
 
   async readProjectFile(projectRoot: string): Promise<string> {

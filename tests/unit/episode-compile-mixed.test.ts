@@ -32,7 +32,7 @@ function setup(project = buildProject()) {
     command: DesktopAutomationSocketCommandSchema.parse({ name: 'episode.compile', mode, session: state.data.session,
       expectedRevision: store.getSnapshot()!.revision, sheet: input }),
   }), preview);
-  return { before, sheet, run, preview };
+  return { before, sheet, run, preview, state: state.data };
 }
 afterEach(() => store.clear());
 
@@ -439,6 +439,267 @@ it('uses current recording permission on the actual automatically matched dialog
 });
 
 
+function structuralUpdate(manual = false) {
+  const original = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    '镜头：保留\n时长：2000ms\n---\n镜头：撤掉\n时长：2000ms'))!;
+  const [keep, drop] = original.shots, source = original.genesisScriptSources![0]!;
+  const current = manual ? new ShotService().rename(original, drop!.id, '导演保留') : original;
+  const { before, run, sheet } = setup(current);
+  const request = { ...sheet, deliveryChecks: [], operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: source.id, removals: [drop!.id] }, shots: [
+      { key: 'keep', fidelity: 'script-cast', targetShotId: keep!.id, script: '镜头：保留\n时长：2000ms' },
+      { key: 'newShot', fidelity: 'script-cast', targetShotId: null, script: '镜头：补拍\n时长：1500ms\n出场：熊猫' },
+    ] };
+  return { current, keep: keep!, drop: drop!, run, before, request };
+}
+
+function repeatedShotUpdate(withVoice = false) {
+  const source = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    '镜头：甲\n时长：2000ms\n---\n镜头：乙\n时长：2000ms'))!;
+  const audioAssetId = crypto.randomUUID();
+  const original = withVoice ? new DialogueService().createManyTimed(ProjectSchema.parse({ ...source,
+    assets: [...source.assets, { id: audioAssetId, kind: 'audio', name: '原声', relativePath: 'assets/dialogue.wav',
+      mimeType: 'audio/wav', durationMs: 1000 }] }), { shotId: source.shots[0]!.id, lines: [
+    { text: '提前说', speakerType: 'narrator', audioAssetId, startMs: 100, endMs: 900, offsetMs: 0,
+      audioEndMs: 800, durationMode: 'auto' },
+  ] }).project : source;
+  const [a, b] = original.shots;
+  const sequence = { id: crypto.randomUUID(), name: '连用', occurrences: [a!, b!, a!].map((shot, index) => ({
+    id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000,
+    ...(withVoice && index === 2 && { dialogueOffsetMs: -500 }) })) };
+  const [first, middle, last] = sequence.occurrences;
+  const { sheet, run, before } = setup({ ...original, editorialSequences: [sequence] });
+  const input = { ...sheet, deliveryChecks: [], operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: original.genesisScriptSources![0]!.id },
+    shots: [
+      { key: 'a', fidelity: 'script-cast', targetShotId: a!.id, script: '镜头：甲\n时长：2000ms',
+        references: [{ key: 'again', kind: 'occurrence', id: last!.id, sequenceId: sequence.id, shotId: a!.id }] },
+      { key: 'b', fidelity: 'script-cast', targetShotId: b!.id, script: '镜头：乙\n时长：2000ms' },
+    ], moveOccurrence: { shotKey: 'a', referenceKey: 'again', expectedOrder: sequence.occurrences.map(item => item.id),
+      beforeOccurrenceId: middle!.id } };
+  return { before, run, input, first: first!, middle: middle!, last: last!, sequence };
+}
+
+it('moves only a named repeated occurrence, keeping the shared shot and its other uses intact', () => {
+  const { before, run, input, first, middle, last, sequence } = repeatedShotUpdate();
+  const move = { sequenceId: sequence.id, occurrenceId: last.id, shotId: last.shotId, fromIndex: 2, toIndex: 1 };
+  expect(run(input)).toMatchObject({ ok: true, data: { changed: false, strictReady: true, occurrenceMove: { ...move, status: 'move' } } });
+  expect(store.getSnapshot()).toBe(before);
+  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', impact: {
+    writtenShots: 0, affectedOccurrences: [], movedOccurrence: move } } });
+  const saved = store.getSnapshot()!;
+  expect(saved.project.shots).toEqual(before.project.shots);
+  expect(saved.project.editorialSequences![0]!.occurrences).toEqual([first, last, middle]);
+  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false } });
+  expect(store.getSnapshot()).toBe(saved);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('keeps an early voice intact when moving the repeated occurrence would cut its first 400ms', () => {
+  const { before, run, input, first } = repeatedShotUpdate(true);
+  const request = { ...input, productionMode: 'draft', moveOccurrence: { ...input.moveOccurrence, beforeOccurrenceId: first.id } };
+  expect(run(request)).toMatchObject({ ok: true, data: { complete: false,
+    occurrenceMove: { status: 'conflict', message: expect.stringContaining('1600–2000 ms') } } });
+  expect(run(request, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('does not move a repeated occurrence for an unselected source row', () => {
+  const { before, run, input } = repeatedShotUpdate();
+  const request = { ...input, update: { ...input.update, selected: ['block:2'] } };
+  expect(run(request)).toMatchObject({ ok: true, data: { complete: false,
+    occurrenceMove: { status: 'conflict' } } });
+  expect(run(request, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('rejects stale occurrence order and never applies a renamed shared shot as a local occurrence move', () => {
+  const { before, run, input, first, middle, last } = repeatedShotUpdate();
+  const draft = { ...input, productionMode: 'draft' };
+  for (const move of [{ expectedOrder: [middle.id, first.id, last.id] },
+    { beforeOccurrenceId: crypto.randomUUID() }, { beforeOccurrenceId: last.id }]) {
+    const request = { ...draft, moveOccurrence: { ...draft.moveOccurrence, ...move } };
+    expect(run(request)).toMatchObject({ ok: true, data: { complete: false,
+      occurrenceMove: { status: 'conflict' } } });
+    expect(run(request, 'apply')).toMatchObject({ ok: false });
+  }
+  expect(run({ ...input, shots: [{ ...input.shots[0], script: '镜头：改共享源\n时长：2000ms' }, input.shots[1]] },
+    'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+});
+
+it('inserts a new shot at an explicit position, then permits a second reorder against that saved baseline', () => {
+  const { keep, drop, run, before, request } = structuralUpdate();
+  const rows = [...request.shots, { key: 'last', fidelity: 'script-cast', targetShotId: drop.id, script: '镜头：撤掉\n时长：2000ms' }];
+  const input = { ...request, update: { sourceId: request.update.sourceId }, shots: rows, shotOrder: ['keep', 'newShot', 'last'] };
+  expect(run(input)).toMatchObject({ ok: true, data: { changed: false, order: { status: 'move', keys: input.shotOrder } } });
+  expect(store.getSnapshot()).toBe(before);
+  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  const first = store.getSnapshot()!.project;
+  const added = first.shots[1]!;
+  expect(first.shots.map(shot => shot.name)).toEqual(['保留', '补拍', '撤掉']);
+  expect(first.shots[0]).toEqual(keep);
+  const source = first.genesisScriptSources![0]!;
+  expect(source.shots.map(shot => shot.shotId)).toEqual(first.shots.map(shot => shot.id));
+  const next = { ...input, source: { ...input.source, version: 'v4' }, expectedSourceOperationId: source.lastOperationId,
+    shots: rows.map(row => row.key === 'newShot' ? { ...row, targetShotId: added.id } : row), shotOrder: ['last', 'newShot', 'keep'] };
+  expect(run(next, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', impact: { writtenShots: 2 } } });
+  const after = store.getSnapshot()!;
+  expect(after.project.shots).toEqual([drop, added, keep]);
+  expect(run(next, 'apply')).toMatchObject({ ok: true, data: { status: 'reused' } });
+  expect(store.getSnapshot()).toBe(after);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toEqual(first);
+});
+
+it('moves only the requested slots without reordering or claiming content edits in an editorial sequence', () => {
+  const original = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    '镜头：甲\n时长：2000ms\n---\n镜头：乙\n时长：2000ms\n---\n镜头：丙\n时长：2000ms'))!;
+  const [a, b, c] = original.shots;
+  const sequence = { id: crypto.randomUUID(), name: '首镜两次', occurrences: [a!, c!, a!].map(shot => ({
+    id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 })) };
+  const { sheet, run, before } = setup({ ...original, editorialSequences: [sequence] });
+  const input = { ...sheet, deliveryChecks: [], operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: original.genesisScriptSources![0]!.id },
+    shots: [c!, b!, a!].map((shot, i) => ({ key: ['c', 'b', 'a'][i], fidelity: 'script-cast', targetShotId: shot.id,
+      script: '镜头：' + shot.name + '\n时长：2000ms' })) };
+  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { changed: false } });
+  expect(store.getSnapshot()).toBe(before);
+  expect(run({ ...input, shotOrder: ['c', 'a'] }, 'apply')).toMatchObject({ ok: true, data: {
+    status: 'applied', order: { status: 'move' }, impact: { writtenShots: 2, affectedOccurrences: [] } } });
+  const updated = store.getSnapshot()!.project;
+  expect(updated.shots).toEqual([c, b, a]);
+  expect(updated.editorialSequences).toEqual([sequence]);
+});
+
+it('retains a director reorder when the submission asks for a different order and adopts independent titles only', () => {
+  const base = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
+    '镜头：甲\n时长：2000ms\n---\n镜头：乙\n时长：2000ms\n---\n镜头：丙\n时长：2000ms'))!;
+  const [a, b, c] = base.shots;
+  const manual = new ShotService().move(base, b!.id, 0);
+  const { before, sheet, run } = setup(manual);
+  const input = { ...sheet, deliveryChecks: [], operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: base.genesisScriptSources![0]!.id }, shotOrder: ['c', 'a', 'b'],
+    shots: [a!, b!, c!].map((shot, i) => ({ key: ['a', 'b', 'c'][i], fidelity: 'script-cast', targetShotId: shot.id,
+      script: '镜头：' + (i ? shot.name : '改甲') + '\n时长：2000ms' })) };
+  expect(run(input)).toMatchObject({ ok: true, data: { complete: false, order: { status: 'conflict' } } });
+  expect(run(input, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+  expect(run({ ...input, productionMode: 'draft' }, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', changedShotIds: [a!.id] } });
+  const updated = store.getSnapshot()!.project;
+  expect(updated.shots.map(shot => shot.name)).toEqual(['乙', '改甲', '丙']);
+  expect(updated.genesisScriptSources![0]!.shots.map(row => row.shotId)).toEqual(base.shots.map(row => row.id));
+});
+
+it('retains explicit sheet identities through creation and refuses to silently reassign a key or add it twice', () => {
+  const initial = buildProject();
+  const creation = mixedEpisode.planMixedEpisodeSheet({ ...initial, shots: [] }, {
+    version: 2, source: { key: 'ep', version: 'a' }, operation: 'create', productionMode: 'strict',
+    authorizationRefs: [], deliveryChecks: [], shots: [
+      { key: 'opening', fidelity: 'script-cast', script: '镜头：甲\n时长：2000ms' },
+      { key: 'closing', fidelity: 'script-cast', script: '镜头：乙\n时长：2000ms' },
+    ],
+  }, {}).creation!;
+  const original = ProjectSchema.parse(creation.project);
+  const source = original.genesisScriptSources![0]!;
+  const { run, before, sheet } = setup(original);
+  const [a, b] = creation.shots;
+  const request = { ...sheet, source: { key: 'ep', version: 'b' }, operation: 'update', expectedSourceOperationId: null,
+    update: { sourceId: source.id }, productionMode: 'draft', deliveryChecks: [], shots: [
+      { key: 'opening', fidelity: 'script-cast', targetShotId: a!.shotId, script: '镜头：重命名\n时长：2000ms' },
+    ] };
+  const wrong = { ...request.shots[0], targetShotId: b!.shotId };
+  for (const input of [{ ...request, shots: [wrong] }, { ...request, source: { key: 'another', version: 'a' } },
+    { ...request, shots: [{ ...request.shots[0], key: 'other' }] },
+    { ...request, shots: [{ ...request.shots[0], targetShotId: null }] }]) {
+    expect(run(input, 'apply')).toMatchObject({ ok: false });
+    expect(store.getSnapshot()).toBe(before);
+  }
+  expect(source.shots.map(shot => shot.episodeBinding)).toEqual([
+    { sourceKey: 'ep', shotKey: 'opening', version: 'a' }, { sourceKey: 'ep', shotKey: 'closing', version: 'a' },
+  ]);
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  const accepted = store.getSnapshot()!.project.genesisScriptSources![0]!;
+  expect(accepted.shots.map(shot => shot.episodeBinding?.version)).toEqual(['b', 'a']);
+});
+
+it('adopts whole shot additions and explicit clean removals together with a durable ID only after apply', () => {
+  const { current, keep, drop, run, before, request } = structuralUpdate();
+  expect(run(request)).toMatchObject({ ok: true, data: { changed: false, strictReady: true, executionSupported: true,
+    updateRows: expect.arrayContaining([expect.objectContaining({ key: 'block:2', status: 'add', shotId: null }),
+      expect.objectContaining({ key: 'remove:' + drop.id, status: 'remove', shotId: drop.id })]) } });
+  expect(store.getSnapshot()).toBe(before);
+  const result = run(request, 'apply');
+  const saved = store.getSnapshot()!;
+  expect(saved.project.shots.map(shot => shot.name)).toEqual(['保留', '补拍']);
+  const added = saved.project.shots[1]!;
+  expect(added.layers.some(layer => layer.source.kind === 'character')).toBe(true);
+  expect(added.id).not.toBe(drop.id);
+  expect(saved.project.shots[0]).toEqual(keep);
+  expect(saved.project.genesisScriptSources![0]!.shots.map(shot => shot.shotId)).toEqual([keep.id, added.id]);
+  expect(saved.project.genesisScriptSources![0]!.shots[1]!.episodeBinding).toEqual({
+    sourceKey: request.source.key, shotKey: 'newShot', version: request.source.version,
+  });
+  expect(result).toMatchObject({ ok: true, data: { status: 'applied', impact: { writtenShots: 2 },
+    createdShots: [{ key: 'newShot', shotId: added.id }], removedShotIds: [drop.id] } });
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false } });
+  expect(store.getSnapshot()).toBe(saved);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toEqual(current);
+  expect(store.redo()).toBe(true);
+  expect(store.getSnapshot()!.project).toEqual(saved.project);
+});
+
+it('requires new identities for the dialogue created within an added shot', () => {
+  const { before, run, request } = structuralUpdate();
+  const next = { ...request, productionMode: 'draft', shots: [request.shots[0],
+    { ...request.shots[1], script: '镜头：补拍\n时长：2000ms\n对白：\n旁白：新的一句。' }] };
+  const wrong = { ...next, update: { ...request.update, dialogues: { '1': crypto.randomUUID() } } };
+  expect(run(wrong)).toMatchObject({ ok: true, data: { problems: [{ shotKey: 'newShot', message: expect.stringContaining('对白 1') }] } });
+  expect(run(wrong, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+  const create = { ...next, update: { ...request.update, dialogues: { '1': null } } };
+  expect(run(create, 'apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  const saved = store.getSnapshot()!;
+  const added = saved.project.shots[1]!;
+  expect(added.dialogues).toMatchObject([{ text: '新的一句。' }]);
+  expect(saved.project.genesisScriptSources![0]!.shots[1]!.dialogues[0]!.dialogueId).toBe(added.dialogues[0]!.id);
+});
+
+it('never removes a shot claimed by a conflicting remap of the accepted version', () => {
+  const { keep, run, request } = structuralUpdate();
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'applied' } });
+  const accepted = store.getSnapshot()!;
+  const claimed = accepted.project.shots[1]!.id;
+  const conflict = { ...request, productionMode: 'draft',
+    expectedSourceOperationId: accepted.project.genesisScriptSources![0]!.lastOperationId,
+    shots: [{ ...request.shots[0], targetShotId: claimed }, { ...request.shots[1], targetShotId: keep.id }],
+    update: { ...request.update, removals: [claimed] } };
+  expect(run(conflict)).toMatchObject({ ok: true, data: { executionSupported: false, complete: false,
+    problems: [expect.objectContaining({ shotKey: 'keep' })] } });
+  expect(run(conflict, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(accepted);
+});
+
+it('protects hand-edited shots and rejects deletions outside the exact source or also targeted for editing', () => {
+  const { current, keep, drop, before, run, request } = structuralUpdate(true);
+  const rename = { ...request, shots: [{ ...request.shots[0], script: '镜头：改甲\n时长：2000ms' }] };
+  expect(run(rename, 'apply')).toMatchObject({ ok: false });
+  for (const removals of [[crypto.randomUUID()], [keep.id], [drop.id, drop.id]]) {
+    expect(run({ ...rename, productionMode: 'draft', update: { ...request.update, removals } }, 'apply')).toMatchObject({ ok: false });
+  }
+  expect(store.getSnapshot()).toBe(before);
+  expect(run({ ...rename, productionMode: 'draft' }, 'apply')).toMatchObject({ ok: true, data: { status: 'applied',
+    complete: false, changedShotIds: [keep.id], updateRows: expect.arrayContaining([
+      expect.objectContaining({ key: 'remove:' + drop.id, status: 'conflict' })]) } });
+  const changed = store.getSnapshot()!.project;
+  expect(changed.shots[1]).toEqual(current.shots[1]);
+  expect(changed.genesisScriptSources![0]!.shots[1]).toEqual(current.genesisScriptSources![0]!.shots[1]);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project).toEqual(current);
+});
+
 it('applies only the unambiguous existing generated edit, preserves a conflicting manual title, and replays after native reopen', async () => {
   const { ProjectService } = await import('../../src/main/services/ProjectService');
   const { mkdtemp, rm } = await import('node:fs/promises');
@@ -495,7 +756,14 @@ it('applies only the unambiguous existing generated edit, preserves a conflictin
     await service.save(root, after.project);
     const reopened = (await service.open(root)).project;
     expect(reopened.id).toBe(after.project.id);
+    expect(reopened.genesisScriptSources![0]!.shots.map(row => row.episodeBinding)).toEqual([
+      { sourceKey: request.source.key, shotKey: 'first', version: request.source.version }, undefined,
+    ]);
     const reopenedSetup = setup(reopened);
+    expect(reopenedSetup.state).toMatchObject({ scriptSources: [{ id: source.id, shots: [
+      { id: a!.id, episodeBinding: { sourceKey: request.source.key, shotKey: 'first', version: request.source.version } },
+      { id: b!.id },
+    ] }] });
     const reopenedBefore = store.getSnapshot()!;
     expect(reopenedSetup.run(request, 'apply')).toMatchObject({ ok: true, data: { changed: false, status: 'reused',
       originalCompletion: 'unknown', currentPlan: { complete: false, updateRows: expect.arrayContaining([

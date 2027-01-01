@@ -35,6 +35,12 @@ const ScriptPerformanceBaselineSchema = z.object({
 
 const ScriptShotBaselineSchema = z.object({
   shotId: IdSchema,
+  // Stored with the accepted shot, independent of block order and display name.
+  episodeBinding: z.strictObject({
+    sourceKey: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
+    shotKey: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u),
+    version: z.string().min(1).max(2000),
+  }).optional(),
   // Explicitly adopted mode for this shot only. Historical source evidence stays immutable.
   adaptationMode: MuseAdaptationModeSchema.optional(),
   scriptName: z.string(),

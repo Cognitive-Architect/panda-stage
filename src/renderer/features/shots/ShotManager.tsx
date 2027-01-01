@@ -1,5 +1,6 @@
 import { EditorialSequencePanel, type OccurrenceReviewRequest } from './EditorialSequencePanel';
 import { StoryboardPanel } from './StoryboardPanel';
+import { EpisodePlanPanel } from './EpisodePlanPanel';
 import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import {
   projectDurationMs,
@@ -946,6 +947,7 @@ export function ShotManager({
       </div>
       {view === 'auto-scene' ? null : (
         <div className="shot-workspace">
+          {snapshot && <EpisodePlanPanel snapshot={snapshot} />}
           {snapshot && <EditorialSequencePanel snapshot={snapshot} disabled={playbackActive} reviewRequest={active ? occurrenceReview : undefined} />}
           {snapshot && effectiveSelectedId && <StoryboardPanel key={`${projectInstanceId}:${effectiveSelectedId}`}
             snapshot={snapshot} shot={snapshot.project.shots.find(row => row.id === effectiveSelectedId)!} disabled={playbackActive} />}
