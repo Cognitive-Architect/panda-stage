@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { DialogueService, ProjectSchema, type Project } from '../../src/domain';
 import type { FrozenExportInput } from '../../src/main/services/ExportPreparationService';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
-import { frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
+import { encodedTrack, frameCheckpointIdentity } from '../../src/main/services/export-frame-checkpoint';
 import { editShotApproval } from '../../src/domain/services/ShotFinalService';
 import { applyDialogueVoiceSplice } from '../../src/domain/services/DialogueVoiceSplice';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -15,7 +15,11 @@ import { planDirectBatchSegments } from '../../src/main/services/export-direct-b
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { visualManifest } from '../../src/main/services/export-visual-inputs';
 import { configureFormalOutput, DEFAULT_EXPORT_OUTPUT_CONFIGURATION } from '../../src/shared/export-output-profile';
-import { iterateFormalProjectFrameSchedule } from '../../src/shared/export-types';
+import { iterateFormalProjectFrameSchedule, resolveDirectBatchBitrateKbps } from '../../src/shared/export-types';
+import { ExportService } from '../../src/main/services/ExportService';
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { FileSystemService } from '../../src/main/services/FileSystemService';
+import { ExportVisualIntermediate } from '../../src/main/services/export-visual-intermediate';
 import { buildProject, IDS } from './domain/testProject';
 
 function sample() {
@@ -41,6 +45,59 @@ async function plan(project: Project, changeAsset?: string, fonts = 'original', 
   expect(result).toHaveLength(4);
   return result!;
 }
+
+it('estimates the actual direct segment keys on reopen without drawing or mixing in FFmpeg keys', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-direct-estimate-'));
+  try {
+    const project = sample();
+    const media = project.assets.map(a => ({ assetId: a.id, kind: a.kind, mimeType: a.mimeType,
+      bytes: encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(90) }) }));
+    const renderSettings = configureFormalOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, 'mp4');
+    const candidate = { project, projectId: project.id, projectRoot: root, dirtyAtCapture: false,
+      cameraMode: 'static', renderSettings,
+      mediaManifest: media.map(({ bytes, ...row }) => ({ ...row, sha256: createHash('sha256').update(bytes).digest('hex') })),
+    } as FrozenExportInput['candidate'];
+    const frames = [...iterateFormalProjectFrameSchedule(project, renderSettings.fps)];
+    const encoder = 'direct-webcodecs-h264-v2:' + resolveDirectBatchBitrateKbps(renderSettings);
+    const rows = await planDirectBatchSegments({ candidate, media } as unknown as FrozenExportInput,
+      project.shots, frames, frames.length, JSON.stringify(['renderer', 'canvas']), encoder, 'same fonts');
+    expect(rows?.every(row => row.cacheable)).toBe(true);
+    const file = path.join(root, 'source');
+    await writeFile(file, 'abc');
+    for (const row of rows!) {
+      const folder = path.join(root, 'segments', String(row.segmentIndex));
+      await mkdir(folder, { recursive: true });
+      await new EncodedExportCheckpoint(folder, row.cacheKey).retain(file, new AbortController().signal);
+    }
+    const never = vi.fn(async () => { throw new Error('preflight must not render'); });
+    const renderer = { visualCacheIdentity: 'canvas', supportsRawRgba: true, loadProbe: never, loadFormal: never,
+      renderFrame: never, encodeDirectVideoBatch: never, cancelJob: () => false };
+    const adapter = new FFmpegAdapter();
+    vi.spyOn(adapter, 'getResumeEncoderIdentity').mockResolvedValue('ffmpeg');
+    const storage = new ExportVisualIntermediate(root);
+    storage.initializeIdentity('renderer', 'same fonts');
+    const service = new ExportService(renderer, new FileSystemService(root), adapter, storage);
+    expect(await service.estimateReuse(candidate)).toMatchObject({ route: 'segments', encodedReuseFrames: frames.length,
+      encoderInputFrames: 0, ranges: [] });
+    const changed = structuredClone(candidate);
+    changed.project.shots[0]!.dialogues[0]!.text = '换词';
+    const revised = await service.estimateReuse(changed);
+    expect(revised.status === 'estimated' && revised.ranges.map(row => row.shotId)).toEqual([IDS.shot]);
+    const fallback = new ExportService({ ...renderer, encodeDirectVideoBatch: undefined },
+      new FileSystemService(root), adapter, storage);
+    const other = await fallback.estimateReuse(candidate);
+    expect(other.status === 'estimated' && other.encoderInputFrames > 0).toBe(true);
+    const visual = visualManifest(candidate, project.shots, 'same fonts');
+    if (visual.reason) throw new Error(visual.reason);
+    const track = frameCheckpointIdentity(candidate, visual, JSON.stringify(['renderer', 'canvas']), 'rgba', true);
+    await mkdir(storage.checkpointDirectory, { recursive: true });
+    await encodedTrack(storage.checkpointDirectory, track, encoder).retain(file, new AbortController().signal);
+    expect(await service.estimateReuse(candidate)).toMatchObject({ route: 'track', encoderInputFrames: 0 });
+    expect(never).not.toHaveBeenCalled();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('invalidates only the segment containing changed picture samples when moving an expression two frames', async () => {
   const project = sample();
