@@ -394,6 +394,11 @@ export function currentFlaFrameBatch(): object | undefined {
   return frameCache.getStore();
 }
 
+/** Exact child XML already charged to this frame batch, if any. */
+export function retainedFlaXflSlice(xml: string): string | undefined {
+  return frameCache.getStore()?.slices.get(xml);
+}
+
 export async function withFlaFrameCache<T>(work: () => Promise<T>): Promise<T> {
   const cache: XflFrameCache = { rows: new Map(), slices: new Map(), chars: 0, nodes: 0 };
   try { return await frameCache.run(cache, work); }
