@@ -117,6 +117,14 @@ function protectedShot(project: Project, shot: Shot) {
 
 type Analyze = (data: { assetId: string; sha256: string; durationMs: number }) => Promise<MouthPoseAnalysisResponse>;
 
+/** A recording grid is always indexed from source zero, including leading rests. */
+export function recordingSpeechSteps(segments: MouthPoseAnalysisResponse, durationMs: number) {
+  if (!segments?.length || segments.some((s, i) => s.startMs !== (segments[i - 1]?.endMs ?? 0) ||
+      s.endMs <= s.startMs) || segments.at(-1)?.endMs !== durationMs) return;
+  return segments.map(s => (s.category === 'wide' ? '2' : ['open', 'round'].includes(s.category) ? '1' : '0')
+    .repeat(Math.ceil(s.endMs / 40) - Math.ceil(s.startMs / 40))).join('');
+}
+
 /** Apply the exact preview to the reviewed snapshot; callers guard project instance and revision. */
 export async function previewSpeechConversion(project: Project, shotIds: string[], push: boolean, analyze: Analyze) {
   const selected = new Set(shotIds);
@@ -139,10 +147,8 @@ export async function previewSpeechConversion(project: Project, shotIds: string[
       let steps = analyzed.get(asset.sha256);
       if (!steps) {
         const segments = await analyze({ assetId: asset.id, sha256: asset.sha256, durationMs: asset.durationMs });
-        if (!segments?.length || segments.some((s, i) => s.startMs !== (segments[i - 1]?.endMs ?? 0) ||
-            s.endMs <= s.startMs) || segments.at(-1)?.endMs !== asset.durationMs) break;
-        steps = segments.map(s => (s.category === 'wide' ? '2' : ['open', 'round'].includes(s.category) ? '1' : '0')
-          .repeat(Math.ceil(s.endMs / 40) - Math.ceil(s.startMs / 40))).join('');
+        steps = recordingSpeechSteps(segments, asset.durationMs);
+        if (!steps) break;
         analyzed.set(asset.sha256, steps);
       }
       dialogues.push({ ...line, speechSteps: { kind: 'recording', sha256: asset.sha256, steps } });

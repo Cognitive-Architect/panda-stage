@@ -289,7 +289,13 @@ export interface ResizeDialogueInput {
   timeMs: number;
 }
 
+export type RecordingSteps = Extract<NonNullable<Dialogue['speechSteps']>, { kind: 'recording' }>;
+
 export interface BindDialogueAudioInput {
+  /** Prepared locally, never supplied by a wire command. */
+  recordingSteps?: RecordingSteps;
+  /** Script-line timing choices only, never an adoptable recording. */
+  timingPreviewOnly?: true;
   shotId: string;
   dialogueId: string;
   assetId: string;
@@ -582,6 +588,8 @@ export class DialogueService {
             ? existingClip.id
             : this.nextId(usedIds);
         const sameAsset = existingClip?.assetId === asset.id;
+        if (existing.speechSteps && !sameAsset)
+          throw Error('阶梯对白请先通过单句配音绑定核对新录音口型。');
         const nextClip: AudioClip = {
           id: clipId,
           role: 'dialogue',
@@ -981,6 +989,8 @@ export class DialogueService {
     // Preserve an independently trimmed clip when the same asset is selected.
     const crop = input.sourceStartMs !== undefined || input.sourceEndMs !== undefined
       ? this.prepareSource(project, input) : undefined;
+    if (dialogue.speechSteps && resolveDialogueSpeakerLayer(shot, dialogue)?.locked && (!sameAsset || crop))
+      throw Error('说话实例已锁定，保留原口型和配音。');
     if (existingClip && sameAsset) {
       return crop ? this.editBoundAudio(project, {
         shotId: shot.id, dialogueId: dialogue.id, startMs: input.recordingStartMs ?? existingClip.startMs,
@@ -988,6 +998,11 @@ export class DialogueService {
       }) : project;
     }
 
+    const steps = input.recordingSteps;
+    if (steps && (steps.sha256 !== asset.sha256 || steps.steps.length !== Math.ceil(asset.durationMs! / 40)))
+      throw Error('口型与录音版本不符，请重新分析。');
+    if (dialogue.speechSteps && !steps && !input.timingPreviewOnly)
+      throw Error('阶梯对白请通过单句配音绑定或整句换录核对新录音口型。');
     const offsetMs = crop?.sourceStartMs ?? 0;
     const assetEnd = crop?.sourceEndMs ?? asset.durationMs!;
     const sourceLength = assetEnd - offsetMs;
@@ -1042,7 +1057,8 @@ export class DialogueService {
       audioClips: nextAudioClips,
       dialogues: shot.dialogues.map((candidate) =>
         candidate.id === dialogue.id
-          ? { ...candidate, ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : input.durationPolicy === 'keep' ? { audioDurationMode: 'manual' as const } : {}), audioClipId: clipId, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, candidate) }
+          ? { ...candidate, ...(candidate.speechSteps && { speechSteps: steps ?? { kind: 'temporary' as const } }),
+            ...(firstBindTiming ? { ...firstBindTiming, audioDurationMode: 'auto' as const } : input.durationPolicy === 'keep' ? { audioDurationMode: 'manual' as const } : {}), audioClipId: clipId, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, candidate) }
           : candidate,
       ),
     });
@@ -1583,6 +1599,7 @@ export class DialogueService {
       if (candidate.id !== dialogueId) return candidate;
       const unboundDialogue: Dialogue = { ...candidate };
       delete unboundDialogue.audioClipId;
+      if (unboundDialogue.speechSteps) unboundDialogue.speechSteps = { kind: 'temporary' };
       delete unboundDialogue.recordedVoiceProfileHash;
       return unboundDialogue;
     });

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, expect, it } from 'vitest';
-import { DialogueService, ProjectSchema, ShotService } from '../../src/domain';
+import { afterEach, expect, it, vi } from 'vitest';
+import { DialogueService, ProjectSchema, ShotService, evaluateShotAtTime, projectShotDialogueVisual } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore as store } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
@@ -195,4 +195,69 @@ it('plans and applies two equal-length recordings to one repeated appearance aga
   expect(run({ name: 'redo' }).ok).toBe(true);
   verify(snapshot().project);
   verify(await saveAndReopenProject(changed));
+});
+
+it('replaces the complete source grid at first binding and same-length retake, undo and reopen', async () => {
+  const { analyzeMouthPosePcm } = await import('../../src/main/services/analyze-mouth-pose-pcm');
+  const { prepareEpisodeAudio } = await import('../../src/renderer/shell/desktopAutomationEpisode');
+  const { saveAndReopenProject } = await import('../helpers/saveAndReopenProject');
+  const audio = [200, 400].map((onset, i) => ({
+    id: randomUUID(), kind: 'audio', name: '录音' + onset, mimeType: 'audio/wav', durationMs: 1000,
+    relativePath: 'assets/' + i + '.wav', sha256: String(i).repeat(64),
+  }));
+  const base = buildProject();
+  base.characters[0]!.mouthOpenAssetId = IDS.assetChar2;
+  const project = new DialogueService().createManyTimed(ProjectSchema.parse({ ...base, assets: [...base.assets, ...audio] }),
+    { shotId: IDS.shot, lines: [{ characterId: IDS.character, text: '原词', startMs: 0, endMs: 1000 }] }).project;
+  const line = project.shots[0]!.dialogues[0]!;
+  line.speechSteps = { kind: 'temporary' };
+  const target = { shotId: IDS.shot, dialogueId: line.id };
+  store.open('C:/tmp/stepped.pandastage', project);
+  const session = { sessionId: randomUUID(), instanceId: store.getProjectInstanceId(), projectId: project.id };
+  const snapshot = () => store.getSnapshot()!;
+  const run = (command: object) => {
+    const request = DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId: session.sessionId,
+      appVersion: 'test', deadlineMs: Date.now() + 5000, command: { session, expectedRevision: snapshot().revision, ...command } });
+    if (request.command.name !== 'dialogue.edit' && request.command.name !== 'episode.retake') throw Error();
+    return prepareEpisodeAudio(request, request.command, () => true, (episodeAudioMs, recordingSteps) =>
+      executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, () => false));
+  };
+  const analyzeMouthPoses = vi.fn(async ({ sha256 }: { sha256: string }) => {
+    const pcm = Buffer.alloc(16000);
+    const onset = sha256 === audio[0]!.sha256 ? 200 : 400;
+    for (let i = onset * 8; i < 6400; i++) pcm.writeInt16LE(i % 2 ? 15000 : -15000, i * 2);
+    return analyzeMouthPosePcm(pcm, 1000, undefined, 'energy');
+  });
+  vi.stubGlobal('window', { pandaStage: { assets: { analyzeMouthPoses,
+    getAudioInfo: async () => ({ ok: true, byteLength: 1 }), readAudio: async () => ({ ok: true, bytes: new Uint8Array(1) }) } } });
+  vi.stubGlobal('OfflineAudioContext', class { async decodeAudioData() { return { length: 48000, sampleRate: 48000 }; } });
+  function openings(value: typeof project) {
+    const shot = value.shots[0]!;
+    return [40, 240, 440, 840].map(t => projectShotDialogueVisual(value, shot, evaluateShotAtTime(shot, t, value))
+      .layers.find(l => l.id === IDS.layerChar)?.mouthOverrideAssetId);
+  }
+  const bind = { name: 'dialogue.edit', ...target, edit: { kind: 'voice.bind', source: { assetId: audio[0]!.id } } };
+  const request = { name: 'episode.retake', mode: 'apply', lines: [{ ...target, expectedText: '原词', text: '新词',
+    expectedAssetId: audio[0]!.id, assetId: audio[1]!.id }] };
+  const first = [null, IDS.assetChar2, IDS.assetChar2, null], second = [null, null, IDS.assetChar2, null];
+  try {
+    const original = snapshot();
+    expect(() => new DialogueService().bindAudio(original.project, { ...target, assetId: audio[0]!.id }))
+      .toThrow(/口型/);
+    analyzeMouthPoses.mockResolvedValueOnce([]);
+    expect(await run(bind)).toMatchObject({ ok: false, message: expect.stringMatching(/口型/) });
+    expect(snapshot()).toBe(original);
+    expect(await run(bind)).toMatchObject({ ok: true });
+    expect(openings(snapshot().project)).toEqual(first);
+    store.undo();
+    expect(snapshot().project.shots).toEqual(project.shots);
+    store.redo();
+    expect(await run(request)).toMatchObject({ ok: true });
+    expect(openings(snapshot().project)).toEqual(second);
+    expect(snapshot().project.shots[0]!.dialogues[0]!.speechSteps).toMatchObject({ sha256: audio[1]!.sha256 });
+    store.undo();
+    expect(openings(snapshot().project)).toEqual(first);
+    store.redo();
+    expect(openings(await saveAndReopenProject(snapshot().project))).toEqual(second);
+  } finally { vi.unstubAllGlobals(); }
 });

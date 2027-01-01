@@ -36,6 +36,7 @@ import { describeDialogueVoiceSplice, planDialogueVoiceSplice } from '../../doma
 import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnService';
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
+import type { RecordingSteps } from '../../domain/services/DialogueService';
 import { retakeEpisode } from './desktopAutomationRetake';
 import { mixedEpisodeUpdateOperationId, planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
 import { compileEpisodeScene } from './desktopAutomationEpisode';
@@ -556,7 +557,7 @@ export async function executeDesktopNativeGeometry(request: DesktopAutomationRen
   return executeDesktopAutomation({ ...request, geometry }, previewDraft);
 }
 
-export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry; episodeAudioMs?: ReadonlyMap<string, number> },
+export function executeDesktopAutomation(request: MeasuredEditRequest & { readonly geometry?: NativeGeometry; episodeAudioMs?: ReadonlyMap<string, number>; recordingSteps?: ReadonlyMap<string, RecordingSteps> },
   previewDraft: (project: Project, shotId: string, range?: 'project' | 'shot', geometry?: EditorialPreviewGeometry, retained?: RetainedRehearsalPreview) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>, graphicSourceSvg?: string, voiceLevelVerified?: true, unavailableOcclusionAssets?: ReadonlySet<string>, occlusionLegacyCameraMode: 'static' | 'speaker-focus' = 'static', readPreviewGeneration?: () => number | undefined,
   closePreview?: () => void): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
@@ -616,7 +617,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   try {
     editorProjectStore.assertProjectOperationIdle();
     if (command.name === 'episode.retake') {
-      const result = retakeEpisode(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
+      const result = retakeEpisode(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs, request.recordingSteps);
       if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换录已超时，未写入工程。');
       const preview = command.mode === 'plan';
       if (!preview && result.project !== current.project)
@@ -1320,7 +1321,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     if (command.name === 'audio.place' || command.name === 'audio.edit' || command.name === 'dialogue.create' ||
         command.name === 'dialogue.edit' || command.name === 'mouth.cue') {
       const change = editorProjectStore.editProjectWithResult(project => applyDesktopSoundEdit(project, command,
-        assetId => editorProjectStore.assertAssetNotDeleting(assetId)));
+        assetId => editorProjectStore.assertAssetNotDeleting(assetId), request.recordingSteps));
       return outcome(current.revision, { command: command.name, ...change.value });
     }
     if (command.name === 'action.edit') {
