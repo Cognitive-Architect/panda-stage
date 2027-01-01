@@ -40,7 +40,8 @@ it('rechecks a dequeued rehearsal confirmation after loading, including a pause 
       kind: 'start', expectedRevision: 0, goal: '试改镜头名', shotIds: [IDS.shot],
       variants: [{ label: 'A', operations: [{ name: 'shot.rename', shotId: IDS.shot, title: '新镜头名' }] }],
     } });
-    const { setId, candidates } = respond.mock.lastCall?.[0].result.data;
+    expect(respond).toHaveBeenCalled();
+    const { setId, candidates } = respond.mock.lastCall![0].result.data;
     const confirm = () => request({ name: 'rehearsal', session, action: {
       kind: 'confirm', setId, candidateId: candidates[0].id, expectedRevision: 0,
       observeAfter: { jobId: crypto.randomUUID(), shotId: IDS.shot, samples: { kind: 'frames', frameIndexes: [0] } },
