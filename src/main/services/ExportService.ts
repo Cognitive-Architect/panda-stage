@@ -344,6 +344,8 @@ interface ActiveJob {
   /** A paused export still owns the next turn after its current foreground borrower. */
   foregroundHandoff?: true;
   beforeFormalFrame?: () => Promise<void> | undefined;
+  /** Main's monotonic time at the submit action. Queued work has no click to ignore. */
+  submittedAt?: number;
   completion?: Promise<unknown>;
 }
 
@@ -846,6 +848,7 @@ export class ExportService {
     input: FrozenExportInput,
     assertOutputTargetUnchanged: () => Promise<void>,
     beforeFormalFrame?: () => Promise<void> | undefined,
+    submittedAt?: number,
   ): FullProbeExportHandle {
     if (input.candidate.mediaScope === 'audio-only') throw new Error('仅音频的冻结稿不能被用作正式画面导出。');
     if (!this.mediaAdapter) {
@@ -877,6 +880,7 @@ export class ExportService {
       snapshotId: input.candidate.snapshotId,
     });
     active.beforeFormalFrame = beforeFormalFrame;
+    active.submittedAt = submittedAt;
     const completion = this.executeFormalExport(
       active,
       input,
@@ -2411,7 +2415,7 @@ export class ExportService {
               // Ignore the submission itself, but check for new input and
               // playback before the mixer and again before the encoders.
               canStartEncoders: () => record.drawing?.mode !== 'quiet' &&
-                !this.foregroundRequest && !this.foregroundOwnsRenderer && !this.foregroundWork?.(startedAt),
+                !this.foregroundRequest && !this.foregroundOwnsRenderer && !this.foregroundWork?.(active.submittedAt),
               intervals,
             }, preparedProbes);
             return mixed;
@@ -2700,7 +2704,7 @@ export class ExportService {
               ...(idle ? { maxWorkers: 1 } : {
                 drawingMode: () => {
                   const mode = record.drawing!.mode;
-                  const foreground = this.foregroundWork?.();
+                  const foreground = this.foregroundWork?.(active.submittedAt);
                   if (mode === 'quiet' || foreground === 'editing') return 'quiet';
                   if (foreground === 'playback') return 'playback';
                   return mode;

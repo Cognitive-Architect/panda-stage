@@ -9,6 +9,7 @@ import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import { planStoryboardQa } from '../../src/main/services/storyboard-qa';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
 import { encodeStereoPcm16Wav } from '../../src/main/services/audio-inprocess-mixer';
@@ -278,23 +279,72 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, project, false, () => epoch);
   });
 
+  it('rechecks only the affected frames when a dialogue overlap exception is withdrawn', async () => {
+    await fixture(async ({ request }) => {
+      const project = buildProject();
+      const shot = project.shots[0]!;
+      const common = { speakerType: 'narrator' as const, subtitleStyleId: project.subtitleStyles[0]!.id };
+      shot.dialogues = [
+        { ...common, id: randomUUID(), startMs: 100, endMs: 1500, text: '第一句' },
+        { ...common, id: randomUUID(), startMs: 1000, endMs: 1700, text: '接话' },
+      ];
+      const timesMs = [42, 1251, 1500];
+      const plan = (qa?: DesktopFrameObservationCommand['qa']) => planStoryboardQa(project, {
+        ...request, shotId: shot.id, samples: { kind: 'times', timesMs }, qa,
+      }, timesMs, 'same-scope');
+      const accepted = plan({ exceptions: [{ id: randomUUID(), issueCode: 'dialogue-overlap', directorApproved: true,
+        reason: 'Intentional interruption', shotId: shot.id, inputFingerprint: plan().inputFingerprint }] });
+      expect(plan({ reviewedKeys: accepted.keys }).pendingTimesMs).toEqual([1251]);
+    });
+  });
+
+  it('keeps shot exceptions and reviewed frames across shorter retries and unrelated imports', async () => {
+    await fixture(async ({ request }) => {
+      const source = buildProject();
+      const shotId = source.shots[0]!.id;
+      const bg = { ...source.assets[0]!, width: 480 };
+      const project = { ...source, assets: [bg, ...source.assets.slice(1)] };
+      const plan = (p: Project, timesMs: number[], qa?: DesktopFrameObservationCommand['qa']) =>
+        planStoryboardQa(p, { ...request, shotId, samples: { kind: 'times', timesMs }, qa }, timesMs, 'same-scope');
+      const { inputFingerprint } = plan(project, [42, 1251]);
+      const exceptions = [{ id: randomUUID(), issueCode: 'background-edge-gap', directorApproved: true as const,
+        reason: 'Intentional border', shotId, inputFingerprint }];
+      const full = plan(project, [42, 1251], { exceptions });
+      expect(full.issues).toContainEqual(expect.objectContaining({ exceptionId: exceptions[0]!.id }));
+      const qa = { exceptions, reviewedKeys: full.keys };
+      expect.soft(plan(project, [1251], qa).pendingCount).toBe(0);
+      const unrelated = { ...bg, id: randomUUID(), relativePath: 'unused.png' };
+      expect.soft(plan({ ...project, assets: [...project.assets, unrelated] }, [1251], qa))
+        .toMatchObject({ inputFingerprint, pendingCount: 0 });
+      const changed = plan(source, [1251], qa);
+      expect(changed.inputFingerprint).not.toBe(inputFingerprint);
+      expect(changed.pendingCount).toBe(1);
+    });
+  });
+
   it('reuses only explicitly reviewed matching storyboard frames and asks for changed inputs again', async () => {
     await fixture(async ({ observation, request, root, result, renders, moveControl }) => {
       expect(observation.request({ ...request, qa: {} }, root).ok).toBe(true);
       const first = await result();
-      expect(first).toMatchObject({ status: 'completed', qa: { pendingCount: 2 } });
+      expect(first).toMatchObject({ status: 'completed', qa: { pendingCount: 2, repeatFetchCount: 0 } });
       const reviewedKeys = (first.qa as { keys: string[] }).keys;
       expect(reviewedKeys).toHaveLength(2);
       const count = renders.length;
       const retry = { ...request, jobId: randomUUID(), qa: { reviewedKeys } };
       expect(data(observation.request(retry, root))).toMatchObject({
-        status: 'completed', delivery: 'review-reuse', qa: { pendingCount: 0 },
+        status: 'completed', delivery: 'review-reuse', qa: { pendingCount: 0, repeatFetchCount: 0 },
       });
       expect(renders).toHaveLength(count);
       const partial = { ...request, jobId: randomUUID(), qa: { reviewedKeys: reviewedKeys.slice(0, 1) } };
       expect(observation.request(partial, root).ok).toBe(true);
       expect(await result(partial.jobId)).toMatchObject({ status: 'completed', totalFrames: 1,
-        frames: [{ shotTimeMs: 1251 }], qa: { pendingCount: 1 } });
+        frames: [{ shotTimeMs: 1251 }], qa: { pendingCount: 1, repeatFetchCount: 1 } });
+      const one = { ...request, jobId: randomUUID(), qa: {}, samples: { kind: 'times' as const, timesMs: [1251] } };
+      expect(observation.request(one, root).ok).toBe(true);
+      const fingerprint = (first.qa as { inputFingerprint: string }).inputFingerprint;
+      expect(await result(one.jobId)).toMatchObject({ status: 'completed', qa: {
+        inputFingerprint: fingerprint, pendingCount: 1, repeatFetchCount: 1,
+      } });
       moveControl(205);
       expect(data(observation.request({ ...retry, jobId: randomUUID(), expectedRevision: request.expectedRevision + 1 }, root)))
         .toMatchObject({ status: 'running' });
