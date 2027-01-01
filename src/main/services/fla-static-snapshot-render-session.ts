@@ -205,9 +205,10 @@ export class FlaStaticSnapshotRenderSession {
   private readonly latestAccepted = new Map<string, AcceptedPreview>();
   // requestId -> confirmed preview bytes (R1-E consumption).
   private readonly confirmed = new Map<string, FlaConfirmedSnapshotPreview>();
-  // Multi-session LRU prepared display source cache. Frame-local resolution state,
-  // SVG composition and rasterization remain fresh for every request.
+  // Multi-session LRU prepared display source cache (by sessionId + content SHA-256).
+  // Frame-local resolution state, SVG composition and rasterization remain fresh for every request.
   private readonly preparedDisplaySources = new Map<string, CachedPreparedDisplaySource>();
+  private readonly preparedBySha256 = new Map<string, { readonly sourceSha256: string; readonly source: FlaStaticSnapshotDisplaySource; readonly xmlByteLength: number }>();
   private directoryCache: {
     sessionId: string;
     sourceSha256: string;
@@ -228,9 +229,12 @@ export class FlaStaticSnapshotRenderSession {
 
   private clearPreparedDisplaySource(sessionId?: string): void {
     if (sessionId) {
+      const prior = this.preparedDisplaySources.get(sessionId);
+      if (prior) this.preparedBySha256.delete(prior.sourceSha256);
       this.preparedDisplaySources.delete(sessionId);
     } else {
       this.preparedDisplaySources.clear();
+      this.preparedBySha256.clear();
     }
     this.preparedDisplaySourceEpoch += 1;
   }
@@ -292,6 +296,24 @@ export class FlaStaticSnapshotRenderSession {
       return { ok: true, source: cached.source, xmlByteLength: cached.xmlByteLength };
     }
     if (cached) this.preparedDisplaySources.delete(sessionId);
+    const shaHit = allowCache ? this.preparedBySha256.get(source.sha256) : undefined;
+    if (shaHit) {
+      this.preparedBySha256.delete(source.sha256);
+      this.preparedBySha256.set(source.sha256, shaHit);
+      this.preparedDisplaySources.set(sessionId, {
+        sessionId,
+        sourceSha256: source.sha256,
+        sourceBytes: source.bytes,
+        source: shaHit.source,
+        xmlByteLength: shaHit.xmlByteLength,
+      });
+      finishFlaProfile('fla.snapshot.prepared-source.cache-hit', cacheStartedAt, {
+        sourceSha256: source.sha256,
+        sourceByteLength: source.bytes.byteLength,
+        xmlByteLength: shaHit.xmlByteLength,
+      });
+      return { ok: true, source: shaHit.source, xmlByteLength: shaHit.xmlByteLength };
+    }
     const epochAtStart = this.preparedDisplaySourceEpoch;
     const prepared = await prepareFlaStaticSnapshotDisplaySource(
       source.bytes,
@@ -324,6 +346,16 @@ export class FlaStaticSnapshotRenderSession {
         sessionId,
         sourceSha256: source.sha256,
         sourceBytes: source.bytes,
+        source: prepared.source,
+        xmlByteLength: prepared.xmlByteLength,
+      });
+      while (this.preparedBySha256.size >= MAX_CACHED_DISPLAY_SOURCES) {
+        const oldestSha = this.preparedBySha256.keys().next().value;
+        if (oldestSha === undefined) break;
+        this.preparedBySha256.delete(oldestSha);
+      }
+      this.preparedBySha256.set(source.sha256, {
+        sourceSha256: source.sha256,
         source: prepared.source,
         xmlByteLength: prepared.xmlByteLength,
       });

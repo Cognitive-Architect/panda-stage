@@ -6,6 +6,7 @@ import {
   FlaStructureIRSchema,
   FLA_IMPORT_LIMITS,
   FlaBitmapMediaIRSchema,
+  type FlaStructureIR,
   type FlaDiagnostic,
   type FlaImportErrorCode,
   type FlaCancelResponse,
@@ -38,6 +39,7 @@ import {
   readFlaSourceBytes,
   type FlaPreflightResult,
 } from './fla-import-preflight-service';
+import { parseFlaStructureSinglePass } from './fla-single-pass-structure';
 import {
   classifyForFlaRecovery,
   normalizeRecoveryCandidate,
@@ -125,17 +127,23 @@ function candidateReason(classification: FlaRecoveryClassification): string | un
 
 export class FlaImportService {
   private readonly parserWindowManager: FlaParserWindowManager;
+  private readonly defaultSinglePassStructure: boolean;
   private readonly sessions = new Map<string, InspectionSession>();
   private readonly sessionReleasedListeners = new Set<(sessionId: string) => void>();
   private active: ActiveInspection | null = null;
   private parserTail = Promise.resolve();
 
-  constructor(parserWindowManager = new FlaParserWindowManager()) {
+  constructor(
+    parserWindowManager = new FlaParserWindowManager(),
+    options?: { readonly singlePassStructure?: boolean },
+  ) {
     this.parserWindowManager = parserWindowManager;
+    this.defaultSinglePassStructure = options?.singlePassStructure ?? false;
   }
 
   async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
-    scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void): Promise<FlaInspectionResponse> {
+    scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void,
+    inspectOptions?: { readonly singlePassStructure?: boolean }): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
     }
@@ -272,13 +280,26 @@ export class FlaImportService {
         },
       };
       const parserStartedAt = startFlaProfile();
-      const ir = await this.runParser(() => {
-        if (abortController.signal.aborted) {
-          throw new FlaParserOperationError('USER_CANCELLED', 'FLA inspection was cancelled');
+      const useSinglePass = inspectOptions?.singlePassStructure ?? this.defaultSinglePassStructure;
+      let ir: FlaStructureIR | undefined;
+      if (useSinglePass) {
+        try {
+          active.stage = 'parser';
+          ir = await parseFlaStructureSinglePass(preflight, abortController.signal);
+        } catch (singlePassError) {
+          if (abortController.signal.aborted) throw singlePassError;
+          ir = undefined;
         }
-        active.stage = 'parser';
-        return this.parserWindowManager.inspect(request);
-      });
+      }
+      if (!ir) {
+        ir = await this.runParser(() => {
+          if (abortController.signal.aborted) {
+            throw new FlaParserOperationError('USER_CANCELLED', 'FLA inspection was cancelled');
+          }
+          active.stage = 'parser';
+          return this.parserWindowManager.inspect(request);
+        });
+      }
       finishFlaProfile('fla.source.parser-inspect', parserStartedAt, {
         requestId,
         byteLength: preflight.byteLength,

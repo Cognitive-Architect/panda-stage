@@ -8,7 +8,7 @@ import type { ProductionCacheManager } from './ProductionCacheManager';
 import { lstatSync, mkdtempSync, realpathSync } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, OwnedTreeLedger } from './owned-directory';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { copyFile, link, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { EpisodeRequirementGapSchema, EpisodeShotGapSchema } from '../../shared/episode-compile-sheet';
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
@@ -1151,7 +1151,13 @@ export class EpisodeProductionService {
         assertAccess();
         for (const asset of actor.project.assets) {
           const relativePath = 'assets/' + asset.id + path.extname(asset.relativePath);
-          await copyFile(path.join(actor.projectRoot, asset.relativePath), path.join(projectRoot, relativePath));
+          const srcPath = path.join(actor.projectRoot, asset.relativePath);
+          const dstPath = path.join(projectRoot, relativePath);
+          try {
+            await link(srcPath, dstPath);
+          } catch {
+            await copyFile(srcPath, dstPath);
+          }
           project.assets.push({ ...asset, relativePath });
         }
         project.characters.push(...actor.project.characters);

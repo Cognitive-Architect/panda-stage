@@ -524,7 +524,10 @@ export class FlaGraphicInstanceCommitService {
     this.onRecoveryRequired = options.onRecoveryRequired;
   }
 
-  async commit(rawRequest: unknown): Promise<FlaGraphicInstanceCommitResponse> {
+  async commit(
+    rawRequest: unknown,
+    options?: { readonly sampleSingleHeldFrameZero?: boolean },
+  ): Promise<FlaGraphicInstanceCommitResponse> {
     let request: FlaGraphicInstanceCommitRequest;
     try {
       request = FlaGraphicInstanceCommitRequestSchema.parse(rawRequest);
@@ -568,13 +571,16 @@ export class FlaGraphicInstanceCommitService {
           if (request.shotId && (request.partReplacement || request.insertNewInstance || request.plan.unitId === FLA_DEFINITION_UNIT_ID)) {
             assertShotEditable(current.project, request.shotId);
           }
-          const rendered = await this.partPreviewService.buildGraphicDefinitionFrameBatch({
-            sessionId: request.plan.sessionId,
-            planId: request.plan.planId,
-            generation: request.plan.generation,
-            poseIdentity: request.plan.poseIdentity,
-            unitId: request.plan.unitId,
-          });
+          const rendered = await this.partPreviewService.buildGraphicDefinitionFrameBatch(
+            {
+              sessionId: request.plan.sessionId,
+              planId: request.plan.planId,
+              generation: request.plan.generation,
+              poseIdentity: request.plan.poseIdentity,
+              unitId: request.plan.unitId,
+            },
+            options,
+          );
           if (!rendered.ok) {
             return this.failure(
               rendered.code === 'STALE_PLAN'

@@ -1992,11 +1992,17 @@ export class FlaPartPreviewService {
    * The preview plan remains the authority for the selected Scene/frame
    * occurrence; child Graphic contents are flattened into SVG frame assets.
    */
-  buildGraphicDefinitionFrameBatch(identity: FlaGraphicInstancePlanIdentity): Promise<FlaGraphicDefinitionFrameBatchResult> {
-    return withFlaFrameCache(() => this.buildFrameBatch(identity));
+  buildGraphicDefinitionFrameBatch(
+    identity: FlaGraphicInstancePlanIdentity,
+    options?: { readonly sampleSingleHeldFrameZero?: boolean },
+  ): Promise<FlaGraphicDefinitionFrameBatchResult> {
+    return withFlaFrameCache(() => this.buildFrameBatch(identity, options));
   }
 
-  private async buildFrameBatch(identity: FlaGraphicInstancePlanIdentity): Promise<FlaGraphicDefinitionFrameBatchResult> {
+  private async buildFrameBatch(
+    identity: FlaGraphicInstancePlanIdentity,
+    options?: { readonly sampleSingleHeldFrameZero?: boolean },
+  ): Promise<FlaGraphicDefinitionFrameBatchResult> {
     const held = this.getValidHeldResult(identity.planId);
     if (
       !held ||
@@ -2060,18 +2066,27 @@ export class FlaPartPreviewService {
       (candidate) => candidate.sourceLibraryItemName === sourceName,
     );
     const descriptor = descriptors.length === 1 ? descriptors[0] : null;
-    const frameCount = descriptor?.frameCount ?? 0;
+    const rawFrameCount = descriptor?.frameCount ?? 0;
     const sourceFps = session.ir.document.frameRate;
     if (
       !descriptor ||
-      frameCount !== unit.sourceDefinitionFrameCount ||
-      frameCount > FLA_GRAPHIC_MAX_FRAMES ||
+      rawFrameCount !== unit.sourceDefinitionFrameCount ||
+      rawFrameCount > FLA_GRAPHIC_MAX_FRAMES ||
       !Number.isFinite(sourceFps) ||
       sourceFps <= 0 ||
       sourceFps > 1_000
     ) {
       return { ok: false, code: 'UNSUPPORTED_SOURCE', message: 'The Graphic Definition frame count or source frame rate is not verified.' };
     }
+    const isSingleHeldSixtyFramePose = Boolean(
+      options?.sampleSingleHeldFrameZero &&
+      rawFrameCount === 60 &&
+      descriptor.frameSpanIndex?.layers.length &&
+      descriptor.frameSpanIndex.layers.every(
+        (layer) => layer.spans.length > 0 && layer.spans.every((span) => span.index === 0 && span.duration === 60),
+      ),
+    );
+    const frameCount = isSingleHeldSixtyFramePose ? 1 : rawFrameCount;
     const renderTargetId = stableRenderTargetId(
       source.bytes,
       `graphic-symbol\u0000${descriptor.sourceLibraryItemName}\u0000${descriptor.userLabel}`,

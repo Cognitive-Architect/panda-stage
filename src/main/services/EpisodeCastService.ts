@@ -1,6 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { unlink, writeFile } from 'node:fs/promises';
-import JSZip from 'jszip';
+import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   CharacterService, ProjectSchema, evaluateFlaGraphicVisual, isFlaGraphicDefinition,
@@ -21,7 +20,11 @@ import { FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitServi
 import { ProjectService } from './ProjectService';
 import { prepareEpisodeActorParts } from './episode-actor-parts';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
-import { buildSvgForRenderTarget, prepareFlaStaticSnapshotDisplaySource, stableRenderTargetId } from './fla-static-snapshot-svg-builder';
+import { stableRenderTargetId } from './fla-static-snapshot-svg-builder';
+import {
+  sharedExpressionLibraryCache,
+  type SharedExpressionLibraryCache,
+} from './shared-expression-library';
 
 export interface EpisodeCastInput {
   projectRoot: string;
@@ -33,6 +36,7 @@ export interface EpisodeCastInput {
   calibrationProfile?: ActorFaceCalibrationProfile;
   productionCache?: import('./ProductionCacheManager').ProductionCacheManager;
   cacheOwner?: string;
+  expressionLibraryCache?: SharedExpressionLibraryCache;
   flaImportService: FlaImportService;
   partPreviewService: FlaPartPreviewService;
   rasterizer: FlaStaticSnapshotRasterizer;
@@ -42,46 +46,43 @@ type Bounds = { x: number; y: number; width: number; height: number };
 type Pose = { animationId: string; actionId: string; width: number; height: number; bounds: Bounds;
   placement: { offsetX: number; offsetY: number; scale: number } };
 
-// A pose request samples frame zero. Only shorten the selected root symbols
-// with a single held key. Nested tween data and the user's archive stay intact.
-async function samplePoseSource(input: EpisodeCastInput) {
+// Single-pass inspection without JSZip temp archive recompression (#2728).
+// Single-key 60-frame held root poses are shortened in-memory during frame batch build.
+async function inspectActorSourceSinglePass(input: EpisodeCastInput) {
   const { flaImportService, sourcePath } = input;
-  const inspection = await flaImportService.inspectSource(sourcePath, randomUUID(), undefined, undefined, input.assertSourceAccess);
+  const inspection = await flaImportService.inspectSource(
+    sourcePath,
+    randomUUID(),
+    undefined,
+    undefined,
+    input.assertSourceAccess,
+    { singlePassStructure: true },
+  );
   if (!inspection.ok) throw Error(inspection.error.message);
   const session = flaImportService.getSession(inspection.sessionId);
-  try {
-    if (!session?.sourceBytes) throw Error('原件会话已失效');
-    const sourceSha256 = session.originalSourceSha256 ?? session.ir.source.sha256;
-    const zip = await JSZip.loadAsync(session.sourceBytes);
-    const sampled: string[] = [];
-    for (const symbol of Object.values(input.poses)) {
-      const file = zip.file('LIBRARY/' + symbol + '.xml');
-      if (!file) continue;
-      const xml = await file.async('string');
-      const keys = xml.match(/<DOMFrame\b[^>]*>/g) ?? [];
-      if (!keys.length || !keys.every(key => key.includes('index="0"') && key.includes('duration="60"'))) continue;
-      zip.file(file.name, xml.replace(/<DOMFrame\b[^>]*>/g, key => key.replace('duration="60"', 'duration="1"')));
+  if (!session?.sourceBytes) {
+    flaImportService.releaseSession(inspection.sessionId);
+    throw Error('原件会话已失效');
+  }
+  const sourceSha256 = session.originalSourceSha256 ?? session.ir.source.sha256;
+  const sampled: string[] = [];
+  const symbolTimelines = session.ir.symbolTimelines ?? [];
+  for (const symbol of Object.values(input.poses)) {
+    const timeline = symbolTimelines.find((item) => item.name === symbol);
+    if (
+      timeline &&
+      timeline.totalFrames === 60 &&
+      timeline.layers.length > 0 &&
+      timeline.layers.every((layer) => layer.frames.length > 0 && layer.frames.every((f) => f.startFrame === 0 && f.duration === 60))
+    ) {
       sampled.push(symbol);
     }
-    if (!sampled.length) return { sessionId: inspection.sessionId, sourceSha256, sampled };
-    const temp = path.join(path.dirname(input.projectRoot), randomUUID() + '.fla');
-    await writeFile(temp, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }), { flag: 'wx' });
-    try {
-      const poseInspection = await flaImportService.inspectSource(temp, randomUUID(), undefined, undefined, input.assertSourceAccess);
-      if (!poseInspection.ok) throw Error(poseInspection.error.message);
-      flaImportService.releaseSession(inspection.sessionId);
-      return { sessionId: poseInspection.sessionId, sourceSha256, sampled };
-    } finally {
-      await unlink(temp);
-    }
-  } catch (err) {
-    flaImportService.releaseSession(inspection.sessionId);
-    throw err;
   }
+  return { sessionId: inspection.sessionId, sourceSha256, sampled };
 }
 async function importPoses(input: EpisodeCastInput, projectService: ProjectService) {
   const { projectRoot, flaImportService, partPreviewService } = input;
-  const { sessionId, sampled, sourceSha256 } = await samplePoseSource(input);
+  const { sessionId, sampled, sourceSha256 } = await inspectActorSourceSinglePass(input);
   try {
     const session = flaImportService.getSession(sessionId);
     if (!session?.sourceBytes) throw Error('原件会话已失效');
@@ -105,11 +106,14 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
     for (const [alias, symbol] of Object.entries(input.poses)) {
       const unit = plan.units.find(row => row.sourceSymbolId === symbol);
       if (!unit) throw Error('缺少姿势：' + symbol);
-      const response = await commit.commit({
-        format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot: original.projectRoot,
-        projectId: project.id, baseRevision: revision, openInstanceId: 1, startTimeMs: 0,
-        plan: { sessionId, planId: preview.planId, generation: 1, poseIdentity: preview.poseIdentity, unitId: unit.unitId },
-      });
+      const response = await commit.commit(
+        {
+          format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot: original.projectRoot,
+          projectId: project.id, baseRevision: revision, openInstanceId: 1, startTimeMs: 0,
+          plan: { sessionId, planId: preview.planId, generation: 1, poseIdentity: preview.poseIdentity, unitId: unit.unitId },
+        },
+        { sampleSingleHeldFrameZero: true },
+      );
       if (!response.ok) throw Error(symbol + '：' + response.error.code + ' ' + response.error.message);
       project = response.project;
       revision = response.savedRevision;
@@ -169,55 +173,36 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   }) ?? actor.parts.find(part => /^(脸|头)$/.test(part.displayName ?? ''));
   if (!face) throw Error('请校准脸底：' + input.name);
 
-  const { flaImportService, rasterizer } = input;
-  const inspection = await flaImportService.inspectSource(input.faceLibraryPath, randomUUID(), undefined, undefined, input.assertSourceAccess);
-  if (!inspection.ok) throw Error(inspection.error.message);
-  const { sessionId } = inspection;
+  const exprCache = input.expressionLibraryCache ?? sharedExpressionLibraryCache;
   const images: Record<string, string> = {};
-  async function draw(key: string, width: number, height: number, box: string, nodes: string) {
-    const svg = '<svg xmlns="http://www.w3.org/2000/svg" overflow="hidden" viewBox="' + box + '" width="' + width +
-      '" height="' + height + '">' + nodes + '</svg>';
-    const hash = createHash('sha256').update(svg).digest('hex');
-    const descriptor = { key: 'face:' + hash, category: 'fla-raster' as const, projectId: input.cacheOwner ?? project.id,
-      authorizationScope: 'authorized-local-svg', deliverySpecHash: width + 'x' + height,
-      dependencyHash: hash, pipelineVersion: 'expression-png-1', extension: 'png' };
-    const hit = await input.productionCache?.get(descriptor).catch(() => undefined);
-    const pngBytes = hit?.hit ? hit.bytes :
-      (await rasterizer.rasterize({ requestId: randomUUID(), svg, width, height, pixelCount: width * height })).pngBytes;
-    if (!hit?.hit) await input.productionCache?.put(descriptor, pngBytes).catch(() => undefined);
+  async function attachImage(entry: { key: string; width: number; height: number; pngBytes: Uint8Array; sha256: string }) {
     const id = randomUUID();
     const relativePath = 'assets/' + id + '.png';
-    await writeFile(path.join(input.projectRoot, relativePath), pngBytes, { flag: 'wx' });
-    project.assets.push({ id, name: input.name + ' ' + key, relativePath, kind: 'image', mimeType: 'image/png',
-      width, height, usage: 'uncategorized', keywords: [], sha256: createHash('sha256').update(pngBytes).digest('hex') });
-    images[key] = id;
+    await writeFile(path.join(input.projectRoot, relativePath), entry.pngBytes, { flag: 'wx' });
+    project.assets.push({
+      id,
+      name: input.name + ' ' + entry.key,
+      relativePath,
+      kind: 'image',
+      mimeType: 'image/png',
+      width: entry.width,
+      height: entry.height,
+      usage: 'uncategorized',
+      keywords: [],
+      sha256: entry.sha256,
+    });
+    images[entry.key] = id;
   }
-  try {
-    const bytes = flaImportService.getSession(sessionId)?.sourceBytes;
-    if (!bytes) throw Error('表情库会话已失效');
-    const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview');
-    if (!prepared.ok) throw Error(prepared.message);
-    // Path ranges in 01【男生表情】are the mouth drawings. Keep the eyes
-    // and brows separate, without baking either into the actor's face.
-    for (const [name, frame, first, after] of [['开心', 0, 3, 8], ['开心', 3, 3, 5], ['狡猾', 3, 0, 2]] as const) {
-      const item = await buildSvgForRenderTarget(bytes, {
-        kind: 'graphic-symbol', sourceLibraryItemName: name, userLabel: name,
-        renderTargetId: stableRenderTargetId(bytes, 'graphic-symbol\0' + name + '\0' + name),
-        selectedFrameIndex: frame, frameCount: 6, compatibility: ['degraded'],
-      }, undefined, prepared.source);
-      if (!item.ok) throw Error(item.message);
-      const paths = [...item.svg.matchAll(/<path\b[^>]+>/g)].map(match => match[0]);
-      for (const mouth of [true, false]) {
-        if (mouth ? name !== '开心' : frame !== 3) continue;
-        const key = mouth ? (frame === 3 ? '闭口' : '张口') : name;
-        const [width, height, box] = mouth ? [144, 76, '32 74 72 38'] as const : [264, 164, '-5 -5 132 82'] as const;
-        const nodes = paths.filter((_, index) => (index >= first && index < after) === mouth).join('');
-        if (!nodes || paths.length < after) throw Error('表情库版本不符：' + key);
-        await draw(key, width, height, box, nodes);
-      }
-    }
-  } finally {
-    flaImportService.releaseSession(sessionId);
+
+  const coreExpressions = await exprCache.loadCoreExpressions({
+    faceLibraryPath: input.faceLibraryPath,
+    rasterizer: input.rasterizer,
+    productionCache: input.productionCache,
+    cacheOwner: input.cacheOwner ?? project.id,
+    assertSourceAccess: input.assertSourceAccess,
+  });
+  for (const entry of Object.values(coreExpressions.images)) {
+    await attachImage(entry);
   }
 
   // A pose name is an alias chosen by the sheet author, not an actor identity.
@@ -264,30 +249,19 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   };
   const expressions = ['开心', '狡猾'];
   if (input.extraFaceLibraryPath) {
-    const extra = await flaImportService.inspectSource(input.extraFaceLibraryPath, randomUUID(), undefined, undefined, input.assertSourceAccess);
-    if (!extra.ok) throw Error(extra.error.message);
-    try {
-      const bytes = flaImportService.getSession(extra.sessionId)?.sourceBytes;
-      if (!bytes) throw Error('附加表情库会话已失效');
-      const prepared = await prepareFlaStaticSnapshotDisplaySource(bytes, 'preview');
-      if (!prepared.ok) throw Error(prepared.message);
-      const prefix = 'sis_stand' in input.poses ? 'f_' : 'm_';
-      for (const [alias, symbol, first, after, box] of eyeCrops) {
-        if (!alias.startsWith(prefix)) continue;
-        const item = await buildSvgForRenderTarget(bytes, {
-          kind: 'graphic-symbol', sourceLibraryItemName: symbol, userLabel: symbol,
-          renderTargetId: stableRenderTargetId(bytes, 'graphic-symbol\0' + symbol + '\0' + symbol),
-          selectedFrameIndex: 3, frameCount: alias === 'm_panic' ? 7 : 6, compatibility: ['degraded'],
-        }, undefined, prepared.source);
-        if (!item.ok) throw Error(item.message);
-        const paths = [...item.svg.matchAll(/<path\b[^>]+>/g)].map(match => match[0]);
-        if (paths.length < after) throw Error('表情库版本不符：' + alias);
-        const [, , w, h] = box.split(' ').map(Number);
-        await draw(alias, w! * 2, h! * 2, box, paths.slice(first, after).join(''));
-        expressions.push(alias);
-      }
-    } finally {
-      flaImportService.releaseSession(extra.sessionId);
+    const prefix = 'sis_stand' in input.poses ? 'f_' : 'm_';
+    const extraExpressions = await exprCache.loadExtraExpressions({
+      extraFaceLibraryPath: input.extraFaceLibraryPath,
+      prefix,
+      crops: eyeCrops.map(([alias, symbol, first, after, box]) => ({ alias, symbol, first, after, box })),
+      rasterizer: input.rasterizer,
+      productionCache: input.productionCache,
+      cacheOwner: input.cacheOwner ?? project.id,
+      assertSourceAccess: input.assertSourceAccess,
+    });
+    for (const [alias, entry] of Object.entries(extraExpressions.images)) {
+      await attachImage(entry);
+      expressions.push(alias);
     }
   }
   actor.expressions = expressions.map(name => ({ id: randomUUID(), name, assetId: images[name]! }));
