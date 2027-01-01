@@ -77,24 +77,19 @@ export function createProductionAudioStores(cache: ProductionCacheManager): {
           .catch(() => undefined);
         return hit?.hit ? Buffer.from(hit.bytes) : undefined;
       },
-      async set(key: string, bytes: Buffer): Promise<void> {
-        await cache
-          .put(
-            {
-              key: `aac-seg:${key}`,
-              category: 'edition-mix',
-              projectId: 'machine-audio',
-              authorizationScope: 'local-audio',
-              deliverySpecHash: 'aac-m4a-48k',
-              dependencyHash: key,
-              pipelineVersion: 'aac-seg-v1',
-              recomputeCostMs: 600,
-              allowCrossEpisodeReuse: true,
-              extension: 'm4a',
-            },
-            bytes,
-          )
-          .catch(() => undefined);
+      async set(key, bytes) {
+        await this.setMany!([{ key, bytes }]);
+      },
+      async setMany(entries) {
+        await cache.putMany(entries.map(({ key, bytes }) => ({
+          descriptor: {
+            key: `aac-seg:${key}`, category: 'edition-mix', projectId: 'machine-audio',
+            authorizationScope: 'local-audio', deliverySpecHash: 'aac-m4a-48k',
+            dependencyHash: key, pipelineVersion: 'aac-seg-v1', recomputeCostMs: 600,
+            allowCrossEpisodeReuse: true, extension: 'm4a',
+          },
+          payload: bytes,
+        }))).catch(() => undefined);
       },
     },
   };

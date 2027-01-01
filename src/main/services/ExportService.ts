@@ -1,5 +1,6 @@
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mapProjectTime } from '../../domain/selectors/projectTime';
 import { editorialSequence } from '../../domain/selectors/editorialClock';
 import { ExportFrameLookahead, scheduleFrameHelper, startFrameHelpers } from './export-frame-lookahead';
@@ -172,6 +173,7 @@ export interface FullProbeMediaAdapter {
   }, input: Readable, signal?: AbortSignal): Promise<void>;
   encodeRawVideoStream?: FFmpegAdapter['encodeRawVideoStream'];
   getResumeEncoderIdentity?: FFmpegAdapter['getResumeEncoderIdentity'];
+  getFastAacIdentity?: FFmpegAdapter['getFastAacIdentity'];
   getProbeIdentity?: FFmpegAdapter['getProbeIdentity'];
   encodeIndependentMp4Segment?: FFmpegAdapter['encodeIndependentMp4Segment'];
   joinIndependentMp4Segments?: FFmpegAdapter['joinIndependentMp4Segments'];
@@ -2374,7 +2376,8 @@ export class ExportService {
       let restoredProbe: VideoProbeResult | undefined;
       const picture = checkpoint;
       const mix = picture && audioMixPlan && encoderIdentity && 'format' in settings && settings.format === 'mp4'
-        ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest, encoderIdentity) : undefined;
+        ? soundtrackKey(audioMixPlan, input.candidate.mediaManifest,
+          JSON.stringify([encoderIdentity, await adapter.getFastAacIdentity?.(), await adapter.getResumeEncoderIdentity?.()])) : undefined;
       let edition = mix && this.visualIntermediate && picture
         ? await openEditionCheckpoint(path.dirname(this.visualIntermediate.checkpointDirectory),
           picture.attemptIdentity, mix, owner, cachePlan?.writable === true, cachePlan?.trackWriteBytes,
@@ -2447,11 +2450,15 @@ export class ExportService {
         mixing = (async () => {
           try {
             await adapter.renderFormalMp4Soundtrack!(audioMixPlan, mixed, mixSignal, {
-              parallel: deferRenderer === true && availableParallelism() >= 6,
-              // Ignore the submission itself, but check for new input and
-              // playback before the mixer and again before the encoders.
-              canStartEncoders: () => record.drawing?.mode !== 'quiet' &&
-                !this.foregroundRequest && !this.foregroundOwnsRenderer && !this.foregroundWork?.(active.submittedAt),
+              parallel: deferRenderer === true && availableParallelism() >= 6 && record.drawing?.mode !== 'quiet',
+              canStartEncoders: () => !this.foregroundOwnsRenderer && !this.foregroundWork?.(active.submittedAt),
+              // A queued observation can itself need the video lane to drain. Only wait
+              // on actual foreground activity, never on a request awaiting this job.
+              waitForTurn: async signal => {
+                while (this.foregroundOwnsRenderer || this.foregroundWork?.(active.submittedAt)) {
+                  await delay(100, undefined, { signal });
+                }
+              },
               intervals,
             }, preparedProbes);
             return mixed;

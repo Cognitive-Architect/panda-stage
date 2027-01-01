@@ -565,6 +565,18 @@ export class FFmpegAdapter {
     return this.installedIdentity(this.ffmpegPath, 'software-encoder-v2');
   }
 
+  private readonly sessionEncoderId = randomUUID();
+
+  async getFastAacIdentity() {
+    if (!this.aacEncoder) return 'disabled';
+    const root = process.env.SystemRoot;
+    const mft = process.platform === 'win32' && root && process.versions.electron && process.versions.chrome
+      ? await this.installedIdentity(path.join(root, 'System32', 'mfAACEnc.dll'), 'aac-mft-v1') : undefined;
+    // Unknown backends can still encode and reuse within this process.
+    return JSON.stringify(['webcodecs-aac', 192000, 2, 48000, process.versions.electron,
+      process.versions.chrome, mft ?? this.sessionEncoderId]);
+  }
+
   getProbeIdentity() {
     return this.installedIdentity(this.ffprobePath, 'mp4-probe-v1');
   }
@@ -1223,7 +1235,7 @@ export class FFmpegAdapter {
               const encoder = await this.getResumeEncoderIdentity();
               const fastAac = this.aacEncoder
                 ? {
-                    encoderId: 'webcodecs-aac-mft:192000:2:48000',
+                    encoderId: await this.getFastAacIdentity(),
                     encode: async (segmentPcm: Float32Array, _ch: 2, segSignal: AbortSignal) =>
                       this.aacEncoder!(
                         {
@@ -1262,6 +1274,7 @@ export class FFmpegAdapter {
                     }
                   : undefined,
                 fastAac,
+                timing.waitForTurn,
               );
               if (segments) {
                 await writeFile(tempPath, segments, { flag: 'wx', signal });
@@ -1394,7 +1407,7 @@ export class FFmpegAdapter {
               }) });
             }
             return parts;
-          }).catch(() => undefined);
+          }, undefined, undefined, undefined, timing.waitForTurn).catch(() => undefined);
         signal.throwIfAborted();
       }
       if (segmented) {

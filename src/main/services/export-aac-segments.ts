@@ -106,6 +106,7 @@ async function mixSeparateWindows(windows: PcmWindow[], root: string, total: num
 export interface SoundtrackTiming {
   parallel: boolean;
   canStartEncoders?: () => boolean;
+  waitForTurn?: (signal: AbortSignal) => Promise<void>;
   intervals: Record<string, number>;
 }
 
@@ -117,6 +118,7 @@ export interface FastAacSegmentEncoder {
 export interface PersistentAacSegmentStore {
   get(key: string): Promise<Buffer | undefined>;
   set(key: string, bytes: Buffer): Promise<void>;
+  setMany?(entries: readonly { key: string; bytes: Buffer }[]): Promise<void>;
 }
 
 function stripFaststartFlags(codecArgs: readonly string[]): string[] {
@@ -177,7 +179,8 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     persistent?: PersistentAacSegmentStore;
     parallel: boolean;
   },
-  fastEncode?: FastAacSegmentEncoder) {
+  fastEncode?: FastAacSegmentEncoder,
+  waitForTurn?: SoundtrackTiming['waitForTurn']) {
   const frames = durationMs * 48;
   const expectedBytes = frames * channels * 4;
   const codec = args.indexOf('-c:a');
@@ -211,7 +214,15 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
       : planSilentAacCuts(samplesIn, channels);
     const ready = performance.now();
     intervals.audioPcmMixMs = Math.round(ready - started);
-    if (!cuts || canStartEncoders?.() === false) return;
+    if (!cuts) return;
+    const takeTurn = async () => {
+      if (canStartEncoders?.() !== false) return true;
+      if (!waitForTurn) return false;
+      await waitForTurn(signal);
+      signal.throwIfAborted();
+      return true;
+    };
+    if (!await takeTurn()) return;
 
     // Feed the same surround to both encoders. Priming and context are
     // discarded as whole AUs, never cross-faded or encoded a second time.
@@ -337,7 +348,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
         while (next < cuts.length - 1) {
           const i = next++;
           signal.throwIfAborted();
-          if (i >= lanes && canStartEncoders?.() === false) {
+          if (i >= lanes && !await takeTurn()) {
             stoppedByForeground = true;
             next = cuts.length;
             return false;
@@ -382,12 +393,18 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
         data: bytes.subarray(sample.offset, sample.offset + sample.size), duration: sample.duration,
       })));
     const joined = buildFaststartAudioM4a({ ...first, samples });
+    const pending: Array<{ key: string; bytes: Buffer }> = [];
     for (const { key, bytes, fromCache } of tracks) {
       if (!key) continue;
       reuse?.segments.set(key, bytes, bytes.length);
       if (!fromCache && reuse?.persistent) {
-        await reuse.persistent.set(key, bytes).catch(() => undefined);
+        pending.push({ key, bytes });
       }
+    }
+    if (pending.length && reuse?.persistent) {
+      const store = reuse.persistent;
+      if (store.setMany) await store.setMany(pending).catch(() => undefined);
+      else for (const { key, bytes } of pending) await store.set(key, bytes).catch(() => undefined);
     }
     intervals.aacSegmentJoinMs = Math.round(performance.now() - encoded);
     return joined;

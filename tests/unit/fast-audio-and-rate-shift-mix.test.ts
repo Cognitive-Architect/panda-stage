@@ -197,6 +197,8 @@ describe('#2721 fast audio encoding and incremental rate-shift mix', () => {
       };
 
       const intervals1: Record<string, number> = {};
+      let yielded = false;
+      const takeTurn = vi.fn(async () => { yielded = true; });
       const joined1 = await trySegmentedSoundtrack(
         ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', path.join(root, 'out1.m4a')],
         durationMs,
@@ -204,7 +206,7 @@ describe('#2721 fast audio encoding and incremental rate-shift mix', () => {
         new AbortController().signal,
         intervals1,
         ffmpegRun,
-        () => true,
+        () => encodeCalls.length === 0 || yielded,
         undefined,
         buffer,
         {
@@ -220,8 +222,10 @@ describe('#2721 fast audio encoding and incremental rate-shift mix', () => {
           parallel: true,
         },
         fastEncode,
+        takeTurn,
       );
 
+      expect(takeTurn).toHaveBeenCalledOnce();
       expect(joined1).toBeDefined();
       // Zero FFmpeg subprocesses spawned when fast WebCodecs AAC succeeds!
       expect(ffmpegRun).not.toHaveBeenCalled();
