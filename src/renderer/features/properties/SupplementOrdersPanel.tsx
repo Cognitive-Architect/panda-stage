@@ -5,7 +5,7 @@ import { stableReceiptJson } from '../../../domain/scene/stable-receipt-json';
 import { minorUnits, simulationCases, settledMicros, provisionMicros, type SupplementJob, type SimulationCase, type SupplementGrant, type SupplementLimits, type SupplementOrders,
   type SupplementOrderCommand } from '../../../shared/supplement-order-api';
 import { supplementPurpose } from '../../../domain/services/SupplementScope';
-import { Button } from '../../ui';
+import { Button, useConfirmDialog } from '../../ui';
 
 type Props = { scope: Omit<GenesisVisualPlanRequest,'edit'>; shotId: string; active(): boolean; disabled?: boolean;
   layerId?: string; restore(brief: SupplementBrief): void; current?: { brief: SupplementBrief; data: SupplementReview } };
@@ -63,6 +63,7 @@ function OrderRow({ row, busy, issue }: { row: SupplementJob; busy: boolean; iss
 }
 
 export function SupplementOrdersPanel({ scope, shotId, active, disabled, current, layerId, restore }: Props) {
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
   const [status, setStatus] = useState<SupplementOrders>();
   const [busy, setBusy] = useState(false), [message, setMessage] = useState('');
   const [scenario, setScenario] = useState<SimulationCase>('ok');
@@ -71,12 +72,16 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
   const [batch, setBatch] = useState('');
   const serial = useRef(0);
   useEffect(() => () => { serial.current++; }, []);
-  const issue = async (command: SupplementOrderCommand) => {
+  const approvalScope = useRef(0);
+  useEffect(() => () => { approvalScope.current++; },
+    [scope.openInstanceId, scope.baseRevision, shotId, layerId, disabled, current?.data.reviewId]);
+  const issue = async (command: SupplementOrderCommand, desktopApproval = false) => {
     if (!active() || busy) return;
     const n = ++serial.current;
     setBusy(true); setMessage('');
     try {
-      const reply = await window.pandaStage.assets.supplementShelf({ ...scope, shotId, action: { kind: 'order', command } });
+      const reply = await window.pandaStage.assets.supplementShelf({ ...scope, shotId,
+        action: { kind: 'order', command, ...(desktopApproval && { desktopApproval: true as const }) } });
       if (serial.current !== n || !active()) return;
       if (!reply.ok || !reply.orders) throw new Error(reply.ok ? '原单暂不可用。' : reply.message);
       setStatus(reply.orders);
@@ -93,19 +98,38 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
   const available = status?.balances.find(row => row.grantId === grant?.grantId)?.available;
   const mostRecent = status?.jobs.slice().reverse().find(row => row.grant.offer.provider === offer?.provider &&
     stableReceiptJson(row.grant.brief) === stableReceiptJson(current?.brief));
-  const approve = () => {
-    if (!current || !offer || minutes < 1 || minutes > 525600) return;
+  const unit = offer?.currency === 'USD' ? '美分' : '分';
+  const simulation = offer?.provider === 'simulation';
+  const credit = status?.account.giftOnly ? '只扣赠额' : '尚未确认仅扣赠额，核实后才能制作';
+  const approve = async () => {
+    if (!current || !offer || disabled || busy || !active() || minutes < 1 || minutes > 525600) return;
+    const batchId = grant?.batchId ?? (batch.trim() || crypto.randomUUID());
     const allowance = { limits: budget, episodeLimits: episodeId ? episode ?? grant?.episodeLimits ?? status?.episodeLimits ?? budget : undefined,
       expiresAt: new Date(Date.now() + minutes * 60000).toISOString(), confirmed: true as const };
+    if (!simulation) {
+      const before = serial.current, target = approvalScope.current;
+      const summary = (cap: SupplementLimits) => `${cap.requests} 次 · ${cap.images} 张 · ${cap.minor} ${unit}`;
+      const ok = await requestConfirm({
+        title: '允许助手按此图文外发制作？', confirmLabel: '确认实发授权',
+        description: <>
+          <p>{supplementPurpose[current.brief.purpose]} · {current.brief.must}</p>
+          <p>OpenAI Images · {offer.model} · {offer.organization} / {offer.project} · {credit}</p>
+          <p>批次 {batchId} · {summary(budget)}</p>
+          {allowance.episodeLimits && <p>本集 {episodeId} · {summary(allowance.episodeLimits)}</p>}
+          {grant && <p>修改上限会同步调整同批其他授权{allowance.episodeLimits && '，本集上限跨批次共享'}。</p>}
+          <p>本单至 {clock(allowance.expiresAt)} 有效。确认时不发送素材。</p>
+        </>,
+      });
+      if (!ok || serial.current !== before || approvalScope.current !== target) return;
+    }
     void issue(grant ? { kind: 'revise', grantId: grant.grantId, version: grant.version, ...allowance }
       : { kind: 'authorize', grantId: crypto.randomUUID(), brief: current.brief, reviewId: current.data.reviewId, offer,
-        batchId: batch.trim() || crypto.randomUUID(), episodeId, ...allowance });
+         batchId, episodeId, ...allowance }, !simulation);
   };
   const produce = (approval: SupplementGrant) => void issue({ kind: 'produce', grantId: approval.grantId,
     version: approval.version, reviewId: approval.reviewId, operationId: crypto.randomUUID(), previousId: mostRecent?.operationId, images,
     scenario: approval.offer.provider === 'simulation' ? scenario : undefined });
-  const unit = offer?.currency === 'USD' ? '美分' : '分';
-  const simulation = offer?.provider === 'simulation';
+  const approved = grant && (simulation || grant.desktopApproved);
   return <details onToggle={event => { if (event.target === event.currentTarget && event.currentTarget.open) refresh(); }}>
     <summary>制作授权与原单</summary>
     <div className="supplement-draft">
@@ -113,7 +137,7 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
         <strong>{simulation ? '本机模拟 · 无真实扣费' : 'OpenAI Images'} · {offer.model}</strong>
         <details><summary>Pro 赠额 · {micros(status.account.availableMicros)} {offer.currency}</summary>
           <p>{offer.organization} / {offer.project} · {offer.benefit}</p>
-          <p>到期 {clock(status.account.expiresAt)} · {status.account.giftOnly ? '只扣赠额' : '未确认仅扣赠额'}</p>
+          <p>到期 {clock(status.account.expiresAt)} · {credit}</p>
           <p>并发 {micros(status.account.concurrentMicros)} · 未决 {micros(status.account.pendingMicros)} {offer.currency}</p>
           <p>1024 × 1024 · 中等质量 · PNG</p>
           <p>单张上界 {micros(offer.perImageMicros)} {offer.currency} · {offer.rateDate}</p>
@@ -124,8 +148,8 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
               {[1,2,3].map(count => <option key={count}>{count}</option>)}</select></label>
             <span>预留 {minorUnits(offer.perImageMicros * images)} {unit}</span>
           </div>
-          <details open={!grant}>
-            <summary>{grant ? '缩小或追加授权' : '仅限上方图文与用途'}</summary>
+          <details open={!approved}>
+            <summary>{approved ? '缩小或追加授权' : grant ? '补签原单与共享上限' : '仅限上方图文与用途'}</summary>
             {grant ? <p>批次 {grant.batchId}</p> : <label>批次<input value={batch} placeholder="留空新建"
               onChange={event => setBatch(event.target.value)}/></label>}
             <Limits value={budget} onChange={setLimits} currency={offer.currency}/>
@@ -133,15 +157,17 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
               <Limits value={episode ?? grant?.episodeLimits ?? status.episodeLimits ?? budget} onChange={setEpisode} currency={offer.currency}/></>}
             <label>自现在起有效（分钟）<input type="number" min={1} max={525600} value={minutes}
               onChange={event => setMinutes(Number(event.target.value))}/></label>
-            <Button disabled={minutes < 1 || minutes > 525600} onClick={approve}>{grant ? '确认调整上限与期限' :
+            <Button disabled={minutes < 1 || minutes > 525600} onClick={approve}>{approved ? '确认调整上限与期限' :
               simulation ? '确认模拟授权' : '确认授权此图文'}</Button>
           </details>
           {grant && available && <>
             <p>余 {available.requests} 次 · {available.images} 张 · {available.minor} {unit} · {clock(grant.expiresAt)} 到期</p>
-            {simulation && <select value={scenario} aria-label="模拟情形" onChange={event => setScenario(event.target.value as SimulationCase)}>
-              {Object.entries(simulationCases).map(([key,text]) => <option key={key} value={key}>{text}</option>)}
-            </select>}
-            <Button disabled={mostRecent?.state === 'unknown' || mostRecent?.state === 'reserved'} onClick={() => produce(grant)}>{mostRecent ? '明确另做一版' : simulation ? '模拟制作' : '确认制作'}</Button>
+            {approved && <>
+              {simulation && <select value={scenario} aria-label="模拟情形" onChange={event => setScenario(event.target.value as SimulationCase)}>
+                {Object.entries(simulationCases).map(([key,text]) => <option key={key} value={key}>{text}</option>)}
+              </select>}
+              <Button disabled={mostRecent?.state === 'unknown' || mostRecent?.state === 'reserved'} onClick={() => produce(grant)}>{mostRecent ? '明确另做一版' : simulation ? '模拟制作' : '确认制作'}</Button>
+            </>}
           </>}
         </fieldset>}
       </>}
@@ -163,5 +189,6 @@ export function SupplementOrdersPanel({ scope, shotId, active, disabled, current
       <Button disabled={busy} variant="secondary" onClick={refresh}>刷新原单</Button>
       {message && <p role="alert">{message}</p>}
     </div>
+    {confirmDialog}
   </details>;
 }

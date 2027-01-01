@@ -107,7 +107,8 @@ export type GenesisVisualCommitResponse = z.infer<typeof GenesisVisualCommitResp
 export const SupplementShelfRequestSchema = Session.extend({
   shotId: z.uuid(), action: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('list') }),
-    z.strictObject({ kind: z.literal('order'), command: SupplementOrderCommand }),
+    // Only the desktop approval control supplies this. It isn't an order or automation parameter.
+    z.strictObject({ kind: z.literal('order'), command: SupplementOrderCommand, desktopApproval: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal('inspect'), id: z.uuid() }),
     z.strictObject({ kind: z.literal('remove'), id: z.uuid(), sha256: z.hash('sha256') }),
   ]),
