@@ -56,6 +56,7 @@ export const RecoveryEnvelopeHeaderSchema = z
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
     baseFormalModifiedAtMs: z.number().int().nonnegative().optional(),
+    baseFormalSha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
     editingContext: RecoveryEditingContextSchema.optional(),
   })
   .strict();

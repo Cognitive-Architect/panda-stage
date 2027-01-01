@@ -97,6 +97,11 @@ export interface SessionRecoveryWriteResult {
 interface ParsedRecoveryCandidate {
   candidate: RecoveryCandidate;
   baseFormalModifiedAtMs: number | undefined;
+  baseFormalSha256?: string;
+}
+
+function formalChanged(base: string | undefined, current: Project): boolean {
+  return base !== undefined && base !== recoveryCheckpointDigest(JSON.stringify(current));
 }
 
 export class RecoveryServiceError extends Error {
@@ -118,6 +123,18 @@ export class RecoveryService {
   private readonly fileSystem: RecoveryFileSystemService;
   private readonly nowMs: () => number;
   private readonly sessionEncoder = new RecoverySnapshotEncoder();
+  // Main owns immutable save snapshots. Compute once per saved version, not
+  // on every incremental recovery write.
+  private readonly formalDigests = new WeakMap<Project, string>();
+
+  private formalDigest(project: Project): string {
+    let value = this.formalDigests.get(project);
+    if (!value) {
+      value = recoveryCheckpointDigest(JSON.stringify(project));
+      this.formalDigests.set(project, value);
+    }
+    return value;
+  }
 
   constructor(options: RecoveryServiceOptions = {}) {
     this.fileSystem = options.fileSystem ?? new RecoveryFileSystemService();
@@ -184,6 +201,7 @@ export class RecoveryService {
     ownedFileNames: ReadonlySet<string>,
     previousCheckpoint?: RecoveryCheckpoint,
     editingContext?: RecoveryEditingContext,
+    baseFormal?: Project,
   ): Promise<SessionRecoveryWriteResult> {
     const projectRoot = path.resolve(rawProjectRoot);
     const checkpointTime = previousCheckpoint
@@ -203,6 +221,7 @@ export class RecoveryService {
         projectId: project.id,
         savedAtMs,
         baseFormalModifiedAtMs,
+        ...(baseFormal && { baseFormalSha256: this.formalDigest(baseFormal) }),
         editingContext,
       });
       const written = await this.publishSessionRecovery(
@@ -343,13 +362,15 @@ export class RecoveryService {
         const { candidate, baseFormalModifiedAtMs } = parsed;
         // Content identity, not a process-local pending set or a wall clock,
         // determines whether this version is the only retained important work.
-        const protectedVersion = hasUnsettledImportantVersion(candidate.project, formalProject);
+        const conflict = parsed.baseFormalSha256 !== undefined && parsed.baseFormalSha256 !== this.formalDigest(formalProject);
+        const staleAgainstFormal = conflict || candidate.savedAtMs <= formalModifiedAtMs;
+        const protectedVersion = conflict || hasUnsettledImportantVersion(candidate.project, formalProject);
         if (protectedVersion) protectedVersions.push({
           recoveryFilePath: candidate.recoveryFilePath, savedAtMs: candidate.savedAtMs,
-          staleAgainstFormal: candidate.savedAtMs <= formalModifiedAtMs,
+          staleAgainstFormal,
           snapshotSha256: recoveryCheckpointDigest(JSON.stringify(candidate.project)),
         });
-        if (candidate.savedAtMs > formalModifiedAtMs) {
+        if (!staleAgainstFormal) {
           if (!latestFresh || candidate.savedAtMs > latestFresh.savedAtMs) {
             latestFresh = candidate;
           }
@@ -389,26 +410,27 @@ export class RecoveryService {
     }
   }
 
-  private async readExactHistoricalProject(request: RecoveryHistoricalNotesRequest, formal: Project): Promise<Project> {
+  private async readExactHistoricalProject(request: RecoveryHistoricalNotesRequest, formal: Project): Promise<ParsedRecoveryCandidate> {
     const root = path.resolve(request.projectRoot);
     const file = this.assertRecoveryPath(root, request.recoveryFilePath);
-    const { candidate } = await this.readCandidate(root, file, request.projectId);
+    const parsed = await this.readCandidate(root, file, request.projectId);
+    const { candidate } = parsed;
     if (formal.id !== request.projectId || candidate.project.id !== request.projectId ||
         candidate.savedAtMs !== request.savedAtMs ||
         recoveryCheckpointDigest(JSON.stringify(candidate.project)) !== request.snapshotSha256) {
       throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, 'Historical recovery identity changed; detect again.');
     }
-    return candidate.project;
+    return parsed;
   }
 
   async readHistoricalNotes(request: RecoveryHistoricalNotesRequest, formal: Project) {
-    const project = await this.readExactHistoricalProject(request, formal);
-    return project.arsenalNotes ?? [];
+    const { candidate } = await this.readExactHistoricalProject(request, formal);
+    return candidate.project.arsenalNotes ?? [];
   }
 
   async readProtectedCopy(request: RecoveryProtectedCopyRequest, formal: Project): Promise<Project> {
-    const project = await this.readExactHistoricalProject(request, formal);
-    if (!hasUnsettledImportantVersion(project, formal)) {
+    const { candidate: { project }, baseFormalSha256 } = await this.readExactHistoricalProject(request, formal);
+    if (!formalChanged(baseFormalSha256, formal) && !hasUnsettledImportantVersion(project, formal)) {
       throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', request.projectRoot, 'Historical recovery protection changed; detect again.');
     }
     return project;
@@ -425,7 +447,7 @@ export class RecoveryService {
       rawRecoveryFilePath,
     );
     try {
-      const { candidate } = await this.readCandidate(
+      const { candidate, baseFormalSha256 } = await this.readCandidate(
         projectRoot,
         recoveryFilePath,
         expectedProjectId,
@@ -442,11 +464,14 @@ export class RecoveryService {
       }
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      if (candidate.savedAtMs <= formalModifiedAtMs) {
+      if (candidate.savedAtMs <= formalModifiedAtMs || (baseFormalSha256 !== undefined &&
+          formalChanged(baseFormalSha256, migrateProject(JSON.parse(
+            await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)),
+          ))))) {
         throw new RecoveryServiceError(
           'RECOVERY_STALE',
           projectRoot,
-          `Recovery snapshot is older than the saved formal project: ${recoveryFilePath}`,
+          '正式工程与恢复稿的起点已不同。请保留正式工程，将历史快照另存为副本。',
           {
             details: `savedAtMs=${candidate.savedAtMs}, formalModifiedAtMs=${formalModifiedAtMs} (${recoveryFilePath})`,
           },
@@ -877,6 +902,7 @@ export class RecoveryService {
           project: envelope.project,
         },
         baseFormalModifiedAtMs: envelope.baseFormalModifiedAtMs,
+        baseFormalSha256: envelope.baseFormalSha256,
       };
     } catch (error) {
       if (error instanceof ZodError) {
@@ -923,6 +949,7 @@ export class RecoveryService {
           project,
         },
         baseFormalModifiedAtMs: delta.baseFormalModifiedAtMs,
+        baseFormalSha256: delta.baseFormalSha256,
       };
     } catch (error) {
       if (error instanceof UnsupportedSchemaVersionError) {

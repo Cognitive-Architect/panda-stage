@@ -25,6 +25,7 @@ import {
 import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { pinOwnedDirectory } from './owned-directory';
+import { claimEditorLease, hasEditorLease } from './local-profile-lease';
 import type { ProjectSaveSource } from './ProjectService';
 import type { ProjectTrackedSaveRequest } from '../../shared/project-api';
 import type { RecoveryCheckpoint } from './recovery-shot-delta';
@@ -64,14 +65,17 @@ function savedVersion(projectRoot: string, request: AutosaveTrackRequest): Saved
   try {
     const root = realpathSync.native(projectRoot);
     saved.directory = { root, check: pinOwnedDirectory(root) };
-  } catch { /* Keep editing/recovery available. Never overwrite an unverified directory. */ }
+  } catch { /* Keep editing and save-as available, never mutate an unverified root. */ }
   return saved;
 }
 
 function recoveryRoot(session: AutosaveSession): string {
   const directory = session.saved.directory;
-  if (!directory) return session.projectRoot;
-  try { directory.check(); return directory.root; }
+  try {
+    if (!directory) throw Error('无法确认打开时的工程目录。');
+    directory.check();
+    return directory.root;
+  }
   catch (cause) {
     throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', session.projectRoot,
       '原工程目录已变化，未写入或清理恢复文件。请另存副本。', { cause });
@@ -82,6 +86,7 @@ interface AutosaveSession {
   projectRoot: string;
   project: Project;
   saved: SavedVersion;
+  releaseLease?: () => void;
   openInstanceId: number | null;
   updateToken: string;
   dirty: boolean;
@@ -147,10 +152,12 @@ export class AutosaveService {
     this.stoppedEditor = undefined;
     const rollback = stopped && stopped.projectRoot === projectRoot && stopped.openInstanceId === request.openInstanceId &&
       stopped.saved.project.id === request.project.id && stopped.saved.revision <= request.revision;
+    const saved = rollback ? stopped.saved : savedVersion(projectRoot, request);
     const session: AutosaveSession = {
       projectRoot,
       project: request.project,
-      saved: rollback ? stopped.saved : savedVersion(projectRoot, request),
+      saved,
+      releaseLease: saved.directory && claimEditorLease(saved.directory.root),
       openInstanceId: request.openInstanceId ?? null,
       updateToken: randomUUID(),
       dirty: request.dirty,
@@ -401,6 +408,7 @@ export class AutosaveService {
             previousSessionFiles,
             current.recoveryCheckpoint,
             editingContext,
+            current.saved.project,
           );
           const latest = this.sessions.get(projectRoot);
           if (!latest) return;
@@ -501,9 +509,11 @@ export class AutosaveService {
     this.releaseEditor(session);
   }
 
-  private releaseEditor(session: AutosaveSession): void {
+  private releaseEditor(session: AutosaveSession, allowRollback = true): void {
     const { projectRoot, openInstanceId, saved } = session;
-    if (openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
+    if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
+    if (this.sessions.get(projectRoot) !== session) return;
+    session.releaseLease?.();
     this.sessions.delete(projectRoot);
     this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
   }
@@ -557,8 +567,7 @@ export class AutosaveService {
         if (this.sessions.get(projectRoot) !== session ||
             session.openInstanceId !== approvedInstance || session.revision !== approvedRevision) return;
         this.clock.clearInterval(session.timer);
-        this.sessions.delete(projectRoot);
-        this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
+        this.releaseEditor(session, false);
       };
       if (options.retainTracking) {
         // The native guard still has to flush the Renderer and may cancel
@@ -596,12 +605,12 @@ export class AutosaveService {
   /** Background operations address physical roots, editors can open aliases.
    * Keep the fast lexical snapshot APIs scoped to their original session. */
   editorOwns(rawProjectRoot: string, dirtyOnly = false): boolean {
-    if (!this.sessions.size) return false;
     const root = path.resolve(rawProjectRoot);
     let physical: string;
     try { physical = realpathSync.native(root); } catch { physical = root; }
-    return [...this.sessions.values()].some(session => (!dirtyOnly || session.dirty) &&
+    const local = [...this.sessions.values()].some(session => (!dirtyOnly || session.dirty) &&
       path.relative(session.saved.directory?.root ?? session.projectRoot, physical) === '');
+    return local || (!dirtyOnly && hasEditorLease(physical));
   }
 
   getDirtyProjectSnapshot(): AutosaveTrackRequest | null {

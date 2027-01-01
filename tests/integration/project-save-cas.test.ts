@@ -326,6 +326,64 @@ describe('generic project save Main-side CAS', () => {
 
 
 describe('formal tracked Project save', () => {
+  it('keeps each open editor visible to a separate background owner until its own release', async () => {
+    const root = await createRoot(), alias = path.join(path.dirname(root), 'alias.pandastage');
+    const { project } = await new ProjectService().create(root, { name: 'Shared' });
+    await symlink(root, alias, 'junction');
+    const editor = () => new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const first = editor(), second = editor(), background = editor();
+    const opening = { projectRoot: alias, project, revision: 0, dirty: false, openInstanceId: 1 };
+    first.track(opening);
+    try {
+      expect(background.editorOwns(root)).toBe(true);
+      second.track({ ...opening, projectRoot: root });
+      second.update({ ...opening, projectRoot: root, project: revision(project, 1), revision: 1, dirty: true });
+      await first.stopAll();
+      expect(background.editorOwns(alias)).toBe(true);
+      const finish = await second.discard(root, project.id, { retainTracking: true });
+      expect(background.editorOwns(root)).toBe(true);
+      finish?.();
+      expect(background.editorOwns(root)).toBe(false);
+    } finally {
+      await first.stopAll();
+      await second.stopAll();
+    }
+  });
+
+  it('never sends a recovery to a path that was unavailable at tracking and now points at a copy', async () => {
+    const root = await createRoot(), alias = path.join(path.dirname(root), 'missing.pandastage');
+    const { project } = await new ProjectService().create(root, { name: 'Identical copy' });
+    const editor = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const opening = { projectRoot: alias, project, revision: 0, dirty: false, openInstanceId: 1 };
+    editor.track(opening);
+    editor.update({ ...opening, project: revision(project, 1), revision: 1, dirty: true });
+    await symlink(root, alias, 'junction');
+    await expect(editor.tick(alias)).rejects.toMatchObject({ code: 'RECOVERY_CONTEXT_CHANGED' });
+    expect(await readdir(path.join(root, 'recovery'))).toEqual([]);
+    expect(editor.getProjectSnapshot(alias)?.dirty).toBe(true);
+    await editor.stopAll();
+  });
+
+  it('recognizes a late backup from an older editor even when the formal timestamp and ID match', async () => {
+    const root = await createRoot(), other = new ProjectService();
+    const { project } = await other.create(root, { name: 'Original' });
+    const recoveryService = new RecoveryService({ nowMs: () => Date.now() + 5_000 });
+    const editor = new AutosaveService({ recoveryService, clock: quietClock() });
+    const opening = { projectRoot: root, project, revision: 0, dirty: false, openInstanceId: 1 };
+    editor.track(opening);
+    editor.update({ ...opening, project: revision(project, 1), revision: 1, dirty: true });
+    await other.save(root, { ...project, name: 'Other window' });
+    await editor.tick(root);
+    await editor.stopAll();
+    const reopened = new RecoveryService();
+    const formal = (await other.open(root)).project;
+    const candidate = await reopened.detectLatest(root, formal);
+    expect(candidate).toMatchObject({ staleAgainstFormal: true, project: { name: 'Revision 1' } });
+    await expect(reopened.restore(root, candidate!.recoveryFilePath, project.id))
+      .rejects.toMatchObject({ code: 'RECOVERY_STALE' });
+    expect((await other.open(root)).project.name).toBe('Other window');
+  });
+
   it('keeps the original physical directory reserved for the editor while a background writer checks it', async () => {
     const root = await createRoot(), other = await createRoot();
     const { project } = await new ProjectService().create(root, { name: 'Open editor' });
