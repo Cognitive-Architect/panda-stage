@@ -17,6 +17,7 @@ import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automation-production-recovery';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
 import * as localSpeech from '../../src/main/services/episode-local-voice';
 import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
@@ -458,7 +459,7 @@ async function withCompileRecoveryFixture(check: (fixture: {
   restart: () => Promise<void>;
   call: (name: string, params: object) => Promise<CompileFixtureResult>;
   shelf: ReturnType<typeof createArsenalShelf>;
-}) => Promise<void>) {
+}) => Promise<void>, cacheVoices = false) {
   const root = await mkdtemp(path.join(tmpdir(), 'panda-compile-recovery-'));
   const source = path.join(root, 'sources'), output = path.join(root, 'output');
   await mkdir(source); await mkdir(output);
@@ -479,7 +480,8 @@ async function withCompileRecoveryFixture(check: (fixture: {
   const restart = async () => {
     await stop?.();
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
-    const service = new EpisodeProductionService({ audioProbe } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
+    const productionCache = cacheVoices ? new ProductionCacheManager({ rootDir: path.join(root, 'cache'), allowTempDirForTests: true }) : undefined;
+    const service = new EpisodeProductionService({ audioProbe, productionCache } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
     stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null,
       userData: root, appVersion: 'test', cliFile: 'test', libraryShelf: shelf, episodeProduction: service });
     const descriptor = (await readdir(root)).find(name => name.startsWith('desktop-automation-'))!;
@@ -1753,4 +1755,94 @@ it.each(['sound', 'music'] as const)('rechecks the independent %s and its exact 
     await writeFile(owned, sound);
     expect(await status(id)).toMatchObject({ delivery: 'editable-project' });
   });
+});
+
+it('assembles the fast independent shot while a later reading is outstanding and retains its exact dialogue', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, wave, source }) => {
+    const root = path.join(source, '角色.pandastage');
+    const { project: library } = await new ProjectService().create(root, { name: '角色' });
+    const png = await readFile(action.media.bg!), assetId = randomUUID();
+    await writeFile(path.join(root, 'assets', 'actor.png'), png);
+    const actor = new CharacterService().create({ ...library, assets: [{ id: assetId, name: '原画',
+      relativePath: 'assets/actor.png', kind: 'image', mimeType: 'image/png',
+      width: png.readUInt32BE(16), height: png.readUInt32BE(20), usage: 'character', keywords: [],
+      sha256: createHash('sha256').update(png).digest('hex') }] },
+    { name: '甲', expressions: [{ name: '默认', assetId }] });
+    const data = JSON.stringify(actor), characterId = actor.characters[0]!.id;
+    await writeFile(path.join(root, 'project.json'), data);
+    const castSource = { projectRoot: root, projectId: library.id, sha256: createHash('sha256').update(data).digest('hex') };
+    const { AutoSubtitleAudioService } = await import('../../src/domain/services/AutoSubtitleAudioService');
+    const apply = vi.spyOn(AutoSubtitleAudioService.prototype, 'apply');
+    let earlyId: string | undefined;
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+      expect(lines).toHaveLength(3);
+      // The first request is slow; the last fails without a WAV.
+      await accept(1, wave);
+      expect(apply).toHaveBeenCalledOnce();
+      earlyId = apply.mock.results[0]!.value.dialogueIds[0];
+      const slow = Buffer.from(wave);
+      slow.writeInt16LE(1000, 44);
+      await accept(0, slow);
+    });
+    const voiceBatch = { provider: 'windows-sapi' as const, voice: '本机', lines: [1, 2, 3].map(ordinal => ({
+      ordinal, text: '开始了。', speaker: ordinal === 2 ? '师父' : '旁白', spokenText: '读法' + ordinal, voice: { rate: 0, pitch: 0 },
+    })) };
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, recordings: {}, voiceBatch, castSource, sheet: { ...action.sheet, productionMode: 'draft',
+        shots: ['slow', 'fast', 'missing'].map(key => ({ ...action.sheet.shots[0]!, key,
+          ...(key === 'fast' ? { script: '镜头：fast\n时长：1800ms\n出场：师父\n对白：\n师父：开始了。',
+            scene: { cast: { '0': { characterId } } } } : { script: action.sheet.shots[0]!.script.replace('开场', key) }) })) } });
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ delivery: 'editable-project-with-gaps', gaps: { missingRecordings: [3] } });
+      expect(earlyId).toBeTruthy();
+      expect(apply).toHaveBeenCalledTimes(2);
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      expect(receipt.voiceBatch).toMatchObject({ completedOrdinals: [1, 2], earlyShotKeys: ['fast', 'slow'], externalWaitMs: 0 });
+      const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      const shot = project.shots[1]!;
+      expect(shot.dialogues[0]).toMatchObject({ id: earlyId, characterId: project.characters[0]!.id,
+        speakerLayerId: shot.layers.find(layer => layer.source.kind === 'character')!.id });
+      const clip = shot.audioClips[0]!;
+      const asset = project.assets.find(item => item.id === clip.assetId)!;
+      expect(asset.sha256).toBe(createHash('sha256').update(wave).digest('hex'));
+      expect(clip.name).toBe(asset.name);
+    } finally { render.mockRestore(); apply.mockRestore(); }
+  });
+});
+
+it('reuses only matching voices after strict rejection and a later script revision', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, wave, restart }) => {
+    const requests: string[][] = [];
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+      requests.push(lines.map(row => row.text));
+      for (const [index, line] of lines.entries()) {
+        if (requests.length === 1 && line.text === '待补') continue;
+        const audio = Buffer.from(wave);
+        audio.writeUInt16LE(line.text.charCodeAt(0), 44);
+        await accept(index, audio);
+      }
+    });
+    const request = (change: string) => {
+      const texts = ['复用', change, '待补'];
+      const voiceBatch = { provider: 'windows-sapi' as const, voice: '本机', lines: texts.map((text, index) => ({
+        ordinal: index + 1, text, speaker: '旁白', voice: { rate: 0, pitch: 0 },
+      })) };
+      return { ...action, recordings: {}, voiceBatch, sheet: { ...action.sheet,
+        shots: texts.map((text, i) => ({ ...action.sheet.shots[0]!, key: 's' + i,
+          script: action.sheet.shots[0]!.script.replace('开场', '镜' + i).replace('开始了。', text) })) } };
+    };
+    try {
+      const first = randomUUID(), next = randomUUID();
+      await submit(first, request('旧稿'));
+      expect(await settle(first)).toMatchObject({ status: 'failed', gaps: { missingRecordings: [3] } });
+      await restart();
+      await submit(next, { ...request('新稿'), reusePreparationOperationId: first });
+      const result = await settle(next);
+      expect(result, JSON.stringify(result)).toMatchObject({ delivery: 'editable-project' });
+      expect(requests).toEqual([['复用', '旧稿', '待补'], ['新稿', '待补']]);
+      const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      expect(project.shots.map(shot => shot.dialogues[0]!.text)).toEqual(['复用', '新稿', '待补']);
+    } finally { render.mockRestore(); }
+  }, true);
 });

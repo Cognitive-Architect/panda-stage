@@ -31,6 +31,8 @@ import {
   dialogueDraftSpeakerKey,
   matchDialogueAudioRows,
   reconcileDialogueDraftRows,
+  type DialogueAudioSchedulePlan,
+  type ApplyDialogueAudioScheduleResult,
   type DialogueAudioMatchReport,
   type DialogueAudioMatchRequest,
   type DialogueAudioMatchRow,
@@ -130,6 +132,10 @@ export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
   readonly createDraftRowId?: () => string;
   /** Pin audition and offstage dialogue to the staged occurrences. */
   readonly bindSpeakerInstances?: boolean;
+  readonly preparedVoices?: {
+    scenes: AutoScenePlan;
+    take: (candidate: Project, plan: DialogueAudioSchedulePlan) => ApplyDialogueAudioScheduleResult | undefined;
+  };
 }
 
 export type PlannedScriptDialogueStatus =
@@ -572,31 +578,8 @@ export function planScriptPerformance(
   return { ...plan, baseProject: project };
 }
 
-function planScriptPerformanceStyle(
-  project: Project,
-  rawInput: string,
-  options: PlanScriptPerformanceOptions,
-  sharedStaging?: ReturnType<typeof planAutoScenes>,
-): ScriptPerformancePlan {
-  const overrides = options.overrides ?? {};
-  const recipeByName = new Map(Object.entries(overrides.recipeByName ?? {}).map(([name, id]) => [normalizeLookupName(name), id]));
-  const extendShotForPerformance = options.extendShotForPerformance ?? false;
-  const speechPace = options.speechPace ?? 1;
-  const directionStyle = options.direction && resolveDirectorStyle(project, options.direction.styleId);
-  const intent = options.direction?.intent;
-  const preserveDialogueTiming = intent?.preserve?.some(item => item === 'audio' || item === 'dialogue');
-  const beatByOrdinal = new Map((options.direction?.beats ?? []).map(row => [row.ordinal, row]));
-  const createId = options.createId ?? (() => crypto.randomUUID());
-
-  const parsedScenes = parseScriptSceneInput(rawInput, {
-    retainInvalidHeaderDrafts: overrides.retainInvalidHeaderDrafts,
-    ...(options.defaultDurationMs !== undefined ? { defaultDurationMs: options.defaultDurationMs } : {}),
-  });
-  // Stage first: explicit cast remaps must carry the same logical identity
-  // into dialogue reconciliation, audio matching, and the formal actor layer.
-  const scenePlan = sharedStaging ?? planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
+export function resolveStagedSpeakers(project: Project, parsedScenes: ReturnType<typeof parseScriptSceneInput>, scenePlan: AutoScenePlan) {
   const placedByBlock = new Map(scenePlan.blocks.map(block => [block.blockIndex, block]));
-  const blockByIndex = new Map(parsedScenes.blocks.map(block => [block.index, block]));
   const matchingSlots = (blockIndex: number, speakerName: string) => {
     const role = normalizeSceneResourceName(speakerName);
     return placedByBlock.get(blockIndex)?.cast.filter(item =>
@@ -619,6 +602,40 @@ function planScriptPerformanceStyle(
     const valid = validSpeakerSlots(blockIndex, speakerName);
     return valid.length ? valid.flatMap(slot => project.characters.filter(character => character.id === slot.characterId)) : undefined;
   });
+
+  const speakerLayer = (line: ScriptDialogueDraftLine) => {
+    const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
+    const slots = validSpeakerSlots(line.blockIndex, rawSpeaker).filter(slot => slot.characterId === line.characterId);
+    return slots.length === 1 ? slots[0]!.layerId : null;
+  };
+  return { parsed, placedByBlock, speakerLayer };
+}
+
+function planScriptPerformanceStyle(
+  project: Project,
+  rawInput: string,
+  options: PlanScriptPerformanceOptions,
+  sharedStaging?: ReturnType<typeof planAutoScenes>,
+): ScriptPerformancePlan {
+  const overrides = options.overrides ?? {};
+  const recipeByName = new Map(Object.entries(overrides.recipeByName ?? {}).map(([name, id]) => [normalizeLookupName(name), id]));
+  const extendShotForPerformance = options.extendShotForPerformance ?? false;
+  const speechPace = options.speechPace ?? 1;
+  const directionStyle = options.direction && resolveDirectorStyle(project, options.direction.styleId);
+  const intent = options.direction?.intent;
+  const preserveDialogueTiming = intent?.preserve?.some(item => item === 'audio' || item === 'dialogue');
+  const beatByOrdinal = new Map((options.direction?.beats ?? []).map(row => [row.ordinal, row]));
+  const createId = options.createId ?? (() => crypto.randomUUID());
+
+  const parsedScenes = parseScriptSceneInput(rawInput, {
+    retainInvalidHeaderDrafts: overrides.retainInvalidHeaderDrafts,
+    ...(options.defaultDurationMs !== undefined ? { defaultDurationMs: options.defaultDurationMs } : {}),
+  });
+  // Stage first: explicit cast remaps must carry the same logical identity
+  // into dialogue reconciliation, audio matching, and the formal actor layer.
+  const scenePlan = sharedStaging ?? options.preparedVoices?.scenes ?? planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
+  const { parsed, placedByBlock, speakerLayer } = resolveStagedSpeakers(project, parsedScenes, scenePlan);
+  const blockByIndex = new Map(parsedScenes.blocks.map(block => [block.index, block]));
 
   // Step 1: Stable draft-row reconciliation (WF-01)
   const parked = (blockIndex: number) => overrides.retainInvalidHeaderDrafts && !placedByBlock.get(blockIndex)?.applicable;
@@ -861,11 +878,9 @@ function planScriptPerformanceStyle(
       if (!match?.ready && !rehearse && (overrides.pendingUnvoiced ? !explicitTiming : !canScheduleUnvoicedDialogue(match))) {
         let formalId: string | null = null;
         if (overrides.pendingUnvoiced) {
-          const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
-          const slots = validSpeakerSlots(line.blockIndex, rawSpeaker).filter(slot => slot.characterId === line.characterId);
           candidate = dialogueService.createMany(candidate, { shotId, pointTimeMs: 0, lines: [{
             text: line.text, speakerType: line.speakerType, characterId: line.characterId,
-            ...(line.characterId ? { speakerLayerId: slots.length === 1 ? slots[0]!.layerId : null } : {}),
+            ...(line.characterId ? { speakerLayerId: speakerLayer(line) } : {}),
           }] });
           formalId = candidate.shots.find(shot => shot.id === shotId)?.dialogues.at(-1)?.id ?? null;
           if (formalId) dialogueIdByDraftRowId[draftRowId] = formalId;
@@ -899,9 +914,7 @@ function planScriptPerformanceStyle(
       const effectiveSpeechPace = clockStyle ? Math.max(0.5, Math.min(2, speechPace * clockStyle.pace)) : speechPace;
       const gapMs = clockStyle ? Math.round(clockStyle.reactionMs / 3) : undefined;
       const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => {
-        const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
-        const slots = validSpeakerSlots(line.blockIndex, rawSpeaker).filter(slot => slot.characterId === line.characterId);
-        const speakerLayerId = slots.length === 1 ? slots[0]!.layerId : null;
+        const speakerLayerId = speakerLayer(line);
         return {
           draftRowId,
           sourceLineNumber: line.sourceLineNumber,
@@ -928,7 +941,7 @@ function planScriptPerformanceStyle(
       });
 
       if (schedulePlan.ready) {
-        const applied = autoSubtitleAudio.apply(candidate, {
+        const applied = options.preparedVoices?.take(candidate, schedulePlan) ?? autoSubtitleAudio.apply(candidate, {
           shotId,
           startMs: 0,
           speechPace: effectiveSpeechPace,

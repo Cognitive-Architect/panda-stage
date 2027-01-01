@@ -196,7 +196,7 @@ export class IncrementalTtsService {
     scope: string, assertAccess: () => void,
     render: (lines: Array<{ text: string; rate: number; pitch: number }>,
       accept: (index: number, wave: Buffer) => Promise<void>) => Promise<void>, owner = sheet.name,
-    publish?: (file: string, wave: Buffer) => Promise<void>) {
+    publish?: (file: string, wave: Buffer, inputIndices: number[]) => Promise<void>) {
     const version = 'sapi-zh-v1-' + release();
     const ordinals = new Map<string, number>();
     const lines: Array<{ text: string; rate: number; pitch: number }> = [];
@@ -213,6 +213,8 @@ export class IncrementalTtsService {
       }
       return ordinal;
     });
+    const inputIndices = lines.map(() => [] as number[]);
+    requestOrdinals.forEach((ordinal, input) => inputIndices[ordinal]!.push(input));
     const files: string[] = [];
     const missing: number[] = [];
     const completed = new Set<number>();
@@ -225,7 +227,7 @@ export class IncrementalTtsService {
       if (cached?.hit && completeWave(cached.bytes)) {
         assertAccess();
         files[index] = path.join(directory, 'reused-' + index + '.wav');
-        if (publish) await publish(files[index]!, cached.bytes);
+        if (publish) await publish(files[index]!, cached.bytes, inputIndices[index]!);
         else await writeFile(files[index]!, cached.bytes, { flag: 'wx' });
         completed.add(index);
       } else {
@@ -244,7 +246,7 @@ export class IncrementalTtsService {
           assertAccess();
           const index = missing[position];
           if (!publish || index === undefined || completed.has(index) || wave.length > 32 * 1024 * 1024 || !completeWave(wave)) return;
-          await publish(files[index]!, wave);
+          await publish(files[index]!, wave, inputIndices[index]!);
           completed.add(index);
           assertAccess();
           await cache?.put(descriptor(keys[index]!), wave).catch(() => undefined);

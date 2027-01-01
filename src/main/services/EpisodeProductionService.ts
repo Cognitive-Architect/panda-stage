@@ -12,7 +12,7 @@ import { copyFile, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
-import { planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
+import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareEpisodeCast } from './EpisodeCompileCast';
 import { parseScriptPerformanceInput } from '../../domain/scene/scriptPerformanceInput';
@@ -322,7 +322,7 @@ async function recoverCompile(destination: string, hash: string, operationId: st
 
 async function prepareLocalVoices(action: CompileSubmission, directory: string, cache: ProductionCacheManager | undefined,
   owner: string, assertAccess: () => void, ledger: OwnedTreeLedger,
-  onReady: (file: string, digest: string, durationMs: number) => Promise<void>) {
+  onReady: (file: string, digest: string, durationMs: number, ordinals: number[]) => Promise<void>) {
   const batch = action.voiceBatch!;
   const script = parseScriptPerformanceInput(action.sheet.shots.map(row => row.script).join('\n---\n'), []);
   const lines = batch.lines.filter(line => !Object.hasOwn(action.recordings, line.ordinal));
@@ -340,7 +340,7 @@ async function prepareLocalVoices(action: CompileSubmission, directory: string, 
       const start = performance.now();
       await renderLocalSpeech(batch.voice, missing, accept, assertAccess);
       localWaitMs = Math.round(performance.now() - start);
-    }, owner, async (file, bytes) => {
+    }, owner, async (file, bytes, inputs) => {
       assertAccess();
       const handle = await open(file, 'wx', 0o600);
       try {
@@ -350,13 +350,13 @@ async function prepareLocalVoices(action: CompileSubmission, directory: string, 
       assertAccess(); ledger.assertFile(file);
       const digest = createHash('sha256').update(bytes).digest('hex');
       versions.set(file, withSelectedSourceDigest(selectedSourceVersion(lstatSync(file, { bigint: true })), digest));
-      await onReady(file, digest, Math.floor(probeWavBytes(bytes).durationSeconds * 1000));
+      await onReady(file, digest, Math.floor(probeWavBytes(bytes).durationSeconds * 1000), inputs.map(i => lines[i]!.ordinal));
     });
   const ready = lines.flatMap((line, i) => result.completed.has(result.requestOrdinals[i]!)
     ? [{ ordinal: line.ordinal, file: result.recordings[i]! }] : []);
   return { ready, versions, receipt: { provider: batch.provider, voice: batch.voice, localWaitMs,
     lines: lines.length, distinct: new Set(result.requestOrdinals).size, cacheMisses: result.requestCount,
-    completedOrdinals: ready.map(row => row.ordinal), externalCalls: 0 } };
+    completedOrdinals: ready.map(row => row.ordinal), externalCalls: 0, externalWaitMs: 0 } };
 }
 
 /** Only a submitted key and the exact imported version can transfer a source
@@ -391,17 +391,16 @@ function bindPreparedMedia(sheet: CompileSubmission['sheet'], prepared: Awaited<
 }
 
 async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'media'>, recordings: string[], audioProbe: AudioMetadataProbe, assertAccess: () => void, assertSourceAccess: (source: string, lexicalOnly: boolean) => void,
-  { assertOwned, ledger, generated, allowInvalidMedia, knownAudioDurationMs, assembly }: {
+  { assertOwned, ledger, allowInvalidMedia, knownAudioDurationMs, assembly }: {
     assertOwned?: () => void;
     ledger?: OwnedTreeLedger;
-    generated?: Awaited<ReturnType<typeof prepareLocalVoices>>;
     allowInvalidMedia?: boolean;
     knownAudioDurationMs?: (sha256: string) => number | undefined;
     assembly?: Awaited<ReturnType<ProjectService['createAt']>>;
   }) {
   assertAccess();
   const inputGuards: (() => void)[] = [];
-  const stagedVersions = new Map(generated?.versions);
+  const stagedVersions = new Map<string, string>();
   const staged: string[] = [];
   const preparedSources = new Map<string, string>();
   for (const source of Object.values(sheet.media)) {
@@ -467,52 +466,66 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
   // Import each generated file only once. Map back by exact retained path,
   // not by the order in which the user sees separate shot/dialogue identities.
   const uniqueRecordings = [...new Set(recordings)];
-  const paths = [...uniqueRecordings, ...staged];
-  const ids: Array<string | undefined> = [];
-  const imports: { sourceName: string; status: string; code: string | null }[] = [];
-  for (let i = 0; i < paths.length; i += 100) {
-    assertImportedRoot(); assertInputs(); assertAccess();
-    const candidates = paths.slice(i, i + 100).map(sourcePath => ({
-      sourcePath, declaredMimeType: declaredMimeTypeForAssetPath(sourcePath) ?? 'application/octet-stream',
-      ...(stagedVersions.has(sourcePath) ? { expectedSourceVersion: stagedVersions.get(sourcePath) } : {}),
-    }));
-    const batch = await importer.importCandidates({ projectRoot: created.projectRoot,
-      project: active.project, baseRevision: active.revision, candidates }, undefined, assertOwned ? 1 : undefined).catch(error => {
-      assertAccess();
-      throw new Error('无法导入已准备的素材。', { cause: error });
-    });
-    assertImportedRoot(); assertAccess();
-    if (batch.results.length !== candidates.length) throw Error('素材导入回执缺少对应输入。');
-    for (const [index, result] of batch.results.entries()) {
-      if (result.inputIndex !== undefined && result.inputIndex !== index) throw Error('素材导入回执与对应输入不匹配。');
-      const id = result.asset?.id ?? result.duplicateOfAssetId;
-      // A formally inspected bad file can remain a named gap in an editable
-      // draft. Never downgrade a changed source, denied access, failed copy,
-      // save failure or unknown ownership to an ordinary missing asset.
-      if (!id && (!allowInvalidMedia || i + index < uniqueRecordings.length || result.status !== 'rejected' ||
-          !['ASSET_IMPORT_INVALID_CONTENT', 'ASSET_IMPORT_DECLARED_TYPE_MISMATCH', 'ASSET_IMPORT_UNSUPPORTED_TYPE'].includes(result.code ?? '')))
-        throw Error('无法导入 ' + result.sourceName);
-      ids.push(id ?? undefined);
-      imports.push({ sourceName: result.sourceName, status: result.status, code: result.code });
-    }
-  }
-  // A large import may exhaust the shared preview probe budget. Finish measuring
-  // those remaining clips before scheduling any dialogue or music.
-  for (const asset of active.project.assets) {
-    if (asset.kind === 'audio' && !asset.durationMs) {
+  const ingest = async (paths: string[], required: number) => {
+    const ids: Array<string | undefined> = [];
+    const imports: { sourceName: string; status: string; code: string | null }[] = [];
+    for (let i = 0; i < paths.length; i += 100) {
+      assertImportedRoot(); assertInputs(); assertAccess();
+      const candidates = paths.slice(i, i + 100).map(sourcePath => ({
+        sourcePath, declaredMimeType: declaredMimeTypeForAssetPath(sourcePath) ?? 'application/octet-stream',
+        ...(stagedVersions.has(sourcePath) ? { expectedSourceVersion: stagedVersions.get(sourcePath) } : {}),
+      }));
+      const batch = await importer.importCandidates({ projectRoot: created.projectRoot,
+        project: active.project, baseRevision: active.revision, candidates }, undefined, assertOwned ? 1 : undefined).catch(error => {
+        assertAccess();
+        throw new Error('无法导入已准备的素材。', { cause: error });
+      });
       assertImportedRoot(); assertAccess();
-      const timing = await audioProbe.probeAudioFile(path.join(created.projectRoot, asset.relativePath), AbortSignal.timeout(30000));
-      assertAccess();
-      asset.durationMs = Math.floor(timing.durationSeconds * 1000);
+      if (batch.results.length !== candidates.length) throw Error('素材导入回执缺少对应输入。');
+      for (const [index, result] of batch.results.entries()) {
+        if (result.inputIndex !== undefined && result.inputIndex !== index) throw Error('素材导入回执与对应输入不匹配。');
+        const id = result.asset?.id ?? result.duplicateOfAssetId;
+        // A formally inspected bad file can remain a named gap in an editable
+        // draft. Never downgrade a changed source, denied access, failed copy,
+        // save failure or unknown ownership to an ordinary missing asset.
+        if (!id && (!allowInvalidMedia || i + index < required || result.status !== 'rejected' ||
+            !['ASSET_IMPORT_INVALID_CONTENT', 'ASSET_IMPORT_DECLARED_TYPE_MISMATCH', 'ASSET_IMPORT_UNSUPPORTED_TYPE'].includes(result.code ?? '')))
+          throw Error('无法导入 ' + result.sourceName);
+        ids.push(id ?? undefined);
+        imports.push({ sourceName: result.sourceName, status: result.status, code: result.code });
+      }
     }
-  }
+    // A large import may exhaust the shared preview probe budget. Finish measuring
+    // those remaining clips before scheduling any dialogue or music.
+    for (const asset of active.project.assets) {
+      if (asset.kind === 'audio' && !asset.durationMs) {
+        assertImportedRoot(); assertAccess();
+        const timing = await audioProbe.probeAudioFile(path.join(created.projectRoot, asset.relativePath), AbortSignal.timeout(30000));
+        assertAccess();
+        asset.durationMs = Math.floor(timing.durationSeconds * 1000);
+      }
+    }
+    return { ids, imports };
+  };
+  const { ids, imports } = await ingest([...uniqueRecordings, ...staged], uniqueRecordings.length);
+  const ingestVoices = async (generated: Awaited<ReturnType<typeof prepareLocalVoices>>) => {
+    const inputs = [...new Set(generated.ready.map(row => row.file))];
+    for (const [file, version] of generated.versions) {
+      stagedVersions.set(file, version);
+      preparedSources.set(file, file);
+    }
+    const priorCount = active.project.assets.length;
+    const result = await ingest(inputs, inputs.length);
+    const byPath = new Map(inputs.map((file, index) => [file, result.ids[index]!]));
+    return { voices: generated.ready.map(row => byPath.get(row.file)!), added: active.project.assets.slice(priorCount) };
+  };
   const media = new Map(Object.keys(sheet.media).flatMap((key, i) => {
     const id = ids[i + uniqueRecordings.length];
     return id ? [[key, id] as const] : [];
   }));
   const voiceIds = new Map(uniqueRecordings.map((file, index) => [file, ids[index]!]));
   const voices = recordings.map(file => voiceIds.get(file)!);
-  return { projectRoot: created.projectRoot, project: active.project, voices, media, imports: imports.slice(uniqueRecordings.length), assertImportedRoot };
+  return { projectRoot: created.projectRoot, project: active.project, voices, media, ingestVoices, imports: imports.slice(uniqueRecordings.length), assertImportedRoot };
 }
 
 export class EpisodeProductionService {
@@ -836,11 +849,9 @@ export class EpisodeProductionService {
         analyzed.set(digest, task);
         await task;
       };
-      const generated = action.voiceBatch ? await prepareLocalVoices(action, staging, this.services.productionCache,
-        cacheOwner(dest, operationId), assertAccess, stageLedger, analyze) : undefined;
       const ingestStart = performance.now();
-      const prepared = await importMedia(staging, { name, media }, generated?.ready.map(row => row.file) ?? [], this.services.audioProbe, assertAccess, assertSource, {
-        assertOwned, ledger: stageLedger, generated, allowInvalidMedia: true,
+      const prepared = await importMedia(staging, { name, media }, [], this.services.audioProbe, assertAccess, assertSource, {
+        assertOwned, ledger: stageLedger, allowInvalidMedia: true,
         knownAudioDurationMs: sha256 => {
           const duration = reuse?.rejected?.preparedMedia.find(item => item.kind === 'audio' && item.sha256 === sha256)?.durationMs;
           if (duration) reused.add(sha256);
@@ -848,7 +859,7 @@ export class EpisodeProductionService {
         },
       });
       assertAccess();
-      const ingestMs = Math.round(performance.now() - ingestStart);
+      let ingestMs = Math.round(performance.now() - ingestStart);
       const cast = action.castSource && await prepareEpisodeCast(action.castSource, sheet, prepared, stageLedger,
         file => {
           assertAccess();
@@ -863,13 +874,35 @@ export class EpisodeProductionService {
         return result.status === 'rejected' ? [{ key, sourceName: result.sourceName, code: result.code! }] : [];
       });
       const audio: Record<number, string | null> = Object.fromEntries([...ordinals].map(ordinal => [ordinal, null]));
-      generated?.ready.forEach(({ ordinal }, index) => { audio[ordinal] = prepared.voices[index]!; });
       for (const [ordinal, key] of Object.entries(recordings)) {
         const asset = prepared.project.assets.find(asset => asset.id === prepared.media.get(key));
         if (!ordinals.has(Number(ordinal))) throw new EpisodeCompileRejected('录音绑定不匹配有效对白或实测音长。');
         if (!asset && failedMedia.some(item => item.key === key)) continue;
         if (asset?.kind !== 'audio' || !asset.durationMs) throw new EpisodeCompileRejected('录音绑定不匹配有效对白或实测音长。');
         audio[Number(ordinal)] = asset.id;
+      }
+      const bound = bindPreparedMedia(cast?.sheet ?? sheet, prepared);
+      // Each callback owns just its completed lines; only the final verified
+      // import can turn temporary audio references into publishable IDs.
+      const streamed = action.voiceBatch ? stageEpisodeVoices(prepared.project, bound, audio) : undefined;
+      let assemblyMs = 0;
+      const generated = action.voiceBatch ? await prepareLocalVoices(action, staging, this.services.productionCache,
+        cacheOwner(dest, operationId), assertAccess, stageLedger, async (file, digest, durationMs, ready) => {
+          await analyze(file, digest, durationMs);
+          assertAccess();
+          const started = performance.now();
+          streamed!.accept(ready, digest, durationMs);
+          assemblyMs += performance.now() - started;
+        }) : undefined;
+      if (generated) {
+        assertAccess();
+        const started = performance.now();
+        const result = await prepared.ingestVoices(generated);
+        assertAccess();
+        prepared.voices = result.voices;
+        prepared.project = { ...prepared.project, assets: [...prepared.project.assets, ...result.added] };
+        generated.ready.forEach(({ ordinal }, index) => { audio[ordinal] = prepared.voices[index]!; });
+        ingestMs += Math.round(performance.now() - started);
       }
       const levels: Record<number, ReturnType<typeof dialogueEnergy>> = {};
       for (const [ordinal, assetId] of Object.entries(audio)) {
@@ -881,7 +914,7 @@ export class EpisodeProductionService {
         if (samples?.length) levels[Number(ordinal)] = samples;
       }
       progress.phase = '排镜';
-      const plan = planMixedEpisodeSheet(prepared.project, bindPreparedMedia(cast?.sheet ?? sheet, prepared), audio, levels);
+      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed);
       const creation = plan.creation;
       if (!creation?.project || !creation.project.shots.length) throw new EpisodeCompileRejected('制作单无法生成合法镜头。');
       if (plan.receipt.shots.some(row => row.materialAuthorization.some(item => item.authorization === 'restricted'))) throw new EpisodeCompileRejected('制作单包含受限素材。');
@@ -912,7 +945,9 @@ export class EpisodeProductionService {
       const delivery = complete ? 'editable-project' : 'editable-project-with-gaps';
       const receipt = { version: 2, hash, operationId, source: sheet.source, projectId: creation.project.id, delivery,
         preparationMs: Math.round(performance.now() - preparationStart), ingestMs,
-        ...(generated && { voiceBatch: generated.receipt }),
+        ...(generated && { voiceBatch: { ...generated.receipt, assemblyWorkMs: Math.round(assemblyMs),
+          earlyShotKeys: streamed!.stagedIds.filter(item => creation.project.shots.some(shot => shot.id === item.shotId &&
+            item.dialogueIds.every(id => shot.dialogues.some(line => line.id === id)))).map(item => item.key) } }),
         audioPreparation: { analysisWorkMs: Math.round(analysisMs),
           analyzedRecordings: (await Promise.all(analyzed.values())).filter(row => row.length).length,
           lines: Object.entries(levels).map(([ordinal, samples]) => ({ ordinal: Number(ordinal),

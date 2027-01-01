@@ -1,3 +1,6 @@
+import { planAutoScenes } from './scenePlanner';
+import { AutoSubtitleAudioService, type ApplyDialogueAudioScheduleResult, type DialogueAudioSchedulePlan } from '../services/AutoSubtitleAudioService';
+import type { AudioAsset } from '../models/asset';
 import { planEpisodeRequirements } from './episodeRequirements';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
@@ -16,7 +19,7 @@ import { isNarratorDialogue } from '../models/dialogue';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { assertShotEditable } from '../models/shotFinal';
 import { applyEpisodePerformance, type SpeechLevels } from './episodePerformance';
-import { planScriptPerformance } from './scriptPerformancePlanner';
+import { planScriptPerformance, resolveStagedSpeakers } from './scriptPerformancePlanner';
 import { parseScriptSceneInput } from './scriptPerformanceInput';
 import { applyGenesisScriptUpdate, captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
 
@@ -226,10 +229,106 @@ export function mixedEpisodeUpdateOperationId(project: Project, sheet: EpisodeCo
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
+/** A private, single-create staging pass. Only ready, independent blocks receive
+ * dialogue. No staged shot is published or written back to a live editor here.
+ * Generated WAVs use provisional IDs until the native batch importer verifies
+ * them; the final schedule and exact recording versions must still agree. */
+export function stageEpisodeVoices(project: Project, sheet: EpisodeCompileMixedSheet,
+  recordings: Readonly<Record<number, string | null>>) {
+  const raw = sheet.shots.map(row => row.script).join('\n---\n');
+  const source = stableReceiptJson(sheet);
+  const input = parseScriptSceneInput(raw);
+  const scenes = planAutoScenes(project, input.blocks, sceneOverrides(sheet));
+  const { parsed, speakerLayer } = resolveStagedSpeakers(project, input, scenes);
+  const service = new AutoSubtitleAudioService();
+  const existing = new Set(project.assets.map(item => item.id));
+  const voices = new Map<number, AudioAsset>();
+  const ready = new Map<string, { shot: Project['shots'][number]; result: Omit<ApplyDialogueAudioScheduleResult, 'project'> }>();
+  const stagedIds: { key: string; shotId: string; dialogueIds: readonly string[] }[] = [];
+  const stage = (index: number) => {
+    const block = parsed.blocks[index];
+    const scene = scenes.blocks[index];
+    const row = sheet.shots[index];
+    const shotId = scene?.createdShotId;
+    if (!row || row.dependsOn?.length || !block?.dialogues.length || !scene || !shotId || !scenes.candidateProject ||
+        ready.has(shotId) || block.dialogues.some(line => line.parseIssue || !voices.has(line.ordinal))) return;
+    const shot = scenes.candidateProject.shots.find(item => item.id === shotId)!;
+    const rows = block.dialogues.map(line => {
+      return { draftRowId: 'mixed-row-' + line.ordinal, sourceLineNumber: line.sourceLineNumber, text: line.text,
+        speakerType: line.speakerType, ...(line.characterId && { characterId: line.characterId,
+          speakerLayerId: speakerLayer(line) }), audioAssetId: voices.get(line.ordinal)!.id };
+    });
+    const extra = new Map(block.dialogues.map(line => voices.get(line.ordinal)!).filter(asset => !existing.has(asset.id))
+      .map(asset => [asset.id, asset]));
+    const base = { ...scenes.candidateProject, shots: [shot], assets: [...project.assets, ...extra.values()] };
+    const input = { shotId, rows, startMs: 0 };
+    const schedule = service.plan(base, input);
+    if (!schedule.ready) return;
+    const { project: assembled, ...result } = service.apply(base, { ...input,
+      ...(schedule.needsShotExtension && { extendShotToMs: schedule.extensionToMs! }) });
+    ready.set(shotId, { result, shot: assembled.shots[0]! });
+    stagedIds.push({ key: row.key, shotId, dialogueIds: result.dialogueIds });
+  };
+  for (const line of parsed.dialogues) {
+    const asset = project.assets.find(asset => asset.id === recordings[line.ordinal]);
+    if (asset?.kind === 'audio') voices.set(line.ordinal, asset);
+  }
+  parsed.blocks.forEach((_, i) => stage(i));
+  return {
+    stagedIds,
+    accept(ordinals: number[], digest: string, durationMs: number) {
+      if (durationMs <= 0) return;
+      const id = crypto.randomUUID();
+      const asset: AudioAsset = { id, name: id, relativePath: 'assets/' + id + '.wav', kind: 'audio',
+        mimeType: 'audio/wav', durationMs, sha256: digest };
+      for (const ordinal of ordinals) {
+        const line = parsed.dialogues[ordinal - 1];
+        if (line?.ordinal !== ordinal) continue;
+        voices.set(ordinal, asset);
+        stage(line.blockIndex - 1);
+      }
+    },
+    finish(current: Project, request: EpisodeCompileMixedSheet, audio: Readonly<Record<number, string | null>>) {
+      if (request !== sheet || stableReceiptJson(request) !== source || current.id !== project.id || current.assets.length < project.assets.length ||
+          !project.assets.every((item, i) => current.assets[i] === item) ||
+          current.assets.slice(project.assets.length).some(item => item.kind !== 'audio') ||
+          Object.entries(project).some(([key, value]) => key !== 'assets' && current[key as keyof Project] !== value)) return;
+      const verified = new Map<string, AudioAsset>();
+      for (const [ordinal, voice] of voices) {
+        const actual = current.assets.find(item => item.id === audio[ordinal]);
+        if (actual?.kind !== 'audio' || !voice.sha256 || actual.sha256 !== voice.sha256 || actual.durationMs !== voice.durationMs ||
+            (verified.has(voice.id) && verified.get(voice.id)?.id !== actual.id)) continue;
+        verified.set(voice.id, actual);
+      }
+      return {
+        scenes: { ...scenes, baseProject: current, candidateProject: scenes.candidateProject &&
+          validateProjectEdit(current, { ...scenes.candidateProject, assets: current.assets }) },
+        take(candidate: Project, plan: DialogueAudioSchedulePlan) {
+          const staged = ready.get(plan.shotId);
+          if (!staged || !areJsonValuesEqual(plan, { ...staged.result.plan, rows: staged.result.plan.rows.map(row => ({
+            ...row, audioAssetId: row.audioAssetId && verified.get(row.audioAssetId)?.id,
+          })) })) return;
+          const shot = { ...staged.shot, audioClips: staged.shot.audioClips.map(clip => {
+            const asset = verified.get(clip.assetId);
+            return asset && staged.result.audioClipIds.includes(clip.id) ? { ...clip, assetId: asset.id, name: asset.name } : clip;
+          }) };
+          return { ...staged.result, plan, project: validateProjectEdit(candidate, { ...candidate,
+            shots: candidate.shots.map(item => item.id === shot.id ? shot : item) }) };
+        },
+      };
+    },
+  };
+}
+
+function sceneOverrides(sheet: EpisodeCompileMixedSheet) {
+  return Object.fromEntries(sheet.shots.flatMap((row, index) => row.scene ? [[index + 1, row.scene]] : []));
+}
+
 /** Compose the same in-memory native scene/source planner without committing its candidate.
  * Planned new identities are provisional: do not report random scratch IDs as formal IDs. */
 export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet,
-  creationAudio?: Readonly<Record<number, string | null>>, speechLevels?: SpeechLevels) {
+  creationAudio?: Readonly<Record<number, string | null>>, speechLevels?: SpeechLevels,
+  streamed?: ReturnType<typeof stageEpisodeVoices>) {
   const problems: { shotKey?: string; message: string }[] = [];
   const rows = sheet.shots.map(row => {
     const parsed = parseScriptSceneInput(row.script);
@@ -271,11 +370,12 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   let draftRowNumber = 0;
   const plan = !problems.length ? planScriptPerformance(update ? genesisScriptUpdateCandidateBase(project) : project,
     sheet.shots.map(row => row.script).join('\n---\n'), {
+    preparedVoices: !update && creationAudio ? streamed?.finish(project, sheet, creationAudio) : undefined,
     bindSpeakerInstances: true, createDraftRowId: () => 'mixed-row-' + ++draftRowNumber,
     speechPace: source?.speechPace,
     direction: genesisUsesDirectorBaseline(project, source) ? undefined : source?.direction,
     inheritDirectorPreferences: !update,
-    overrides: { scene: Object.fromEntries(sheet.shots.flatMap((row, index) => row.scene ? [[index + 1, row.scene]] : [])),
+    overrides: { scene: sceneOverrides(sheet),
       ...(creationAudio && !update ? { pendingUnvoiced: sheet.productionMode === 'draft',
         rehearseUnvoicedBlocks: sheet.productionMode === 'draft' ? sheet.shots.flatMap((row, i) =>
           (!row.performance?.mode || row.performance.mode === 'ordinary') ? [i + 1] : []) : [],
