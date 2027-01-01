@@ -977,6 +977,22 @@ describe('Shot thumbnail composite rendering (Issue #608)', () => {
     }
   });
 
+  it('keeps a full episode warm but evicts older thumbnail revisions', async () => {
+    const project = makeCompositeProject();
+    const shot = project.shots[0]!;
+    const canvases = installBrowser(async (assetId: string) => readyThumbnail(assetId));
+    const render = (offset: number) => requestShotThumbnail({
+      projectRoot: 'D:/issue2659-revisions', project,
+      shot: { ...shot, layers: shot.layers.map(layer => ({ ...layer, x: layer.x + offset })) },
+    });
+    for (let i = 0; i < 65; i++) expect((await render(i)).status).toBe('ready');
+    const drawn = canvases.length;
+    await render(15);
+    expect(canvases).toHaveLength(drawn);
+    await render(0);
+    expect(canvases.length).toBeGreaterThan(drawn);
+  });
+
   it('deduplicates simultaneous Shot previews, reuses a ready Body across changed pixels, and isolates project roots', async () => {
     const project = makeCompositeProject();
     const shot = project.shots[0]!;
