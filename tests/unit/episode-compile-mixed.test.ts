@@ -514,10 +514,15 @@ it('recognizes both appearances, and reports a later manual reorder even when th
   expect(store.getSnapshot()).toBe(manual.before);
 });
 
-it('keeps an independent draft edit when the selected cut order is stale', () => {
-  const { run, input, first, middle, last, before } = repeatedShotUpdate();
-  const update = { ...input, shots: [input.shots[0], { ...input.shots[1], script: '镜头：新乙\n时长：2000ms' }],
-    moveOccurrence: { ...input.moveOccurrence, expectedOrder: [middle.id, first.id, last.id] } };
+it.each(['stale order', 'missing cut', 'shared edit'])('keeps an independent draft edit despite %s', reason => {
+  const { input, first, middle, last, before: initial, sequence } = repeatedShotUpdate();
+  const { before, run } = setup(reason === 'missing cut' ? {
+    ...initial.project, editorialSequences: [{ ...sequence, occurrences: [first, middle] }],
+  } : initial.project);
+  const a = reason === 'shared edit' ? { ...input.shots[0], script: '镜头：改甲\n时长：2000ms' } : input.shots[0];
+  const update = { ...input, shots: [a, { ...input.shots[1], script: '镜头：新乙\n时长：2000ms' }],
+    moveOccurrence: reason === 'stale order' ? { ...input.moveOccurrence, expectedOrder: [middle.id, first.id, last.id] }
+      : input.moveOccurrence };
   expect(run(update, 'apply')).toMatchObject({ ok: false });
   expect(store.getSnapshot()).toBe(before);
   const draft = { ...update, productionMode: 'draft' };
@@ -526,6 +531,7 @@ it('keeps an independent draft edit when the selected cut order is stale', () =>
   const after = store.getSnapshot()!;
   expect(after.project.editorialSequences).toEqual(before.project.editorialSequences);
   expect(after.project.shots[0]).toEqual(before.project.shots[0]);
+  expect(after.project.genesisScriptSources![0]!.shots[0]).toEqual(before.project.genesisScriptSources![0]!.shots[0]);
   expect(after.project.shots[1]?.name).toBe('新乙');
   expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false,
     currentPlan: { occurrenceMove: { status: 'conflict' } } } });
@@ -696,7 +702,8 @@ it('adopts whole shot additions and explicit clean removals together with a dura
   });
   expect(result).toMatchObject({ ok: true, data: { status: 'applied', impact: { writtenShots: 2 },
     createdShots: [{ key: 'newShot', shotId: added.id }], removedShotIds: [drop.id] } });
-  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false } });
+  expect(run(request, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false,
+    currentPlan: { complete: true, problems: [] } } });
   expect(store.getSnapshot()).toBe(saved);
   expect(store.undo()).toBe(true);
   expect(store.getSnapshot()!.project).toEqual(current);

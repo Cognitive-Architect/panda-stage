@@ -284,6 +284,17 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const mapped = plan?.blocks.length === sheet.shots.length ? plan : undefined;
   if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
   let updatePlan: EpisodeUpdatePlan | undefined;
+  const planUpdate = (selected = update?.selected) => {
+    if (!update || !mapped) return;
+    try {
+      return planGenesisScriptUpdate(project, mapped, {
+        ...update, selected, blocks: Object.fromEntries(sheet.shots.map((row, i) => [String(i + 1), row.targetShotId ?? null])),
+        revisionKey: JSON.stringify([sheet.source, mapped.rawInput]),
+      });
+    } catch (error) {
+      problems.push({ message: error instanceof Error ? error.message : '来源更新计划失败。' });
+    }
+  };
   let addsToExistingShot = false;
   if (mapped && update && !problems.length) {
     const missing = mapped.dialogues.filter(row => !Object.hasOwn(update.dialogues ?? {}, String(row.ordinal)) &&
@@ -312,22 +323,14 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
           update.dialogues?.[row.draftRowId] !== update.dialogues?.[String(row.ordinal)])
         problems.push({ shotKey: rows[row.blockIndex - 1]?.key, message: '对白映射冲突：' + row.draftRowId });
     }
-    if (!problems.length) {
-      try {
-        updatePlan = planGenesisScriptUpdate(project, mapped, {
-          ...update, blocks: Object.fromEntries(sheet.shots.map((row, i) => [String(i + 1), row.targetShotId ?? null])),
-          revisionKey: JSON.stringify([sheet.source, mapped.rawInput]),
-        });
-      } catch (error) {
-        problems.push({ message: error instanceof Error ? error.message : '来源更新计划失败。' });
-      }
-    }
+    if (!problems.length) updatePlan = planUpdate();
   }
   const summarizeMatch = (match: { queryName: string | null; status: string; selectedRef: unknown }) =>
     ({ requested: match.queryName, status: match.status, selected: match.selectedRef });
   const nativeShotRow = (index: number) => shotRow(updatePlan, index);
   if (source && updatePlan) {
     for (const [index, id] of (update?.removals ?? []).entries()) {
+      if (replay && !source.shots.some(row => row.shotId === id) && !project.shots.some(shot => shot.id === id)) continue;
       if (!updatePlan.rows.some(row => row.kind === 'shot' && row.key === 'remove:' + id && row.shotId === id))
         problems.push({ message: '撤镜清单第 ' + (index + 1) + ' 项找不到对应的来源镜头，请核对编号。' });
     }
@@ -517,18 +520,32 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     !!updatePlan?.rows.some(row => row.status === 'retained' || row.status === 'remove-candidate');
   const contentComplete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
     (!update || !!updatePlan && !updatePlan.hasIssues) && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
-  const edits = !problems.length && !addsToExistingShot && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
+  const requestedMove = sheet.moveOccurrence;
+  let edits = !problems.length && !addsToExistingShot && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
     !shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
-      row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
-      row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
+      row.references.some(ref => {
+        // A removed cut is a conflict for this move, not a missing resource
+        // for a different shot. Other unresolved references still block.
+        if (ref.kind === 'occurrence' && ref.status === 'missing' && requestedMove?.shotKey === row.key &&
+            requestedMove.referenceKey === ref.key) return false;
+        return ref.status !== 'resolved' || ref.binding !== 'candidate-bound';
+      }) || row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
   const move = planOccurrenceMove(sheet, edits, replay);
-  const moveTarget = sheet.shots.find(row => row.key === sheet.moveOccurrence?.shotKey)?.targetShotId;
-  const independent = sheet.productionMode === 'draft' && edits?.changedShotIds.length && moveTarget &&
-    !edits.changedShotIds.includes(moveTarget);
   const appliedMove = move && 'project' in move ? move : undefined;
-  const localUpdate = edits && (!move || appliedMove || independent) ? {
-    ...edits, project: appliedMove?.project ?? edits.project, movedOccurrence: appliedMove?.position,
-  } : undefined;
+  if (move && !appliedMove) {
+    const target = sheet.shots.find(row => row.key === requestedMove?.shotKey)?.targetShotId;
+    const independent = edits?.changedShotIds.some(id => id !== target);
+    edits = undefined;
+    if (sheet.productionMode === 'draft' && independent && target && updatePlan && update) {
+      // Let the source planner omit the entire conflicting shot, including
+      // its confirmation receipts, rather than copying a subset of fields.
+      const selected = updatePlan.rows.filter(row => row.shotId !== target &&
+        (!update.selected || update.selected.includes(row.key))).map(row => row.key);
+      const partial = localUpdateScope(project, { ...sheet, update: { ...update, selected } }, planUpdate(selected));
+      if (partial?.changedShotIds.length && !partial.changedShotIds.includes(target)) edits = partial;
+    }
+  }
+  const localUpdate = edits && { ...edits, project: appliedMove?.project ?? edits.project, movedOccurrence: appliedMove?.position };
   if (localUpdate && updatePlan) {
     const accepted = new Map(localUpdate.createdShots.map(row => [row.shotId, row.key]));
     for (const row of sheet.shots) if (row.targetShotId && (localUpdate.changedShotIds.includes(row.targetShotId) ||
