@@ -1255,7 +1255,7 @@ async function runStoryboard(descriptor, input, folder) {
   return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count,
     ...(batch || qaByShot ? { reusedShots, repeatFetchCount: batch?.repeatFetchCount ?? repeatFetchCount,
       ...(batch && { capturedCount: batch.capturedCount, engineOverviewMs: batch.overviewReadyMs, reviewParamsPath }),
-      overviewReadyMs: batch?.overviewReadyMs ?? Math.round(performance.now() - started),
+      overviewReadyMs: batch ? batch.overviewReadyMs : Math.round(performance.now() - started),
       fullReviewMs: batch?.fullReviewMs ?? null, aiObservationCount: batch?.aiObservationCount ?? 0,
       pendingShots: shots.filter(shot => shot.status !== 'review-reuse' && (!batch || shot.status !== 'completed' || shot.qa?.pendingCount)).map(shot => shot.shotId) } : {}),
     allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };

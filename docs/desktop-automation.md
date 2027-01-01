@@ -199,7 +199,7 @@ F01.1 的冷启动请先用无已打开 Panda Stage 会话的 Windows 测试账�
 
 音效和配乐要求的 `edit.mediaKey` 可点名 `action.media` 的导入短键，已打开工程则沿用本镜 `references` 中已核对的素材短键。须同时匹配 `edit.sha256` 与使用授权。省略短键时只能选中唯一匹配的录音。同版多来源时，按版本在原素材清单或严格单的 `preparedMedia` 中选择短键。
 
-严格单因缺项停止且暂存清理完成后，可按原编号取回 `failed`、`gaps` 和 `preparedMedia`。整镜冲突记在 `gaps.shotIssues`，逐项冲突在 `gaps.requirements` 标明镜头、要求短键和原因。演员库同名动作可用 `sourceActionIds` 中的源编号重提，草稿的 `issues[].requirements[].candidates` 另列本工程编号。整单缺项在 `gaps.unverifiedAuthorizationRefs` 和 `gaps.pendingDeliveryChecks` 分别列出未核授权及未执行交付检查在原单中的序号，均从 1 开始。准备记录只保留已导入素材的短键、类型、版本和已测音长，不保留临时资产编号。原号重交仍返回这次结果。补齐后用新编号，在 `action.reusePreparationOperationId` 指明原编号。须有原目标的读取权限并重新提供授权源文件。新单仍核对实读版本，只有内容相同且需要再次探测的录音才能沿用原音长，交付回执对应项以 `durationSourceOperationId` 标明。换录会重新测量，PCM 沿用本次文件实读时长。未确认结果、已取消和已交付的任务均不能用作这类准备记录。
+严格单因缺项停止且暂存清理完成后，可按原编号取回 `failed`、`gaps` 和 `preparedMedia`。整镜冲突记在 `gaps.shotIssues`，逐项冲突在 `gaps.requirements` 标明镜头、要求短键和原因。演员库同名动作可用 `sourceActionIds` 中的源编号重提，草稿的 `issues[].requirements[].candidates` 另列本工程编号。整单缺项在 `gaps.unverifiedAuthorizationRefs` 和 `gaps.pendingDeliveryChecks` 分别列出未核授权及未执行交付检查在原单中的序号，均从 1 开始。准备记录只保留已导入素材的短键、类型、版本和已测音长，不保留临时资产编号。如果逐项明细超过恢复记录容量，仍保留准备记录、全部受影响镜号及能放下的明细，`gaps.omittedDetails` 给出省略条数。原号重交仍返回这次结果。补齐后用新编号，在 `action.reusePreparationOperationId` 指明原编号。须有原目标的读取权限并重新提供授权源文件。新单仍核对实读版本，只有内容相同且需要再次探测的录音才能沿用原音长，交付回执对应项以 `durationSourceOperationId` 标明。换录会重新测量，PCM 沿用本次文件实读时长。未确认结果、已取消和已交付的任务均不能用作这类准备记录。
 
 `media` 和 `recordings` 各支持最多 512 项，退回时可保留全部 512 条准备记录。表演无法执行或说话人缺件时，`gaps.shotKeys` 标出受影响的镜头。草稿的 `issues` 按镜头列出表演编号与状态。说话人未能出场的录音仍是独立素材，不自动移给下一句。实际排入的每句都要核对录音绑定，查询或取消时读取回执都需要当前读取权限。
 

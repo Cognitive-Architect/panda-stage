@@ -863,6 +863,17 @@ it('recovers a full 512-source preparation at the same limit used for submission
     await store.retainRejected(operationId, hash, output, { preparedMedia, gaps: { missingRecordings: [], shotKeys: ['first'] } });
     const reopened = await createProductionRecoveryStore(root).episodeCompile.read(operationId);
     expect(reopened?.rejected?.preparedMedia).toEqual(preparedMedia);
+    const longId = randomUUID();
+    await store.reserve({ version: 1, operationId: longId, hash, destination: output, kind: 'compile' });
+    const shotKeys = Array.from({ length: 31 }, (_, i) => ('s' + i).padEnd(64, 'a'));
+    const requirements = shotKeys.flatMap(shotKey => Array.from({ length: 128 }, (_, i) =>
+      ({ shotKey, key: 'r' + i, message: '需指定结构化 edit；已保留原文。' })));
+    await store.retainRejected(longId, hash, output, { preparedMedia, gaps: { missingRecordings: [], shotKeys, requirements } });
+    const retained = (await createProductionRecoveryStore(root).episodeCompile.read(longId))!.rejected!;
+    expect(retained.preparedMedia).toEqual(preparedMedia);
+    expect(retained.gaps.shotKeys).toEqual(shotKeys);
+    expect(retained.gaps.requirements?.[0]).toEqual(requirements[0]);
+    expect(retained.gaps.omittedDetails! + retained.gaps.requirements!.length).toBe(requirements.length);
   });
 });
 

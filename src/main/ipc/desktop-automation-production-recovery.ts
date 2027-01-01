@@ -91,6 +91,7 @@ const rejectedPreparation = z.strictObject({
     durationMs: z.int().positive().optional(),
   })).max(MAX_EPISODE_PREPARATION_ITEMS),
   gaps: z.strictObject({
+    omittedDetails: z.int().positive().optional(),
     requirements: z.array(EpisodeRequirementGapSchema).optional(), shotIssues: z.array(EpisodeShotGapSchema).optional(),
     missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string().max(64)),
     unverifiedAuthorizationRefs: z.array(z.int().min(1).max(128)).max(128).optional(),
@@ -157,7 +158,23 @@ export function createProductionRecoveryStore(userData: string) {
         if (!prior || prior.kind === 'legacy' || prior.operationId !== operationId || prior.hash !== hash ||
             prior.destination !== destination || prior.projectId || prior.cancelled || prior.rejected)
           throw Error('Episode compile checkpoint identity mismatch.');
-        await writeDurableJsonFile(episodeCompileCheckpointSchema.parse({ ...prior, rejected }), {
+        const record = episodeCompileCheckpointSchema.parse({ ...prior, rejected });
+        // Expanded diagnostics can outgrow the submitted sheet. Preserve the source
+        // versions and affected shots even when only a prefix of details will fit.
+        const gaps = record.rejected!.gaps;
+        const size = () => Buffer.byteLength(JSON.stringify(record)) + 1;
+        if (size() > maxBytes) {
+          const count = () => (gaps.requirements?.length ?? 0) + (gaps.shotIssues?.length ?? 0);
+          gaps.omittedDetails = count();
+          let excess = size() - maxBytes;
+          for (const list of [gaps.shotIssues, gaps.requirements]) {
+            while (list?.length && excess > 0) {
+              excess -= Buffer.byteLength(JSON.stringify(list.pop())) + (list.length ? 1 : 0);
+            }
+          }
+          gaps.omittedDetails -= count();
+        }
+        await writeDurableJsonFile(record, {
           targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp', maxBytes, label: 'Episode compile checkpoint' });
       });
     },

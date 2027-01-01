@@ -2622,7 +2622,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       let overviewPngBase64: string | undefined;
       const failures = new Map<string, string>();
       const originals = new Map<string, { jobId: string; sha256: string }>();
-      const localReviewSlots = new Set(slots.filter(slot => slot.qa?.verifyOriginal).map(slot => slot.target.slotId));
+      const localReviewSlots = new Set(rows.filter(row => row.qa?.verifyOriginal).map(row => row.shotId));
       const setupMs = performance.now() - started;
       const report = await delta.runBatch({
         localReviewSlots,

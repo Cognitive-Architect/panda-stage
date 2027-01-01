@@ -367,6 +367,7 @@ describe('formal desktop frame observation', () => {
       const original = renderer.renderFrame.bind(renderer);
       renderer.renderFrame = async input => {
         const frame = await original(input);
+        if (frame.width !== 96 || frame.height !== 54) return frame;
         return { ...frame, pngBytes: new Uint8Array(encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4).fill(255) })) };
       };
       const rows = shots.map(({ id }) => ({ shotId: id, frameIndex: project.fps,
@@ -416,6 +417,11 @@ describe('formal desktop frame observation', () => {
       expect((shortened.shots as Receipt[])[2]).toMatchObject({ frameIndex: project.fps, status: 'pending', frames: [], qa: { keys: [] } });
       expect(shortened.overviewPngBase64).toBeTruthy();
       expect(renders).toHaveLength(8);
+      rows[0]!.qa.verifyOriginal = true;
+      rows[2]!.qa.verifyOriginal = true;
+      const partial = data(await run(10));
+      expect(partial.fullReviewMs).toBeNull();
+      expect((partial.shots as Receipt[])[0]!.qa).toHaveProperty('originalEvidence.jobId');
       epoch = 'renderer-2';
       renderer.renderFrame = async input => { replaceSnapshot(project); return original(input); };
       expect(await run(10)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
