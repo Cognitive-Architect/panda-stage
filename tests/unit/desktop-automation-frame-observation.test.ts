@@ -279,6 +279,25 @@ describe('formal desktop frame observation', () => {
     }, false, false, undefined, undefined, project, false, () => epoch);
   });
 
+  it('rechecks only the affected frames when a dialogue overlap exception is withdrawn', async () => {
+    await fixture(async ({ request }) => {
+      const project = buildProject();
+      const shot = project.shots[0]!;
+      const common = { speakerType: 'narrator' as const, subtitleStyleId: project.subtitleStyles[0]!.id };
+      shot.dialogues = [
+        { ...common, id: randomUUID(), startMs: 100, endMs: 1500, text: '第一句' },
+        { ...common, id: randomUUID(), startMs: 1000, endMs: 1700, text: '接话' },
+      ];
+      const timesMs = [42, 1251, 1500];
+      const plan = (qa?: DesktopFrameObservationCommand['qa']) => planStoryboardQa(project, {
+        ...request, shotId: shot.id, samples: { kind: 'times', timesMs }, qa,
+      }, timesMs, 'same-scope');
+      const accepted = plan({ exceptions: [{ id: randomUUID(), issueCode: 'dialogue-overlap', directorApproved: true,
+        reason: 'Intentional interruption', shotId: shot.id, inputFingerprint: plan().inputFingerprint }] });
+      expect(plan({ reviewedKeys: accepted.keys }).pendingTimesMs).toEqual([1251]);
+    });
+  });
+
   it('keeps shot exceptions and reviewed frames across shorter retries and unrelated imports', async () => {
     await fixture(async ({ request }) => {
       const source = buildProject();

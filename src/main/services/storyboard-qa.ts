@@ -27,7 +27,10 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
     return { ...span, ...(result.matched && { exceptionId: result.exception.id }) };
   });
   // Merged span endpoints and order depend on the other requested frames.
-  const exceptionKey = (time: number) => hash(issues.filter(issue => issue.sampleTimesMs.includes(time))
+  const exceptionKey = (time: number) => hash(issues.filter(issue =>
+    issue.code === 'dialogue-overlap' || issue.code === 'dialogue-out-of-shot' || issue.code === 'audio-out-of-shot'
+      ? issue.fromMs <= time && time < issue.toMs
+      : issue.sampleTimesMs.includes(time))
     .map(issue => JSON.stringify([issue.code, issue.layerIds, issue.exceptionId])).sort());
   const reviewed = new Set(cmd.qa?.reviewedKeys);
   const targets = report.samples.map(sample => ({
