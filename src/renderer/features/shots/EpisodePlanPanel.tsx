@@ -102,6 +102,12 @@ function PlanDetails({ plan, project }: { plan: EpisodePlanReceipt; project: Pro
     {open && <div className="episode-plan-body" role="region" aria-label="逐镜计划" tabIndex={0}>
       <div>{plan.source.key} · {plan.source.version} · {plan.operation === 'create' ? '新建' : '更新'} · {plan.productionMode === 'strict' ? '严格' : '草稿'}</div>
       <div>拟新增 {plan.impact.candidateNewShots} 镜 · 涉及原镜 {plan.impact.existingTargets} 个</div>
+      {!!plan.impact.affectedOccurrences.length && project.editorialSequences?.map(sequence => {
+        const affected = new Set(plan.impact.affectedOccurrences.filter(cut => cut.sequenceId === sequence.id)
+          .map(cut => cut.occurrenceId));
+        const positions = sequence.occurrences.flatMap((cut, index) => affected.has(cut.id) ? [index + 1] : []);
+        return positions.length ? <div key={sequence.id}>{sequence.name} · 影响第 {positions.join('、')} 处</div> : null;
+      })}
       {order?.status === 'move' && <div>原镜调序 · {order.keys.map(shotName).join('、')}</div>}
       {order?.status === 'conflict' && <div className="episode-plan-note">{order.message}</div>}
       {order?.status === 'unavailable' && <div className="episode-plan-note">原镜调序待核对</div>}

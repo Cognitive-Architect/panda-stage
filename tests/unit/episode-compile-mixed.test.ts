@@ -491,10 +491,45 @@ it('moves only a named repeated occurrence, keeping the shared shot and its othe
   const saved = store.getSnapshot()!;
   expect(saved.project.shots).toEqual(before.project.shots);
   expect(saved.project.editorialSequences![0]!.occurrences).toEqual([first, last, middle]);
-  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false } });
+  expect(saved.project.genesisScriptSources![0]!.shots[0]!.episodeBinding).toMatchObject({ shotKey: 'a' });
+  expect(run(input, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false,
+    currentPlan: { complete: true, occurrenceMove: { status: 'unchanged' } } } });
   expect(store.getSnapshot()).toBe(saved);
   expect(store.undo()).toBe(true);
   expect(store.getSnapshot()!.project).toEqual(before.project);
+});
+
+it('recognizes both appearances, and reports a later manual reorder even when the target pair stays together', () => {
+  const { run, input, first, middle, last, sequence } = repeatedShotUpdate();
+  const a = input.shots[0]!;
+  const move = { ...input, shots: [{ ...a, references: [
+    { ...a.references![0], key: 'original', id: first.id }, ...a.references!,
+  ] }, input.shots[1]] };
+  expect(run(move, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', complete: true } });
+  const current = store.getSnapshot()!.project;
+  expect(current.editorialSequences![0]!.occurrences).toEqual([first, last, middle]);
+  const manual = setup({ ...current, editorialSequences: [{ ...sequence, occurrences: [last, middle, first] }] });
+  expect(manual.run(move, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false,
+    currentPlan: { complete: false, occurrenceMove: { status: 'conflict' } } } });
+  expect(store.getSnapshot()).toBe(manual.before);
+});
+
+it('keeps an independent draft edit when the selected cut order is stale', () => {
+  const { run, input, first, middle, last, before } = repeatedShotUpdate();
+  const update = { ...input, shots: [input.shots[0], { ...input.shots[1], script: '镜头：新乙\n时长：2000ms' }],
+    moveOccurrence: { ...input.moveOccurrence, expectedOrder: [middle.id, first.id, last.id] } };
+  expect(run(update, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+  const draft = { ...update, productionMode: 'draft' };
+  expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', complete: false,
+    occurrenceMove: { status: 'conflict' }, changedShotIds: [middle.shotId] } });
+  const after = store.getSnapshot()!;
+  expect(after.project.editorialSequences).toEqual(before.project.editorialSequences);
+  expect(after.project.shots[0]).toEqual(before.project.shots[0]);
+  expect(after.project.shots[1]?.name).toBe('新乙');
+  expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false,
+    currentPlan: { occurrenceMove: { status: 'conflict' } } } });
+  expect(store.getSnapshot()).toBe(after);
 });
 
 it('keeps an early voice intact when moving the repeated occurrence would cut its first 400ms', () => {
@@ -582,6 +617,13 @@ it('moves only the requested slots without reordering or claiming content edits 
   const updated = store.getSnapshot()!.project;
   expect(updated.shots).toEqual([c, b, a]);
   expect(updated.editorialSequences).toEqual([sequence]);
+  const reopened = setup(ProjectSchema.parse(JSON.parse(JSON.stringify(updated))));
+  const source = updated.genesisScriptSources![0]!;
+  expect(source.shots.map(row => row.episodeBinding?.shotKey)).toEqual(['c', undefined, 'a']);
+  const reassigned = { ...input, expectedSourceOperationId: source.lastOperationId,
+    shots: input.shots.map(row => ({ ...row, key: row.key === 'a' ? 'renamed' : row.key })) };
+  expect(reopened.run(reassigned)).toMatchObject({ ok: true, data: { complete: false, executionSupported: false,
+    problems: [expect.objectContaining({ shotKey: 'renamed' })] } });
 });
 
 it('retains a director reorder when the submission asks for a different order and adopts independent titles only', () => {
@@ -693,6 +735,15 @@ it('never removes a shot claimed by a conflicting remap of the accepted version'
   expect(store.getSnapshot()).toBe(accepted);
 });
 
+it('does not mark an unknown removal as a complete strict plan', () => {
+  const { run, input, before } = repeatedShotUpdate();
+  const request = { ...input, update: { ...input.update, removals: [crypto.randomUUID()] } };
+  expect(run(request)).toMatchObject({ ok: true, data: { executionSupported: false, complete: false,
+    strictReady: false, problems: [expect.objectContaining({ message: expect.stringContaining('撤镜') })] } });
+  expect(run(request, 'apply')).toMatchObject({ ok: false });
+  expect(store.getSnapshot()).toBe(before);
+});
+
 it('protects hand-edited shots and rejects deletions outside the exact source or also targeted for editing', () => {
   const { current, keep, drop, before, run, request } = structuralUpdate(true);
   const rename = { ...request, shots: [{ ...request.shots[0], script: '镜头：改甲\n时长：2000ms' }] };
@@ -799,9 +850,11 @@ it('updates only existing unrecorded mapped dialogue text on the source and repo
     update: { sourceId: source.id, dialogues: { 1: line.id } }, deliveryChecks: [], shots: [
       { key: 'opening', fidelity: 'script-cast', targetShotId: shot.id, script: raw.replace('原句。', '改句。') },
     ] };
-  expect(run(update)).toMatchObject({ ok: true, data: { executionSupported: true, changed: false } });
+  const affectedOccurrences = occurrences.map(row => ({ sequenceId, occurrenceId: row.id, shotId: shot.id }));
+  expect(run(update)).toMatchObject({ ok: true, data: { executionSupported: true, changed: false,
+    impact: { writtenShots: 0, affectedOccurrences } } });
   expect(run(update, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', impact: { writtenShots: 1,
-    affectedOccurrences: occurrences.map(row => ({ sequenceId, occurrenceId: row.id, shotId: shot.id })) } } });
+    affectedOccurrences } } });
   const after = store.getSnapshot()!;
   expect(after.project.shots[0]).toEqual({ ...shot, dialogues: [{ ...line, text: '改句。' }] });
   expect(after.project.editorialSequences).toEqual(before.project.editorialSequences);

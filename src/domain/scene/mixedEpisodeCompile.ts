@@ -19,6 +19,11 @@ import { parseScriptSceneInput } from './scriptPerformanceInput';
 import { applyGenesisScriptUpdate, captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
 
 type SheetRow = EpisodeCompileMixedSheet['shots'][number];
+type EpisodeUpdatePlan = ReturnType<typeof planGenesisScriptUpdate>;
+
+function shotRow(plan: EpisodeUpdatePlan | undefined, index: number) {
+  return plan?.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+}
 
 function rememberEpisodeKeys(project: Project, sourceId: string, sheet: EpisodeCompileMixedSheet,
   accepted: ReadonlyMap<string, string>): Project {
@@ -90,22 +95,15 @@ function referenceStatus(project: Project, ref: NonNullable<SheetRow['references
 /** This lane cannot materialize files. Whole shots come from the native
  * source planner, and must use only resources already in the project. */
 function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
-  plan: ReturnType<typeof planGenesisScriptUpdate> | undefined) {
+  plan: EpisodeUpdatePlan | undefined) {
   if (!plan || !sheet.update || sheet.update.scope || sheet.update.sourceRevision) return undefined;
-  const removals = sheet.update.removals ?? [];
-  if (removals.some(id =>
-    !plan.rows.some(row => row.kind === 'shot' && row.key === 'remove:' + id && row.shotId === id))) return undefined;
   const removedShotIds = plan.rows.flatMap(row => row.kind === 'shot' && row.status === 'remove' && row.shotId ? [row.shotId] : []);
   const createdShots = sheet.shots.flatMap((row, index) => {
     if (row.targetShotId !== null) return [];
-    const entry = plan.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+    const entry = shotRow(plan, index);
     return entry?.status === 'add' && entry.shotId ? [{ key: row.key, shotId: entry.shotId }] : [];
   });
-  const acceptedKeys = new Map(createdShots.map(row => [row.shotId, row.key]));
-  for (const row of sheet.shots) {
-    if (row.targetShotId && plan.changedShotIds.includes(row.targetShotId)) acceptedKeys.set(row.targetShotId, row.key);
-  }
-  const candidate = rememberEpisodeKeys(applyGenesisScriptUpdate(project, plan), plan.sourceId, sheet, acceptedKeys);
+  const candidate = applyGenesisScriptUpdate(project, plan);
   const { shots: before, genesisScriptSources: oldSources, updatedAt: oldTime, ...original } = project;
   const { shots: after, genesisScriptSources: nextSources, updatedAt: nextTime, ...edited } = candidate;
   // Only the selected provenance owner may differ; timestamps are bookkeeping.
@@ -146,7 +144,7 @@ function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
   const ids: string[] = [];
   for (const key of keys) {
     const index = sheet.shots.findIndex(row => row.key === key);
-    const row = plan.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+    const row = shotRow(plan, index);
     if (!row?.shotId || row.status === 'conflict' || row.status === 'ambiguous' ||
         sheet.update.selected && !sheet.update.selected.includes(row.key))
       return conflict('调序需要已确认并选中的对应镜头：' + key);
@@ -173,7 +171,7 @@ function localUpdateScope(project: Project, sheet: EpisodeCompileMixedSheet,
     changedShotIds: [...new Set([...changedShotIds, ...ids.filter((id, index) => id !== order[index])])] };
 }
 
-function planOccurrenceMove(sheet: EpisodeCompileMixedSheet, local: ReturnType<typeof localUpdateScope>) {
+function planOccurrenceMove(sheet: EpisodeCompileMixedSheet, local: ReturnType<typeof localUpdateScope>, replay: boolean) {
   const move = sheet.moveOccurrence;
   if (!move) return;
   const conflict = (message: string) => ({ receipt: { status: 'conflict' as const, shotKey: move.shotKey,
@@ -189,16 +187,23 @@ function planOccurrenceMove(sheet: EpisodeCompileMixedSheet, local: ReturnType<t
     return conflict('移动单次出场时不能同时改写共享源镜头，请分开提交。');
   const { project } = local;
   const list = project.editorialSequences?.find(item => item.id === ref.sequenceId)?.occurrences;
-  if (!list || !areJsonValuesEqual(list.map(item => item.id), move.expectedOrder))
-    return conflict('剪辑顺序已变化，请重新查看出场列表。');
-  const fromIndex = list.findIndex(item => item.id === ref.id && item.shotId === ref.shotId);
-  if (fromIndex < 0) return conflict('找不到原剪辑出场。');
-  const next = list.slice();
-  const [point] = next.splice(fromIndex, 1);
-  const toIndex = move.beforeOccurrenceId === null ? next.length : next.findIndex(item => item.id === move.beforeOccurrenceId);
+  const expected = move.expectedOrder.slice();
+  const originalIndex = expected.indexOf(ref.id);
+  if (!list || originalIndex < 0 || !list.some(item => item.id === ref.id && item.shotId === ref.shotId))
+    return conflict('找不到原剪辑出场。');
+  expected.splice(originalIndex, 1);
+  const toIndex = move.beforeOccurrenceId === null ? expected.length : expected.indexOf(move.beforeOccurrenceId);
   if (toIndex < 0) return conflict('目标位置不存在或指向出场自身。');
+  expected.splice(toIndex, 0, ref.id);
+  // A replay verifies the entire resulting order, including untouched cuts.
+  // A different hand edit must not be mistaken for our earlier move.
+  if (!areJsonValuesEqual(list.map(item => item.id), replay ? expected : move.expectedOrder))
+    return conflict('剪辑顺序已变化，请重新查看出场列表。');
+  const fromIndex = replay ? toIndex : originalIndex;
   const position = { sequenceId: ref.sequenceId, occurrenceId: ref.id, shotId: ref.shotId, fromIndex, toIndex };
   if (toIndex === fromIndex) return { receipt: { ...position, status: 'unchanged' as const }, project };
+  const next = list.slice();
+  const [point] = next.splice(fromIndex, 1);
   next.splice(toIndex, 0, point!);
   try {
     const moved = replaceEditorialOccurrences(project, ref.sequenceId, next);
@@ -244,8 +249,10 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   });
   const update = sheet.update;
   const source = project.genesisScriptSources?.find(row => row.id === update?.sourceId);
+  const replay = !!source?.lastOperationId && source.lastOperationId !== sheet.expectedSourceOperationId &&
+    source.lastOperationId === mixedEpisodeUpdateOperationId(project, sheet);
   if (sheet.operation === 'update') {
-    if (!source || (source.lastOperationId ?? null) !== sheet.expectedSourceOperationId)
+    if (!source || (!replay && (source.lastOperationId ?? null) !== sheet.expectedSourceOperationId))
       problems.push({ message: '保存的剧本来源或来源操作版本不匹配。' });
     const targets = sheet.shots.flatMap(row => row.targetShotId ? [row.targetShotId] : []);
     if (new Set(targets).size !== targets.length)
@@ -276,7 +283,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   // input. Existing identity is always supplied explicitly; never infer it from order or name.
   const mapped = plan?.blocks.length === sheet.shots.length ? plan : undefined;
   if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
-  let updatePlan: ReturnType<typeof planGenesisScriptUpdate> | undefined;
+  let updatePlan: EpisodeUpdatePlan | undefined;
   let addsToExistingShot = false;
   if (mapped && update && !problems.length) {
     const missing = mapped.dialogues.filter(row => !Object.hasOwn(update.dialogues ?? {}, String(row.ordinal)) &&
@@ -318,8 +325,12 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   }
   const summarizeMatch = (match: { queryName: string | null; status: string; selectedRef: unknown }) =>
     ({ requested: match.queryName, status: match.status, selected: match.selectedRef });
-  const nativeShotRow = (index: number) => updatePlan?.rows.find(item => item.kind === 'shot' && item.key === 'block:' + (index + 1));
+  const nativeShotRow = (index: number) => shotRow(updatePlan, index);
   if (source && updatePlan) {
+    for (const [index, id] of (update?.removals ?? []).entries()) {
+      if (!updatePlan.rows.some(row => row.kind === 'shot' && row.key === 'remove:' + id && row.shotId === id))
+        problems.push({ message: '撤镜清单第 ' + (index + 1) + ' 项找不到对应的来源镜头，请核对编号。' });
+    }
     if (source.shots.some(row => row.episodeBinding && row.episodeBinding.sourceKey !== sheet.source.key))
       problems.push({ message: '制作单来源与已采纳的镜头不一致。' });
     for (const [index, row] of rows.entries()) {
@@ -439,7 +450,8 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
         (item.status === 'add' || item.status === 'update' || item.status === 'noop')) &&
         finalShot?.dialogues.some(item => item.id === ref.id);
       const occurrenceMapped = ref.kind === 'occurrence' && row.targetShotId === ref.shotId && finalShot?.id === ref.shotId &&
-        sheet.moveOccurrence?.shotKey === row.key && sheet.moveOccurrence.referenceKey === ref.key;
+        finalProject?.editorialSequences?.find(sequence => sequence.id === ref.sequenceId)?.occurrences
+          .some(cut => cut.id === ref.id && cut.shotId === ref.shotId);
       return { ...ref, binding: ref.status === 'resolved' && nativeConfirmed &&
         (actorPlaced || assemblyPlaced || assetPlaced || dialogueMapped || occurrenceMapped)
         ? 'candidate-bound' : 'unverified' };
@@ -509,9 +521,23 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     !shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
       row.references.some(ref => ref.status !== 'resolved' || ref.binding !== 'candidate-bound') ||
       row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
-  const move = planOccurrenceMove(sheet, edits);
-  const localUpdate = edits && (!move || 'project' in move) ? { ...edits, project: move?.project ?? edits.project,
-    movedOccurrence: move?.position } : undefined;
+  const move = planOccurrenceMove(sheet, edits, replay);
+  const moveTarget = sheet.shots.find(row => row.key === sheet.moveOccurrence?.shotKey)?.targetShotId;
+  const independent = sheet.productionMode === 'draft' && edits?.changedShotIds.length && moveTarget &&
+    !edits.changedShotIds.includes(moveTarget);
+  const appliedMove = move && 'project' in move ? move : undefined;
+  const localUpdate = edits && (!move || appliedMove || independent) ? {
+    ...edits, project: appliedMove?.project ?? edits.project, movedOccurrence: appliedMove?.position,
+  } : undefined;
+  if (localUpdate && updatePlan) {
+    const accepted = new Map(localUpdate.createdShots.map(row => [row.shotId, row.key]));
+    for (const row of sheet.shots) if (row.targetShotId && (localUpdate.changedShotIds.includes(row.targetShotId) ||
+        localUpdate.movedOccurrence?.shotId === row.targetShotId)) accepted.set(row.targetShotId, row.key);
+    localUpdate.project = rememberEpisodeKeys(localUpdate.project, updatePlan.sourceId, sheet, accepted);
+  }
+  const affectedOccurrences = (project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
+    .filter(cut => localUpdate?.contentChangedShotIds.includes(cut.shotId))
+    .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId })));
   const order = localUpdate?.order ?? (sheet.shotOrder && { keys: sheet.shotOrder, status: 'unavailable' as const });
   const complete = contentComplete && order?.status !== 'conflict' && order?.status !== 'unavailable' && move?.receipt.status !== 'conflict';
   const previewIndex = sheet.shots.findIndex(row => row.key === sheet.previewShotKey);
@@ -530,7 +556,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
       ...(previewBlocked ? { previewBlockedReason: 'restricted-material' } : {}),
       authorization: sheet.authorizationRefs.map(reference => ({ reference, status: 'unverified' })),
       deliveryChecks: sheet.deliveryChecks.map(check => ({ check, status: 'not-run' })),
-      impact: { projectId: project.id, requestedShots: rows.length, existingTargets: rows.filter(row => row.targetShotId).length,
+      impact: { affectedOccurrences, projectId: project.id, requestedShots: rows.length, existingTargets: rows.filter(row => row.targetShotId).length,
         candidateNewShots: update ? updatePlan?.createdShotIds.length ?? 0 : mapped?.createdShotIds.length ?? 0, writtenShots: 0, externalOrders: 0, planRequests: 1, humanIdLookups: 'not-measured' } },
     ...(localUpdate && { localUpdate }),
     ...(created && mapped && creationSourceId ? { creation: {

@@ -208,8 +208,10 @@ it('counts the nested image example and omitted images separately for each permi
 it('shows a mapped line change under its own shot even when the shot settings stay the same', async () => {
   const raw = '镜头：原镜\n时长：3000ms\n对白：\n旁白：原句。';
   const created = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] }, raw))!;
-  editor.open(location, created);
   const shot = created.shots[0]!;
+  const sequence = { id: crypto.randomUUID(), name: '剪辑甲', occurrences: [1, 2].map(() => ({
+    id: crypto.randomUUID(), shotId: shot.id, sourceInMs: 0, sourceOutMs: 1000 })) };
+  editor.open(location, { ...created, editorialSequences: [sequence] });
   const before = editor.getSnapshot();
   const result = plan({ ...sheet, operation: 'update', expectedSourceOperationId: null,
     update: { sourceId: created.genesisScriptSources![0]!.id, dialogues: { 1: shot.dialogues[0]!.id } },
@@ -222,6 +224,8 @@ it('shows a mapped line change under its own shot even when the shot settings st
   try {
     await act(async () => panel()!.querySelector('summary')!.click());
     expect(panel()!.querySelector('li')!.textContent).toContain('拟更新对白 · 改句。');
+    expect(panel()!.textContent).toContain('剪辑甲 · 影响第 1、2 处');
+    expect(panel()!.textContent).not.toContain(sequence.id);
     expect(editor.getSnapshot()).toBe(before);
   } finally { await dispose(); }
 });

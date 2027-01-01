@@ -637,7 +637,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
           // never claim the previous draft was complete or still matches.
           let currentPlan: ReturnType<typeof planMixedEpisodeSheet>['receipt'] | undefined;
           try {
-            currentPlan = planMixedEpisodeSheet(current.project, { ...sheet, expectedSourceOperationId: sourceOperationId }).receipt;
+            currentPlan = planMixedEpisodeSheet(current.project, sheet).receipt;
           } catch { /* Prior admission is still known; current gaps are not. */ }
           if (Date.now() >= request.deadlineMs) currentPlan = undefined;
           return outcome(current.revision, { status: 'reused', sourceId: source.id, sourceOperationId,
@@ -662,7 +662,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         }
         if (!plan.localUpdate || sheet.productionMode === 'strict' && !plan.receipt.complete)
           return fail('INVALID_REQUEST', '本次更新含尚未支持的素材、录音、时序或未解决要求，请先核对计划。');
-        const { project, changedShotIds, contentChangedShotIds, createdShots, removedShotIds, movedOccurrence } = plan.localUpdate;
+        const { project, changedShotIds, createdShots, removedShotIds, movedOccurrence } = plan.localUpdate;
         if (!changedShotIds.length && !movedOccurrence) return outcome(current.revision, { ...plan.receipt,
           status: plan.receipt.complete ? 'reused' : 'retained', sourceId: source!.id,
           sourceOperationId: source!.lastOperationId ?? null });
@@ -674,10 +674,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
         return outcome(current.revision, { ...plan.receipt, status: 'applied', sourceId: source!.id, sourceOperationId,
           ...(createdShots.length && { createdShots }), ...(removedShotIds.length && { removedShotIds }),
           impact: { ...plan.receipt.impact, writtenShots: changedShotIds.length,
-            ...(movedOccurrence && { movedOccurrence }),
-            affectedOccurrences: (current.project.editorialSequences ?? []).flatMap(sequence => sequence.occurrences
-              .filter(occurrence => contentChangedShotIds.includes(occurrence.shotId))
-              .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId }))) }, changedShotIds });
+            ...(movedOccurrence && { movedOccurrence }) }, changedShotIds });
       }
       if (!command.shotId) return fail('INVALID_REQUEST', '旧制作单要求镜头编号。');
       const result = compileEpisodeScene(current.project, { ...command, shotId: command.shotId, sheet: command.sheet }, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs);
