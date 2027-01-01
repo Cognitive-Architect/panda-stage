@@ -672,6 +672,8 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
             onStale: () => Error('工程已变更，请重新预览剧本差异。') },
         });
         return outcome(current.revision, { ...plan.receipt, status: 'applied', sourceId: source!.id, sourceOperationId,
+          shots: plan.receipt.shots.map(row => ({ ...row, requirements: row.requirements.map(item =>
+            item.status === 'candidate-bound' ? { ...item, status: 'satisfied' } : item) })),
           ...(createdShots.length && { createdShots }), ...(removedShotIds.length && { removedShotIds }),
           impact: { ...plan.receipt.impact, writtenShots: changedShotIds.length,
             ...(movedOccurrence && { movedOccurrence }) }, changedShotIds });

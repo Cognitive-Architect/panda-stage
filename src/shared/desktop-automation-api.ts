@@ -2627,11 +2627,28 @@ export const DesktopAutomationStreamSchema = z.strictObject({
   waitForObservationMs: z.number().int().min(1).max(1_800_000).optional(),
   waitForChange: z.strictObject({ since: z.uuid(), timeoutMs: z.number().int().min(1).max(1_800_000) }).optional(),
 });
+// Normalize aliases at the authenticated boundary, before the existing
+// session/revision, permission, replay and admission checks.
+export const EpisodeBuildAlias = z.union([
+  EpisodeProductionCommand.extend({ name: z.literal('episode.build') }),
+  EpisodeCompileCreateSocketCommand.extend({ name: z.literal('episode.build') }),
+  z.strictObject({ name: z.literal('episode.build'), ...Scene, expectedRevision: TimeMsSchema, mode: z.literal('plan'),
+    sheet: EpisodeCompileMixedSheetSchema.refine(sheet => sheet.operation === 'create') }),
+]);
+export const EpisodePatchAlias = z.strictObject({ name: z.literal('episode.patch'), ...Scene, expectedRevision: TimeMsSchema, mode: z.enum(['plan', 'apply']),
+  sheet: EpisodeCompileMixedSheetSchema.refine(sheet => sheet.operation === 'update') });
+const authenticatedCommand = z.preprocess(input => {
+  if (!input || typeof input !== 'object' || !('name' in input)) return input;
+  const schema = input.name === 'episode.build' ? EpisodeBuildAlias : input.name === 'episode.patch' ? EpisodePatchAlias : null;
+  if (!schema) return input;
+  if (!schema.safeParse(input).success) return undefined;
+  return { ...input, name: 'mode' in input ? 'episode.compile' : 'episode.produce' };
+}, DesktopAutomationSocketCommandSchema);
 export const DesktopAutomationSocketRequestSchema = z.object({
   protocol: z.literal(DESKTOP_AUTOMATION_PROTOCOL),
   credential: z.string().regex(/^[a-f0-9]{64}$/u),
   stream: DesktopAutomationStreamSchema.optional(),
-  command: DesktopAutomationSocketCommandSchema,
+  command: authenticatedCommand,
 }).strict();
 
 export const DesktopAutomationStatusSchema = z.object({

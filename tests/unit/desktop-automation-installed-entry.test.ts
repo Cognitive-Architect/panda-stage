@@ -90,6 +90,7 @@ const installedExe = 'C:\\动画工具\\Panda Stage.exe';
 const installedCli = 'C:\\动画工具\\resources\\automation\\panda-live.cjs';
 const sourceCli = 'C:\\dev\\scripts\\panda-live.cjs';
 it.each([
+  { mode: 'headless build', exe: installedExe, script: installedCli, electron: true, bundled: true },
   { mode: 'installed launcher', exe: installedExe, script: installedCli, electron: true, bundled: true },
   { mode: 'Arsenal preview', exe: 'C:\\动画工具\\Panda Stage Arsenal.exe', script: installedCli, electron: true, bundled: true },
   { mode: 'external preview', exe: 'C:\\动画工具\\Panda Stage Arsenal.exe', script: sourceCli, electron: true, bundled: false },
@@ -97,7 +98,7 @@ it.each([
   { mode: 'development Electron', exe: 'C:\\dev\\node_modules\\electron\\dist\\electron.exe', script: sourceCli, electron: true, bundled: false },
   { mode: 'external script', exe: installedExe, script: sourceCli, electron: true, bundled: false },
   { mode: 'other executable', exe: 'C:\\动画工具\\electron.exe', script: installedCli, electron: true, bundled: false },
-])('only the installed stream can start the editor without CLI arguments or Node mode ($mode)', async ({ exe, script, electron, bundled }) => {
+])('only installed production and stream launch the intended worker or editor without Node mode ($mode)', async ({ exe, script, electron, bundled, mode }) => {
   const env = { APPDATA: 'C:\\Test User', ELECTRON_RUN_AS_NODE: '1' };
   const spawn = vi.fn(() => { throw new Error('No test editor'); });
   const launcher = { exports: {} };
@@ -113,13 +114,13 @@ it.each([
   runInNewContext(readFileSync('scripts/panda-live.cjs', 'utf8'), {
     require: imports, module: launcher, __filename: script, console, process: {
       platform: 'win32', versions: electron ? { electron: '43' } : {}, execPath: exe, env,
-      argv: [exe, script, 'stream'], stdout: { write: stdout },
+      argv: [exe, script, mode === 'headless build' ? 'episode.build' : 'stream'], stdout: { write: stdout },
     },
   });
   await vi.waitFor(() => expect(stdout).toHaveBeenCalledOnce());
   if (bundled) {
     if (exe.endsWith('Arsenal.exe')) expect([...new Set(directories)]).toEqual([path.join(env.APPDATA, 'Panda Stage Arsenal')]);
-    expect(spawn).toHaveBeenCalledExactlyOnceWith(exe, [], expect.objectContaining({
+    expect(spawn).toHaveBeenCalledExactlyOnceWith(exe, mode === 'headless build' ? ['--episode-worker'] : [], expect.objectContaining({
       env: { APPDATA: env.APPDATA }, stdio: 'ignore', detached: true,
     }));
     expect(gate.close).toHaveBeenCalledOnce();

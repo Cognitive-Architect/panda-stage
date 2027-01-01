@@ -61,7 +61,12 @@ function ShotPlan({ row, project, showKey, changes }: { row: Shot; project: Proj
     ...(row.performances ?? []).map(item => item.issue),
     ...row.references.filter(ref => ref.binding !== 'candidate-bound').map(ref =>
       `${roles[ref.kind]} ${ref.key} · ${states[ref.status] ?? '待核对'}`),
-    ...row.requirements.map(item => `${item.required ? '必需' : '可选'}要求暂不支持 · ${item.detail}`),
+    ...row.requirements.map(item => {
+      const state = item.status === 'candidate-bound' ? '拟满足' : item.status === 'held' ? '暂缓'
+        : item.status === 'conflict' ? '待核对' : '暂不支持';
+      return `${item.required ? '必需' : '可选'}要求${state} · ${item.detail}`;
+    }),
+    ...(row.pendingDependencies?.length ? ['前置镜头待确认'] : []),
     ...row.sceneBindings.filter(item => item.binding !== 'candidate-bound').map(item =>
       `${roles[item.kind] ?? '布景'}未确认采用`),
     ...row.sceneBindings.filter(item => 'authorization' in item && item.authorization === 'restricted' &&

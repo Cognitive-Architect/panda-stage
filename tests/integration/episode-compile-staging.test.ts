@@ -91,6 +91,36 @@ it('submits one large V2 native creation sheet from parameter file and persisten
     const file = path.join(root, 'large.json');
     await writeFile(file, '\uFEFF' + JSON.stringify(params));
     const args = [path.resolve('scripts/panda-live.cjs'), '--session-file', descriptor];
+    const client = spawn(process.execPath, [...args, 'mcp']);
+    try {
+      const lines = createInterface({ input: client.stdout })[Symbol.asyncIterator]();
+      const send = (method: string, params: object, id?: number) =>
+        client.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      const read = async (id: number) => {
+        const reply = JSON.parse((await lines.next()).value);
+        expect(reply).toMatchObject({ jsonrpc: '2.0', id });
+        expect(JSON.stringify(reply)).not.toContain((JSON.parse(await readFile(descriptor, 'utf8'))).credential);
+        return reply;
+      };
+      send('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } }, 0);
+      expect((await read(0)).result).toMatchObject({ capabilities: { tools: {} }, protocolVersion: '2025-06-18' });
+      const tool = { name: 'episode.build', arguments: params };
+      send('tools/call', tool, 1);
+      expect((await read(1)).error).toBeDefined();
+      send('notifications/initialized', {});
+      send('tools/list', {}, 2);
+      expect((await read(2)).result.tools).toContainEqual(expect.objectContaining({ name: 'episode.build' }));
+      send('tools/call', tool); // A notification must never execute a write.
+      send('tools/call', { name: 'production.stage' }, 3);
+      send('tools/call', { name: 'session.info', arguments: { ...params, name: 'episode.compile' } }, 4);
+      send('tools/call', { ...tool, name: 'episode.patch' }, 5);
+      for (const id of [3, 4, 5]) expect((await read(id)).error).toMatchObject({ code: -32602 });
+      expect(await readdir(output)).toEqual([]);
+      send('tools/call', tool, 6);
+      expect(JSON.parse((await read(6)).result.content[0].text)).toMatchObject({ ok: true });
+      send('tools/call', { name: 'session.info' }, 7);
+      expect(JSON.parse((await read(7)).result.content[0].text)).toMatchObject({ ok: true, data: { sessionId } });
+    } finally { client.stdin.end(); client.kill(); }
     const submitted = JSON.parse((await promisify(execFile)(process.execPath, [...args, 'episode.compile', '--params-file', file])).stdout);
     expect(submitted).toMatchObject({ ok: true });
     const status = () => run('episode.compile', { ...params, action: { kind: 'status' } });

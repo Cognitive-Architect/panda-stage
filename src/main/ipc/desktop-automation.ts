@@ -64,7 +64,7 @@ import type { BrowserWindow, IpcMain, IpcMainEvent, IpcMainInvokeEvent } from 'e
 import {
   DesktopExportCommandSchema, DesktopFrameObservationCommandSchema, DesktopAutomationResultSchema, RetainedRehearsalSequenceSchema, SequenceAdoptionMediaSchema, DESKTOP_AUTOMATION_MAX_REQUEST_BYTES, DESKTOP_AUTOMATION_PROTOCOL, DESKTOP_AUTOMATION_TIMEOUT_MS,
   DesktopProjectHandoffWorkbenchSchema, type DesktopProjectHandoffWorkbenchRequest, type PortableProjectHandoffAction, DesktopRehearsalWorkbenchCommandSchema, DesktopRehearsalSchema, DesktopAutomationImportGrantSchema, DesktopAutomationAvailabilityContextSchema, DesktopAutomationSocketCommandSchema, EpisodeCompileSocketCommand, EpisodeEditorUploadInput, DesktopAutomationRendererResponseSchema,
-  DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
+  EpisodeBuildAlias, EpisodePatchAlias, DesktopAutomationSocketRequestSchema, DesktopAutomationStreamSchema, DesktopRehearsalOperationSchema, type DesktopAutomationAvailabilityContext, type DesktopAutomationRendererRequest,
   type DesktopAutomationResult, type DesktopAutomationStatus, type DesktopFlaSequenceManifest,
 } from '../../shared/desktop-automation-api';
 import { z } from 'zod';
@@ -230,12 +230,16 @@ const projectLifecycleNames = new Set(['project.create', 'project.open', 'projec
 const commandOptions = new Map<string, z.ZodType>(
   DesktopAutomationSocketCommandSchema.options.map(schema => ['shape' in schema ? schema.shape.name.value : schema === EpisodeCompileSocketCommand ? 'episode.compile' : 'series.continuity', schema]),
 );
+commandOptions.set('episode.build', EpisodeBuildAlias);
+commandOptions.set('episode.patch', EpisodePatchAlias);
 // Guidance over the registered formal entries, never a second execution or
 // permission route. Mixed read/write commands name the safe planning action.
 const productionWorkflowRoutes: Record<'whole-episode' | 'local-repair' | 'direct-edit' | 'observe' | 'export', Record<string, string>> = {
   'whole-episode': {
     'script.plan': 'Plan an authorized structured script in the open Project without editing.',
     'script.apply': 'Apply the explicitly accepted script plan in the current Project and revision.',
+    'episode.build': 'Plan a new V2 sheet in the editor, or create a new authorized project. Omit mode only for legacy production.',
+    'episode.patch': 'Plan or apply a V2 sheet update to the current guarded editor session.',
     'episode.compile': 'Plan or edit a specified sheet; mode:create publishes a new editable Project from granted local assets and recordings.',
     'episode.produce': 'Create a new episode from an explicitly authorized local sheet and destination; submit is a write.',
     'series.production': 'Plan or submit identified episode scripts with a versioned local template. Use action:plan for assistance only.',
@@ -3138,7 +3142,7 @@ export async function startDesktopAutomation(options: {
         const availabilityScope = 'command-entry'; // Inputs, targets and revision are still checked at execution.
         let library: { scope: string; visual: Awaited<ReturnType<typeof visualSearch.status>> } | undefined;
         const currentCommand = (name: string, context: EditorAvailability) => {
-          if (name === 'episode.produce') return {
+          if (name === 'episode.produce' || name === 'episode.build') return {
             name, category: 'edit', requiresProject: false, requiresEditor: false, registered: true,
             availability: options.episodeProduction ? { status: 'conditional', reason: 'AUTHORIZED_SHEET_AND_DESTINATION_REQUIRED' }
               : { status: 'blocked', reason: 'EPISODE_PRODUCTION_UNAVAILABLE' },

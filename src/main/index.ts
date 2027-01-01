@@ -288,6 +288,8 @@ if (process.env.PANDA_STAGE_GATE_A === '1') {
 
 let startingEditor: StartingEditor | undefined;
 let bindStartingDisplay: BindAssetDisplay | null | undefined;
+let episodeProduction: EpisodeProductionService | undefined;
+let drainingEpisode = false;
 let episodeWorker = app.commandLine.hasSwitch('episode-worker');
 export function useStartingEditor(start: StartingEditor, bindDisplay: BindAssetDisplay | null): void {
   startingEditor = start;
@@ -398,7 +400,9 @@ function bindEditorWindow(window: BrowserWindow, painted = false): void {
       disposeProjectVideoResources();
     }
     if (unsavedCloseGuard) unsavedCloseGuard = null;
-    hiddenWindowManager.close();
+    if (!quitting && episodeProduction?.pendingExecution && process.platform !== 'darwin' &&
+        process.env.PANDA_STAGE_GATE_A !== '1' && !drainingEpisode) void finishEpisodeOnClose();
+    if (!episodeProduction?.pendingExecution) hiddenWindowManager.close();
     for (const helper of drawingHelpers) helper.close();
   });
 }
@@ -1566,6 +1570,10 @@ async function initialize(): Promise<void> {
       projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
     const footReferenceModel = new LocalOnnxRuntimeService();
+    episodeProduction = new EpisodeProductionService({ flaImportService,
+      partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
+        rasterizer: flaRasterizer, wallTimeMs: 110000 }),
+      rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache });
     automation = startDesktopAutomation({
       libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       libraryKnowledge: { directory: arsenalStorage.knowledgeDirectory, assertDirectory: arsenalStorage.assertKnowledgeDirectory,
@@ -1584,20 +1592,18 @@ async function initialize(): Promise<void> {
       libraryVideo: libraryMedia,
       localDialogueRecognition,
       openEpisodeEditor: async () => {
-        if (!episodeWorker || mainWindow) return;
+        if (!(episodeWorker || drainingEpisode) || mainWindow || quitting) return;
+        const wasWorker = episodeWorker;
         episodeWorker = false;
         try {
           await createApplicationWindows();
           void visualReuse.retryAfterWindowLoad();
         } catch (error) {
-          episodeWorker = true;
+          episodeWorker = wasWorker;
           throw error;
         }
       },
-      episodeProduction: new EpisodeProductionService({ flaImportService,
-        partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
-          rasterizer: flaRasterizer, wallTimeMs: 110000 }),
-        rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache }),
+      episodeProduction,
       seriesTemplates: { projects: projectService, snapshot: preparationOptions.getCurrentProjectSnapshot },
       seriesProduction,
       seriesContinuity,
@@ -1776,6 +1782,23 @@ app.on('window-all-closed', () => {
   if (episodeWorker) return;
   if (process.env.PANDA_STAGE_GATE_A === '1') return;
   if (process.platform !== 'darwin') {
+    // Closing an editor is not an explicit Quit. Let the original service
+    // finish publishing before releasing its helpers. Never restart a job.
+    if (episodeProduction?.pendingExecution) {
+      if (!drainingEpisode) void finishEpisodeOnClose();
+      return;
+    }
     app.quit();
   }
 });
+
+async function finishEpisodeOnClose() {
+  drainingEpisode = true;
+  try {
+    while (!quitting && !mainWindow && episodeProduction?.pendingExecution)
+      await episodeProduction.pendingExecution;
+  } finally {
+    drainingEpisode = false;
+    if (!quitting && !mainWindow && !episodeWorker) app.quit();
+  }
+}

@@ -499,7 +499,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
           (parsed.timings !== undefined && typeof parsed.timings !== 'boolean') ||
           (parsed.useBoundProject !== undefined && typeof parsed.useBoundProject !== 'boolean')) throw new Error('Expected {id,command,timings?,useBoundProject?}.');
 
-        const request = parsed.command;
+        const request = normalizeEpisode(parsed.command);
         if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT && request.name !== 'production.submit' && !isEpisodeSubmission(request)) {
           throw new Error('Only production.submit or episode.compile create submit or V2 plan/apply may exceed the short stream line limit.');
         }
@@ -702,6 +702,21 @@ async function readDescriptor(file) {
 function command(descriptor, name, params, timeout) {
   const { port, protocol, credential } = descriptor;
   return call(port, { protocol, credential, command: { ...params, name } }, timeout);
+}
+
+// Normalize before the 64 KiB decision, including for persistent streams.
+// Only the existing compilation transport may stage large V2 manifests.
+function normalizeEpisode(command) {
+  const { name, mode, sheet, action } = command;
+  if (name !== 'episode.build' && name !== 'episode.patch') return command;
+  const build = name === 'episode.build';
+  if (build && mode === undefined) return { ...command, name: 'episode.produce' };
+  if (build && mode === 'create' && (['status', 'cancel'].includes(action?.kind) ||
+      (action?.kind === 'submit' && action.sheet?.version === 2 && action.sheet.operation === 'create')))
+    return { ...command, name: 'episode.compile' };
+  if ((mode === 'plan' || (!build && mode === 'apply')) && sheet?.version === 2 &&
+      sheet.operation === (build ? 'create' : 'update')) return { ...command, name: 'episode.compile' };
+  throw new Error('Use episode.build for creation and episode.patch plan/apply for V2 updates.');
 }
 
 function isEpisodeSubmission(command) {
@@ -1768,7 +1783,7 @@ function tryDesktopStartupGate() {
   });
 }
 
-async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
+async function awaitPackagedStreamSession(startEditor, acquireStartupGate, production = false) {
   const expiry = performance.now() + 15_000;
   const discoverSessions = async () => (await Promise.all(defaultSessionDirs().map(dir => discover(dir, expiry)))).flat();
   let gate, pid, selectedId;
@@ -1782,8 +1797,8 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
         selectedId ??= session.info.sessionId;
         if (session.info.sessionId !== selectedId) return { ok: false, code: 'STALE_SESSION',
           message: 'The desktop session changed while starting. Select the intended editor explicitly; no command was sent.' };
-        if (session.editorReady !== false) return { ok: true, session };
-      } else if (session?.processId === pid && session?.editorReady === true) {
+        if (production || session.editorReady !== false) return { ok: true, session };
+      } else if (session && session.processId === pid && (production || session.editorReady === true)) {
         return { ok: true, session, startedEditor: true };
       }
       if (!session && !gate && !selectedId) {
@@ -1791,7 +1806,7 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
         if (gate) {
           // A concurrent launcher may have created the session before we got the gate.
           live = await discoverSessions();
-          if (!live.length && performance.now() < expiry) pid = await startEditor();
+          if (!live.length && performance.now() < expiry) pid = production ? await startEditor('episode-worker') : await startEditor();
           else continue;
         }
       }
@@ -1805,6 +1820,142 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate) {
     return { ok: false, code: 'SESSION_REQUIRED',
       message: 'An editor did not answer in time. Check sessions and select the intended editor explicitly; no command was sent.' };
   } finally { if (gate) gate.close(); }
+}
+
+// MCP is only a stdio adapter. Keep grants, project guards and actual command
+// validation in Main; never let a tool select the socket, files or another name.
+const mcpFields = {
+  session: { type: 'object' }, expected: { type: ['object', 'null'] }, expectedRevision: { type: 'integer', minimum: 0 },
+  action: { type: 'object' }, sheet: { type: 'object' }, target: { type: 'object' }, snapshot: { type: 'object' },
+  shotIds: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 12 },
+  frameIndexesByShot: { type: 'object' }, qaByShot: { type: 'object' },
+};
+const mcpTools = [
+  ['session.info', 'Read the selected local session ID or check wireRequestId.', '', 'wireRequestId'],
+  ['help', 'Read installed command parameters before issuing a production request.', 'command'],
+  ['query', 'Read project identity, revision or production context.', 'target', 'snapshot'],
+  ['episode.build', 'V2 create: mode=create, sessionId, operationId, action (submit/status/cancel). Preview: mode=plan, session, expectedRevision, sheet. Omit mode only for legacy episode.produce.', '', 'mode sessionId operationId action session expectedRevision sheet'],
+  ['episode.patch', 'V2 update sheet. Plan before apply; use the exact active project and revision.', 'mode session expectedRevision sheet'],
+  ['project.open', 'Open an authorized project. Never discard unsaved work.', 'sessionId expected projectRoot'],
+  ['project.save', 'Save the exact authorized project revision.', 'sessionId expected'],
+  ['observe.storyboard', 'Inline PNG contact sheet for selected shotIds at the exact revision.', 'session expectedRevision shotIds', 'frameIndexesByShot qaByShot'],
+  ['export.prepare', 'Prepare a local export to an authorized destination.', 'session expectedRevision jobId outputPath target'],
+  ['export.start', 'Start the prepared export only after checking the plan.', 'session jobId'],
+  ['job.status', 'Inspect the original job receipt.', 'jobId'],
+].map(([name, description, fields, optional]) => {
+  const keys = [fields, optional].filter(Boolean).join(' ').split(' ');
+  return { name, description, inputSchema: {
+    type: 'object', properties: Object.fromEntries(keys.map(key => [key, mcpFields[key] ?? { type: 'string' }])),
+    ...(fields && { required: fields.split(' ') }), additionalProperties: true,
+  } };
+});
+
+function mcpResult(result) {
+  const content = [];
+  if (result.ok && result.data?.overviewPngBase64) {
+    const { overviewPngBase64, ...data } = result.data;
+    content.push({ type: 'image', mimeType: 'image/png', data: overviewPngBase64 });
+    result = { ...result, data };
+  }
+  content.unshift({ type: 'text', text: JSON.stringify(result) });
+  return { content, isError: !result.ok };
+}
+
+async function runMcp(input, output, select) {
+  const object = value => value && typeof value === 'object' && !Array.isArray(value);
+  let descriptor, transport, initialized = false, ready = false;
+  async function handle(line) {
+    let id = null;
+    const error = (code, message) => ({ id, error: { code, message } });
+    let request;
+    try { request = JSON.parse(line); } catch { return error(-32700, 'Parse error'); }
+    if (request?.jsonrpc !== '2.0' || typeof request.method !== 'string') return error(-32600, 'Invalid request');
+    if (request.id === undefined) {
+      if (initialized && request.method === 'notifications/initialized') ready = true;
+      return;
+    }
+    if (typeof request.id !== 'string' && !Number.isSafeInteger(request.id)) return error(-32600, 'Invalid request ID');
+    id = request.id;
+    const { method, params = {} } = request;
+    if (!object(params)) return error(-32602, 'Invalid parameters');
+    if (method === 'ping') return { id, result: {} };
+    if (method === 'initialize' && !initialized) {
+      if (typeof params.protocolVersion !== 'string' || !object(params.clientInfo) || !object(params.capabilities))
+        return error(-32602, 'Missing client information');
+      initialized = true;
+      const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+      return { id, result: { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
+        capabilities: { tools: {} }, serverInfo: { name: 'panda-stage', version: '1.0.0' } } };
+    }
+    if (!ready) return error(-32600, 'Initialize the MCP session first');
+    if (method === 'tools/list') return { id, result: { tools: mcpTools } };
+    if (method !== 'tools/call') return error(-32601, 'Method not found');
+    const { name, arguments: args = {} } = params;
+    const tool = mcpTools.find(entry => entry.name === name);
+    if (!tool || !object(args) || Object.hasOwn(args, 'name') || tool.inputSchema.required?.some(key => !Object.hasOwn(args, key)) ||
+        (name === 'project.open' && args.onDirty !== undefined && args.onDirty !== 'cancel'))
+      return error(-32602, 'Unknown tool or invalid arguments');
+    let command, prepared;
+    try {
+      command = normalizeEpisode({ ...args, name });
+      if (isEpisodeSubmission(command)) prepared = prepareEpisodeCompilation(command);
+      else if (Buffer.byteLength(line) > LOCAL_SHORT_REQUEST_LIMIT) throw new Error('Request too large.');
+    } catch (reason) { return error(-32602, reason.message); }
+    if (!descriptor) {
+      // initialize/list never opens the product. Pin the first chosen session;
+      // a disconnect must not switch a production write to another project.
+      try {
+        const selected = await select();
+        if (!selected.descriptor) return { id, result: mcpResult(selected) };
+        descriptor = selected.descriptor;
+        transport = streamTransport(descriptor);
+      } catch { return error(-32603, 'Cannot select a local Panda Stage session'); }
+    }
+    try {
+      const result = name === 'observe.storyboard' ? await runStoryboard(descriptor, args)
+        : prepared ? (await submitProductionWith((name, value) => transport.send({ ...value, name }), prepared)).result
+          : (await transport.send(command)).result;
+      return { id, result: mcpResult(result) };
+    } catch (reason) {
+      return { id, result: mcpResult({ ok: false, code: 'UNAVAILABLE',
+        ...(reason.sent && { outcomeUnknown: true, wireRequestId: reason.wireRequestId }),
+        message: 'No receipt. Inspect the original session and operation before retrying.' }) };
+    }
+  }
+  try {
+    for await (const line of streamLines(input)) {
+      const reply = await handle(line);
+      if (reply) await writeResult(output, { jsonrpc: '2.0', ...reply });
+    }
+    return 0;
+  } catch {
+    await writeResult(output, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid or oversized MCP input' } });
+    return 1;
+  } finally { transport?.close(); }
+}
+
+async function selectDesktop(name, options, startEditor, acquireStartupGate) {
+  const production = name === 'mcp' || name === 'episode.build';
+  let descriptor, startedEditor;
+  if (options['--session-file'] && name !== 'sessions') {
+    descriptor = await readDescriptor(options['--session-file']);
+  } else if ((name === 'stream' || production) && startEditor && !options['--session-dir'] && !options['--session']) {
+    const ready = await awaitPackagedStreamSession(startEditor, acquireStartupGate, production);
+    if (!ready.ok) return ready;
+    descriptor = ready.session.descriptor;
+    startedEditor = ready.startedEditor;
+  } else {
+    const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
+    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
+    if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
+    const chosen = options['--session']
+      ? sessions.find(session => session.info.sessionId === options['--session'])
+      : sessions.length === 1 ? sessions[0] : undefined;
+    if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
+      ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
+    descriptor = chosen.descriptor;
+  }
+  return { descriptor, startedEditor };
 }
 
 async function main(args, output, input, startEditor, acquireStartupGate) {
@@ -1824,26 +1975,15 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'stream' && (rawParams || options['--image-dir'])) {
     throw new Error('stream reads newline-delimited JSON from stdin; do not pass command parameters.');
   }
-  const discoveryStarted = performance.now();
-  let descriptor, startedEditor;
-  if (options['--session-file'] && name !== 'sessions') {
-    descriptor = await readDescriptor(options['--session-file']);
-  } else if (name === 'stream' && startEditor && !options['--session-dir'] && !options['--session']) {
-    const ready = await awaitPackagedStreamSession(startEditor, acquireStartupGate);
-    if (!ready.ok) return ready;
-    descriptor = ready.session.descriptor;
-    startedEditor = ready.startedEditor;
-  } else {
-    const folder = options['--session-dir'] ?? (options['--session-file'] && path.dirname(options['--session-file']));
-    const sessions = (await Promise.all((folder ? [folder] : defaultSessionDirs()).map(dir => discover(dir)))).flat();
-    if (name === 'sessions') return { ok: true, data: { sessions: sessions.map(session => session.info) } };
-    const chosen = options['--session']
-      ? sessions.find(session => session.info.sessionId === options['--session'])
-      : sessions.length === 1 ? sessions[0] : undefined;
-    if (!chosen) return { ok: false, code: 'SESSION_REQUIRED', message: sessions.length > 1
-      ? 'Choose a live session ID from sessions with --session.' : 'No matching desktop session. Open Panda Stage or copy its session command.' };
-    descriptor = chosen.descriptor;
+  const select = () => selectDesktop(name, options, startEditor, acquireStartupGate);
+  if (name === 'mcp') {
+    if (rawParams !== undefined || options['--image-dir']) throw new Error('mcp uses stdio without file output or command parameters.');
+    return runMcp(input, output, select);
   }
+  const discoveryStarted = performance.now();
+  const selected = await select();
+  if (!selected.descriptor) return selected;
+  const { descriptor, startedEditor } = selected;
   if (name === 'stream') {
     return runStream(descriptor, () => findLiveSessions(options), input, output, {
       discoveryMs: performance.now() - discoveryStarted, startupToReadyMs: process.uptime() * 1000,
@@ -1851,7 +1991,7 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
     });
   }
   let params = {};
-  const largeInput = name === 'production.submit' || name === 'episode.compile';
+  const largeInput = ['production.submit', 'episode.compile', 'episode.build', 'episode.patch'].includes(name);
   const paramsLimit = largeInput ? LOCAL_PRODUCTION_REQUEST_LIMIT : LOCAL_SHORT_REQUEST_LIMIT;
   const boardCheckpointFile = name === 'library.board' && rawParams === '--params-file' &&
     path.basename(fileParam) === 'remaining.json' && path.basename(path.dirname(path.resolve(fileParam))).startsWith('panda-board-');
@@ -1889,10 +2029,11 @@ async function main(args, output, input, startEditor, acquireStartupGate) {
   if (name === 'help' && params.command === 'fla.batch') return { ok: true, data: flaBatch };
   if (folder && !visualCommands.includes(name)) throw new Error('Use --image-dir only for visual reads.');
   if (name === 'library.place') return placeLibrarySymbol(descriptor, params);
-  const episodeInput = isEpisodeSubmission({ ...params, name });
-  if (name === 'episode.compile' && !episodeInput && Buffer.byteLength(JSON.stringify(params)) > LOCAL_SHORT_REQUEST_LIMIT)
+  const request = normalizeEpisode({ ...params, name });
+  const episodeInput = isEpisodeSubmission(request);
+  if ((request.name === 'episode.compile' || name === 'episode.build') && !episodeInput && Buffer.byteLength(JSON.stringify(params)) > LOCAL_SHORT_REQUEST_LIMIT)
     throw new Error('Only episode.compile create submit or V2 plan/apply may exceed the ordinary request limit.');
-  const result = name === 'production.submit' || episodeInput ? await submitProduction(descriptor, params, name) : await command(descriptor, name, params);
+  const result = name === 'production.submit' || episodeInput ? await submitProduction(descriptor, params, request.name) : await command(descriptor, request.name, params);
   const fullCapabilities = name === 'capabilities' && Object.keys(params).length === 0;
   if (fullCapabilities && result.ok) {
     result.data.cliFlaBatch = flaBatch;
@@ -1922,12 +2063,12 @@ async function runDesktopAutomationCli(args, output = process.stdout, input = pr
 
 // The Windows launcher uses Electron's Node runtime for reliable stdin pipes.
 // Start the GUI with the same executable but without Node mode or CLI arguments.
-function startPackagedEditor() {
+function startPackagedEditor(mode) {
   return new Promise((resolve, reject) => {
     const { spawn } = require('node:child_process');
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(process.execPath, [], { detached: true, stdio: 'ignore', env });
+    const child = spawn(process.execPath, mode === 'episode-worker' ? ['--episode-worker'] : [], { detached: true, stdio: 'ignore', env });
     child.once('error', reject);
     child.once('spawn', () => { child.unref(); resolve(child.pid); });
   });

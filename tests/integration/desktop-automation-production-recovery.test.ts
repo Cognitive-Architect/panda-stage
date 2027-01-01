@@ -245,22 +245,23 @@ it('plans and applies a large editor sheet through file and stream without a sec
           key: 'note' + i, kind: 'camera', required: false, detail: '镜头说明'.repeat(400),
         })) }] };
     const args = [path.resolve('scripts/panda-live.cjs'), '--session-file', wire.descriptor];
-    const run = async (mode: 'plan' | 'apply', input: 'file' | 'stream') => {
+    const run = async (mode: 'plan' | 'apply', input: 'file' | 'stream', name = 'episode.compile') => {
       const params = { session: wire.session(), expectedRevision: editorProjectStore.getSnapshot()!.revision, mode, sheet };
       expect(Buffer.byteLength(JSON.stringify(params))).toBeGreaterThan(64 * 1024);
       if (input === 'file') {
         const file = path.join(dir, 'params.json');
         await writeFile(file, JSON.stringify(params));
-        return JSON.parse((await promisify(execFile)(process.execPath, [...args, 'episode.compile', '--params-file', file])).stdout);
+        return JSON.parse((await promisify(execFile)(process.execPath, [...args, name, '--params-file', file])).stdout);
       }
       const client = spawn(process.execPath, [...args, 'stream']);
       const lines = createInterface({ input: client.stdout })[Symbol.asyncIterator]();
-      client.stdin.end(JSON.stringify({ id: mode, command: { ...params, name: 'episode.compile' } }) + '\n');
+      client.stdin.end(JSON.stringify({ id: mode, command: { ...params, name } }) + '\n');
       const answer = JSON.parse((await lines.next()).value);
       expect(answer.id).toBe(mode);
       return answer.result;
     };
     for (const input of ['file', 'stream'] as const) {
+      expect(await run('plan', input, 'episode.patch')).toMatchObject({ ok: true, data: { status: 'planned', changed: false } });
       expect(await run('plan', input)).toMatchObject({ ok: true, data: { status: 'planned', changed: false, executionSupported: true } });
       expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
     }

@@ -369,6 +369,10 @@ function bindPreparedMedia(sheet: CompileSubmission['sheet'], prepared: Awaited<
     for (const ref of row.references ?? []) {
       if (ref.kind === 'asset') ref.id = bindings.get(ref.id) ?? ref.id;
     }
+    for (const item of row.requirements ?? []) {
+      if (item.kind === 'background' && item.edit?.assetId)
+        item.edit.assetId = bindings.get(item.edit.assetId) ?? item.edit.assetId;
+    }
     for (const slot of [row.scene?.background, ...Object.values(row.scene?.props ?? {})]) {
       if (slot && slot !== 'skip' && slot.kind === 'image') slot.assetId = bindings.get(slot.assetId) ?? slot.assetId;
     }
@@ -486,6 +490,9 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
 }
 
 export class EpisodeProductionService {
+  private activeExecution?: Promise<void>;
+  get pendingExecution() { return this.activeExecution; }
+
   private jobs = new Map<string, { hash: string; progress: Progress; compile?: boolean; cancel?: boolean; scope?: CompileScope }>();
   constructor(private readonly services: Services) {}
 
@@ -693,7 +700,7 @@ export class EpisodeProductionService {
     const execute = request.name === 'episode.compile' && request.action.kind === 'submit'
       ? this.compileMixed(request.action, hash, operationId, progress, access, scope!, () => admitted.cancel, recovery!)
       : this.produce(action as Submission, hash, progress, access, legacy);
-    void execute.catch(async (error: unknown) => {
+    const settled = execute.catch(async (error: unknown) => {
       if (error instanceof StrictCompileRejected && scope && recovery && !progress.cleanupPending) {
         if (admitted.cancel) error = new EpisodeCancelled();
         else {
@@ -738,7 +745,10 @@ export class EpisodeProductionService {
       } else if (compile && !progress.cleanupPending) progress.message ??= error instanceof EpisodeCompileRejected ? error.message :
         error instanceof SelectedSourceChangedError ? '所选素材已变化或无法读取。' : '本地制作未完成，请核对素材和原操作。';
       else if (!compile) progress.message = error instanceof Error ? error.message.slice(0, 700) : '整集制作失败';
+    }).finally(() => {
+      if (this.activeExecution === settled) this.activeExecution = undefined;
     });
+    this.activeExecution = settled;
     return { ...progress };
   }
 
@@ -859,7 +869,9 @@ export class EpisodeProductionService {
               ...(original?.kind === 'asset' && item.kind === 'asset' && original.id !== item.id &&
                 { sourceId: original.id, assetId: item.id }) };
           }),
-          requirements: row.requirements.map(item => ({ key: item.key, status: item.status })),
+          requirements: row.requirements.map(item => ({ key: item.key, kind: item.kind,
+            status: item.status === 'candidate-bound' ? 'saved' : item.status, message: item.message })),
+          ...(row.held && { held: true, pendingDependencies: row.pendingDependencies }),
           performances: row.performances?.map(item => ({ directiveId: item.directiveId, status: item.status })),
           dialogues: row.dialogues?.map(item => ({ ordinal: item.ordinal, status: item.status })) })),
         gaps: progress.gaps, authorization: plan.receipt.authorization, deliveryChecks: plan.receipt.deliveryChecks,
