@@ -81,6 +81,8 @@ export interface AssetImportServiceOptions {
   hashService?: HashService;
   /** Main-only: consume a private, already synced input, never a user's original. */
   transferPrepared?: (source: string, target: string, sha256: string) => Promise<boolean>;
+  /** Private episode assembly: map staging files to exact source spellings, never persisted. */
+  preparedSources?: ReadonlyMap<string, string>;
   inspectionService?: MediaInspectionService;
   audioProbe?: AudioMetadataProbe;
   /** Native preparation receipts only, after matching the freshly copied bytes. */
@@ -173,6 +175,8 @@ export class AssetImportService {
   ) => AssetImportRevisionSnapshot | null;
   private readonly fileSystem: AssetImportFileSystemService;
   private readonly transferPrepared?: AssetImportServiceOptions['transferPrepared'];
+  private readonly preparedSources?: AssetImportServiceOptions['preparedSources'];
+  private readonly preparedIds = new Map<string, string>();
   private readonly hashService: HashService;
   private readonly inspectionService: MediaInspectionService;
   private readonly audioProbe: AudioMetadataProbe | undefined;
@@ -189,6 +193,7 @@ export class AssetImportService {
     this.fileSystem =
       options.fileSystem ?? new AssetImportFileSystemService();
     this.transferPrepared = options.transferPrepared;
+    this.preparedSources = options.preparedSources;
     this.hashService = options.hashService ?? new HashService();
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
@@ -332,6 +337,7 @@ export class AssetImportService {
             );
             const results: AssetImportResult[] = [];
             const repaired = new Map<string, Asset>();
+            const aliases: Asset[] = [];
 
             // Only read/inspect/hash in parallel. Resolve IDs, collisions,
             // copies, and the formal Project transaction in input order.
@@ -448,6 +454,8 @@ export class AssetImportService {
               }
               const rawKey = assetDeduplicationKey(sha256, inspected.kind, referenceRange);
               const duplicateKey = origin ? JSON.stringify([rawKey, origin.projectId, origin.assetId, origin.version]) : rawKey;
+              const source = !completion && this.preparedSources?.get(candidate.sourcePath);
+              const identity = source && JSON.stringify([baseProject.id, source, duplicateKey]);
               const duplicate = await duplicateLookup.find(sha256, duplicateKey);
               if (!(await matchesSelection())) {
                 if (tempDerivedPngPath) await unlink(tempDerivedPngPath).catch(() => undefined);
@@ -479,14 +487,32 @@ export class AssetImportService {
                 }
                 if (repairDurationMs !== undefined && duplicate.kind === 'audio')
                   repaired.set(duplicate.id, { ...duplicate, durationMs: repairDurationMs });
+                // The file is shared, not the source's name, use or permission. Reuse
+                // only the same input and version, including across import batches.
+                let record = duplicate;
+                if (identity) {
+                  const priorId = this.preparedIds.get(identity);
+                  const prior = priorId && (baseProject.assets.find(item => item.id === priorId) ??
+                    results.find(item => item.asset?.id === priorId)?.asset);
+                  if (prior && prior.relativePath === duplicate.relativePath && prior.sha256 === sha256) record = prior;
+                  else {
+                    record = duplicate.kind === 'video'
+                      ? { ...duplicate, id: this.createId(), name: assetDisplayName(sourceName) }
+                      : this.createAsset(inspected, sourceName, path.basename(duplicate.relativePath), sha256,
+                        duplicate.kind === 'audio' ? repairDurationMs ?? duplicate.durationMs : undefined, derivedOriginFormat);
+                    aliases.push(record);
+                    this.preparedIds.set(identity, record.id);
+                  }
+                }
                 results.push({
                   sourceName,
                   status: 'duplicate',
                   sha256,
-                  asset: duplicate,
+                  asset: record,
                   duplicateOfAssetId: duplicate.id,
                   code: null,
-                  message: `“${sourceName}”与已有素材“${duplicate.name}”内容相同，已复用原记录。`,
+                  message: record.id === duplicate.id ? `“${sourceName}”与已有素材“${duplicate.name}”内容相同，已复用原记录。`
+                    : `“${sourceName}”保留独立记录，共用已校验的文件。`,
                 });
                 continue;
               }
@@ -636,13 +662,14 @@ export class AssetImportService {
                 code: null,
                 message: `已导入“${sourceName}”。`,
               });
+              if (identity) this.preparedIds.set(identity, asset.id);
               pending.asset = asset;
               duplicateLookup.register(duplicateKey, asset);
               occupiedNames.add(targetFileName.toLowerCase());
             }
 
             assertActive();
-            if (pendingFiles.length === 0 && !repaired.size &&
+            if (pendingFiles.length === 0 && !aliases.length && !repaired.size &&
                 (!completion || (extract?.assetOnly && results.length === 1 && results[0]?.status === 'duplicate'))) {
               return {
                 project: baseProject,
@@ -664,7 +691,7 @@ export class AssetImportService {
             });
             const withAssets = ProjectSchema.parse({
               ...baseProject,
-              assets: [...baseProject.assets.map(asset => repaired.get(asset.id) ?? asset), ...importedAssets],
+              assets: [...baseProject.assets.map(asset => repaired.get(asset.id) ?? asset), ...importedAssets, ...aliases],
               updatedAt: this.now().toISOString(),
             });
             const nextProject = completion
@@ -674,7 +701,7 @@ export class AssetImportService {
             const savedResult = (project: Project) => {
               pendingFiles.length = 0;
               for (const result of results) {
-                const asset = result.duplicateOfAssetId && repaired.get(result.duplicateOfAssetId);
+                const asset = result.asset && repaired.get(result.asset.id);
                 if (asset) {
                   result.asset = asset;
                   result.message = `已复用“${asset.name}”并补回时长。`;

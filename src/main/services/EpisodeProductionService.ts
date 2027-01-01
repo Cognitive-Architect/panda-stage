@@ -403,6 +403,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
   const inputGuards: (() => void)[] = [];
   const stagedVersions = new Map(generated?.versions);
   const staged: string[] = [];
+  const preparedSources = new Map<string, string>();
   for (const source of Object.values(sheet.media)) {
     assertAccess();
     const directory = assertOwned ? mkdtempSync(path.join(root, '.input-')) : await mkdtemp(path.join(root, '.input-'));
@@ -424,6 +425,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
       throw new Error('无法安全准备所选素材。', { cause: error });
     }
     staged.push(destination);
+    preparedSources.set(destination, source);
   }
   assertAccess();
   const created = assertOwned ? await new ProjectService().create(path.join(root, 'Assembly.pandastage'), { name: sheet.name }, assertAccess, undefined, ledger)
@@ -442,6 +444,7 @@ async function importMedia(root: string, sheet: Pick<EpisodeSheet, 'name' | 'med
     active = { ...active, project, revision: revision ?? active.revision + 1 };
   } });
   const importer = new AssetImportService({ projectService, audioProbe, knownAudioDurationMs,
+    ...(ledger && { preparedSources }),
     ...(ledger && { transferPrepared: async (source: string, target: string, sha256: string) => {
       if (!stagedVersions.has(source)) return false;
       const guard = () => { assertImportedRoot(); assertAccess(); };

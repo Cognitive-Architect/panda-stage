@@ -1593,6 +1593,38 @@ it('does not accept a cancellation after the native publication phase begins', a
   });
 });
 
+it('keeps two independent image identities over one delivered file when either name is selected', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, source, restart, status }) => {
+    const stage = path.join(source, '舞台.png');
+    await writeFile(stage, await readFile(action.media.bg!));
+    const id = randomUUID(), first = action.sheet.shots[0]!;
+    const second = { ...first, key: 'second', script: '镜头：落幕\n时长：1800ms\n背景：背景' };
+    await submit(id, { ...action, media: { ...action.media, stage }, sheet: { ...action.sheet,
+      shots: [{ ...first, script: first.script.replace('背景：背景', '背景：舞台') }, second] } });
+    const result = await settle(id);
+    expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed', delivery: 'editable-project' });
+    const owner = new ProjectService();
+    const { project } = await owner.openReadOnly(result.projectRoot);
+    const [bg, alternate] = ['背景', '舞台'].map(name => project.assets.find(asset => asset.name === name)!);
+    expect(alternate!.id).not.toBe(bg!.id);
+    expect(alternate).toMatchObject({ relativePath: bg!.relativePath, sha256: bg!.sha256 });
+    expect(project.shots.map(shot => shot.layers.find(layer => layer.id === shot.backgroundLayerId)?.source))
+      .toMatchObject([{ assetId: alternate!.id }, { assetId: bg!.id }]);
+    const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+    expect(receipt.media).toMatchObject([{ key: 'bg', sourceName: '背景.png', assetId: bg!.id },
+      { key: 'voice' }, { key: 'stage', sourceName: '舞台.png', assetId: alternate!.id }]);
+    const allowed = recordPartSourceEvidence(project, bg!.id, bg!.sha256!,
+      { use: 'project-use', decision: 'allowed', basis: '背景可用' });
+    await owner.save(result.projectRoot, recordPartSourceEvidence(allowed, alternate!.id, alternate!.sha256!,
+      { use: 'project-use', decision: 'restricted', basis: '舞台待确认' }));
+    await restart();
+    expect((await status(id)).status).toBe('completed');
+    const reopened = (await owner.openReadOnly(result.projectRoot)).project;
+    expect(readImageSourceEvidence(reopened, bg!.id, 'project-use').status).toBe('allowed');
+    expect(readImageSourceEvidence(reopened, alternate!.id, 'project-use').status).toBe('restricted');
+  });
+});
+
 it('moves only owned episode inputs into assembly and delivery while retaining separate names and bindings', async () => {
   await withCompileRecoveryFixture(async ({ action, submit, settle, source, wave }) => {
     const other = path.join(source, '另一个名字.wav');
@@ -1610,7 +1642,8 @@ it('moves only owned episode inputs into assembly and delivery while retaining s
       expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
       const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
       const [, original, alternate] = receipt.media;
-      expect(alternate).toMatchObject({ sourceName: '另一个名字.wav', key: 'alternate', assetId: original.assetId, sha256: original.sha256 });
+      expect(alternate).toMatchObject({ sourceName: '另一个名字.wav', key: 'alternate', sha256: original.sha256 });
+      expect(alternate.assetId).not.toBe(original.assetId);
       expect(original).toMatchObject({ sourceName: '旁白.wav', recordingOrdinals: [1] });
       expect(links.filter(([from]) => from!.startsWith(source))).toHaveLength(0);
       expect(links.filter(([from]) => path.basename(path.dirname(from!)).startsWith('.input-'))).toHaveLength(2);
@@ -1618,6 +1651,9 @@ it('moves only owned episode inputs into assembly and delivery while retaining s
       expect(await readFile(other)).toEqual(wave);
       const { project } = await new ProjectService().openReadOnly(result.projectRoot);
       const voice = project.assets.find(row => row.id === original.assetId)!;
+      expect(project.assets.find(row => row.id === alternate.assetId)).toMatchObject({
+        name: '另一个名字', relativePath: voice.relativePath, sha256: voice.sha256,
+      });
       expect((await fsPromises.stat(path.join(result.projectRoot, voice.relativePath))).nlink).toBe(1);
     } finally { probe.mockRestore(); }
   });
