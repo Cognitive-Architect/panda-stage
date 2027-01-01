@@ -9,7 +9,7 @@ compatibility relationship belong here.
 Formal media probing, muxing, audio rendering, and software H.264 (`libx264`,
 including `superfast` CAVLC Baseline segments) run in an external FFmpeg child
 process governed by [FFMPEG-NOTICE.txt](../resources/licenses/FFMPEG-NOTICE.txt).
-The moving-camera planar I420 converter in `src/export-renderer/motion-raster.ts`
+The moving-camera planar I420 converter in `src/shared/rgba-to-i420.ts`
 uses standard ITU-R BT.601 / BT.709 studio-range 8-bit integer matrix equations
 (matching Chromium / libyuv conventions) without embedding third-party code.
 

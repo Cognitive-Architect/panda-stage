@@ -558,11 +558,25 @@ export function segmentSchedule<T extends Pick<Layout, 'from' | 'count' | 'shotI
   };
 }
 
+type SegmentEncoding = Pick<Profile, 'raw' | 'rgb24' | 'yuv420p' | 'preset' | 'cavlc'>;
+
+// The comparison route is explicit until the same machine demonstrates a
+// win. Keep the default RGB transport, bitstream and existing cache untouched.
+export function softwareSegmentEncoding(raw: boolean, packed: boolean, preference?: string): SegmentEncoding {
+  return raw && preference === 'cavlc'
+    ? { raw, yuv420p: true, preset: 'superfast', cavlc: true }
+    : { raw, rgb24: packed };
+}
+
 /** Reserve all hits before choosing slots for misses. Moving a shot must
  * never overwrite a later shot's still usable segment. */
-export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw: boolean, slotLimit = 192) {
+export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], encoding: boolean | SegmentEncoding, slotLimit = 192) {
+  const profile = typeof encoding === 'boolean' ? { raw: encoding } : encoding;
+  const variant = profile.cavlc || profile.preset || profile.yuv420p
+    ? [profile.raw ? profile.yuv420p ? 'yuv420p' : profile.rgb24 ? 'rgb24' : 'rgba' : 'png', profile.preset, !!profile.cavlc]
+    : undefined;
   // Changing the transport for a cut list must not change its packet order.
-  const reordered = raw && layout.every(chunk => !chunk.editorial && chunk.count >= 3);
+  const reordered = !!profile.raw && !profile.cavlc && layout.every(chunk => !chunk.editorial && chunk.count >= 3);
   const records = slotLimit ? await readSegmentSlots(cacheRoot) : [];
   // Keep approvals before ordinary slots while still honoring a reduced budget.
   const compareSlots = (a: number, b: number) =>
@@ -573,13 +587,14 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
   const allowed = new Set(free);
   const seen = new Map<string, number>();
   const matches = layout.map((chunk, index) => {
-    const key = reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
+    const key = variant ? hash(['x264-segment', variant, reordered, chunk.cacheKey])
+      : reordered ? hash(['closed-b3', chunk.cacheKey]) : chunk.cacheKey;
     if (chunk.cacheable === false) return { key, hit: false, slot: -1, miss: chunk.ineligibleReason ?? 'unverified-mixed-media' as const };
     const repeatOf = chunk.shotId ? seen.get(key) : undefined;
     if (repeatOf !== undefined) return { key, hit: true, slot: -1, repeatOf };
     seen.set(key, index);
     const hasKey = (record: typeof records[number]) => record &&
-      (record.key === key || record.key === chunk.legacyKey);
+      (record.key === key || (!variant && record.key === chunk.legacyKey));
     const slot = records.findIndex((record, index) => free.has(index) && hasKey(record));
     free.delete(slot);
     if (slot >= 0) return { key, hit: true, slot };
@@ -595,7 +610,7 @@ export async function matchSegmentSlots(cacheRoot: string, layout: Layout[], raw
   const misses = matches.filter(match => !match.hit && match.miss !== 'unverified-mixed-media' && match.miss !== 'unverified-editorial-transition')
     .sort((a, b) => Number(priorityKeys.has(b.key)) - Number(priorityKeys.has(a.key)));
   for (const match of misses) match.slot = unused.shift() ?? -1;
-  return { reordered, matches, priorityKeys };
+  return { reordered, matches, priorityKeys, variant };
 }
 
 /** Compare only actual receipts with an unambiguous native Shot/local
@@ -651,7 +666,7 @@ export async function runIndependentMp4<T>(options: {
   const { layout, directory, cacheRoot, outputPath, profile, adapter, fs, signal, verifyRoute, render } = options;
   // x264 emits a different decoding delay for a 1–2 frame tail. Pick one
   // clock for the entire track, including every retained segment.
-  const { reordered, matches, priorityKeys } = await matchSegmentSlots(cacheRoot, layout, Boolean(profile.raw), options.cachePlan?.slotLimit);
+  const { reordered, matches, priorityKeys, variant } = await matchSegmentSlots(cacheRoot, layout, profile, options.cachePlan?.slotLimit);
   let writes = options.cachePlan?.writes ?? maximumSegments;
   const privateCache = options.cachePlan?.slotLimit !== 0 && await ownedFolder(cacheRoot) && await ownedFolder(path.join(cacheRoot, 'segments'))
     ? path.join(cacheRoot, 'segments') : undefined;
@@ -695,7 +710,7 @@ export async function runIndependentMp4<T>(options: {
   const proofs = options.verifiedSegments;
   function proofKey(digest: string | undefined, chunk: Layout) {
     return digest && JSON.stringify([digest, profile.width, profile.height, profile.fps, profile.raw,
-      profile.quality, profile.videoBitrateKbps, reordered, chunk.count]);
+      profile.quality, profile.videoBitrateKbps, reordered, chunk.count, variant]);
   }
   function remember(key: string | undefined, decoder: SegmentDecoderProof) {
     if (!proofs || !key) return;
@@ -729,7 +744,7 @@ export async function runIndependentMp4<T>(options: {
     const file = path.join(directory, chunk.name);
     const cache = new EncodedExportCheckpoint(folder, key, segmentCacheBytes, options.cacheOwner, priorityKeys.has(key));
     const current = await cache.restore(file, signal);
-    const legacy = !current && chunk.legacyKey
+    const legacy = !variant && !current && chunk.legacyKey
       ? await new EncodedExportCheckpoint(folder, chunk.legacyKey, segmentCacheBytes).restore(file, signal) : false;
     const staged = current || legacy;
     const proof = current ? proofKey(cache.verifiedDigest, chunk) : undefined;

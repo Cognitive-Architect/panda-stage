@@ -566,7 +566,8 @@ export class FFmpegAdapter {
   async getResumeEncoderIdentity(): Promise<string | undefined> {
     // Limit disk reuse to a concrete installed executable, never an
     // ambiguous PATH lookup. File replacement selects a fresh checkpoint.
-    return this.installedIdentity(this.ffmpegPath, 'software-encoder-v2');
+    return this.installedIdentity(this.ffmpegPath, process.env.PANDA_STAGE_EXPORT_INDEPENDENT_MP4 === 'cavlc'
+      ? 'software-encoder-i420-cavlc-v1' : 'software-encoder-v2');
   }
 
   private readonly sessionEncoderId = randomUUID();

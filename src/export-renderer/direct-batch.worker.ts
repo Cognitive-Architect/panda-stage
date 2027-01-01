@@ -1,5 +1,6 @@
+import { encoderFailure, openVideoEncoder } from './encoder-track-policy';
 import type { CameraView, Project, Shot } from '../domain';
-import { createMotionRaster, MOTION_RASTER_BYTES } from './motion-raster';
+import { createMotionRaster, motionRasterBudget } from './motion-raster';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
@@ -281,7 +282,7 @@ async function runVideoEncoderPass(
   let lastChunkTimestampUs = Number.NEGATIVE_INFINITY;
   let hasTimestampReordering = false;
 
-  const encoder = new VideoEncoder({
+  const encoder = openVideoEncoder({
     output: (chunk, metadata) => {
       if (metadata?.decoderConfig?.description) {
         const desc = metadata.decoderConfig.description;
@@ -327,7 +328,6 @@ async function runVideoEncoderPass(
     latencyMode: 'realtime',
     avc: { format: 'avc' },
   };
-  encoder.configure(encoderConfig);
 
   const frameDurationUs = Math.round(1_000_000 / cfg.fps);
   let encodedIndex = 0;
@@ -362,14 +362,25 @@ async function runVideoEncoderPass(
   const moving = !stationary && runs.length > 2;
   const bytesPerFrame = cfg.width * cfg.height * 4;
   const budget = MAX_RAW_EXPORT_FRAME_BYTES - (cacheBackground ? bytesPerFrame : 0);
-  if (repeated * bytesPerFrame + MOTION_RASTER_BYTES > budget) motionRaster = undefined;
+  const scratch = budget - repeated * bytesPerFrame;
+  const rasterBytes = motionRasterBudget(cfg.width, cfg.height);
+  if (scratch < rasterBytes) motionRaster = undefined;
   else if (moving) motionRaster ??= createMotionRaster(cfg.width, cfg.height);
   let raster = moving ? motionRaster : undefined;
   raster?.startSegment();
-  const maxRetained = Math.floor((budget - (motionRaster?.byteLength ?? 0)) / bytesPerFrame);
-  const context = raster && canvas.getContext('2d');
+  const freeBytes = budget - (motionRaster ? rasterBytes : 0);
+  let motionScene: ReturnType<DirectStagePainter['prepareMotionScene']>;
   let localFrame: VideoFrame | undefined;
   try {
+    try { encoder.configure(encoderConfig); }
+    catch (error) { throw encoderFailure(error); }
+    if (moving) {
+      const prepareT0 = performance.now();
+      motionScene = painter.prepareMotionScene(runs, freeBytes - repeated * bytesPerFrame);
+      paintMs += performance.now() - prepareT0;
+    }
+    const maxRetained = Math.floor((freeBytes - (motionScene?.byteLength ?? 0)) / bytesPerFrame);
+    const context = raster && canvas.getContext('2d');
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
       const run = runs[i]!;
@@ -383,6 +394,7 @@ async function runVideoEncoderPass(
         const paintT0 = performance.now();
         const options = {
           cacheBackground,
+          motionScene,
           camera: run.camera,
           directOutput: currentViewport,
           solidClear: currentSolidClear,
@@ -442,6 +454,8 @@ async function runVideoEncoderPass(
         });
         try {
           encoder.encode(vf, { keyFrame: encodedIndex === 0 });
+        } catch (error) {
+          throw encoderFailure(error);
         } finally {
           vf.close();
         }
@@ -461,18 +475,18 @@ async function runVideoEncoderPass(
       throw new Error('Batch video encoding cancelled.');
     }
     const flushT0 = performance.now();
-    await encoder.flush();
+    await encoder.flush().catch(error => { throw encoderFailure(error); });
     encodeMs += performance.now() - flushT0;
-    if (encodeError) throw encodeError;
+    if (encodeError) throw encoderFailure(encodeError);
     if (hasTimestampReordering) {
       throw Object.assign(
         new Error('WebCodecs VideoEncoder emitted out-of-order B-frame timestamps.'),
         { fallbackReason: 'b-frame-reordering' },
       );
     }
-    if (!avcC) throw new Error('WebCodecs VideoEncoder did not emit avcC decoderConfig.');
+    if (!avcC) throw encoderFailure('WebCodecs VideoEncoder did not emit avcC decoderConfig.');
     if (encodedChunks.length !== chunkRepeatCounts.length) {
-      throw new Error(
+      throw encoderFailure(
         `WebCodecs chunk count mismatch: emitted ${encodedChunks.length} vs expected ${chunkRepeatCounts.length}.`,
       );
     }
@@ -487,6 +501,7 @@ async function runVideoEncoderPass(
       encodeMs,
     };
   } finally {
+    motionScene?.dispose();
     localFrame?.close();
     for (const frame of retained.values()) frame.close();
     try {

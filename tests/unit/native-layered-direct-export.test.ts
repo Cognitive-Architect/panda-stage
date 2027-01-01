@@ -506,7 +506,7 @@ describe('#2704 native layered FLA direct export seams', () => {
     if (!first.ok) return;
     // Software OpenH264 must pick CAVLC Baseline (avc1.42001F) ahead of High (avc1.64001F)
     expect(first.codec).toBe('avc1.42001F');
-    const swProbes = probedCodecs.filter((p) => p.hw === 'no-preference');
+    const swProbes = probedCodecs.filter((p) => p.hw === 'prefer-software');
     expect(swProbes[0]?.codec).toBe('avc1.42001F');
 
     // Continuation batch omits project & media completely -> zero extra worker init!

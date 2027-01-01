@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { convertRgbaToI420, createMotionRaster } from '../../src/export-renderer/motion-raster';
 import { EncoderTrackPolicy } from '../../src/export-renderer/encoder-track-policy';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+import { buildFaststartMp4, concatIndependentMp4Files } from '../../src/main/services/mp4-muxer';
+import { matchSegmentSlots, runIndependentMp4, softwareSegmentEncoding } from '../../src/main/services/export-independent-mp4';
 import { parseMp4VideoFile } from '../../src/main/services/mp4-inspector';
 import { expandAvccGopWithPSkip } from '../../src/shared/h264-pskip';
 
@@ -122,6 +124,15 @@ describe('#2729: direct I420 camera synthesis, adaptive HW/SW dual-track policy 
     expect(newEnvCandidates[0]!.hardwareAccelerated).toBe(true);
   });
 
+  it('keeps default B-frame and no-reorder cache entries separate from CAVLC', async () => {
+    const layout = [{ from: 0, count: 3, cacheKey: 'same', name: 'segment-000.mp4' }];
+    const mode = softwareSegmentEncoding(true, true, 'cavlc');
+    const variants = await Promise.all([true, false, mode, { ...mode, yuv420p: false },
+      { ...mode, preset: 'faster' as const }].map(value => matchSegmentSlots('.', layout, value, 0)));
+    expect(variants.map(v => v.reordered)).toEqual([true, false, false, false, false]);
+    expect(new Set(variants.map(v => v.matches[0]!.key)).size).toBe(variants.length);
+  });
+
   it('encodes bounded-memory yuv420p I420 stream via libx264 superfast CAVLC compatible with P-Skip expansion and strict FFmpeg decode', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-x264-i420-'));
     tempDirs.push(dir);
@@ -144,21 +155,21 @@ describe('#2729: direct I420 camera synthesis, adaptive HW/SW dual-track policy 
       frames.push(convertRgbaToI420(rgba, width, height));
     }
 
-    const stream = Readable.from(frames);
-    await adapter.encodeIndependentMp4Segment(
-      {
-        outputPath: outPath,
-        fps: 24,
-        frameCount: uniqueFrames,
-        quality: 'standard',
-        videoBitrateKbps: 1200,
-        preset: 'superfast',
-        cavlc: true,
-        rawVideo: { width, height, pixelFormat: 'yuv420p' },
+    // Use the production planner, encoder and packet-clock validator together.
+    const signal = new AbortController().signal;
+    await runIndependentMp4({
+      layout: [0, 1].map(n => ({ name: 'segment-00' + n + '.mp4', cacheKey: 'sample' + n,
+        from: n * uniqueFrames, count: uniqueFrames })),
+      directory: dir, outputPath: path.join(dir, 'original.mp4'), cacheRoot: dir, cachePlan: { slotLimit: 0, writes: 0 },
+      profile: { width, height, fps: 24, quality: 'standard', videoBitrateKbps: 1200,
+        ...softwareSegmentEncoding(true, true, 'cavlc') },
+      adapter, signal, verifyRoute: () => true, fs: { cleanupFinalOutputStaging: async () => {} },
+      async render(io) {
+        for (const [index, frame] of [...frames, ...frames].entries()) {
+          if (!await io.skip(index)) await io.write(index, frame);
+        }
       },
-      stream,
-      new AbortController().signal,
-    );
+    });
 
     const bytes = Uint8Array.from(await readFile(outPath));
     const parsed = parseMp4VideoFile(bytes);
@@ -173,12 +184,28 @@ describe('#2729: direct I420 camera synthesis, adaptive HW/SW dual-track policy 
     expect(expanded).not.toBeNull();
     expect(expanded!.length).toBe(24);
 
-    // Strict FFmpeg decode check with zero errors
-    const { stderr } = await execFileAsync(FFMPEG, [
+    const packed = buildFaststartMp4({ video: {
+      width, height, fps: 24, timescale: 24000, avcC: parsed.avcC, samples: expanded!,
+    } });
+    const joined = path.join(dir, 'expanded.mp4');
+    const names = ['a.mp4', 'b.mp4'];
+    await concatIndependentMp4Files({
+      directory: dir, outputPath: joined, fps: 24, names, frameCounts: [24, 24],
+      inMemorySegments: new Map(names.map(name => [name, packed])),
+    }, signal);
+    await adapter.inspectIndependentMp4(joined, { width, height, fps: 24, frameCount: 48,
+      keyFrames: [0, 24], reordered: false }, signal);
+    // Decode the expanded holds across the actual join, not the three original frames.
+    const { stdout, stderr } = await execFileAsync(FFMPEG, [
       '-v', 'error', '-xerror', '-err_detect', 'explode',
-      '-i', outPath, '-f', 'null', '-',
+      '-i', joined, '-f', 'framemd5', '-',
     ], { timeout: 15_000 });
     expect(stderr.trim()).toBe('');
+    const hashes = stdout.split(/\r?\n/).filter(line => /^0,/.test(line)).map(line => line.split(',').at(-1));
+    expect(hashes).toHaveLength(48);
+    expect(new Set(hashes.slice(0, 24)).size).toBe(3);
+    expect(hashes.slice(0, 24)).toEqual(hashes.slice(24));
+    for (let i = 0; i < 48; i += 8) expect(new Set(hashes.slice(i, i + 8)).size).toBe(1);
   });
 
   it('produces exact studio-range BT.709 Y/U/V endpoints for HD frames and never emits conflicting -bf 3 with cavlc=true', async () => {

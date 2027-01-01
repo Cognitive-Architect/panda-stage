@@ -1,6 +1,20 @@
+// Only WebCodecs operations may mark a failure as track-specific. Asset
+// decoding, painting, IPC and cancellation errors must not poison history.
+export function encoderFailure(cause: unknown) {
+  if (cause instanceof Error && 'fallbackReason' in cause) return cause;
+  return Object.assign(new Error(cause instanceof Error ? cause.message : String(cause)), {
+    fallbackReason: 'encoder-failed',
+  });
+}
+
+export function openVideoEncoder(init: VideoEncoderInit): VideoEncoder {
+  try { return new VideoEncoder(init); }
+  catch (error) { throw encoderFailure(error); }
+}
+
 export interface WebCodecsH264Candidate {
   readonly codec: string;
-  readonly hardwareAcceleration: 'prefer-hardware' | 'no-preference';
+  readonly hardwareAcceleration: 'prefer-hardware' | 'no-preference' | 'prefer-software';
   readonly hardwareAccelerated: boolean;
 }
 
@@ -97,8 +111,8 @@ export class EncoderTrackPolicy {
   ): readonly WebCodecsH264Candidate[] {
     const swCandidates: WebCodecsH264Candidate[] = [
       // Prefer CAVLC-guaranteed Baseline ahead of High on software OpenH264 for GOP 0 P-Skip.
-      { codec: `avc1.4200${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
-      { codec: `avc1.6400${level}`, hardwareAcceleration: 'no-preference', hardwareAccelerated: false },
+      { codec: `avc1.4200${level}`, hardwareAcceleration: 'prefer-software', hardwareAccelerated: false },
+      { codec: `avc1.6400${level}`, hardwareAcceleration: 'prefer-software', hardwareAccelerated: false },
     ];
     if (this.disabledHwJobs.has(jobId)) {
       return swCandidates;
@@ -109,8 +123,11 @@ export class EncoderTrackPolicy {
       { codec: `avc1.4D00${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
       { codec: `avc1.6400${level}`, hardwareAcceleration: 'prefer-hardware', hardwareAccelerated: true },
     ];
-    return this.shouldPreferSoftware(env, profileKey)
+    const preferred = this.shouldPreferSoftware(env, profileKey)
       ? [...swCandidates, ...hwCandidates]
       : [...hwCandidates, ...swCandidates];
+    // Browsers accepting only the default hint may still export. Never use
+    // this ambiguous track as evidence for software, or retry failed HW on it.
+    return [...preferred, ...swCandidates.map(c => ({ ...c, hardwareAcceleration: 'no-preference' as const }))];
   }
 }
