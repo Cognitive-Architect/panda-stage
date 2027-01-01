@@ -2097,6 +2097,12 @@ export class ExportService {
       const directBatchPreference = process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH;
       const direct = hasVideoMedia || mayProbeHardware || editorialScope ? undefined : this.directBatchProfile(input.candidate);
       const mayUseDirectBatch = Boolean(direct);
+      // Make the existing share control available before loading images and
+      // dispatching the first batch. A mode change cannot recall issued work.
+      if (mayUseDirectBatch && !idle) {
+        record.drawing = { mode: 'balanced', workers: 1, drawn: 0 };
+        this.emit(record);
+      }
       const directBitrateKbps = direct?.bitrateKbps ?? 0;
       const directEncoderIdentity = direct?.identity;
       // Session evidence is only a scheduling hint. Each staged segment must
@@ -2785,7 +2791,6 @@ export class ExportService {
           let lastDirectCompleted = 0;
           if (!idle) {
             record.phase = 'rendering';
-            record.drawing = { mode: 'balanced', workers: 1, drawn: 0 };
             this.emit(record);
           }
           if (idle) active.idleProgress?.(record.completedFrames, record.totalFrames, undefined, undefined, []);
@@ -2994,7 +2999,7 @@ export class ExportService {
           encoderIdentity = checkpoint
             ? await adapter.getResumeEncoderIdentity?.().catch(() => undefined)
             : undefined;
-          delete record.drawing;
+          if (record.drawing?.mode !== 'quiet') delete record.drawing;
           foregroundPredictionReads.length = 0;
         }
       }
@@ -3968,8 +3973,9 @@ export class ExportService {
     const videoShots = activeVideoSupply && project ? new Map(project.shots.map(shot => [shot.id, shot])) : undefined;
     const helperFor = (slot: 1 | 2) => project && schedule?.needsFrame && this.drawingHelper
       ? scheduleFrameHelper(() => this.drawingHelper?.(project, slot), this.renderer, config.fps) : undefined;
-    let checkHelper = helperFor(1);
-    let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] = schedule?.startBalanced ? 'balanced' : 'full';
+    let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] =
+      record.drawing?.mode === 'quiet' ? 'quiet' : schedule?.startBalanced ? 'balanced' : 'full';
+    let checkHelper = mode === 'quiet' ? undefined : helperFor(1);
     let checkExtra = mode === 'full' ? helperFor(2) : undefined;
     if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
     let lookahead = schedule?.startingHelpers;

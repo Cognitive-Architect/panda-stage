@@ -983,7 +983,7 @@ describe('ExportService', () => {
     }
   });
 
-  it.each(['submit', 'edit', 'playback', 'queued-edit', 'queued-idle'] as const)('serves an awaited frame, then shares direct workers after %s', async activity => {
+  it.each(['submit', 'edit', 'playback', 'queued-edit', 'queued-idle', 'prepare-quiet'] as const)('serves an awaited frame, then shares direct workers after %s', async activity => {
     let workers: number | undefined;
     const requests: string[] = [];
     const renderer = Object.assign(new MemoryRenderer(), {
@@ -1009,6 +1009,11 @@ describe('ExportService', () => {
     time.mockReturnValue(1100);
     const service = new ExportService(renderer, fs, new MemoryMediaAdapter(fs),
       undefined, undefined, undefined, undefined, undefined, since => gate.foregroundWork(since));
+    if (activity === 'prepare-quiet') service.subscribe(update => {
+      if (update.phase === 'preparing' && update.drawing?.mode === 'balanced') {
+        service.setDrawingMode(update.jobId, 'quiet');
+      }
+    });
     const input = { candidate: {
       project: buildProject(), projectRoot: '/project', cameraMode: 'static',
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false }, 'mp4'),
@@ -1019,7 +1024,7 @@ describe('ExportService', () => {
     let release: (() => void) | undefined;
     try {
       release = await service.acquireForegroundRenderer(new AbortController().signal);
-      expect(service.getJob(job.jobId)?.drawing?.mode).toBe('balanced');
+      expect(service.getJob(job.jobId)?.drawing?.mode).toBe(activity === 'prepare-quiet' ? 'quiet' : 'balanced');
       expect(requests).toEqual([]);
       release();
       release = await service.acquireForegroundRenderer(new AbortController().signal);
