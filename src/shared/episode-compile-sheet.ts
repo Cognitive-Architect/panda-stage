@@ -4,8 +4,9 @@ import { GenesisAdaptationUpdateRequestSchema, GenesisSceneOverridesSchema } fro
 
 const maxShots = 128;
 const key = z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u);
-export const EpisodeRequirementGapSchema = z.strictObject({
-  shotKey: key, key, message: z.string(), sourceActionIds: z.array(z.uuid()).optional(),
+export const EpisodeShotGapSchema = z.strictObject({ shotKey: key, message: z.string() });
+export const EpisodeRequirementGapSchema = EpisodeShotGapSchema.extend({
+  key, sourceActionIds: z.array(z.uuid()).optional(),
 });
 const note = z.string().trim().min(1).max(2000);
 const reference = z.discriminatedUnion('kind', [

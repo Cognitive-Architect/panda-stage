@@ -193,11 +193,8 @@ function editRequirement(project: Project, shot: Shot, item: EpisodeRequirement,
       const { mediaKey, sha256, startMs, endMs, volume } = item.edit;
       const matches = project.assets.filter(a => a.kind === 'audio' && a.sha256 === sha256 &&
         (!mediaKey || a.id === media.get(mediaKey)));
-      if (matches.length > 1) {
-        const ids = new Set(matches.map(a => a.id));
-        const keys = [...media].filter(([, id]) => ids.has(id)).map(([key]) => key);
-        throw Error(keys.length ? '同版录音有多个来源，请用 mediaKey 指定 ' + keys.join('、') : '需要唯一的已入库录音。');
-      }
+      if (matches.length > 1 && media.size)
+        throw Error('同版录音有多个来源，请按版本在素材清单中选择 mediaKey。');
       const asset = exact(matches, mediaKey ? '找不到指定来源和版本的录音。' : '需要唯一的已入库录音。');
       if (asset.kind !== 'audio' || !asset.durationMs || endMs <= startMs || endMs > shot.durationMs || endMs - startMs > asset.durationMs)
         throw Error('声音超出镜头或原录音。');

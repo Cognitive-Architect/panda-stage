@@ -7,7 +7,7 @@ import { DialogueService, ProjectSchema, frameTimeMs, type Project } from '../..
 import { unchangedOffsetFrames } from '../../src/main/ipc/desktop-automation-flat-reuse';
 import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
-import { createDesktopFrameObservationJobs } from '../../src/main/ipc/desktop-automation-frame-observation';
+import { createDesktopFrameObservationJobs, faceRepairHasException } from '../../src/main/ipc/desktop-automation-frame-observation';
 import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { planStoryboardQa } from '../../src/main/services/storyboard-qa';
@@ -282,7 +282,13 @@ describe('formal desktop frame observation', () => {
   });
 
   it('rechecks a retained suspect using the formal original without accepting or editing it', async () => {
-    await fixture(async ({ request, observation, root, renders, readProject }) => {
+    await fixture(async ({ request, observation, root, renders, readProject, renderer }) => {
+      const render = renderer.renderFrame.bind(renderer);
+      renderer.renderFrame = async input => {
+        const frame = await render(input);
+        if (frame.width !== 96 || frame.height !== 54) return frame;
+        return { ...frame, pngBytes: new Uint8Array(encodeRgbaPng({ width: 96, height: 54, data: new Uint8Array(96 * 54 * 4) })) };
+      };
       const before = readProject();
       const run = async (qa?: DesktopFrameObservationCommand['qa']) => data(await observation.requestStoryboard({
         ...request, jobId: randomUUID(), qa, layerIds: undefined, samples: { kind: 'frames', frameIndexes: [1] },
@@ -307,17 +313,22 @@ describe('formal desktop frame observation', () => {
     const { project, scope } = buildFaceRepairFixture(createHash('sha256').update(png).digest('hex'));
     const other = { ...project.shots[0]!, id: secondShotId, layers: [], backgroundLayerId: null,
       timelineEvents: [], dialogues: [], audioClips: [] };
-    const model = ProjectSchema.parse({ ...project, shots: [...project.shots, other] });
+    const model = ProjectSchema.parse({ ...project, shots: [...project.shots, other],
+      assets: project.assets.map(row => row.id === IDS.assetBg ? { ...row, relativePath: 'assets/background.png' } : row) });
     await fixture(async ({ request, observation, root, readProject, replaceSnapshot }) => {
       await mkdir(path.join(root, 'assets'));
       await writeFile(path.join(root, 'assets/original.png'), png);
+      await writeFile(path.join(root, 'assets/background.png'), png);
+      let fingerprint = '';
       const run = async (consumed: number, approve?: true, expectedRevision = 8) => {
         const result = data(await observation.requestStoryboard({
           ...request, expectedRevision, jobId: randomUUID(), shotId: scope.shotId, layerIds: undefined, samples: { kind: 'frames', frameIndexes: [5] },
           qa: { faceProbe: { expressionEventId: scope.expressionEventId, originalSha256: scope.originalSha256, allowVerifiedRestore: approve } },
           storyboard: [{ shotId: secondShotId, frameIndex: 1 }],
         }, root, undefined, undefined, async () => ({ consumed })));
-        return (result.shots as { qa: { faceCheck: unknown } }[])[0]!.qa.faceCheck;
+        const qa = (result.shots as { qa: { faceCheck: unknown; inputFingerprint: string } }[])[0]!.qa;
+        fingerprint = qa.inputFingerprint;
+        return qa.faceCheck;
       };
       expect(await run(0)).toMatchObject({ reason: 'not-authorized' });
       expect(await run(1, true)).toMatchObject({ status: 'candidate', round: 2, scope: { expressionEventId: scope.expressionEventId } });
@@ -329,11 +340,17 @@ describe('formal desktop frame observation', () => {
       replaceSnapshot(ProjectSchema.parse({ ...model, storyboardExceptions: [{ id: randomUUID(), directorApproved: true,
         reason: '旧构图', issueCode: 'background-edge-gap', targets: [{ shotId: scope.shotId, inputFingerprint: '0'.repeat(64) }] }] }));
       expect(await run(0, true, 9)).toMatchObject({ status: 'candidate', round: 1 });
+      expect(await faceRepairHasException(root, readProject(), scope)).toBe(false);
+      const protectedShot = ProjectSchema.parse({ ...model, storyboardExceptions: [{ id: randomUUID(), directorApproved: true,
+        reason: '保留缺脸', issueCode: 'missing-face', targets: [{ shotId: scope.shotId, inputFingerprint: fingerprint }] }] });
+      replaceSnapshot(protectedShot);
+      expect(await run(0, true, 10)).toMatchObject({ reason: 'creative-exception-active' });
+      expect(await faceRepairHasException(root, protectedShot, scope)).toBe(true);
       const id = randomUUID();
       replaceSnapshot(ProjectSchema.parse({ ...model, activeEditorialSequenceId: id, editorialSequences: [
         { id, name: '变速', occurrences: [{ id: randomUUID(), shotId: scope.shotId, sourceInMs: 100, sourceOutMs: 900, rate: 2 }] },
       ] }));
-      expect(await run(0, true, 10)).toMatchObject({ status: 'pending', reason: 'no-bound-comparison' });
+      expect(await run(0, true, 11)).toMatchObject({ status: 'pending', reason: 'no-bound-comparison' });
     }, false, false, undefined, undefined, model, false, () => 'renderer-1');
   });
 

@@ -84,9 +84,12 @@ export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: Epis
       }
       if (direction.mode === 'thought' && line.characterId) {
         const thought = dialogueService.applyVoiceSelection(project, line, { voiceContext: 'thought' });
-        // The schedule and the direction jointly declare the first binding of this new line.
-        // Edits to existing dialogue must keep their original recording evidence.
-        return line.audioClipId && line.voiceProfileId !== thought.voiceProfileId
+        // Only an explicit, matching declaration on this new recording establishes its
+        // profile. A change of performance alone preserves the prior recording identity.
+        const declared = row.requirements?.some(r => r.kind === 'voice' && r.edit &&
+          typeof r.edit.line !== 'string' && r.edit.line.ordinal === ordinals.get(line.id) &&
+          r.edit.voiceProfileId === thought.voiceProfileId);
+        return declared && line.audioClipId && line.voiceProfileId !== thought.voiceProfileId
           ? { ...thought, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, thought) } : thought;
       }
       if (continuous || !ordinarySpeech(line)) return line;

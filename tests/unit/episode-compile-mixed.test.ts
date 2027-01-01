@@ -1109,6 +1109,9 @@ it.each(['field', 'overflow', 'inline'])('isolates held camera work before captu
   expect(plan.receipt).toMatchObject({ catalogSummary: { readyShotKeys: ['c'], blockedShotKeys: ['a', 'b'] },
     shots: [{ held: true }, { held: true, pendingDependencies: ['a'] }, {}] });
   const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.creation!.project)));
+  const preview = mixedEpisode.planMixedEpisodeSheet(base, { ...sheet, previewShotKey: 'b' }).preview;
+  expect(preview?.project.shots[1]?.id).toBe(preview!.shotId);
+  expect(preview!.project.shots[1]!.camera).toBeUndefined();
   if (mode === 'inline') expect(plan.receipt.shots[1]!.performances).toMatchObject([{ status: 'skipped' }]);
   expect(reopened.shots.map(s => s.camera?.keys.length)).toEqual([undefined, undefined, 2]);
   expect(reopened.genesisScriptSources![0]!.shots.map(s => {

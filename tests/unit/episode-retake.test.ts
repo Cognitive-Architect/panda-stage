@@ -252,6 +252,10 @@ it('replaces the complete source grid at first binding and same-length retake, u
       ordinal: 1, text: '原词', speakerName: '熊猫', speakerType: 'character', characterId: IDS.character,
       speakerLayerId: IDS.layerChar, existingDialogueId: line.id, manualAudioAssetId: audio[0]!.id,
     }] };
+    analyzeMouthPoses.mockResolvedValueOnce([]);
+    expect(await run({ ...fit, name: 'dialogue.schedule.plan' })).toMatchObject({
+      ok: true, data: { canApply: false, rows: [{ status: 'needs-review' }] },
+    });
     expect(await run({ ...fit, name: 'dialogue.schedule.plan' })).toMatchObject({ ok: true, data: { canApply: true } });
     expect(snapshot()).toBe(original);
     expect(await run({ ...fit, name: 'dialogue.schedule.apply' })).toMatchObject({ ok: true });
@@ -276,6 +280,10 @@ it('replaces the complete source grid at first binding and same-length retake, u
       return locked;
     }, '锁定演员');
     const locked = snapshot();
+    const scheduled = await run({ name: 'dialogue.schedule.apply', shotId: IDS.shot, startMs: 0,
+      rows: [{ ...fit.rows[0], manualAudioAssetId: audio[1]!.id, text: '新词', sourceStartMs: 120, sourceEndMs: 1000 }] });
+    expect(scheduled).toMatchObject({ ok: false, message: expect.stringMatching(/锁定/) });
+    expect(snapshot()).toBe(locked);
     for (const edit of [{ kind: 'voice.edit', startMs: 0, sourceStartMs: 120, sourceEndMs: 1000 },
       { kind: 'voice.unbind' }]) {
       expect(await run({ ...bind, edit })).toMatchObject({ ok: false, message: expect.stringMatching(/锁定/) });

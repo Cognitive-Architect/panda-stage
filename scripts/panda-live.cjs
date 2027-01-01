@@ -1107,7 +1107,7 @@ async function runStoryboard(descriptor, input, folder) {
           .map(({ shotId, frameIndex, message }) => ({ shotId, frameIndex, message }));
         // Keep the complete slot order for the existing delta cache, pinning
         // event-selected frames to their original position on a retry.
-        const retry = missing.length ? { session, expectedRevision, shotIds, qaByShot, output, region, cameraMode,
+        const retry = missing.length || !batch.overviewPngBase64 ? { session, expectedRevision, shotIds, qaByShot, output, region, cameraMode,
           frameIndexesByShot: Object.fromEntries(batch.shots.map(row => [row.shotId, [row.frameIndex]])) } : undefined;
         const data = { ...batch, allSucceeded: !!batch.overviewPngBase64 && !missing.length, missing, retry,
           shots: batch.shots.map(row => ({
@@ -1255,8 +1255,9 @@ async function runStoryboard(descriptor, input, folder) {
   return { ok: true, data: { indexPath, manifestPath: path.join(dir, 'manifest.json'), frameCount: count,
     ...(batch || qaByShot ? { reusedShots, repeatFetchCount: batch?.repeatFetchCount ?? repeatFetchCount,
       ...(batch && { capturedCount: batch.capturedCount, engineOverviewMs: batch.overviewReadyMs, reviewParamsPath }),
-      overviewReadyMs: Math.round(performance.now() - started), fullReviewMs: null,
-      aiObservationCount: 0, pendingShots: shots.filter(shot => shot.status !== 'review-reuse' && (!batch || shot.status !== 'completed' || shot.qa?.pendingCount)).map(shot => shot.shotId) } : {}),
+      overviewReadyMs: batch?.overviewReadyMs ?? Math.round(performance.now() - started),
+      fullReviewMs: batch?.fullReviewMs ?? null, aiObservationCount: batch?.aiObservationCount ?? 0,
+      pendingShots: shots.filter(shot => shot.status !== 'review-reuse' && (!batch || shot.status !== 'completed' || shot.qa?.pendingCount)).map(shot => shot.shotId) } : {}),
     allSucceeded, ...(overview ? { overviewPath: overview.file ? path.join(dir, overview.file) : null, overviewStatus: overview.status } : {}), ...(retry ? { retry } : {}), ...(page ? { page } : {}) } };
 }
 

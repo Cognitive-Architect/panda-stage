@@ -10,7 +10,7 @@ import { pinOwnedDirectory, OwnedDirectoryChangedError, OwnedTreeLedger } from '
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { EpisodeRequirementGapSchema } from '../../shared/episode-compile-sheet';
+import { EpisodeRequirementGapSchema, EpisodeShotGapSchema } from '../../shared/episode-compile-sheet';
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
@@ -58,7 +58,7 @@ const recordingIssueSchema = z.object({ ordinal: z.int().positive(), shotId: z.u
 const compileGapsSchema = z.object({ missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
   unverifiedAuthorizationRefs: z.array(z.int().positive()).optional(), pendingDeliveryChecks: z.array(z.int().positive()).optional(),
   failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional(),
-  requirements: z.array(EpisodeRequirementGapSchema).optional(),
+  requirements: z.array(EpisodeRequirementGapSchema).optional(), shotIssues: z.array(EpisodeShotGapSchema).optional(),
   assetsDirectoryMissing: z.literal(true).optional() });
 type CompileGaps = z.infer<typeof compileGapsSchema>;
 type RecordingIssue = z.infer<typeof recordingIssueSchema>;
@@ -940,7 +940,10 @@ export class EpisodeProductionService {
       const requirements = plan.receipt.shots.flatMap(row => row.requirements.flatMap(item =>
         item.message && (item.status === 'conflict' || item.status === 'unsupported')
           ? [{ shotKey: row.key, key: item.key, message: item.message, ...sourceCandidates(item.candidates) }] : []));
-      if (!complete) progress.gaps = { missingRecordings, ...(requirements.length && { requirements }), ...(failedMedia.length && { failedMedia }),
+      const shotIssues = plan.receipt.shots.flatMap(row => (row.missingOrConflicts ?? [])
+        .filter(issue => issue.severity === 'error').map(issue => ({ shotKey: row.key, message: issue.message })));
+      if (!complete) progress.gaps = { missingRecordings, ...(requirements.length && { requirements }),
+        ...(shotIssues.length && { shotIssues }), ...(failedMedia.length && { failedMedia }),
         ...(plan.receipt.authorization.length && { unverifiedAuthorizationRefs: plan.receipt.authorization.map((_, index) => index + 1) }),
         ...(plan.receipt.deliveryChecks.length && { pendingDeliveryChecks: plan.receipt.deliveryChecks.map((_, index) => index + 1) }),
         shotKeys: plan.receipt.catalogSummary.blockedShotKeys };

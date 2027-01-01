@@ -635,6 +635,12 @@ it('imports an explicitly cast actor from an exact local project and reopens wit
     expect(await settle(ambiguous)).toMatchObject(failed);
     await restart();
     expect(await status(ambiguous)).toMatchObject(failed);
+    const incompatible = randomUUID();
+    await submit(incompatible, { ...actual, name: '心声与正说', sheet: { ...actual.sheet,
+      shots: [{ ...shot, performance: { mode: 'thought' } }] } });
+    expect(await settle(incompatible)).toMatchObject({ status: 'failed', gaps: { shotIssues: [
+      { shotKey: 'first', message: expect.stringContaining('心声') },
+    ] } });
     const wrongAssembly = randomUUID();
     await submit(wrongAssembly, { ...actual, name: '错误装配', sheet: { ...actual.sheet, shots: [
       { ...shot, references: [{ key: 'assembly', kind: 'assembly', id: pair.characters[1]!.id, characterId: selected.id }] },

@@ -371,7 +371,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const plan = !problems.length ? planScriptPerformance(update ? genesisScriptUpdateCandidateBase(project) : project,
     sheet.shots.map(row => row.script).join('\n---\n'), {
     preparedVoices: !update && creationAudio ? streamed?.finish(project, sheet, creationAudio) : undefined,
-    bindSpeakerInstances: true, createDraftRowId: () => 'mixed-row-' + ++draftRowNumber,
+    bindSpeakerInstances: true, retainScheduledShots: !update, createDraftRowId: () => 'mixed-row-' + ++draftRowNumber,
     speechPace: source?.speechPace,
     direction: genesisUsesDirectorBaseline(project, source) ? undefined : source?.direction,
     inheritDirectorPreferences: !update,

@@ -62,7 +62,7 @@ import { DEFAULT_EXPORT_OUTPUT_CONFIGURATION, fitExportRectangle, type ExportOut
 import type { ExportPreparationIssue, ExportPreparationMediaManifestEntry } from '../../shared/export-preparation-types';
 import { formatFrameFileName, resolveExportScope } from '../../shared/export-types';
 import { assertFrozenOutputUnchanged, type FrozenExportInput, ExportPreparationService, MainProjectAssetReader, type ExportPreparationMediaReader } from '../services/ExportPreparationService';
-import { resolveProjectAssetPath } from '../services/project-asset-path';
+import { resolveMissingProjectAssetWatchPath, resolveProjectAssetPath } from '../services/project-asset-path';
 import { NodeExportPreparationFileStore } from '../services/ExportPreparationFileStore';
 import type { ExportService, ForegroundRenderPriority } from '../services/ExportService';
 
@@ -863,14 +863,25 @@ async function storyboardBasis(root: string, project: Project, shot: Shot,
   const media = new Set<string>();
   const inputs = captureStoryboardInputs(project, shot, asset => media.add(asset.relativePath));
   for (const file of media) if (!sources.has(file)) sources.set(file, await observationSourceFile(root, file));
-  const witnesses = [...media].map(file => {
+  const witnesses = [];
+  let missing = false, unverified = false;
+  for (const file of media) {
     const stat = sources.get(file)?.stat;
-    return stat && [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String);
-  });
-  // Missing evidence must never match a previous approval.
-  const scope = JSON.stringify([project.id, cmd.output, cmd.cameraMode ?? 'static', cmd.region,
-    witnesses, witnesses.every(Boolean) ? null : jobId]);
-  return { scope, inputs };
+    if (stat) {
+      witnesses.push([stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String));
+      continue;
+    }
+    const leaf = await resolveMissingProjectAssetWatchPath(root, file);
+    const absent = leaf && await lstat(leaf).then(() => false, error => error?.code === 'ENOENT');
+    if (!absent) unverified = true;
+    missing = true;
+    witnesses.push(['missing', file]);
+  }
+  // A director may protect this exact missing expression across thumbnail sizes.
+  // A missing file never permits picture/verdict reuse, even with a stable exception.
+  const scope = JSON.stringify([project.id, missing ? 'missing-source' : cmd.output, cmd.cameraMode ?? 'static', cmd.region,
+    witnesses, unverified ? jobId : null]);
+  return { scope, inputs, missing, unverified };
 }
 
 export async function faceRepairHasException(root: string, project: Project,
@@ -886,7 +897,8 @@ export async function faceRepairHasException(root: string, project: Project,
   if (!targets.length) return false;
   if (!fingerprint) {
     // Recheck against the formal storyboard.repair observation, never a caller-supplied digest.
-    const basis = await storyboardBasis(root, project, shot, { output: { width: 320, height: 180 } }, randomUUID(), new Map());
+    const basis = await storyboardBasis(root, project, shot, {}, randomUUID(), new Map());
+    if (basis.unverified) return true;
     fingerprint = storyboardInputFingerprint(project, basis.scope, basis.inputs);
   }
   return targets.some(row => row.inputFingerprint === fingerprint);
@@ -2571,7 +2583,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     };
     try {
       const slots: Array<{ target: QaFrameTarget; key: string;
-        child: ObservationCommand; index: number; frameIndex: number; plan?: ReturnType<typeof planStoryboardQa>;
+        child: ObservationCommand; index: number; frameIndex: number; plan?: ReturnType<typeof planStoryboardQa>; unverified?: boolean;
         qa: ObservationCommand['qa']; reasons: string[] }> = [];
       for (const row of rows) {
         const index = project.shots.findIndex(shot => shot.id === row.shotId);
@@ -2590,12 +2602,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             slotId: shot.id, shotId: shot.id, shotName: shot.name, shotTimeMs: time, visualFingerprint: child.jobId } });
           continue;
         }
-        const { scope, inputs } = await storyboardBasis(root, project, shot, cmd, child.jobId, sources);
+        const { scope, inputs, missing, unverified } = await storyboardBasis(root, project, shot, cmd, child.jobId, sources);
         if (!current()) return conflict();
         const plan = planStoryboardQa(project, { ...child, qa: row.qa }, [time], scope, inputs);
         const target = { ...plan.targets[0]!, slotId: row.shotId,
           visualFingerprint: createHash('sha256').update(JSON.stringify([plan.inputFingerprint, plan.targets[0]!.visualFingerprint,
-            cmd.session, epoch ?? child.jobId])).digest('hex') };
+            cmd.session, missing ? child.jobId : epoch ?? child.jobId])).digest('hex') };
         const key = buildDeltaQaFrameKey(target);
         const retained = [...jobs.values()].find(job => job.storyboard?.picture === target.visualFingerprint && valid(job));
         if (retained) {
@@ -2605,7 +2617,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             review?.key === key ? { verdict: review.verdict, notes: review.notes } : retained.storyboard.verdict;
           delta.retain(target, frameOf(retained), verdict);
         }
-        slots.push({ target, key, child, index, frameIndex, plan, qa: row.qa, reasons: event ? [...event[1]] : [] });
+        slots.push({ target, key, child, index, frameIndex, plan, unverified, qa: row.qa, reasons: event ? [...event[1]] : [] });
       }
       let overviewPngBase64: string | undefined;
       const failures = new Map<string, string>();
@@ -2685,9 +2697,13 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       // Missing media can preclude a thumbnail. Only the formal bounded
       // expression policy may propose an original; no write in observe.frames.
       const checks = new Map<string, object>();
-      for (const { target, qa, plan } of slots) {
+      for (const { target, qa, plan, unverified } of slots) {
         const probe = qa?.faceProbe;
         if (!probe || !plan || !current()) continue;
+        if (unverified) {
+          checks.set(target.shotId, { status: 'pending', reason: 'source-or-protection-unverified' });
+          continue;
+        }
         const shot = project.shots.find(item => item.id === target.shotId)!;
         const candidates = faceRepairTargetsAt(project, shot.id, target.shotTimeMs);
         const candidate = candidates.length === 1 ? candidates[0] : undefined;
@@ -2764,7 +2780,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         capturedCount: report.capturedCount, pendingCount: report.pendingCount, reusedCount: report.reusedCount,
         repeatFetchCount: report.repeatFetchCount, aiObservationCount: report.aiObservationCount,
         overviewReadyMs: overviewPngBase64 ? Math.round(setupMs + report.overviewReadyMs) : null,
-        fullReviewMs: localReviewSlots.size ? Math.round(setupMs + report.fullReviewMs) : null });
+        fullReviewMs: localReviewSlots.size && originals.size === localReviewSlots.size ? Math.round(setupMs + report.fullReviewMs) : null });
     } catch (error) {
       return current() ? fail('INVALID_REQUEST', error instanceof Error ? error.message : 'Invalid storyboard.') : conflict();
     } finally {

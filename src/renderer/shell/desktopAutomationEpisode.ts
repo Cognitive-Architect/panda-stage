@@ -42,8 +42,8 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
         ? [{ shotId: command.shotId, dialogueId: command.dialogueId, assetId: command.edit.source.assetId, target: undefined }] : [])
       : command.rows.flatMap(row => row.existingDialogueId && row.manualAudioAssetId
         ? [{ shotId: command.shotId, dialogueId: row.existingDialogueId, assetId: row.manualAudioAssetId, target: undefined }] : []);
-    try {
-      for (const { shotId, dialogueId, assetId, target } of lines) {
+    for (const { shotId, dialogueId, assetId, target } of lines) {
+      try {
         if (steps.has(assetId)) continue;
         const shot = target?.kind === 'occurrence' ? occurrenceTakeSource(snapshot.project, shotId, target).span.shot
           : snapshot.project.shots.find(s => s.id === shotId);
@@ -51,10 +51,12 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
         const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
         if (!analysis) continue;
         steps.set(assetId, await analysis);
-        if (!live()) return changed();
+      } catch (error) {
+        // Gap fitting reports unusable rows individually and applies the selection atomically.
+        if (command.name !== 'dialogue.schedule.plan' && command.name !== 'dialogue.schedule.apply')
+          return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '新录音分析失败。' };
       }
-    } catch (error) {
-      return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '新录音分析失败。' };
+      if (!live()) return changed();
     }
     if (command.name !== 'episode.retake') return live() ? run(lengths, steps) : changed();
   }

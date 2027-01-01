@@ -593,6 +593,8 @@ export class DialogueService {
             ? existingClip.id
             : this.nextId(usedIds);
         const sameAsset = existingClip?.assetId === asset.id;
+        if (!sameAsset || existingClip.offsetMs !== offsetMs || existingClip.startMs !== startMs ||
+            existingClip.endMs !== audioEndMs) assertRecordingEditable(shot, existing);
         if (existing.speechSteps && !sameAsset)
           throw Error('阶梯对白请先通过单句配音绑定核对新录音口型。');
         const nextClip: AudioClip = {

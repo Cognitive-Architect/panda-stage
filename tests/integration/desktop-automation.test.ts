@@ -1056,7 +1056,7 @@ it.each(['scope', 'pages', 'overview'])('packages a multi-shot storyboard only f
       expect(await reauthorize()).toBeUndefined();
       expect(cmd.storyboard?.map(row => row.shotId)).toEqual(sixShotIds.slice(1));
       return { ok: true, data: { kind: 'storyboard', session, revision: 10, pendingCount: shortened ? 1 : 0, capturedCount: 1,
-        overviewPngBase64: canCompose ? png : undefined, repeatFetchCount: 0, shots: sixShotIds.map((shotId, index) => ({
+        overviewReadyMs: 24, fullReviewMs: 60, overviewPngBase64: canCompose ? png : undefined, repeatFetchCount: 0, shots: sixShotIds.map((shotId, index) => ({
           shotId, jobId: randomUUID(), index, frameIndex: index === 1 ? 11 : 12, outputPath: dir,
           capturedRevision: index === 2 ? 10 : 9,
           ...(shortened && index === 1 ? { status: 'pending', message: 'outside shot', frames: [] } :
@@ -1070,6 +1070,7 @@ it.each(['scope', 'pages', 'overview'])('packages a multi-shot storyboard only f
     expect(JSON.stringify(inline)).not.toContain(dir);
     const full = await run('--image-dir', dir, 'observe.storyboard', JSON.stringify(exactInputs));
     expect(full.data).toMatchObject({ allSucceeded: true, frameCount: 6, capturedCount: 1, reusedShots: 5,
+      overviewReadyMs: 24, fullReviewMs: 60,
       pendingShots: [sixShotIds[2]], overviewStatus: 'completed' });
     expect(JSON.parse(await readFile(full.data.manifestPath, 'utf8')).overview.cells).toHaveLength(6);
     expect(requestStoryboard).toHaveBeenCalledTimes(2);
@@ -1106,8 +1107,11 @@ it.each(['scope', 'pages', 'overview'])('packages a multi-shot storyboard only f
       data: { allSucceeded: false, retry: exactInputs, missing: [{ shotId: sixShotIds[1], frameIndex: 11, message: 'outside shot' }] } } });
     expect(unavailable.reply.data.shots[0]).toMatchObject({ jobId: expect.any(String), capturedRevision: 9 });
     expect(JSON.stringify(unavailable)).not.toContain(dir);
-    canCompose = true;
     shortened = false;
+    expect(await invoke(['observe.storyboard', JSON.stringify(exactInputs)])).toMatchObject({
+      code: 1, reply: { data: { allSucceeded: false, missing: [], retry: exactInputs } },
+    });
+    canCompose = true;
     expect(await invoke(['observe.storyboard', JSON.stringify(hole.data.retry)])).toMatchObject({ code: 0, reply: { data: { allSucceeded: true } } });
   } finally { close(); await rm(dir, { recursive: true, force: true }); }
 });

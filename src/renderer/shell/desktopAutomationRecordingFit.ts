@@ -212,6 +212,8 @@ export function prepareEstimatedRecordingFit(project: Project, command: Schedule
         (after.endMs !== line.endMs && (anchors.some(anchor => anchor.edge === 'end') || cues.length > 0))) {
       return review('本句或相关镜头已有锁定、手修、待用录音或受影响的动作/声音锚点；保留原版。');
     }
+    if (line.speechSteps && !steps?.has(row.manualAudioAssetId))
+      return review('未能核对这句录音的完整口型，请检查录音版本、许可和时长。');
     const crossesCut = editedOccurrences.some(occurrence => [occurrence.sourceInMs, occurrence.sourceOutMs].some(
       cut => cut > line.startMs && Math.min(after.endMs, line.endMs) <= cut && cut < Math.max(after.endMs, line.endMs),
     ));
