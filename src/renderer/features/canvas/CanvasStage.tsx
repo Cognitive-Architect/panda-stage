@@ -3,6 +3,7 @@ import { isIndependentMouthPart } from '../../../domain/character-bone-pose';
 import { characterEndEffectorLayerStageMatrix } from '../../../domain/character-end-effector-lock';
 import { pointThroughContactMatrix } from '../../../domain/services/LayerContactMarkService';
 import { readCanvasControlColor } from './canvasControlColors';
+import { AdaptivePreviewQualityController } from './adaptivePreviewQuality';
 import { resolveCompositionDialogues } from '../../../domain/composition-playback';
 import { enterCompositionEditor } from '../../shell/compositionEditorContext';
 import './creativeStagePick.css';
@@ -3065,8 +3066,7 @@ export function CanvasStage({
       !characterBonePoseVisible &&
       !hasVisiblePlaceholderCharacter &&
       !hasVisibleContactMarks &&
-      coverageMaskClips.clips.size === 0 &&
-      !hasOcclusionSplits,
+      coverageMaskClips.clips.size === 0,
   );
   const directStagePlan = useMemo(() => {
     if (!directPlaybackEligible || !snapshot || !stageModel || !temporalCanvasModel) {
@@ -3083,13 +3083,14 @@ export function CanvasStage({
       imagesByResourceKey: imageState.imagesByResourceKey,
       visualSourceKeysByLayer: temporalCanvasModel.visualSourceKeysByLayer,
       hasCoverageMasks: false,
-      hasOcclusionSplits: false,
+      hasOcclusionSplits,
     });
     return plan.supported ? plan : null;
   }, [
     currentReadyImages,
     directPlaybackEligible,
     displayCamera,
+    hasOcclusionSplits,
     imageState.imagesByResourceKey,
     snapshot,
     stageHeight,
@@ -3100,9 +3101,22 @@ export function CanvasStage({
   const directPlaybackActive = directStagePlan !== null;
   const displaySized = directPlaybackActive && !dropPreview && !hasNonBackgroundVisualIssue && !missingBackground &&
     (playbackActive || !scopedArmChain || rigToolsSuspended);
+  const adaptivePreviewQualityRef = useRef<AdaptivePreviewQualityController | null>(null);
+  if (!adaptivePreviewQualityRef.current) {
+    adaptivePreviewQualityRef.current = new AdaptivePreviewQualityController();
+  }
+  const [adaptivePreviewScale, setAdaptivePreviewScale] = useState<number>(1);
   useEffect(() => {
     directPainterRef.current?.clearCaches(false);
+    adaptivePreviewQualityRef.current?.reset();
+    setAdaptivePreviewScale(1);
   }, [projectInstanceId, currentShotId]);
+  useEffect(() => {
+    if (!playbackActive && !timelineScrubbing) {
+      adaptivePreviewQualityRef.current?.settle();
+      setAdaptivePreviewScale(1);
+    }
+  }, [playbackActive, timelineScrubbing]);
   useEffect(() => () => {
     directPainterRef.current?.dispose();
     directPainterRef.current = null;
@@ -3111,17 +3125,23 @@ export function CanvasStage({
     toolbarTransform.scale > 0
       ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
       : editorCanvasPixelRatio;
-  const directPixelRatio = playbackActive && viewport.lightPlayback ? fullPixelRatio / 2 : fullPixelRatio;
+  const activeMotion = playbackActive || timelineScrubbing;
+  const adaptiveContext = { activeMotion, lightPlayback: Boolean(viewport.lightPlayback) };
+  // adaptivePreviewScale triggers re-evaluation after heavy/fast frame streaks.
+  const directPixelRatio = adaptivePreviewScale > 0
+    ? adaptivePreviewQualityRef.current.resolvePixelRatio(fullPixelRatio, adaptiveContext)
+    : fullPixelRatio;
+  const previewRasterScale = adaptivePreviewQualityRef.current.resolveRasterScale(adaptiveContext);
   useLayoutEffect(() => {
     const canvas = directCanvasRef.current;
-    if (!playbackActive || !directPlaybackActive || !canvas) return;
+    if (!activeMotion || !directPlaybackActive || !canvas) return;
     const invalidate = () => { lastPlayback.current = null; };
     canvas.addEventListener('contextrestored', invalidate);
     return () => {
       canvas.removeEventListener('contextrestored', invalidate);
       invalidate();
     };
-  }, [playbackActive, directPlaybackActive, projectInstanceId, currentShotId]);
+  }, [activeMotion, directPlaybackActive, projectInstanceId, currentShotId]);
   useLayoutEffect(() => {
     const konvaCanvas = konvaArtworkCanvasRef.current;
     const directCanvas = directCanvasRef.current;
@@ -3132,16 +3152,28 @@ export function CanvasStage({
       const options = {
         camera: displayCamera ?? null,
         backgroundColor: displayCamera ? 'black' : '#111914',
+        cacheBackground: true,
         pixelRatio: directPixelRatio,
+        ...(previewRasterScale < 1 ? { previewRasterScale } : {}),
         captions: activeCaptions,
+        occlusionSplit: occlusionSplit ?? null,
       };
-      const frame = playbackActive && !timelineScrubbing ? editorPlaybackFrame(directStagePlan, options) : undefined;
+      const frame = activeMotion ? editorPlaybackFrame(directStagePlan, options) : undefined;
       const previous = lastPlayback.current;
       // A new paint callback also invalidates the old picture when fonts arrive.
       if (previous?.canvas !== directCanvas || previous.paint !== paint ||
           !sameEditorPlaybackFrame(previous.frame, frame)) {
         painter.syncBorrowedAssets(directStagePlan.borrowedImages);
+        const paintStartMs = performance.now();
         paint(painter, directCanvas, directStagePlan.model, options);
+        const paintDurationMs = performance.now() - paintStartMs;
+        const nextScale = adaptivePreviewQualityRef.current!.recordFrameDuration(paintDurationMs, {
+          activeMotion,
+          lightPlayback: Boolean(viewport.lightPlayback),
+        });
+        if (nextScale !== adaptivePreviewScale) {
+          setAdaptivePreviewScale(nextScale);
+        }
       }
       lastPlayback.current = frame ? { canvas: directCanvas, paint, frame } : null;
     } else {
@@ -3153,7 +3185,7 @@ export function CanvasStage({
       }
     }
     prevDirectPlaybackActiveRef.current = directPlaybackActive;
-  }, [activeCaptions, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera, paint, playbackActive, timelineScrubbing]);
+  }, [activeCaptions, activeMotion, adaptivePreviewScale, directPixelRatio, directPlaybackActive, directStagePlan, displayCamera, occlusionSplit, paint, previewRasterScale, viewport.lightPlayback]);
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}

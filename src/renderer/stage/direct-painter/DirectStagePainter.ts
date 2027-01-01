@@ -28,6 +28,8 @@ export interface DirectPaintFrameOptions {
   readonly cacheBackground?: boolean;
   readonly backgroundColor?: string;
   readonly pixelRatio?: number;
+  /** Session-only preview vector/effect raster scale (<1 during heavy playback; ignored for directOutput). */
+  readonly previewRasterScale?: number;
   readonly showStageLabel?: boolean;
   readonly directOutput?: DirectExportViewport | null;
   readonly captions?: readonly ActiveSubtitleCaption[];
@@ -119,8 +121,12 @@ function buildSinglePartRunKey(part: StageRenderPart): string {
   ]);
 }
 
-function quantizeTargetCacheScale(effectiveScale: number): number {
-  if (!Number.isFinite(effectiveScale) || effectiveScale <= 1.05) return 1;
+function quantizeTargetCacheScale(effectiveScale: number, allowSubUnity = false): number {
+  if (!Number.isFinite(effectiveScale)) return 1;
+  if (allowSubUnity && effectiveScale < 1) {
+    return Math.max(0.5, Math.ceil(effectiveScale * 4) / 4);
+  }
+  if (effectiveScale <= 1.05) return 1;
   return Math.min(4, Math.ceil(effectiveScale * 4) / 4);
 }
 
@@ -570,12 +576,29 @@ export class DirectStagePainter {
       ctx.fillRect(0, 0, model.width, model.height);
     }
     const occlusionSplit = options.occlusionSplit ?? null;
+    const previewRasterScale =
+      !directOutput &&
+      options.previewRasterScale !== undefined &&
+      Number.isFinite(options.previewRasterScale) &&
+      options.previewRasterScale > 0 &&
+      options.previewRasterScale < 1
+        ? options.previewRasterScale
+        : 1;
     const layerById = occlusionSplit && occlusionSplit.frontOverlaysAfterPropId.size > 0
       ? new Map(model.layers.map((item) => [item.id, item]))
       : null;
     for (const layer of model.layers) {
       const hiddenPartIds = occlusionSplit?.hiddenPartIdsByCharacterId.get(layer.id);
-      this.paintLayer(ctx, layer, model, options.camera ?? null, hiddenPartIds, undefined, options.cacheBackground);
+      this.paintLayer(
+        ctx,
+        layer,
+        model,
+        options.camera ?? null,
+        hiddenPartIds,
+        undefined,
+        options.cacheBackground,
+        previewRasterScale,
+      );
       const frontOverlays = occlusionSplit?.frontOverlaysAfterPropId.get(layer.id);
       if (frontOverlays && layerById) {
         for (const overlay of frontOverlays) {
@@ -592,6 +615,8 @@ export class DirectStagePainter {
             options.camera ?? null,
             undefined,
             `${charLayer.id}:thumb-front:${layer.id}`,
+            false,
+            previewRasterScale,
           );
         }
       }
@@ -663,6 +688,7 @@ export class DirectStagePainter {
     hiddenPartIds?: ReadonlySet<string>,
     cacheLayerIdOverride?: string,
     cacheBackground = false,
+    previewRasterScale = 1,
   ): void {
     const render = layer.render;
     if (!render.visible || render.opacity <= 0) return;
@@ -705,7 +731,10 @@ export class DirectStagePainter {
       Math.abs(projection.scaleX ?? 1) * Math.abs(render.scaleX),
       Math.abs(projection.scaleY ?? 1) * Math.abs(render.scaleY),
     );
-    const targetCacheScale = quantizeTargetCacheScale(effectiveScale);
+    const targetCacheScale = quantizeTargetCacheScale(
+      effectiveScale * previewRasterScale,
+      previewRasterScale < 1,
+    );
 
     const structuredVisual = layer.visual.flaGraphic;
     if (structuredVisual) {

@@ -5,10 +5,12 @@ import {
   visualPartRenderTransform,
   type CameraView,
   type EditorStageRenderModel,
+  type EvaluatedFlaGraphicVisual,
   type EvaluatedShot,
   type LayerVisualPart,
   type Project,
 } from '../../../domain';
+import type { CharacterPropOcclusionSplit } from '../../../domain/selectors/propOcclusionSplit';
 import type { StageLayerRenderInstruction } from '../../../shared/stage/layer-render-contract';
 import type {
   RenderModelAsset,
@@ -31,7 +33,7 @@ export interface BuildEditorDirectStageInput {
   readonly imagesByResourceKey: ReadonlyMap<string, HTMLImageElement>;
   readonly visualSourceKeysByLayer?: ReadonlyMap<string, ReadonlyMap<string, string>>;
   readonly hasCoverageMasks: boolean;
-  readonly hasOcclusionSplits: boolean;
+  readonly hasOcclusionSplits?: boolean;
 }
 
 export type EditorDirectStagePlan =
@@ -47,6 +49,31 @@ export type EditorDirectStagePlan =
 
 type ReadyPlan = Extract<EditorDirectStagePlan, { supported: true }>;
 
+function serializeOcclusionSplit(
+  occlusionSplit: CharacterPropOcclusionSplit | null | undefined,
+) {
+  if (
+    !occlusionSplit ||
+    (occlusionSplit.hiddenPartIdsByCharacterId.size === 0 &&
+      occlusionSplit.frontOverlaysAfterPropId.size === 0)
+  ) {
+    return null;
+  }
+  const hidden = [...occlusionSplit.hiddenPartIdsByCharacterId.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([layerId, partIds]) => [layerId, [...partIds].sort()]);
+  const front = [...occlusionSplit.frontOverlaysAfterPropId.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([propId, overlays]) => [
+      propId,
+      overlays.map((overlay) => [
+        overlay.characterLayerId,
+        [...overlay.characterPartIds].sort(),
+      ]),
+    ]);
+  return { hidden, front };
+}
+
 // The painter consumes evaluated poses and mouth images in drawing order.
 // Keep clocks, source tracks and dense deformation meshes out of the comparison.
 export function editorPlaybackFrame(plan: ReadyPlan, options: DirectPaintFrameOptions) {
@@ -55,7 +82,10 @@ export function editorPlaybackFrame(plan: ReadyPlan, options: DirectPaintFrameOp
   const poses = layers.map(layer => layer.layeredCharacterAction || layer.talkingAnimationElapsedMs !== undefined
     ? { ...layer, layeredCharacterAction: undefined, talkingAnimationElapsedMs: undefined }
     : layer);
-  return { drawing: JSON.stringify([shotId, width, height, poses, options]), images: plan.borrowedImages };
+  const normalizedOptions = options.occlusionSplit
+    ? { ...options, occlusionSplit: serializeOcclusionSplit(options.occlusionSplit) }
+    : options;
+  return { drawing: JSON.stringify([shotId, width, height, poses, normalizedOptions]), images: plan.borrowedImages };
 }
 
 type PlaybackFrame = ReturnType<typeof editorPlaybackFrame>;
@@ -93,6 +123,25 @@ function buildLocalPartRender(
   };
 }
 
+function borrowFlaGraphicResources(
+  flaGraphic: EvaluatedFlaGraphicVisual,
+  layerSourceKeys: ReadonlyMap<string, string> | undefined,
+  input: BuildEditorDirectStageInput,
+  borrowedImages: Map<string, HTMLImageElement>,
+): boolean {
+  for (const resourceAssetId of flaGraphic.resourceAssetIds) {
+    const sourceKey = layerSourceKeys?.get(resourceAssetId);
+    const img =
+      (sourceKey
+        ? input.imagesByResourceKey.get(canvasImageResourceKey(resourceAssetId, sourceKey))
+        : undefined) ?? input.currentReadyImages.get(resourceAssetId);
+    if (!img) return false;
+    // renderFlaGraphicSurface looks up embedded bitmap resources by raw assetId.
+    borrowedImages.set(resourceAssetId, img);
+  }
+  return true;
+}
+
 /**
  * Pure adapter that projects the editor's already-evaluated EditorStageRenderModel
  * into a headless StageRenderModel + borrowed decoded image map for DirectStagePainter.
@@ -104,7 +153,6 @@ export function buildEditorDirectStagePlan(
   input: BuildEditorDirectStageInput,
 ): EditorDirectStagePlan {
   if (input.hasCoverageMasks) return { supported: false, reason: 'coverage-masks' };
-  if (input.hasOcclusionSplits) return { supported: false, reason: 'occlusion-splits' };
 
   const sortedLayers = [...input.stageModel.layers].sort((a, b) =>
     compareCameraDrawingLayers(a.evaluated, b.evaluated),
@@ -142,21 +190,60 @@ export function buildEditorDirectStagePlan(
     if (evaluated.adjustments && evaluated.adjustments.length > 0) {
       return { supported: false, reason: 'adjustments' };
     }
-    if (visual.flaGraphic) {
-      return { supported: false, reason: 'fla-graphic-layer' };
-    }
 
     const layerSourceKeys = input.visualSourceKeysByLayer?.get(layer.id);
+    if (visual.flaGraphic) {
+      if (evaluated.pinWarp) {
+        return { supported: false, reason: 'fla-graphic-pin-warp' };
+      }
+      if (!borrowFlaGraphicResources(visual.flaGraphic, layerSourceKeys, input, borrowedImages)) {
+        return { supported: false, reason: 'fla-graphic-resource-not-ready' };
+      }
+    }
+
     const parts: StageRenderPart[] = [];
     for (const part of visual.parts) {
       if (part.visible === false) continue;
-      if (part.flaGraphic) return { supported: false, reason: 'fla-graphic-part' };
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
       if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
       if (part.compositionClips && part.compositionClips.length > 0) {
         return { supported: false, reason: 'composition-clips' };
       }
-      if (!part.assetId) return { supported: false, reason: 'missing-asset-id' };
+
+      if (part.flaGraphic) {
+        if (evaluated.pinWarp || part.bitmapSkin) {
+          return { supported: false, reason: 'fla-graphic-part-warp' };
+        }
+        if (!borrowFlaGraphicResources(part.flaGraphic, layerSourceKeys, input, borrowedImages)) {
+          return { supported: false, reason: 'fla-graphic-resource-not-ready' };
+        }
+      }
+
+      if (!part.assetId) {
+        if (!part.flaGraphic) return { supported: false, reason: 'missing-asset-id' };
+        const characterPartId =
+          'characterPartId' in part.source ? part.source.characterPartId : undefined;
+        const syntheticAsset: RenderModelAsset = {
+          id: part.partId,
+          kind: 'image',
+          name: part.partId,
+          relativePath: '',
+          mimeType: 'image/png',
+          width: part.localRect.width,
+          height: part.localRect.height,
+        };
+        parts.push({
+          id: part.partId,
+          slot: part.slot,
+          ...(characterPartId ? { characterPartId } : {}),
+          drawOrder: part.drawOrder,
+          asset: syntheticAsset,
+          sourceUrl: part.partId,
+          flaGraphic: part.flaGraphic,
+          render: buildLocalPartRender(part, true),
+        });
+        continue;
+      }
 
       const sourceKey = layerSourceKeys?.get(part.assetId);
       const img =
@@ -191,18 +278,28 @@ export function buildEditorDirectStagePlan(
         drawOrder: part.drawOrder,
         asset: partAsset,
         sourceUrl: sha256 ?? borrowedAssetKey,
+        ...(part.flaGraphic ? { flaGraphic: part.flaGraphic } : {}),
         ...(part.bitmapSkin ? { bitmapSkin: part.bitmapSkin } : {}),
         render: isBackgroundPart ? render : buildLocalPartRender(part, true),
       });
     }
 
-    if (parts.length === 0) continue;
-    const primaryPart = parts[0]!;
+    if (parts.length === 0 && !visual.flaGraphic) continue;
+    const primaryAsset: RenderModelAsset = parts[0]?.asset ?? {
+      id: layer.id,
+      kind: 'image',
+      name: layer.name,
+      relativePath: '',
+      mimeType: 'image/png',
+      width: visual.flaGraphic?.canvas.width ?? render.width,
+      height: visual.flaGraphic?.canvas.height ?? render.height,
+    };
+    const primarySourceUrl = parts[0]?.sourceUrl ?? layer.id;
     renderLayers.push({
       ...evaluated,
       ...(layer.visualEffects ? { visualEffects: layer.visualEffects } : {}),
-      asset: primaryPart.asset,
-      sourceUrl: primaryPart.sourceUrl,
+      asset: primaryAsset,
+      sourceUrl: primarySourceUrl,
       render,
       parts,
       visual,

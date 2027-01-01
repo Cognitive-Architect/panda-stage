@@ -1056,10 +1056,9 @@ export function StageRenderer({
       !displayOverlay?.length &&
       displayModel &&
       coverageMaskClips.clips.size === 0 &&
-      !hasOcclusionSplits &&
       canDirectPaintModel(displayModel, {
         hasCoverageMasks: false,
-        hasOcclusionSplits: false,
+        hasOcclusionSplits,
         hasExplicitBackground: Boolean(directOutput?.fill),
       }).supported,
   );
@@ -1140,6 +1139,7 @@ export function StageRenderer({
     displayScale,
     displayReady,
     committedFrame,
+    occlusionSplit,
     paint,
     imageState.images,
     project.id,

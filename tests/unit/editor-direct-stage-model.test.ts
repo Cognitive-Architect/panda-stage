@@ -198,7 +198,7 @@ describe('Phase D4: Editor playback/scrub DirectStagePainter adapter & scrubbing
       }).supported,
     ).toBe(false);
 
-    // Occlusion splits fall back to Konva
+    // Occlusion splits are directly supported by DirectStagePainter (#2730)
     expect(
       buildEditorDirectStagePlan({
         project,
@@ -211,7 +211,7 @@ describe('Phase D4: Editor playback/scrub DirectStagePainter adapter & scrubbing
         hasCoverageMasks: false,
         hasOcclusionSplits: true,
       }).supported,
-    ).toBe(false);
+    ).toBe(true);
   });
 
   it('tracks session-only timeline scrubbing state and resets on shot change', () => {

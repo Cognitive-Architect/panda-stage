@@ -1571,7 +1571,7 @@ async function initialize(): Promise<void> {
       preparationOptions.getCurrentProjectSnapshot,
       projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
-    const footReferenceModel = new LocalOnnxRuntimeService();
+    let footReferenceModel: LocalOnnxRuntimeService | undefined;
     episodeProduction = new EpisodeProductionService({ flaImportService,
       partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
         rasterizer: flaRasterizer, wallTimeMs: 110000 }),
@@ -1582,7 +1582,7 @@ async function initialize(): Promise<void> {
         readQueue: arsenalStorage.readKnowledgeQueue, queueOwner: arsenalStorage.queueOwner },
       retainedVideoDecoder: flaEmbeddedVideoService ?? undefined,
       referenceFootContacts: footReferenceVideo ? { snapshot: preparationOptions.getCurrentProjectSnapshot,
-        analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, footReferenceModel) } : undefined,
+        analyze: input => analyzeReferenceFootContacts(input, footReferenceVideo, (footReferenceModel ??= new LocalOnnxRuntimeService())) } : undefined,
       ipcMain,
       getWindow: () => openingSession ? null : mainWindow,
       userData: app.getPath('userData'),
