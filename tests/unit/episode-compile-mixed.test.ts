@@ -454,9 +454,9 @@ function structuralUpdate(manual = false) {
   return { current, keep: keep!, drop: drop!, run, before, request };
 }
 
-function repeatedShotUpdate(withVoice = false) {
+function repeatedShotUpdate(withVoice = false, includeThird = false) {
   const source = captureGenesisScriptSource(planScriptPerformance({ ...buildProject(), shots: [] },
-    '镜头：甲\n时长：2000ms\n---\n镜头：乙\n时长：2000ms'))!;
+    '镜头：甲\n时长：2000ms\n---\n镜头：乙\n时长：2000ms' + (includeThird ? '\n---\n镜头：丙\n时长：2000ms' : '')))!;
   const audioAssetId = crypto.randomUUID();
   const original = withVoice ? new DialogueService().createManyTimed(ProjectSchema.parse({ ...source,
     assets: [...source.assets, { id: audioAssetId, kind: 'audio', name: '原声', relativePath: 'assets/dialogue.wav',
@@ -526,6 +526,10 @@ it.each(['stale order', 'missing cut', 'shared edit'])('keeps an independent dra
   expect(run(update, 'apply')).toMatchObject({ ok: false });
   expect(store.getSnapshot()).toBe(before);
   const draft = { ...update, productionMode: 'draft' };
+  if (reason === 'shared edit') expect(run(draft)).toMatchObject({ ok: true, data: {
+    shots: [{ title: '甲', proposed: 'retained' }, { title: '新乙', proposed: 'update-candidate' }],
+    updateRows: [{ status: 'retained' }, { status: 'update' }],
+  } });
   expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'applied', complete: false,
     occurrenceMove: { status: 'conflict' }, changedShotIds: [middle.shotId] } });
   const after = store.getSnapshot()!;
@@ -536,6 +540,22 @@ it.each(['stale order', 'missing cut', 'shared edit'])('keeps an independent dra
   expect(run(draft, 'apply')).toMatchObject({ ok: true, data: { status: 'reused', changed: false,
     currentPlan: { occurrenceMove: { status: 'conflict' } } } });
   expect(store.getSnapshot()).toBe(after);
+});
+
+it('reports the actual remaining name collision after a conflicted cut keeps its old shot', () => {
+  const { input, before } = repeatedShotUpdate(false, true);
+  const { run, preview } = setup(before.project);
+  const third = before.project.shots[2]!;
+  const sheet = { ...input, productionMode: 'draft', previewShotKey: 'b', shots: [
+    { ...input.shots[0], script: '镜头：改甲\n时长：2000ms' },
+    { ...input.shots[1], script: '镜头：甲\n时长：2000ms' },
+    { ...input.shots[1], key: 'c', targetShotId: third.id, script: '镜头：改丙\n时长：2000ms' },
+  ] };
+  const rows = [{ status: 'retained' }, { status: 'conflict' }, { status: 'update' }];
+  expect(run(sheet)).toMatchObject({ ok: true, data: { updateRows: rows, occurrenceMove: { status: 'conflict' } } });
+  expect(preview.mock.calls[0]![0].shots[0]!.name).toBe('乙');
+  expect(run(sheet, 'apply')).toMatchObject({ ok: true, data: { updateRows: rows, changedShotIds: [third.id] } });
+  expect(store.getSnapshot()!.project.shots.map(shot => shot.name)).toEqual(['甲', '乙', '改丙']);
 });
 
 it('keeps an early voice intact when moving the repeated occurrence would cut its first 400ms', () => {

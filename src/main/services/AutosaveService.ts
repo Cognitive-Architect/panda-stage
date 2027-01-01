@@ -105,12 +105,12 @@ interface AutosaveSession {
   issuedRestoreReceipts: Map<string, IssuedRestoreReceipt>;
 }
 
-function setSessionDirty(session: AutosaveSession, dirty: boolean): void {
-  if (session.dirty === dirty) return;
+function syncEditorLeases(session: AutosaveSession, dirty: boolean): void {
   const root = session.saved.directory?.root;
-  if (root && dirty) session.releaseDirtyLease = claimEditorLease(root, true);
-  else {
-    session.releaseDirtyLease?.();
+  if (root) session.releaseLease ??= claimEditorLease(root);
+  if (root && dirty) session.releaseDirtyLease ??= claimEditorLease(root, true);
+  else if (session.releaseDirtyLease) {
+    session.releaseDirtyLease();
     session.releaseDirtyLease = undefined;
   }
   session.dirty = dirty;
@@ -168,10 +168,9 @@ export class AutosaveService {
       projectRoot,
       project: request.project,
       saved,
-      releaseLease: saved.directory && claimEditorLease(saved.directory.root),
       openInstanceId: request.openInstanceId ?? null,
       updateToken: randomUUID(),
-      dirty: false,
+      dirty: request.dirty,
       editingContext: request.editingContext,
       importantCheckpoints: new Map(),
       revision: request.revision,
@@ -191,7 +190,7 @@ export class AutosaveService {
       knownPendingHistoricalFileNames: new Set<string>(),
       issuedRestoreReceipts: new Map<string, IssuedRestoreReceipt>(),
     };
-    setSessionDirty(session, request.dirty);
+    syncEditorLeases(session, request.dirty);
     this.sessions.set(projectRoot, session);
   }
 
@@ -398,6 +397,7 @@ export class AutosaveService {
     const projectRoot = path.resolve(rawProjectRoot);
     const session = this.sessions.get(projectRoot);
     if (!session || session.discarding) return;
+    if (!session.releaseLease || (session.dirty && !session.releaseDirtyLease)) syncEditorLeases(session, session.dirty);
     if (!session.importantCheckpoints.size && (!session.dirty || session.revision <= session.lastSavedRevision)) return;
     if (session.inFlight) return session.inFlight;
 
@@ -623,7 +623,7 @@ export class AutosaveService {
     try { physical = realpathSync.native(root); } catch { physical = root; }
     const local = [...this.sessions.values()].some(session => (!dirtyOnly || session.dirty) &&
       path.relative(session.saved.directory?.root ?? session.projectRoot, physical) === '');
-    return local || hasEditorLease(physical, dirtyOnly);
+    return local || hasEditorLease(physical, dirtyOnly) || (!dirtyOnly && hasEditorLease(physical, true));
   }
 
   getDirtyProjectSnapshot(): AutosaveTrackRequest | null {
@@ -765,7 +765,7 @@ export class AutosaveService {
     }
     session.updateToken = randomUUID();
     session.project = project;
-    setSessionDirty(session, false);
+    syncEditorLeases(session, false);
     session.revision = revision;
     session.lastSavedRevision = Math.max(
       session.lastSavedRevision,
@@ -786,7 +786,7 @@ export class AutosaveService {
     session.updateToken = randomUUID();
     session.project = request.project;
     session.revision = request.revision;
-    setSessionDirty(session, request.dirty);
+    syncEditorLeases(session, request.dirty);
     session.editingContext = request.editingContext;
     session.lastSavedRevision = Math.min(
       session.lastSavedRevision, request.dirty ? request.revision - 1 : request.revision,
@@ -851,7 +851,7 @@ export class AutosaveService {
     const sameContent = request.revision === session.revision && projectsEqual(session.project, request.project);
     if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
     if (!sameContent) session.project = request.project;
-    setSessionDirty(session, request.dirty);
+    syncEditorLeases(session, request.dirty);
     session.editingContext = request.editingContext;
     session.revision = request.revision;
     if (!sameContent || session.openInstanceId !== previousInstanceId) {

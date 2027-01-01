@@ -345,6 +345,26 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
         problems.push({ shotKey: row.key, message: '镜头短键与已采纳的镜头不一致，请核对原映射。' });
     }
   }
+  const requestedMove = sheet.moveOccurrence;
+  const canEdit = !problems.length && !addsToExistingShot && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
+  let edits = canEdit ? localUpdateScope(project, sheet, updatePlan) : undefined;
+  const move = planOccurrenceMove(sheet, edits, replay);
+  const appliedMove = move && 'project' in move ? move : undefined;
+  if (move && !appliedMove) {
+    const target = sheet.shots.find(row => row.key === requestedMove?.shotKey)?.targetShotId;
+    const independent = edits?.changedShotIds.some(id => id !== target);
+    edits = undefined;
+    if (sheet.productionMode === 'draft' && independent && target && updatePlan && update) {
+      // Let the source planner omit the entire conflicting shot, including
+      // its confirmation receipts, rather than copying a subset of fields.
+      const selected = updatePlan.rows.filter(row => row.shotId !== target &&
+        (!update.selected || update.selected.includes(row.key))).map(row => row.key);
+      updatePlan = planUpdate(selected);
+      const partial = localUpdateScope(project, { ...sheet, update: { ...update, selected } }, updatePlan);
+      if (partial?.changedShotIds.length && !partial.changedShotIds.includes(target)) edits = partial;
+    }
+  }
+  // Project every row and preview from the same plan that will be applied.
   const finalProject = update ? updatePlan?.project : mapped?.candidateProject;
   const shots = rows.map((row, index) => {
     const block = mapped?.blocks[index];
@@ -520,32 +540,16 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     !!updatePlan?.rows.some(row => row.status === 'retained' || row.status === 'remove-candidate');
   const contentComplete = !!mapped && !mapped.hasIssues && !problems.length && !unresolved &&
     (!update || !!updatePlan && !updatePlan.hasIssues) && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length;
-  const requestedMove = sheet.moveOccurrence;
-  let edits = !problems.length && !addsToExistingShot && !sheet.authorizationRefs.length && !sheet.deliveryChecks.length &&
-    !shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
-      row.references.some(ref => {
-        // A removed cut is a conflict for this move, not a missing resource
-        // for a different shot. Other unresolved references still block.
-        if (ref.kind === 'occurrence' && ref.status === 'missing' && requestedMove?.shotKey === row.key &&
-            requestedMove.referenceKey === ref.key) return false;
-        return ref.status !== 'resolved' || ref.binding !== 'candidate-bound';
-      }) || row.requirements.some(requirement => requirement.required)) ? localUpdateScope(project, sheet, updatePlan) : undefined;
-  const move = planOccurrenceMove(sheet, edits, replay);
-  const appliedMove = move && 'project' in move ? move : undefined;
-  if (move && !appliedMove) {
-    const target = sheet.shots.find(row => row.key === requestedMove?.shotKey)?.targetShotId;
-    const independent = edits?.changedShotIds.some(id => id !== target);
-    edits = undefined;
-    if (sheet.productionMode === 'draft' && independent && target && updatePlan && update) {
-      // Let the source planner omit the entire conflicting shot, including
-      // its confirmation receipts, rather than copying a subset of fields.
-      const selected = updatePlan.rows.filter(row => row.shotId !== target &&
-        (!update.selected || update.selected.includes(row.key))).map(row => row.key);
-      const partial = localUpdateScope(project, { ...sheet, update: { ...update, selected } }, planUpdate(selected));
-      if (partial?.changedShotIds.length && !partial.changedShotIds.includes(target)) edits = partial;
-    }
-  }
-  const localUpdate = edits && { ...edits, project: appliedMove?.project ?? edits.project, movedOccurrence: appliedMove?.position };
+  const blocked = shots.some(row => hasRestriction(row) || row.sceneBindings.some(item => item.binding !== 'candidate-bound') ||
+    row.references.some(ref => {
+      // The conflicting cut was explicitly omitted. Other unresolved
+      // references must still prevent an incomplete group from being used.
+      if (move?.receipt.status === 'conflict' && ref.kind === 'occurrence' &&
+          requestedMove?.shotKey === row.key && requestedMove.referenceKey === ref.key) return false;
+      return ref.status !== 'resolved' || ref.binding !== 'candidate-bound';
+    }) || row.requirements.some(requirement => requirement.required));
+  const localUpdate = edits && !blocked ? { ...edits, project: appliedMove?.project ?? edits.project,
+    movedOccurrence: appliedMove?.position } : undefined;
   if (localUpdate && updatePlan) {
     const accepted = new Map(localUpdate.createdShots.map(row => [row.shotId, row.key]));
     for (const row of sheet.shots) if (row.targetShotId && (localUpdate.changedShotIds.includes(row.targetShotId) ||

@@ -370,6 +370,9 @@ describe('formal tracked Project save', () => {
       expect(editor.getProjectSnapshot(root)?.project.name).toBe('Revision 1');
       expect(worker.editorOwns(root)).toBe(true);
       expect(worker.editorOwns(root, true)).toBe(true);
+      vi.unstubAllEnvs(); // Storage returns while the same editor is still dirty.
+      expect(worker.editorOwns(root)).toBe(true);
+      expect(worker.editorOwns(root, true)).toBe(true);
     } finally {
       vi.unstubAllEnvs();
       await editor.stopAll();
