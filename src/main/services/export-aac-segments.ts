@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { buildFaststartAudioM4a, parseMp4AudioFile } from './mp4-muxer';
+import { buildFaststartAudioM4a, parseMp4AudioFile, type Mp4AudioTrackInput } from './mp4-muxer';
 
 const packet = 1024;
 const groups = 4;
@@ -109,16 +109,75 @@ export interface SoundtrackTiming {
   intervals: Record<string, number>;
 }
 
+export interface FastAacSegmentEncoder {
+  readonly encoderId: string;
+  encode(pcm: Float32Array, channels: 2, signal: AbortSignal): Promise<Mp4AudioTrackInput | null>;
+}
+
+export interface PersistentAacSegmentStore {
+  get(key: string): Promise<Buffer | undefined>;
+  set(key: string, bytes: Buffer): Promise<void>;
+}
+
+function stripFaststartFlags(codecArgs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < codecArgs.length; i++) {
+    if (codecArgs[i] === '-movflags' && i + 1 < codecArgs.length) {
+      i++;
+      continue;
+    }
+    out.push(codecArgs[i]!);
+  }
+  return out;
+}
+
+function validateSegmentTrack(
+  bytes: Buffer,
+  channels: number,
+  length: number,
+  allowedEditMediaTimes: readonly number[],
+) {
+  const track = parseMp4AudioFile(bytes);
+  const config = track.audioSpecificConfig;
+  if (config.length < 2) return;
+  const objectType = config[0]! >>> 3;
+  const rateIndex = ((config[0]! & 7) << 1) | (config[1]! >>> 7);
+  const channelConfig = (config[1]! >>> 3) & 15;
+  if (
+    track.sampleRate !== 48000 ||
+    track.timescale !== 48000 ||
+    !allowedEditMediaTimes.includes(track.editMediaTime) ||
+    objectType !== 2 ||
+    rateIndex !== 3 ||
+    channelConfig !== channels
+  ) {
+    return;
+  }
+  const primingPackets = Math.round(track.editMediaTime / packet);
+  if (
+    track.durationTs !== length + track.editMediaTime ||
+    track.samples.length !== Math.ceil(length / packet) + primingPackets ||
+    track.samples.some((sample, i) =>
+      sample.duration !== (i === track.samples.length - 1 ? length % packet || packet : packet),
+    )
+  ) {
+    return;
+  }
+  return { track, primingPackets };
+}
+
 /** Preserve the canonical FFmpeg graph and bitrate. The bounded float file
  * is private to this invocation. No seam or sample clock is guessed. */
 export async function trySegmentedSoundtrack(args: readonly string[], durationMs: number, channels: number,
-  signal: AbortSignal, intervals: Record<string, number>, run: (args: string[]) => Promise<boolean>,
+  signal: AbortSignal, intervals: Record<string, number>, run: (args: string[], stdin?: Buffer) => Promise<boolean>,
   canStartEncoders?: () => boolean, windows?: () => PcmWindow[] | undefined, preparedPcm?: Buffer,
   reuse?: {
     encoder: string;
     segments: { get(key: string): Buffer | undefined; set(key: string, bytes: Buffer, size: number): void };
+    persistent?: PersistentAacSegmentStore;
     parallel: boolean;
-  }) {
+  },
+  fastEncode?: FastAacSegmentEncoder) {
   const frames = durationMs * 48;
   const expectedBytes = frames * channels * 4;
   const codec = args.indexOf('-c:a');
@@ -135,7 +194,7 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
       if (preparedPcm.length !== expectedBytes) return;
       buffer = preparedPcm;
     } else if (parts) {
-      const combined = await mixSeparateWindows(parts, root, expectedBytes, channels, signal, run);
+      const combined = await mixSeparateWindows(parts, root, expectedBytes, channels, signal, (cmd) => run(cmd));
       if (!combined) return;
       buffer = combined;
       await writeFile(pcm, buffer, { flag: 'wx', signal });
@@ -147,7 +206,9 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     }
     if (buffer.length !== expectedBytes) return;
     const samplesIn = new Float32Array(buffer.buffer, buffer.byteOffset, frames * channels);
-    const cuts = reuse && preparedPcm ? planQuietAacCuts(samplesIn, channels) : planSilentAacCuts(samplesIn, channels);
+    const cuts = (reuse || fastEncode) && preparedPcm
+      ? planQuietAacCuts(samplesIn, channels)
+      : planSilentAacCuts(samplesIn, channels);
     const ready = performance.now();
     intervals.audioPcmMixMs = Math.round(ready - started);
     if (!cuts || canStartEncoders?.() === false) return;
@@ -157,79 +218,154 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     const overlap = (at: number) => at === 0 || at === frames ||
       samplesIn.subarray((at - 3 * packet) * channels, (at + 3 * packet) * channels).every(v => v === 0)
       ? 0 : 12 * packet;
-    const encode = async (end: number, index: number) => {
-      signal.throwIfAborted();
-      const start = cuts[index]!;
-      const from = start - overlap(start);
-      const to = end + overlap(end);
-      const length = to - from;
-      const input = buffer.subarray(from * channels * 4, to * channels * 4);
-      const key = reuse && createHash('sha256')
-        .update(JSON.stringify([reuse.encoder, channels, args.slice(codec, -1)]))
-        .update(input).digest('hex');
-      let bytes = key && reuse ? reuse.segments.get(key) : undefined;
-      if (!bytes) {
-        const file = path.join(root, index + '.m4a');
-        // A warm retake only writes the missing PCM including both handles.
-        const source = preparedPcm ? file + '.f32' : pcm;
-        if (preparedPcm) await writeFile(source, input, { flag: 'wx', signal });
-        if (!await run(['-n', '-v', 'error', '-f', 'f32le', '-ar', '48000', '-ac', String(channels),
-          '-skip_initial_bytes', String(preparedPcm ? 0 : from * channels * 4), '-i', source,
-          // Keep the input's integer 48 kHz clock. N/SR/TB rounds the
-          // 3,003rd boundary down a sample on long, continuous sections.
-          '-af', 'atrim=end_sample=' + length + ',asetpts=PTS-STARTPTS', '-threads:a', '1',
-          ...args.slice(codec, -1), file])) return;
-        bytes = await readFile(file, { signal });
-      }
-      const track = parseMp4AudioFile(bytes);
-      // MP4's sample entry may say 2 for mono. The AAC-LC config carries
-      // the actual channel layout and 48 kHz frequency index (3).
-      const config = track.audioSpecificConfig;
-      if (config.length < 2) return;
-      const objectType = config[0]! >>> 3;
-      const rateIndex = ((config[0]! & 7) << 1) | (config[1]! >>> 7);
-      const channelConfig = (config[1]! >>> 3) & 15;
-      if (track.sampleRate !== 48000 || track.timescale !== 48000 || track.editMediaTime !== packet ||
-          objectType !== 2 || rateIndex !== 3 || channelConfig !== channels ||
-          track.durationTs !== length + packet || track.samples.length !== Math.ceil(length / packet) + 1 ||
-          track.samples.some((sample, i) => sample.duration !== (i === track.samples.length - 1
-            ? length % packet || packet : packet))) return;
-      return { bytes, track, key, skip: index ? 1 + (start - from) / packet : 0, tail: (to - end) / packet };
-    };
-    // Cache hits should not make two misses on opposite sides of a
-    // group boundary wait for each other. Keep the same process limit.
-    const tracks: NonNullable<Awaited<ReturnType<typeof encode>>>[] = [];
-    const lanes = reuse && !reuse.parallel ? 1 : groups;
-    let next = 0;
-    const runLane = async () => {
-      while (next < cuts.length - 1) {
-        const i = next++;
+
+    const rawCodecArgs = args.slice(codec, -1);
+    const segmentCodecArgs = stripFaststartFlags(rawCodecArgs);
+    const canPipeStdin = Boolean(preparedPcm) && run.length >= 2;
+
+    const runEncodingPass = async (useFast: boolean) => {
+      let reusedCount = 0;
+      let encodedCount = 0;
+      const encoderKey = useFast && fastEncode ? fastEncode.encoderId : reuse?.encoder;
+      const allowedEditMedia = useFast ? [0, packet] : [packet];
+
+      const encode = async (end: number, index: number) => {
         signal.throwIfAborted();
-        const track = i >= lanes && canStartEncoders?.() === false
-          ? undefined : await encode(cuts[i + 1]!, i).catch(() => undefined);
-        if (!track) {
-          next = cuts.length;
-          return false;
+        const start = cuts[index]!;
+        const from = start - overlap(start);
+        const to = end + overlap(end);
+        const length = to - from;
+        const input = buffer.subarray(from * channels * 4, to * channels * 4);
+        const key = encoderKey
+          ? createHash('sha256')
+              .update(JSON.stringify([encoderKey, channels, 48000, segmentCodecArgs]))
+              .update(input)
+              .digest('hex')
+          : undefined;
+        let bytes = key && reuse ? reuse.segments.get(key) : undefined;
+        let fromCache = Boolean(bytes);
+        if (!bytes && key && reuse?.persistent) {
+          bytes = await reuse.persistent.get(key).catch(() => undefined);
+          fromCache = Boolean(bytes);
         }
-        tracks[i] = track;
-      }
-      return true;
+        if (!bytes) {
+          if (useFast && fastEncode && channels === 2) {
+            const aligned = input.byteOffset % 4 === 0
+              ? new Float32Array(input.buffer, input.byteOffset, length * 2)
+              : new Float32Array(
+                  input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength),
+                );
+            const encodedTrack = await fastEncode.encode(aligned, 2, signal);
+            if (!encodedTrack || encodedTrack.samples.length === 0) return;
+            const priming = Math.round((encodedTrack.editMediaTime ?? 0) / packet);
+            const expectedCount = Math.ceil(length / packet) + priming;
+            const rem = length % packet;
+            const normalizedSamples = encodedTrack.samples.length === expectedCount && rem > 0
+              ? encodedTrack.samples.map((s, idx) =>
+                  idx === encodedTrack.samples.length - 1 ? { ...s, duration: rem } : s,
+                )
+              : encodedTrack.samples;
+            bytes = Buffer.from(buildFaststartAudioM4a({ ...encodedTrack, samples: normalizedSamples }));
+          } else {
+            const file = path.join(root, index + '.m4a');
+            if (canPipeStdin) {
+              if (!await run(
+                [
+                  '-n', '-v', 'error', '-f', 'f32le', '-ar', '48000', '-ac', String(channels),
+                  '-i', 'pipe:0',
+                  '-af', 'atrim=end_sample=' + length + ',asetpts=PTS-STARTPTS', '-threads:a', '1',
+                  ...segmentCodecArgs, file,
+                ],
+                input,
+              )) return;
+            } else {
+              const source = preparedPcm ? file + '.f32' : pcm;
+              if (preparedPcm) await writeFile(source, input, { flag: 'wx', signal });
+              if (!await run([
+                '-n', '-v', 'error', '-f', 'f32le', '-ar', '48000', '-ac', String(channels),
+                '-skip_initial_bytes', String(preparedPcm ? 0 : from * channels * 4), '-i', source,
+                // Keep the input's integer 48 kHz clock. N/SR/TB rounds the
+                // 3,003rd boundary down a sample on long, continuous sections.
+                '-af', 'atrim=end_sample=' + length + ',asetpts=PTS-STARTPTS', '-threads:a', '1',
+                ...segmentCodecArgs, file,
+              ])) return;
+            }
+            bytes = await readFile(file, { signal });
+          }
+          encodedCount++;
+        } else {
+          reusedCount++;
+        }
+        const validated = validateSegmentTrack(bytes, channels, length, allowedEditMedia);
+        if (!validated) return;
+        const { track, primingPackets } = validated;
+        return {
+          bytes,
+          track,
+          key,
+          fromCache,
+          skip: index ? primingPackets + (start - from) / packet : 0,
+          tail: (to - end) / packet,
+        };
+      };
+
+      const tracks: NonNullable<Awaited<ReturnType<typeof encode>>>[] = [];
+      const lanes = useFast
+        ? 1
+        : reuse && !reuse.parallel
+          ? (canStartEncoders?.() === false ? 1 : 2)
+          : groups;
+      let next = 0;
+      const runLane = async () => {
+        while (next < cuts.length - 1) {
+          const i = next++;
+          signal.throwIfAborted();
+          const track = i >= lanes && canStartEncoders?.() === false
+            ? undefined : await encode(cuts[i + 1]!, i).catch((error) => {
+              if (signal.aborted) throw error;
+              return undefined;
+            });
+          if (!track) {
+            next = cuts.length;
+            return false;
+          }
+          tracks[i] = track;
+        }
+        return true;
+      };
+      const jobs = await Promise.allSettled(Array.from({ length: lanes }, runLane));
+      signal.throwIfAborted();
+      if (jobs.some(job => job.status !== 'fulfilled' || !job.value)) return;
+      const first = tracks[0]!.track;
+      if (tracks.some(({ track }) => track.channels !== first.channels ||
+          track.editMediaTime !== first.editMediaTime ||
+          !Buffer.from(first.audioSpecificConfig).equals(track.audioSpecificConfig))) return;
+      return { tracks, first, reusedCount, encodedCount };
     };
-    const jobs = await Promise.allSettled(Array.from({ length: lanes }, runLane));
-    signal.throwIfAborted();
-    if (jobs.some(job => job.status !== 'fulfilled' || !job.value)) return;
+
+    const result = (fastEncode && channels === 2 ? await runEncodingPass(true) : undefined)
+      ?? await runEncodingPass(false);
+    if (!result) return;
+
+    const { tracks, first, reusedCount, encodedCount } = result;
     const encoded = performance.now();
     intervals.aacSegmentEncodeMs = Math.round(encoded - ready);
-    const first = tracks[0]!.track;
-    if (tracks.some(({ track }) => track.channels !== first.channels ||
-        !Buffer.from(first.audioSpecificConfig).equals(track.audioSpecificConfig))) return;
-    // Keep exactly one priming packet and the final partial access unit.
+    intervals.audioReusedSegments = reusedCount;
+    intervals.audioEncodedSegments = encodedCount;
+
+    // Keep exact priming header (0 for MediaFoundation WebCodecs, 1 for FFmpeg) and final partial AU.
     const samples = tracks.flatMap(({ bytes, track, skip, tail }) =>
       track.samples.slice(skip, track.samples.length - tail).map(sample => ({
         data: bytes.subarray(sample.offset, sample.offset + sample.size), duration: sample.duration,
       })));
     const joined = buildFaststartAudioM4a({ ...first, samples });
-    for (const { key, bytes } of tracks) if (key) reuse?.segments.set(key, bytes, bytes.length);
+    for (const { key, bytes, fromCache } of tracks) {
+      if (!key) continue;
+      reuse?.segments.set(key, bytes, bytes.length);
+      if (!fromCache && reuse?.persistent) {
+        await reuse.persistent.set(key, bytes).catch(() => undefined);
+      }
+    }
     intervals.aacSegmentJoinMs = Math.round(performance.now() - encoded);
     return joined;
   } finally {

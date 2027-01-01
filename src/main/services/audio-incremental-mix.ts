@@ -43,17 +43,31 @@ export interface AudioMixImpact {
   readonly hasBgmOverlap: boolean;
 }
 
+export interface AudioDecodeOptions {
+  readonly playbackRate: number;
+  readonly preservePitch: boolean;
+  readonly sourceOffsetMs?: number;
+  readonly sourceDurationMs?: number;
+  readonly reverse?: boolean;
+}
+
 export type NonWavAudioDecoder = (
   sourcePath: string,
-  options: { readonly playbackRate: number; readonly preservePitch: boolean },
+  options: AudioDecodeOptions,
   signal?: AbortSignal,
 ) => Promise<DecodedStereoClip | null>;
+
+export interface PersistentAudioClipStore {
+  get(key: string): Promise<DecodedStereoClip | null>;
+  set(key: string, clip: DecodedStereoClip): Promise<void>;
+}
 
 export interface IncrementalAudioMixCacheOptions {
   readonly windowMs?: number;
   readonly maxClipCacheBytes?: number;
   readonly maxWindowCacheBytes?: number;
   readonly decodeNonWavToStereo48k?: NonWavAudioDecoder;
+  readonly persistentClips?: PersistentAudioClipStore;
 }
 
 export interface MixPlanIncrementallyOptions {
@@ -282,12 +296,18 @@ export class IncrementalAudioMixCache {
   private readonly clipCache: ByteBoundedLru<DecodedStereoClip>;
   private readonly windowCache: ByteBoundedLru<Float32Array>;
   private readonly decodeNonWav?: NonWavAudioDecoder;
+  private persistentClips?: PersistentAudioClipStore;
 
   constructor(options: IncrementalAudioMixCacheOptions = {}) {
     this.windowMs = Math.max(1_000, Math.round(options.windowMs ?? DEFAULT_WINDOW_MS));
     this.clipCache = new ByteBoundedLru(options.maxClipCacheBytes ?? DEFAULT_MAX_CLIP_CACHE_BYTES);
     this.windowCache = new ByteBoundedLru(options.maxWindowCacheBytes ?? DEFAULT_MAX_WINDOW_CACHE_BYTES);
     this.decodeNonWav = options.decodeNonWavToStereo48k;
+    this.persistentClips = options.persistentClips;
+  }
+
+  setPersistentClipStore(store: PersistentAudioClipStore | undefined): void {
+    this.persistentClips = store;
   }
 
   clear(): void {
@@ -301,12 +321,11 @@ export class IncrementalAudioMixCache {
 
   private async decodeClip(
     sourcePath: string,
-    playbackRate: number,
-    preservePitch: boolean,
+    opts: AudioDecodeOptions,
     signal?: AbortSignal,
   ): Promise<DecodedStereoClip | null> {
     signal?.throwIfAborted();
-    if (playbackRate === 1) {
+    if (opts.playbackRate === 1) {
       try {
         const input = await lstat(sourcePath);
         if (!input.isFile() || input.size > DEFAULT_MAX_CLIP_CACHE_BYTES) return null;
@@ -323,7 +342,7 @@ export class IncrementalAudioMixCache {
     }
 
     if (!this.decodeNonWav) return null;
-    return this.decodeNonWav(sourcePath, { playbackRate, preservePitch }, signal);
+    return this.decodeNonWav(sourcePath, opts, signal);
   }
 
   async mixPlan(
@@ -388,15 +407,34 @@ export class IncrementalAudioMixCache {
       // Collect only unique clips that overlap at least one missed window!
       const neededClips = new Map<string, {
         sourcePath: string;
-        playbackRate: number;
-        preservePitch: boolean;
+        decodeOptions: AudioDecodeOptions;
         uses: number;
       }>();
-      const clipCacheKeyFor = (clip: ExportAudioMixPlanClip): string => {
+      const clipDecodeSpecFor = (clip: ExportAudioMixPlanClip): { key: string; decodeOptions: AudioDecodeOptions } => {
         const base = contentKeys?.get(clip.sourcePath) ?? clip.sourcePath;
         const rate = clip.playbackRate ?? 1;
         const pitch = clip.preservePitch ?? preservePitchDefault;
-        return `${base}@r=${rate}@p=${pitch ? 1 : 0}`;
+        if (rate !== 1) {
+          const clipDurationMs = Math.max(0, clip.endMs - clip.startMs);
+          const sourceDurationMs = clip.sourceEndMs === undefined
+            ? clipDurationMs * rate
+            : Math.max(0, clip.sourceEndMs - clip.sourceOffsetMs);
+          const reverse = Boolean(clip.reverse);
+          return {
+            key: `${base}@r=${rate}@p=${pitch ? 1 : 0}@o=${clip.sourceOffsetMs}@d=${sourceDurationMs}@rev=${reverse ? 1 : 0}`,
+            decodeOptions: {
+              playbackRate: rate,
+              preservePitch: pitch,
+              sourceOffsetMs: clip.sourceOffsetMs,
+              sourceDurationMs,
+              reverse,
+            },
+          };
+        }
+        return {
+          key: `${base}@r=1@p=${pitch ? 1 : 0}`,
+          decodeOptions: { playbackRate: 1, preservePitch: pitch },
+        };
       };
 
       for (const w of missedWindows) {
@@ -404,34 +442,43 @@ export class IncrementalAudioMixCache {
         const endMs = Math.min(mixDurationMs, startMs + this.windowMs);
         for (const clip of plan.clips) {
           if (clip.endMs <= startMs || clip.startMs >= endMs) continue;
-          const key = clipCacheKeyFor(clip);
+          const { key, decodeOptions } = clipDecodeSpecFor(clip);
           const known = neededClips.get(key);
           if (known) known.uses++;
           else {
             neededClips.set(key, {
-              uses: 1, sourcePath: clip.sourcePath,
-              playbackRate: clip.playbackRate ?? 1,
-              preservePitch: clip.preservePitch ?? preservePitchDefault,
+              uses: 1,
+              sourcePath: clip.sourcePath,
+              decodeOptions,
             });
           }
         }
       }
 
       const decodedByKey = new Map<string, DecodedStereoClip>();
-      // Look up all hits before admitting any misses. Keep two decoder lanes,
-      // grouping only verified, normal-speed inputs with independent outputs.
-      const missing = [...neededClips].filter(([key]) => {
-        const hit = this.clipCache.get(key);
-        if (hit) decodedByKey.set(key, hit);
-        return !hit;
-      });
+      // Look up RAM hits, then persistent PCM cache hits before admitting misses.
+      const missingAfterRam: Array<[string, { sourcePath: string; decodeOptions: AudioDecodeOptions; uses: number }]> = [];
+      for (const entry of neededClips) {
+        const hit = this.clipCache.get(entry[0]);
+        if (hit) decodedByKey.set(entry[0], hit);
+        else missingAfterRam.push(entry);
+      }
+      const missing: typeof missingAfterRam = [];
+      for (const entry of missingAfterRam) {
+        signal?.throwIfAborted();
+        const persisted = this.persistentClips
+          ? await this.persistentClips.get(entry[0]).catch(() => null)
+          : null;
+        if (persisted) decodedByKey.set(entry[0], persisted);
+        else missing.push(entry);
+      }
       decodedCacheHits = decodedByKey.size;
       decodedCacheMisses = missing.length;
       const entries: (typeof missing)[] = [];
       let batch: typeof missing = [];
       for (const entry of missing) {
         const spec = entry[1];
-        if (spec.playbackRate === 1 && options.batch?.accepts(spec.sourcePath)) {
+        if (spec.decodeOptions.playbackRate === 1 && options.batch?.accepts(spec.sourcePath)) {
           if (!batch.length || batch.length === 6) {
             batch = [];
             entries.push(batch);
@@ -447,6 +494,7 @@ export class IncrementalAudioMixCache {
       signal?.addEventListener('abort', onParentAbort, { once: true });
       let cursor = 0;
       let decodeFailed = false;
+      const newlyDecoded: Array<[string, DecodedStereoClip]> = [];
       try {
         await Promise.all(
           Array.from({ length: concurrency }, async () => {
@@ -458,13 +506,14 @@ export class IncrementalAudioMixCache {
               for (const [i, [key, spec]] of group.entries()) {
                 if (localAbort.signal.aborted) return;
                 const clip = clips?.length === group.length ? clips[i] :
-                  await this.decodeClip(spec.sourcePath, spec.playbackRate, spec.preservePitch, localAbort.signal);
+                  await this.decodeClip(spec.sourcePath, spec.decodeOptions, localAbort.signal);
                 if (!clip) {
                   decodeFailed = true;
                   localAbort.abort();
                   return;
                 }
                 decodedByKey.set(key, clip);
+                newlyDecoded.push([key, clip]);
               }
             }
           }),
@@ -474,6 +523,13 @@ export class IncrementalAudioMixCache {
       }
       signal?.throwIfAborted();
       if (decodeFailed) return null;
+
+      if (this.persistentClips && newlyDecoded.length > 0) {
+        for (const [key, clip] of newlyDecoded) {
+          if (signal?.aborted) break;
+          await this.persistentClips.set(key, clip).catch(() => undefined);
+        }
+      }
 
       // Admit recurring beds and effects last so short one-off recordings
       // cannot evict them just because their decoder finished later.
@@ -494,22 +550,26 @@ export class IncrementalAudioMixCache {
           if (clip.endMs <= winStartMs || clip.startMs >= winEndMs) continue;
           const clipDurationMs = clip.endMs - clip.startMs;
           if (clipDurationMs <= 0) continue;
-          const src = decodedByKey.get(clipCacheKeyFor(clip));
+          const src = decodedByKey.get(clipDecodeSpecFor(clip).key);
           if (!src) return null;
 
           const rate = clip.playbackRate ?? 1;
           const dstStartFrame = Math.round(clip.startMs * (TARGET_SAMPLE_RATE / 1000));
           const dstFrameCount = Math.round(clipDurationMs * (TARGET_SAMPLE_RATE / 1000));
-          // When decoded with playbackRate != 1 via atempo, src is already time-scaled.
-          const srcOffsetFrames = Math.round((clip.sourceOffsetMs / rate) * (TARGET_SAMPLE_RATE / 1000));
+          const preTrimmedRateShift = rate !== 1;
+          const srcOffsetFrames = preTrimmedRateShift
+            ? 0
+            : Math.round(clip.sourceOffsetMs * (TARGET_SAMPLE_RATE / 1000));
           const srcSpanMs = clip.sourceEndMs !== undefined
             ? (clip.sourceEndMs - clip.sourceOffsetMs) / rate
             : clipDurationMs;
-          const srcSpanFrames = Math.max(0, Math.round(srcSpanMs * (TARGET_SAMPLE_RATE / 1000)));
+          const srcSpanFrames = preTrimmedRateShift
+            ? Math.min(dstFrameCount, src.frameCount)
+            : Math.max(0, Math.round(srcSpanMs * (TARGET_SAMPLE_RATE / 1000)));
           const points = clip.gainEnvelope;
           const hasEnvelope = Boolean(points && points.length > 1);
           const staticGain = clip.volume * (points?.[0]?.gain ?? 1);
-          const reverse = Boolean(clip.reverse);
+          const reverse = !preTrimmedRateShift && Boolean(clip.reverse);
           const maxSrcFrame = src.frameCount - 1;
           const srcStereo = src.stereo;
 
