@@ -33,6 +33,35 @@ it('shares a custom ceiling and accounts for voice-only projects before their fi
   expect(await cache.manage({ kind: 'inspect' }, 'B')).toMatchObject({ productionBytes: 96, projectBytes: 96 });
 });
 
+it('reports occupied cache objects, clears other entries and forgets only missing buckets', async () => {
+  const { dir, root } = await fixture();
+  const rootDir = path.join(dir, 'derived');
+  const production = new ProductionCacheManager({ rootDir, allowTempDirForTests: true });
+  const cache = new ExportCacheBudget(root, production);
+  const put = (key: string) => production.put({ key, projectId: 'A', category: 'tts-audio',
+    authorizationScope: 'local', deliverySpecHash: 'wav', dependencyHash: key, pipelineVersion: '1' }, Buffer.alloc(4));
+  const occupied = path.join(rootDir, (await put('occupied')).relativePath);
+  const absent = path.dirname(path.join(rootDir, (await put('absent')).relativePath));
+  const normal = path.join(rootDir, (await put('normal')).relativePath);
+  await rm(occupied);
+  await mkdir(occupied);
+  await rm(absent, { recursive: true });
+  const clear = { kind: 'clear' as const, scope: 'all' as const, confirm: true as const };
+  expect(await cache.manage(clear, 'A')).toMatchObject({
+    failed: 1, productionBytes: 4, projectBytes: 4, removedBytes: 4,
+  });
+  await expect(stat(normal)).rejects.toMatchObject({ code: 'ENOENT' });
+  const reopened = new ProductionCacheManager({ rootDir, allowTempDirForTests: true });
+  expect(await reopened.usage('A')).toEqual({ projectBytes: 4, productionBytes: 4 });
+  // Reserve the entire budget without allocating a large fixture.
+  production.shareExportBudget(async () => ({ policy: { profile: 'compact' }, reservedBytes: 2048 * 1024 ** 2 }));
+  expect(await cache.manage({ kind: 'configure', policy: { profile: 'compact' } }, 'A')).toMatchObject({
+    failed: 1, productionBytes: 4,
+  });
+  await rm(occupied, { recursive: true });
+  expect(await cache.manage(clear, 'A')).toMatchObject({ failed: 0, productionBytes: 0, removedBytes: 0 });
+});
+
 async function fixture() {
   const dir = await mkdtemp(path.join(tmpdir(), 'panda-cache-budget-'));
   roots.push(dir);

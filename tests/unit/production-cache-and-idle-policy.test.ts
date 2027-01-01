@@ -218,6 +218,7 @@ describe('#2710 machine-wide 5GB production cache, reopen/cross-episode reuse, a
     await expect(add()).rejects.toThrow();
     expect(manager.getMetrics()).toMatchObject({ entryCount: 1, totalBytes: 4, evictedCount: 0, evictedBytes: 0 });
     await rm(occupied, { recursive: true });
+    await writeFile(occupied, Buffer.alloc(4));
     await add();
     expect(manager.getMetrics()).toMatchObject({ entryCount: 1, totalBytes: 4, evictedCount: 1, evictedBytes: 4 });
   });

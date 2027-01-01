@@ -183,8 +183,18 @@ export class ExportCacheBudget {
     let productionBytes = 0;
     if (this.production) {
       try {
-        if (action.kind === 'configure') await this.production.setPolicy((await this.productionAllocation()).policy);
-        if (action.kind === 'clear') removedBytes += await this.production.clear(action.scope === 'all' ? undefined : owner);
+        if (action.kind === 'configure') {
+          const before = this.production.getMetrics().evictedBytes;
+          const metrics = await this.production.setPolicy((await this.productionAllocation()).policy);
+          removedBytes += metrics.evictedBytes - before;
+          if (metrics.totalBytes > metrics.maxBytes) failed++;
+        } else if (action.kind === 'clear') {
+          const result = await this.production.clear(action.scope === 'all' ? undefined : owner);
+          removedBytes += result.removedBytes;
+          failed += result.failed;
+        }
+      } catch { failed++; }
+      try {
         const usage = await this.production.usage(owner);
         projectBytes += usage.projectBytes;
         productionBytes = usage.productionBytes;

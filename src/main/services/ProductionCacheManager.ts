@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { cacheDirectory } from './cache-owned-directory';
+import { lstat, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { cacheDirectory, cacheDirectoryState } from './cache-owned-directory';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -429,11 +429,23 @@ export class ProductionCacheManager {
     }
   }
 
-  private async removeObject(rec: ProductionCacheRecord): Promise<void> {
+  private async removeObject(rec: ProductionCacheRecord): Promise<number> {
     const file = this.resolveSafeObjectPath(rec.relativePath);
-    if (!file || !await cacheDirectory(this.rootDir, path.dirname(file))) throw Error('Unsafe cache bucket');
-    await rm(file, { force: true });
+    if (!file) throw Error('Unsafe cache path');
+    const state = await cacheDirectoryState(this.rootDir, path.dirname(file));
+    if (state === 'unsafe') throw Error('Unsafe cache bucket');
+    let removed = 0;
+    if (state === 'directory') {
+      try {
+        await unlink(file);
+        removed = rec.sizeBytes;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    // Already missing entries release their reservation but free no new bytes.
     this.entries.delete(rec.key);
+    return removed;
   }
 
   private async enforceBudget(protectedKey?: string, growth = 0): Promise<boolean> {
@@ -455,10 +467,9 @@ export class ProductionCacheManager {
 
     for (const victim of candidates) {
       if (total <= this.maxBytes) break;
-      try { await this.removeObject(victim); } catch { continue; }
+      try { this.evictedBytes += await this.removeObject(victim); } catch { continue; }
       total -= victim.sizeBytes;
       this.evictedCount += 1;
-      this.evictedBytes += victim.sizeBytes;
     }
     return total <= this.maxBytes;
   }
@@ -474,17 +485,16 @@ export class ProductionCacheManager {
     return { projectBytes, productionBytes };
   }
 
-  async clear(projectId?: string): Promise<number> {
+  async clear(projectId?: string) {
     return this.serializeMutation(async () => {
       await this.open();
-      let removed = 0;
+      let removedBytes = 0, failed = 0;
       for (const rec of this.entries.values()) {
         if (projectId !== undefined && rec.projectId !== projectId) continue;
-        await this.removeObject(rec);
-        removed += rec.sizeBytes;
+        try { removedBytes += await this.removeObject(rec); } catch { failed++; }
       }
       await this.persistIndex();
-      return removed;
+      return { removedBytes, failed };
     });
   }
 
