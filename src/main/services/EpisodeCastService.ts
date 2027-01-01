@@ -3,8 +3,7 @@ import { unlink, writeFile } from 'node:fs/promises';
 import JSZip from 'jszip';
 import path from 'node:path';
 import {
-  CharacterService, ProjectSchema, buildAdaptivePartsFromFlaGraphicSubtrees,
-  collectFlaGraphicSubtreeSelections, evaluateFlaGraphicVisual, isFlaGraphicDefinition,
+  CharacterService, ProjectSchema, evaluateFlaGraphicVisual, isFlaGraphicDefinition,
   type AdaptivePartsCharacter, type Project,
 } from '../../domain';
 import { measureFlaGraphicSubtreeBounds } from '../../domain/fla-graphic-subtree';
@@ -20,6 +19,7 @@ import type { FlaImportService } from './FlaImportService';
 import type { FlaPartPreviewService } from './FlaPartPreviewService';
 import { FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitService';
 import { ProjectService } from './ProjectService';
+import { prepareEpisodeActorParts } from './episode-actor-parts';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
 import { buildSvgForRenderTarget, prepareFlaStaticSnapshotDisplaySource, stableRenderTargetId } from './fla-static-snapshot-svg-builder';
 
@@ -117,10 +117,9 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
     }
     const base = project.animations.find(item => item.id === graphicActions[0]?.animationId);
     if (!base || !isFlaGraphicDefinition(base) || !base.structure) throw Error('没有可拆的底稿');
-    const { selections } = collectFlaGraphicSubtreeSelections({ definition: base, frameOrdinal: 0, assets: project.assets });
-    if (selections.length < 2) throw Error('底稿只有一个可编辑部件');
-    const parts = buildAdaptivePartsFromFlaGraphicSubtrees({
-      project, definition: base, frameOrdinal: 0, selections, characterName: input.name,
+    const parts = await prepareEpisodeActorParts({
+      project, definition: base, name: input.name, poses: input.poses, sourceSha256,
+      owner: input.cacheOwner ?? project.id, productionCache: input.productionCache,
     });
     project = new CharacterService().createAdaptiveParts(project, { ...parts, graphicActions });
     return { project, revision, sourceSha256, sampled };

@@ -22,6 +22,8 @@ import {
   ExportRenderFrameRequestSchema,
   type ExportEncodeAacResult,
   type ExportEncodeVideoBatchRequest,
+  type ExportVideoSegmentDelivery,
+  type AcceptVideoSegment,
   type ExportEncodeVideoBatchResult,
   type ExportEncodePngBatchRequest,
   type ExportEncodePngBatchResult,
@@ -129,6 +131,7 @@ export class HiddenWindowManager {
   }>();
   private readonly pendingVideoBatches = new Map<string, {
     jobId: string;
+    acceptSegment?: AcceptVideoSegment;
     resolve: (value: ExportEncodeVideoBatchResult) => void;
     reject: (error: Error) => void;
     timeout: ReturnType<typeof setTimeout>;
@@ -1019,9 +1022,19 @@ export class HiddenWindowManager {
     this.maybeCloseAfterPendingWork();
   }
 
+  readonly supportsSegmentStreaming = true;
+
+  async acceptVideoSegment(senderId: number, delivery: ExportVideoSegmentDelivery): Promise<boolean> {
+    this.assertSender(senderId);
+    const pending = this.pendingVideoBatches.get(delivery.requestId);
+    if (!pending?.acceptSegment || pending.jobId !== delivery.jobId || this.cancelledJobIds.has(delivery.jobId)) return false;
+    return pending.acceptSegment(delivery.segment);
+  }
+
   async encodeDirectVideoBatch(
     rawRequest: Omit<ExportEncodeVideoBatchRequest, 'requestId'>,
     signal?: AbortSignal,
+    acceptSegment?: AcceptVideoSegment,
   ): Promise<ExportEncodeVideoBatchResult> {
     signal?.throwIfAborted();
     if (this.cancelledJobIds.has(rawRequest.jobId)) {
@@ -1096,6 +1109,7 @@ export class HiddenWindowManager {
       }, timeoutMs);
       timeout.unref();
       this.pendingVideoBatches.set(requestId, {
+        acceptSegment,
         jobId: rawRequest.jobId,
         resolve: (value) => {
           cleanup();

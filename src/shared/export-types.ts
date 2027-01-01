@@ -436,6 +436,7 @@ export const ExportEncodeVideoBatchRequestSchema = z
     bitrateKbps: z.number().int().min(200).max(120_000),
     maxWorkers: z.number().int().min(1).max(8).optional(),
     media: z.array(ExportLoadFormalMediaSchema).max(2_048).optional(),
+    streamSegments: z.literal(true).optional(),
     segments: z.array(ExportVideoBatchSegmentSpecSchema).min(1).max(2_048),
     rawSegment: ExportRawFallbackSegmentSchema.optional(),
   })
@@ -544,6 +545,12 @@ export const ExportUnsupportedBatchSegmentSchema = z
   })
   .strict();
 
+export const ExportVideoSegmentDeliverySchema = z.strictObject({
+  jobId: JobIdSchema, requestId: JobIdSchema, segment: ExportEncodedVideoBatchSegmentSchema,
+});
+export type ExportVideoSegmentDelivery = z.infer<typeof ExportVideoSegmentDeliverySchema>;
+export type AcceptVideoSegment = (segment: ExportEncodedVideoBatchSegment) => Promise<boolean>;
+
 export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
   z
     .object({
@@ -555,12 +562,15 @@ export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
       codec: z.string().min(1).max(64),
       paintMs: z.number().nonnegative(),
       encodeMs: z.number().nonnegative(),
+      queueWaitMs: z.number().nonnegative().optional(),
+      tailWaitMs: z.number().nonnegative().optional(),
+      streamedCount: z.number().int().min(1).max(2048).optional(),
       segments: z.array(ExportEncodedVideoBatchSegmentSchema),
       unsupportedSegments: z.array(ExportUnsupportedBatchSegmentSchema).optional(),
     })
     .strict()
     .refine(
-      (res) => res.segments.length > 0 || (res.unsupportedSegments?.length ?? 0) > 0,
+      (res) => !!res.streamedCount || res.segments.length > 0 || (res.unsupportedSegments?.length ?? 0) > 0,
       'Successful batch result must return at least one encoded or unsupported segment.',
     ),
   z

@@ -17,7 +17,7 @@ import { encodeRgbaPng } from './sprite-sheet-atlas';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, lstat, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { inspectIndependentMp4Bytes, NeedsAvcStreamProbe } from './mp4-inspector';
+import { buildInProcessMp4PictureTable, inspectIndependentMp4Bytes, NeedsAvcStreamProbe } from './mp4-inspector';
 import {
   buildFaststartAudioM4a,
   concatIndependentMp4Files,
@@ -447,6 +447,16 @@ export class FFmpegAdapter {
     });
   }
 
+  private persistentAacSegments?: import('./export-aac-segments').PersistentAacSegmentStore;
+
+  setPersistentAudioStores(stores: {
+    readonly clips?: import('./audio-incremental-mix').PersistentAudioClipStore;
+    readonly aacSegments?: import('./export-aac-segments').PersistentAacSegmentStore;
+  }): void {
+    this.incrementalAudioCache.setPersistentClipStore(stores.clips);
+    this.persistentAacSegments = stores.aacSegments;
+  }
+
   clearAudioMixCache(): void {
     this.incrementalAudioCache.clear();
     this.encodedAudio.clear();
@@ -454,7 +464,7 @@ export class FFmpegAdapter {
 
   private async decodeAudioClipsToStereo48k(
     sourcePaths: string[],
-    opts: { readonly playbackRate: number; readonly preservePitch: boolean },
+    opts: import('./audio-incremental-mix').AudioDecodeOptions,
     signal?: AbortSignal,
   ): Promise<DecodedStereoClip[] | null> {
     if (this.customRunner) return null;
@@ -464,8 +474,19 @@ export class FFmpegAdapter {
     const files = sourcePaths.map((_, i) => path.join(dir, i + '.f32'));
     try {
       const filters: string[] = [];
+      if (opts.sourceOffsetMs !== undefined || opts.sourceDurationMs !== undefined) {
+        const startSec = this.seconds(opts.sourceOffsetMs ?? 0);
+        const durPart = opts.sourceDurationMs !== undefined
+          ? `:duration=${this.seconds(Math.max(0, opts.sourceDurationMs))}`
+          : '';
+        filters.push(`atrim=start=${startSec}${durPart}`, 'asetpts=PTS-STARTPTS');
+      }
+      if (opts.reverse) {
+        filters.push('areverse', 'asetpts=PTS-STARTPTS');
+      }
       if (rate !== 1) {
         if (opts.preservePitch) {
+          filters.push('aresample=48000');
           let remaining = rate;
           while (remaining > 2.0) {
             filters.push('atempo=2.0');
@@ -542,6 +563,18 @@ export class FFmpegAdapter {
     // Limit disk reuse to a concrete installed executable, never an
     // ambiguous PATH lookup. File replacement selects a fresh checkpoint.
     return this.installedIdentity(this.ffmpegPath, 'software-encoder-v2');
+  }
+
+  private readonly sessionEncoderId = randomUUID();
+
+  async getFastAacIdentity() {
+    if (!this.aacEncoder) return 'disabled';
+    const root = process.env.SystemRoot;
+    const mft = process.platform === 'win32' && root && process.versions.electron && process.versions.chrome
+      ? await this.installedIdentity(path.join(root, 'System32', 'mfAACEnc.dll'), 'aac-mft-v1') : undefined;
+    // Unknown backends can still encode and reuse within this process.
+    return JSON.stringify(['webcodecs-aac', 192000, 2, 48000, process.versions.electron,
+      process.versions.chrome, mft ?? this.sessionEncoderId]);
   }
 
   getProbeIdentity() {
@@ -1016,10 +1049,11 @@ export class FFmpegAdapter {
     rawRequest: MuxAudioMixRequest,
     signal?: AbortSignal,
     preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
+    timing?: SoundtrackTiming,
   ): Promise<MuxAudioMixResult> {
     const request = MuxAudioMixRequestSchema.parse(rawRequest);
     const videoPath = path.resolve(request.videoPath);
-    return { ...await this.renderAudioMix(request, videoPath, signal, false, undefined, preparedProbes), videoPath };
+    return { ...await this.renderAudioMix(request, videoPath, signal, false, timing, preparedProbes), videoPath };
   }
 
   async renderFormalMp4Soundtrack(audioMixPlan: MuxAudioMixRequest['audioMixPlan'], outputPath: string, signal: AbortSignal,
@@ -1044,7 +1078,8 @@ export class FFmpegAdapter {
     if (!plan.clips.length || path.extname(outputPath).toLowerCase() !== '.wav') {
       throw new Error('Observation soundtrack requires a non-empty plan and a WAV output.');
     }
-    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false, undefined, preparedProbes);
+    await this.renderAudioMix({ audioMixPlan: plan, outputPath, overwrite: false }, undefined, signal, false,
+      { isPreview: true, parallel: false, intervals: {} }, preparedProbes);
   }
 
   /** Isolated editorial buses and full mix share a fixed PCM clock, including empty buses. */
@@ -1059,6 +1094,10 @@ export class FFmpegAdapter {
     signal?: AbortSignal, exactStereo = false, timing?: SoundtrackTiming,
     preparedProbes?: ReadonlyMap<string, PreparedMixProbe>,
   ): Promise<Omit<MuxAudioMixResult, 'videoPath'>> {
+    const waitForFallback = async () => {
+      if (signal && timing?.waitForTurn && timing.canStartEncoders?.() === false) await timing.waitForTurn(signal);
+      signal?.throwIfAborted();
+    };
     const inputsStarted = performance.now();
     const outputPath = path.resolve(request.outputPath);
     if (videoPath) await this.assertReadableInput(videoPath, 'video');
@@ -1141,13 +1180,11 @@ export class FFmpegAdapter {
         outputExt === '.m4a' ||
         (Boolean(this.aacEncoder) && outputExt === '.mp4' && Boolean(videoPath?.toLowerCase().endsWith('.mp4')))
       );
-      // Rate-shifted editorial clips fall back to canonical FFmpeg graph unless pitch preservation is opted in.
-      const hasRateShift = request.audioMixPlan.clips.some(clip => (clip.playbackRate ?? 1) !== 1);
       const segmentedRequested = timing && outputExt === '.m4a' && !videoPath &&
         request.audioMixPlan.preserveSilentTail && request.audioMixPlan.durationMs >= 60_000;
       // For oversized inputs use FFmpeg's streaming graph before allocating decoded PCM.
       const decodedBytes = [...audioProbes.values()].reduce((sum, probe) => sum + Math.ceil(probe.durationSeconds * 48_000) * 8, 0);
-      if ((canMixWav || canMixAac) && !hasRateShift && decodedBytes <= 256 * 1024 ** 2) {
+      if ((canMixWav || canMixAac) && decodedBytes <= 256 * 1024 ** 2) {
         const plan = {
           ...request.audioMixPlan,
           preserveSilentTail: request.audioMixPlan.preserveSilentTail === true || exactStereo,
@@ -1169,7 +1206,7 @@ export class FFmpegAdapter {
         const mixed = hashComplete
           ? await this.incrementalAudioCache
               .mixPlan(plan, {
-                contentKeys, preservePitchDefault: false, signal,
+                contentKeys, preservePitchDefault: false, signal, isPreview: timing?.isPreview,
                 batch: {
                   accepts: file => {
                     const probe = audioProbes.get(path.resolve(file));
@@ -1202,21 +1239,57 @@ export class FFmpegAdapter {
               const pcm = Buffer.from(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength);
               timing.intervals.incrementalMixMs = Math.round(performance.now() - startedInProcess);
               const encoder = await this.getResumeEncoderIdentity();
-              // The cold pass has video workers running. Seed the same cache with
-              // one encoder at a time and honour foreground demand between parts.
-              const segments = (encoder || timing.parallel) && await trySegmentedSoundtrack(
+              const fastAac = this.aacEncoder
+                ? {
+                    encoderId: await this.getFastAacIdentity(),
+                    encode: async (segmentPcm: Float32Array, _ch: 2, segSignal: AbortSignal) =>
+                      this.aacEncoder!(
+                        {
+                          sampleRate: 48_000,
+                          channels: 2,
+                          frameCount: segmentPcm.length / 2,
+                          interleaved: segmentPcm,
+                        },
+                        192_000,
+                        segSignal,
+                      ),
+                  }
+                : undefined;
+              const segments = (encoder || timing.parallel || fastAac) && await trySegmentedSoundtrack(
                 ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempPath],
-                plan.durationMs, 2, signal, timing.intervals, async args => {
-                  const result = await this.runProcess(this.ffmpegPath, args, { signal });
+                plan.durationMs,
+                2,
+                signal,
+                timing.intervals,
+                async (cmdArgs, stdin) => {
+                  const result = await this.runProcess(this.ffmpegPath, cmdArgs, {
+                    signal,
+                    ...(stdin ? { input: Readable.from([stdin]) } : {}),
+                  });
                   return result.code === 0 && !result.stderr.trim();
-                }, timing.canStartEncoders, undefined, pcm,
-                encoder ? { encoder, segments: this.encodedAudio, parallel: timing.parallel } : undefined);
+                },
+                timing.canStartEncoders,
+                undefined,
+                pcm,
+                encoder || fastAac
+                  ? {
+                      encoder,
+                      segments: this.encodedAudio,
+                      persistent: this.persistentAacSegments,
+                      isPreview: timing.isPreview,
+                      parallel: timing.parallel,
+                    }
+                  : undefined,
+                fastAac,
+                timing.waitForTurn,
+              );
               if (segments) {
                 await writeFile(tempPath, segments, { flag: 'wx', signal });
                 handled = true;
               }
             }
             if (!handled && canMixAac && this.aacEncoder) {
+              await waitForFallback();
               const encoded = await this.aacEncoder(mixed, 192_000, signal);
               if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
               if (encoded) {
@@ -1229,6 +1302,7 @@ export class FFmpegAdapter {
               }
             }
             if (!handled && canMixAac && outputExt === '.m4a' && mixed.interleaved.byteLength <= 256 * 1024 * 1024) {
+              await waitForFallback();
               // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
               // (bypasses opening N source files and constructing a multi-input filter_complex graph).
               const pcmTemp = `${tempPath}.f32`;
@@ -1342,13 +1416,14 @@ export class FFmpegAdapter {
               }) });
             }
             return parts;
-          }).catch(() => undefined);
+          }, undefined, undefined, undefined, timing.waitForTurn).catch(() => undefined);
         signal.throwIfAborted();
       }
       if (segmented) {
         await writeFile(temporaryOutputPath, segmented, { flag: 'wx', signal });
         result = { code: 0, signal: null, stdout: '', stderr: '' };
       } else {
+        await waitForFallback();
         const fullStart = performance.now();
         result = await this.runProcess(this.ffmpegPath, args, { signal });
         if (timing) timing.intervals.wholeMixEncodeMs = Math.round(performance.now() - fullStart);
@@ -1660,6 +1735,22 @@ export class FFmpegAdapter {
    * response or unfamiliar stream cannot qualify for a shortened check. */
   async mp4PictureTable(file: string, frames: number, signal: AbortSignal) {
     signal.throwIfAborted();
+    if (!this.customRunner && frames >= 1) {
+      try {
+        const info = await lstat(file);
+        if (info.isFile() && !info.isSymbolicLink() && info.size > 0 && info.size <= 256 * 1024 * 1024) {
+          const bytes = await readFile(file, { signal });
+          signal.throwIfAborted();
+          const inProcess = buildInProcessMp4PictureTable(bytes, frames);
+          if (inProcess) {
+            const valid = this.validPictureRows(inProcess, frames);
+            if (valid) return valid;
+          }
+        }
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
     const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
       '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
       'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',

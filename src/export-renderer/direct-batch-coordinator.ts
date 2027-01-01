@@ -6,6 +6,7 @@ import {
   type ExportEncodeVideoBatchRequest,
   type ExportEncodeVideoBatchResult,
   type ExportEncodedVideoBatchSegment,
+  type AcceptVideoSegment,
 } from '../shared/export-types';
 import { canExpandAvccWithPSkip, expandAvccGopWithPSkip } from '../shared/h264-pskip';
 import type {
@@ -111,6 +112,8 @@ export class DirectBatchCoordinator {
     pool: Set<Worker>;
     project: NonNullable<ExportEncodeVideoBatchRequest['project']>;
     workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }>;
+    rawMediaByAsset: Map<string, { mimeType: string; bytes: Uint8Array }>;
+    workerMediaByAsset: Map<string, { assetId: string; mimeType: string; bytes: Uint8Array }>;
   };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
   private activeJobId: string | null = null;
@@ -164,11 +167,11 @@ export class DirectBatchCoordinator {
     }
   }
 
-  async encodeBatch(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
-    return this.runSerialized(() => this.encodeBatchInternal(request));
+  async encodeBatch(request: ExportEncodeVideoBatchRequest, accept?: AcceptVideoSegment): Promise<ExportEncodeVideoBatchResult> {
+    return this.runSerialized(() => this.encodeBatchInternal(request, request.streamSegments ? accept : undefined));
   }
 
-  private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest): Promise<ExportEncodeVideoBatchResult> {
+  private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest, accept?: AcceptVideoSegment): Promise<ExportEncodeVideoBatchResult> {
     this.pngMedia = undefined;
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
@@ -225,10 +228,18 @@ export class DirectBatchCoordinator {
     }
 
     // Prepare worker-safe media (rasterize SVG once on main thread if present,
-    // or reuse frozen workerMedia from the acknowledged continuation lineage).
+    // reuse frozen workerMedia from continuation lineage, or diff byte-identical
+    // assets across jobIds so warm workers retain decoded ImageBitmaps via retainIds).
     let workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }>;
+    const rawMediaByAsset = new Map<string, { mimeType: string; bytes: Uint8Array }>();
+    const workerMediaByAsset = new Map<string, { assetId: string; mimeType: string; bytes: Uint8Array }>();
+    const reusableAssetIds: string[] = [];
+    const deltaMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }> = [];
+
     if (request.media === undefined && canReusePrevious) {
       workerMedia = previous.workerMedia;
+      for (const [id, raw] of previous.rawMediaByAsset) rawMediaByAsset.set(id, raw);
+      for (const [id, wm] of previous.workerMediaByAsset) workerMediaByAsset.set(id, wm);
     } else if (request.media === undefined) {
       return {
         requestId,
@@ -244,6 +255,22 @@ export class DirectBatchCoordinator {
           this.cancelledJobs.delete(jobId);
           return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
         }
+        rawMediaByAsset.set(entry.assetId, { mimeType: entry.mimeType, bytes: entry.bytes });
+        const prevRaw = previous?.rawMediaByAsset.get(entry.assetId);
+        const prevPrepared = previous?.workerMediaByAsset.get(entry.assetId);
+        const isByteIdentical = Boolean(
+          prevRaw &&
+          prevPrepared &&
+          prevRaw.mimeType === entry.mimeType &&
+          prevRaw.bytes.byteLength === entry.bytes.byteLength &&
+          equalMediaBytes(prevRaw.bytes, entry.bytes),
+        );
+        if (isByteIdentical && prevPrepared) {
+          workerMedia.push(prevPrepared);
+          workerMediaByAsset.set(entry.assetId, prevPrepared);
+          reusableAssetIds.push(entry.assetId);
+          continue;
+        }
         if (entry.mimeType === 'image/svg+xml') {
           const pngBytes = await rasterizeSvgToPngBytes(entry.bytes);
           if (!pngBytes) {
@@ -255,9 +282,15 @@ export class DirectBatchCoordinator {
               error: `Cannot rasterize SVG asset ${entry.assetId} for worker batch.`,
             };
           }
-          workerMedia.push({ assetId: entry.assetId, mimeType: 'image/png', bytes: pngBytes });
+          const prepared = { assetId: entry.assetId, mimeType: 'image/png', bytes: pngBytes };
+          workerMedia.push(prepared);
+          workerMediaByAsset.set(entry.assetId, prepared);
+          deltaMedia.push(prepared);
         } else {
-          workerMedia.push({ assetId: entry.assetId, mimeType: entry.mimeType, bytes: entry.bytes });
+          const prepared = { assetId: entry.assetId, mimeType: entry.mimeType, bytes: entry.bytes };
+          workerMedia.push(prepared);
+          workerMediaByAsset.set(entry.assetId, prepared);
+          deltaMedia.push(prepared);
         }
       }
     }
@@ -288,11 +321,17 @@ export class DirectBatchCoordinator {
     this.activeJobId = jobId;
 
     const results: ExportEncodedVideoBatchSegment[] = [];
+    let streamedCount = 0;
+    let yielding = false;
     const unsupportedSegments: Array<{ segmentIndex: number; reason: string }> = [];
     let totalPaintMs = 0;
     let totalEncodeMs = 0;
     let failure: { fallbackReason?: string; error: string } | null = null;
     let nextQueueIndex = 0;
+    const dispatchStartAt = performance.now();
+    let firstWorkerDispatchedAt: number | null = null;
+    let firstWorkerIdleAt: number | null = null;
+    let lastWorkerIdleAt: number | null = null;
 
     try {
       await new Promise<void>((resolve) => {
@@ -326,12 +365,17 @@ export class DirectBatchCoordinator {
             if (activeCount <= 0) finishAll();
             return;
           }
+          if (settled) return;
           const idx = nextQueueIndex++;
-          if (idx >= segments.length) {
+          if (yielding || idx >= segments.length) {
+            const now = performance.now();
+            if (firstWorkerIdleAt === null) firstWorkerIdleAt = now;
+            lastWorkerIdleAt = now;
             activeCount--;
             if (activeCount <= 0) finishAll();
             return;
           }
+          if (firstWorkerDispatchedAt === null) firstWorkerDispatchedAt = performance.now();
           worker.postMessage({
             type: 'encode-segment',
             jobId,
@@ -358,6 +402,8 @@ export class DirectBatchCoordinator {
                 segmentIndex: msg.segmentIndex,
                 reason: msg.fallbackReason,
               });
+              // Finish just the in-flight prefix. Main yields before any serial repair.
+              if (accept) yielding = true;
               dispatchNext(worker);
               return;
             }
@@ -371,7 +417,7 @@ export class DirectBatchCoordinator {
             if (msg.type === 'segment-done') {
               totalPaintMs += msg.paintMs;
               totalEncodeMs += msg.encodeMs;
-              results.push({
+              const segment: ExportEncodedVideoBatchSegment = {
                 segmentIndex: msg.segmentIndex,
                 avcC: msg.avcC,
                 hardwareAccelerated: msg.hardwareAccelerated,
@@ -384,17 +430,30 @@ export class DirectBatchCoordinator {
                 chunkSizes: msg.chunkSizes,
                 chunkFlags: msg.chunkFlags,
                 chunkRepeatCounts: msg.chunkRepeatCounts,
-              });
-              dispatchNext(worker);
+              };
+              if (!accept) {
+                results.push(segment);
+                dispatchNext(worker);
+                return;
+              }
+              // One in-flight delivery per worker. Other workers may still advance.
+              void accept(segment).then(more => {
+                if (settled) return;
+                streamedCount++;
+                if (!more) yielding = true;
+                dispatchNext(worker);
+              }, () => abortPool({ error: 'Segment delivery failed.' }));
             }
           };
 
           // A serial continuation from the same frozen Main invocation may
-          // skip loading media again. New workers and interrupted turns reload.
+          // skip loading media again. Warm workers from a prior job retain
+          // byte-identical assets via retainIds; new workers load full media.
           if (canReusePrevious && previous.pool.has(worker)) {
             dispatchNext(worker);
             continue;
           }
+          const canDeltaRetain = Boolean(previous && previous.pool.has(worker) && reusableAssetIds.length > 0);
           worker.postMessage({
             type: 'init',
             jobId,
@@ -403,7 +462,7 @@ export class DirectBatchCoordinator {
             renderSettings: request.renderSettings,
             dialogueSilence: request.dialogueSilence,
             solidClear: request.solidClear,
-            media: workerMedia,
+            ...(canDeltaRetain ? { retainIds: reusableAssetIds, media: deltaMedia } : { media: workerMedia }),
             encoderConfig,
           } satisfies DirectBatchWorkerInitMessage);
         }
@@ -419,7 +478,7 @@ export class DirectBatchCoordinator {
           error: fail.error,
         };
       }
-      if (results.length + unsupportedSegments.length !== segments.length) {
+      if (!yielding && streamedCount + results.length + unsupportedSegments.length !== segments.length) {
         return {
           requestId,
           jobId,
@@ -430,12 +489,19 @@ export class DirectBatchCoordinator {
 
       results.sort((a, b) => a.segmentIndex - b.segmentIndex);
       unsupportedSegments.sort((a, b) => a.segmentIndex - b.segmentIndex);
+      const queueWaitMs = firstWorkerDispatchedAt !== null ? Math.max(0, firstWorkerDispatchedAt - dispatchStartAt) : 0;
+      const tailWaitMs =
+        pool.length > 1 && firstWorkerIdleAt !== null && lastWorkerIdleAt !== null
+          ? Math.max(0, lastWorkerIdleAt - firstWorkerIdleAt)
+          : 0;
       this.videoPool = {
         jobId,
         requestId,
         pool: new Set(pool),
         project: resolvedProject,
         workerMedia,
+        rawMediaByAsset,
+        workerMediaByAsset,
       };
       return {
         requestId,
@@ -446,6 +512,9 @@ export class DirectBatchCoordinator {
         codec: encoderConfig.codec,
         paintMs: totalPaintMs,
         encodeMs: totalEncodeMs,
+        queueWaitMs,
+        tailWaitMs,
+        ...(streamedCount && { streamedCount }),
         segments: results,
         ...(unsupportedSegments.length > 0 ? { unsupportedSegments } : {}),
       };

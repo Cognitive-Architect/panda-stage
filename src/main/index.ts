@@ -1,5 +1,6 @@
 import { EpisodeProductionService } from './services/EpisodeProductionService';
 import { ProductionCacheManager } from './services/ProductionCacheManager';
+import { createProductionAudioStores } from './services/production-audio-stores';
 import { AssetFolderRelinkService } from './services/AssetFolderRelinkService';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, freemem, tmpdir } from 'node:os';
@@ -23,7 +24,7 @@ import {
   type BrowserWindow,
   type IpcMainEvent,
 } from 'electron';
-import { lstat, mkdir, statfs, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, statfs, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { rendererDir } from './runtime-paths';
 import { pathToFileURL } from 'node:url';
@@ -454,6 +455,9 @@ async function initialize(): Promise<void> {
   try {
     productionCache = new ProductionCacheManager({ rootDir: path.join(app.getPath('userData'), 'production-cache') });
   } catch { /* unavailable local cache */ }
+  if (productionCache) {
+    ffmpegAdapter.setPersistentAudioStores(createProductionAudioStores(productionCache));
+  }
   exportService = new ExportService(hiddenWindowManager, exportFileSystem, ffmpegAdapter, visualIntermediate,
     (root, projectId, all) => idleRendering?.clearing(root, projectId, all), publishedVisuals, (project, slot) => {
       const limit = Number(process.env.PANDA_STAGE_EXPORT_FRAME_WORKERS);
@@ -569,6 +573,7 @@ async function initialize(): Promise<void> {
       hiddenForSender(senderId).markFrameFailed(senderId, payload),
     markAacEncoded: (senderId, payload) =>
       hiddenForSender(senderId).markAacEncoded(senderId, payload),
+    acceptVideoSegment: (senderId, payload) => hiddenForSender(senderId).acceptVideoSegment(senderId, payload),
     markVideoBatchEncoded: (senderId, payload) =>
       hiddenForSender(senderId).markVideoBatchEncoded(senderId, payload),
     markPngBatchEncoded: (senderId, payload) =>
@@ -611,7 +616,11 @@ async function initialize(): Promise<void> {
   autosaveService = new AutosaveService({
     recoveryService,
     onSnapshotChange: (root, projectId, instanceId, revision) => {
-      idleRendering?.changed(root, projectId, instanceId, revision);
+      if (instanceId !== null) {
+        idleRendering?.autoScheduleOnOpen({ root, projectId, instanceId, revision });
+      } else {
+        idleRendering?.changed(root, projectId, instanceId, revision);
+      }
       arsenalForeground.projectChanged(root, projectId, instanceId);
       // Let the autosave acknowledgement leave first. Speculation is optional.
       if (instanceId !== null) setImmediate(() => {
@@ -764,6 +773,27 @@ async function initialize(): Promise<void> {
   exportPreparationService = new ExportPreparationService(preparationOptions);
   if (visualIntermediate) {
     const cacheVolume = path.dirname(path.dirname(visualIntermediate.checkpointDirectory));
+    const idlePrefsPath = path.join(app.getPath('userData'), 'idle-render-prefs.json');
+    let idleDefaultEnabled = true;
+    try {
+      const rawPrefs = await readFile(idlePrefsPath, 'utf8');
+      const parsedPrefs = JSON.parse(rawPrefs) as { enabled?: unknown };
+      if (typeof parsedPrefs.enabled === 'boolean') idleDefaultEnabled = parsedPrefs.enabled;
+    } catch { /* default enabled */ }
+    let idlePrefsWriteChain: Promise<void> = Promise.resolve();
+    const persistIdleEnabled = (enabled: boolean) => {
+      idlePrefsWriteChain = idlePrefsWriteChain
+        .then(async () => {
+          const tmpPath = `${idlePrefsPath}.${randomUUID()}.tmp`;
+          try {
+            await writeFile(tmpPath, JSON.stringify({ enabled }), 'utf8');
+            await rename(tmpPath, idlePrefsPath);
+          } catch {
+            await unlink(tmpPath).catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    };
     idleRendering = new IdleRenderService(idleRenderer(preparationOptions, exportService), mode =>
       Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isCurrentlyAudible() &&
         !frameObservationJobs?.hasActiveCapture() && !exportService?.getActiveJobId() &&
@@ -783,8 +813,9 @@ async function initialize(): Promise<void> {
     }, visualReuse, {
       lowMemoryBytes: ADAPTIVE_IDLE_MEMORY_PAUSE_BYTES,
       recoverMemoryBytes: ADAPTIVE_IDLE_MEMORY_START_BYTES,
-      defaultEnabled: true,
+      defaultEnabled: idleDefaultEnabled,
       maxConsecutiveFailures: 2,
+      onUserEnabledChange: persistIdleEnabled,
     });
   }
   const queueReady = openQueue(projectService, exportService, exportFileSystem);

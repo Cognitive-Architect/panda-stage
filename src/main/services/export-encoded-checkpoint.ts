@@ -6,7 +6,9 @@ import path from 'node:path';
 // One complete picture track or mixed edition. Individual GOPs have their
 // own, much smaller limit. A three-minute 4.8 Mbit/s delivery fits this slot.
 export const ENCODED_TRACK_BYTES = 128 * 1024 * 1024;
-const ttlMs = 24 * 60 * 60_000;
+// Valid derived checkpoints are managed by capacity/value eviction (#2722 Q18),
+// never dropped by a fixed 24-hour TTL. Only abandoned .pending temp files age out after 1 hour.
+const pendingTtlMs = 60 * 60_000;
 const validDigest = /^[0-9a-f]{64}$/u;
 const maximumMarkerBytes = 512;
 export type PictureProtection = Pick<Electron.SafeStorage, 'encryptStringAsync' | 'decryptStringAsync' | 'isEncryptionAvailable'>;
@@ -62,14 +64,14 @@ export class EncodedExportCheckpoint {
 
   /** Read-only hint for planning. Never authorizes publishing a track. */
   static async inspect(directory: string, byteLimit = ENCODED_TRACK_BYTES, includeExpired = false) {
+    void includeExpired;
     const video = path.join(directory, 'silent.track');
     const marker = path.join(directory, 'silent.json');
     try {
       const dir = await lstat(directory);
       if (!dir.isDirectory() || dir.isSymbolicLink()) return;
       const record = await lstat(marker);
-      if (!record.isFile() || record.isSymbolicLink() || record.size > maximumMarkerBytes ||
-          (!includeExpired && Date.now() - record.mtimeMs > ttlMs)) return;
+      if (!record.isFile() || record.isSymbolicLink() || record.size > maximumMarkerBytes) return;
       const fd = await open(marker, 'r');
       let parsed: { priority?: unknown; owner?: unknown; key?: unknown; digest?: unknown; size?: unknown; proof?: unknown };
       try {
@@ -85,7 +87,7 @@ export class EncodedExportCheckpoint {
       if (!original.isFile() || original.isSymbolicLink() || original.size !== parsed.size) return;
       const owner = typeof parsed.owner === 'string' && validDigest.test(parsed.owner) ? parsed.owner : undefined;
       const proof = typeof parsed.proof === 'string' && /^[a-zA-Z0-9+/]+={0,2}$/u.test(parsed.proof) ? parsed.proof : undefined;
-      return { owner, proof, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs, expiresAt: record.mtimeMs + ttlMs };
+      return { owner, proof, priority: parsed.priority === true, markerInfo: record, key: parsed.key, digest: parsed.digest, size: parsed.size, original, modified: record.mtimeMs, expiresAt: Number.MAX_SAFE_INTEGER };
     } catch { return; }
   }
 
@@ -172,7 +174,7 @@ export class EncodedExportCheckpoint {
   // A cache marker alone never certifies a decode. Bind the staged bytes
   // to the published movie's complete packet table and the tool that decoded
   // it. Only the protected digest is stored, in the existing expiring marker.
-  private publication(tool: string, rows: string[]) {
+  publication(tool: string, rows: string[]) {
     return createHash('sha256').update(JSON.stringify([
       'published-mp4-v1', this.owner, this.identity, this.checkedDigest, tool, rows,
     ])).digest('hex');
@@ -190,6 +192,7 @@ export class EncodedExportCheckpoint {
       if (!entry || !protection.isEncryptionAvailable()) return;
       const proof = (await protection.encryptStringAsync(this.publication(tool, rows))).toString('base64');
       await this.updateMarker(entry.digest, entry.size, entry.markerInfo.ino, proof);
+      return proof;
     } catch { /* A published movie never depends on retaining a cache proof. */ }
   }
 
@@ -244,7 +247,7 @@ export class EncodedExportCheckpoint {
           original.size > Math.min(this.byteLimit, writeLimit)) return false;
       for (const pending of [temporary, pendingMarker]) {
         const old = await lstat(pending).catch(() => undefined);
-        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > ttlMs) await unlink(pending);
+        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > pendingTtlMs) await unlink(pending);
       }
       signal.throwIfAborted();
       const mode = await stageTrack(source, temporary, independent);
@@ -274,6 +277,64 @@ export class EncodedExportCheckpoint {
       return true;
     } catch {
       // Cache I/O cannot keep a formal export from proceeding.
+      return false;
+    } finally {
+      if (ownsTemporary) await unlink(temporary).catch(() => {});
+      if (ownsMarker) await unlink(pendingMarker).catch(() => {});
+    }
+  }
+
+  /** Retain already-verified in-memory bytes directly without re-reading from disk. */
+  async retainBytes(
+    bytes: Uint8Array,
+    signal: AbortSignal,
+    writeLimit = this.byteLimit,
+    approved?: Promise<boolean>,
+    precomputedDigest?: string,
+  ): Promise<boolean> {
+    this.checkedDigest = undefined;
+    const video = path.join(this.directory, 'silent.track');
+    const marker = path.join(this.directory, 'silent.json');
+    const temporary = video + '.pending';
+    const pendingMarker = marker + '.pending';
+    let ownsTemporary = false;
+    let ownsMarker = false;
+    try {
+      if (bytes.byteLength <= 0 || bytes.byteLength > Math.min(this.byteLimit, writeLimit)) {
+        return false;
+      }
+      for (const pending of [temporary, pendingMarker]) {
+        const old = await lstat(pending).catch(() => undefined);
+        if (old?.isFile() && !old.isSymbolicLink() && Date.now() - old.mtimeMs > pendingTtlMs) await unlink(pending);
+      }
+      signal.throwIfAborted();
+      const digest = precomputedDigest && validDigest.test(precomputedDigest)
+        ? precomputedDigest
+        : createHash('sha256').update(bytes).digest('hex');
+      const tempFd = await open(temporary, 'wx', 0o600);
+      ownsTemporary = true;
+      try {
+        await tempFd.writeFile(bytes, { signal });
+      } finally {
+        await tempFd.close();
+      }
+      if (approved && !(await approved)) return false;
+      signal.throwIfAborted();
+      const markerFd = await open(pendingMarker, 'wx', 0o600);
+      ownsMarker = true;
+      try {
+        await markerFd.writeFile(this.marker(digest, bytes.byteLength));
+      } finally {
+        await markerFd.close();
+      }
+      signal.throwIfAborted();
+      await rename(temporary, video);
+      ownsTemporary = false;
+      await rename(pendingMarker, marker);
+      ownsMarker = false;
+      this.checkedDigest = digest;
+      return true;
+    } catch {
       return false;
     } finally {
       if (ownsTemporary) await unlink(temporary).catch(() => {});

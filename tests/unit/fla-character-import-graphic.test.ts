@@ -1,4 +1,9 @@
 // @vitest-environment happy-dom
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
+import { prepareEpisodeActorParts } from '../../src/main/services/episode-actor-parts';
 import { faceCenterFromAnchor } from '../../src/domain/services/actorFaceCalibration';
 import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -358,6 +363,24 @@ describe('collectFlaGraphicSubtreeSelections (#1203 V1-A)', () => {
     const created = withChar.characters.at(-1) as AdaptivePartsCharacter;
     expect(created.mode).toBe('adaptive-parts');
     expect(created.parts).toHaveLength(28);
+  });
+
+  it('reuses a validated assembly plan across episodes with fresh part identities', async () => {
+    const { project, definition } = makeRichGraphicProject([
+      makeSubtreeGroupNode('g0', 'body', 0, 0, 0), makeSubtreeGroupNode('g1', 'head', 1, 20, 50),
+    ]);
+    const dir = await mkdtemp(path.join(tmpdir(), 'episode-assembly-'));
+    try {
+      const productionCache = new ProductionCacheManager({ rootDir: dir, allowTempDirForTests: true });
+      const input = { project, definition, productionCache, sourceSha256: 'a'.repeat(64), poses: { still: 'body' }, name: 'Actor' };
+      const first = await prepareEpisodeActorParts({ ...input, owner: 'e1' });
+      const second = await prepareEpisodeActorParts({ ...input, owner: 'e2' });
+      expect(productionCache.getMetrics().crossEpisodeHits).toBe(1);
+      expect(second.parts.map(p => p.displayName)).toEqual(first.parts.map(p => p.displayName));
+      expect(second.parts[0]!.partId).not.toBe(first.parts[0]!.partId);
+      await prepareEpisodeActorParts({ ...input, owner: 'e2', sourceSha256: 'b'.repeat(64) });
+      expect(productionCache.getMetrics().misses).toBe(2);
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   it('keeps authored layer names and back-to-front order for anonymous groups, including repeated hair', () => {

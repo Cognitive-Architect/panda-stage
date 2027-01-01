@@ -6,6 +6,7 @@ import type {
   ExportEncodeAacRequest,
   ExportEncodeAacResult,
   ExportEncodeVideoBatchRequest,
+  ExportVideoSegmentDelivery,
   ExportEncodeVideoBatchResult,
   PngBatchMessage,
   ExportEncodePngBatchResult,
@@ -81,6 +82,7 @@ declare global {
       onEncodeAac?: (callback: (request: ExportEncodeAacRequest) => void) => () => void;
       aacEncoded?: (payload: ExportEncodeAacResult) => void;
       onEncodeVideoBatch?: (callback: (request: ExportEncodeVideoBatchRequest) => void) => () => void;
+      videoSegment?: (payload: ExportVideoSegmentDelivery) => Promise<boolean>;
       videoBatchEncoded?: (payload: ExportEncodeVideoBatchResult) => void;
       onEncodePngBatch?: (callback: (request: PngBatchMessage) => void) => () => void;
       pngBatchEncoded?: (payload: ExportEncodePngBatchResult) => void;
