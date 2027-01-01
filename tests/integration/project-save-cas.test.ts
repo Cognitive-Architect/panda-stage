@@ -336,17 +336,43 @@ describe('formal tracked Project save', () => {
     first.track(opening);
     try {
       expect(background.editorOwns(root)).toBe(true);
+      expect(background.editorOwns(root, true)).toBe(false);
       second.track({ ...opening, projectRoot: root });
       second.update({ ...opening, projectRoot: root, project: revision(project, 1), revision: 1, dirty: true });
+      expect(first.editorOwns(root, true)).toBe(true);
+      expect(background.editorOwns(alias, true)).toBe(true);
+      second.update({ ...opening, projectRoot: root, revision: 2, dirty: false });
+      expect(background.editorOwns(root, true)).toBe(false);
+      second.update({ ...opening, projectRoot: root, project: revision(project, 3), revision: 3, dirty: true });
       await first.stopAll();
       expect(background.editorOwns(alias)).toBe(true);
       const finish = await second.discard(root, project.id, { retainTracking: true });
       expect(background.editorOwns(root)).toBe(true);
       finish?.();
       expect(background.editorOwns(root)).toBe(false);
+      expect(background.editorOwns(root, true)).toBe(false);
     } finally {
       await first.stopAll();
       await second.stopAll();
+    }
+  });
+
+  it('keeps the editor usable but defers background writes if local lease storage is unavailable', async () => {
+    const root = await createRoot();
+    const { project } = await new ProjectService().create(root, { name: 'Writable project' });
+    const editor = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    const worker = new AutosaveService({ recoveryService: new RecoveryService(), clock: quietClock() });
+    // Deliberately point the local storage directory at an existing file.
+    vi.stubEnv('LOCALAPPDATA', path.join(root, 'project.json'));
+    try {
+      editor.track({ projectRoot: root, project, revision: 0, dirty: false });
+      editor.update({ projectRoot: root, project: revision(project, 1), revision: 1, dirty: true });
+      expect(editor.getProjectSnapshot(root)?.project.name).toBe('Revision 1');
+      expect(worker.editorOwns(root)).toBe(true);
+      expect(worker.editorOwns(root, true)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      await editor.stopAll();
     }
   });
 

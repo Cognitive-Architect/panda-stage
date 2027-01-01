@@ -100,10 +100,6 @@ interface ParsedRecoveryCandidate {
   baseFormalSha256?: string;
 }
 
-function formalChanged(base: string | undefined, current: Project): boolean {
-  return base !== undefined && base !== recoveryCheckpointDigest(JSON.stringify(current));
-}
-
 export class RecoveryServiceError extends Error {
   readonly details: string | undefined;
 
@@ -134,6 +130,10 @@ export class RecoveryService {
       this.formalDigests.set(project, value);
     }
     return value;
+  }
+
+  private formalChanged(base: string | undefined, current: Project): boolean {
+    return base !== undefined && base !== this.formalDigest(current);
   }
 
   constructor(options: RecoveryServiceOptions = {}) {
@@ -362,7 +362,7 @@ export class RecoveryService {
         const { candidate, baseFormalModifiedAtMs } = parsed;
         // Content identity, not a process-local pending set or a wall clock,
         // determines whether this version is the only retained important work.
-        const conflict = parsed.baseFormalSha256 !== undefined && parsed.baseFormalSha256 !== this.formalDigest(formalProject);
+        const conflict = this.formalChanged(parsed.baseFormalSha256, formalProject);
         const staleAgainstFormal = conflict || candidate.savedAtMs <= formalModifiedAtMs;
         const protectedVersion = conflict || hasUnsettledImportantVersion(candidate.project, formalProject);
         if (protectedVersion) protectedVersions.push({
@@ -430,7 +430,7 @@ export class RecoveryService {
 
   async readProtectedCopy(request: RecoveryProtectedCopyRequest, formal: Project): Promise<Project> {
     const { candidate: { project }, baseFormalSha256 } = await this.readExactHistoricalProject(request, formal);
-    if (!formalChanged(baseFormalSha256, formal) && !hasUnsettledImportantVersion(project, formal)) {
+    if (!this.formalChanged(baseFormalSha256, formal) && !hasUnsettledImportantVersion(project, formal)) {
       throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', request.projectRoot, 'Historical recovery protection changed; detect again.');
     }
     return project;
@@ -464,10 +464,10 @@ export class RecoveryService {
       }
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      if (candidate.savedAtMs <= formalModifiedAtMs || (baseFormalSha256 !== undefined &&
-          formalChanged(baseFormalSha256, migrateProject(JSON.parse(
-            await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)),
-          ))))) {
+      const current = baseFormalSha256 && migrateProject(JSON.parse(
+        await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)),
+      ));
+      if (candidate.savedAtMs <= formalModifiedAtMs || (current && this.formalChanged(baseFormalSha256, current))) {
         throw new RecoveryServiceError(
           'RECOVERY_STALE',
           projectRoot,

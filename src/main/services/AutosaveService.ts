@@ -75,8 +75,7 @@ function recoveryRoot(session: AutosaveSession): string {
     if (!directory) throw Error('无法确认打开时的工程目录。');
     directory.check();
     return directory.root;
-  }
-  catch (cause) {
+  } catch (cause) {
     throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', session.projectRoot,
       '原工程目录已变化，未写入或清理恢复文件。请另存副本。', { cause });
   }
@@ -87,6 +86,7 @@ interface AutosaveSession {
   project: Project;
   saved: SavedVersion;
   releaseLease?: () => void;
+  releaseDirtyLease?: () => void;
   openInstanceId: number | null;
   updateToken: string;
   dirty: boolean;
@@ -103,6 +103,17 @@ interface AutosaveSession {
   adoptedRecoveryFileNames: Set<string>;
   knownPendingHistoricalFileNames: Set<string>;
   issuedRestoreReceipts: Map<string, IssuedRestoreReceipt>;
+}
+
+function setSessionDirty(session: AutosaveSession, dirty: boolean): void {
+  if (session.dirty === dirty) return;
+  const root = session.saved.directory?.root;
+  if (root && dirty) session.releaseDirtyLease = claimEditorLease(root, true);
+  else {
+    session.releaseDirtyLease?.();
+    session.releaseDirtyLease = undefined;
+  }
+  session.dirty = dirty;
 }
 
 export interface AutosaveServiceOptions {
@@ -160,7 +171,7 @@ export class AutosaveService {
       releaseLease: saved.directory && claimEditorLease(saved.directory.root),
       openInstanceId: request.openInstanceId ?? null,
       updateToken: randomUUID(),
-      dirty: request.dirty,
+      dirty: false,
       editingContext: request.editingContext,
       importantCheckpoints: new Map(),
       revision: request.revision,
@@ -180,6 +191,7 @@ export class AutosaveService {
       knownPendingHistoricalFileNames: new Set<string>(),
       issuedRestoreReceipts: new Map<string, IssuedRestoreReceipt>(),
     };
+    setSessionDirty(session, request.dirty);
     this.sessions.set(projectRoot, session);
   }
 
@@ -511,8 +523,9 @@ export class AutosaveService {
 
   private releaseEditor(session: AutosaveSession, allowRollback = true): void {
     const { projectRoot, openInstanceId, saved } = session;
-    if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
     if (this.sessions.get(projectRoot) !== session) return;
+    if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
+    session.releaseDirtyLease?.();
     session.releaseLease?.();
     this.sessions.delete(projectRoot);
     this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
@@ -610,7 +623,7 @@ export class AutosaveService {
     try { physical = realpathSync.native(root); } catch { physical = root; }
     const local = [...this.sessions.values()].some(session => (!dirtyOnly || session.dirty) &&
       path.relative(session.saved.directory?.root ?? session.projectRoot, physical) === '');
-    return local || (!dirtyOnly && hasEditorLease(physical));
+    return local || hasEditorLease(physical, dirtyOnly);
   }
 
   getDirtyProjectSnapshot(): AutosaveTrackRequest | null {
@@ -752,7 +765,7 @@ export class AutosaveService {
     }
     session.updateToken = randomUUID();
     session.project = project;
-    session.dirty = false;
+    setSessionDirty(session, false);
     session.revision = revision;
     session.lastSavedRevision = Math.max(
       session.lastSavedRevision,
@@ -773,7 +786,7 @@ export class AutosaveService {
     session.updateToken = randomUUID();
     session.project = request.project;
     session.revision = request.revision;
-    session.dirty = request.dirty;
+    setSessionDirty(session, request.dirty);
     session.editingContext = request.editingContext;
     session.lastSavedRevision = Math.min(
       session.lastSavedRevision, request.dirty ? request.revision - 1 : request.revision,
@@ -838,7 +851,7 @@ export class AutosaveService {
     const sameContent = request.revision === session.revision && projectsEqual(session.project, request.project);
     if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
     if (!sameContent) session.project = request.project;
-    session.dirty = request.dirty;
+    setSessionDirty(session, request.dirty);
     session.editingContext = request.editingContext;
     session.revision = request.revision;
     if (!sameContent || session.openInstanceId !== previousInstanceId) {
