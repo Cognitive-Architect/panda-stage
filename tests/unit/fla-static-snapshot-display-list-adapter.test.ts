@@ -43,6 +43,20 @@ it('reuses only exact XML reads inside one frame batch, preserving bounded reads
   expect(read()).not.toBe(one);
 });
 
+it('counts nested artwork once against the per-batch XML budget (#2728)', () => {
+  const batch = createFlaFrameCache();
+  const xml = '<g>'.repeat(9) + '<path>' + 'x'.repeat(2 * 1024 * 1024) + '</path>' + '</g>'.repeat(9);
+  batch(() => {
+    let part = xml;
+    for (let i = 0; i < 8; i++) part = getFlaXflDirectChildren(part, 'g')[0]!.xml;
+    const read = () => getFlaXflDirectChildren(part, 'g');
+    const first = read();
+    expect(first[0]?.name).toBe('path');
+    expect(read() === first).toBe(true);
+    expect(getFlaXflDirectChildren(part, 'g', 0)).toHaveLength(0);
+  });
+});
+
 it('shares immutable reads across separate hover requests only while using the same source cache', async () => {
   const read = () => getFlaXflDirectChildren('<root><item/></root>', 'root');
   const frame = createFlaFrameCache();
