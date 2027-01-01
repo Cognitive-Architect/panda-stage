@@ -1,12 +1,12 @@
 import { afterEach, expect, it } from 'vitest';
-import { evaluatedLayerWorldMatrix, evaluateShotAtTime, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
+import { evaluatedLayerWorldMatrix, evaluateShotAtTime, frameTimeMs, LayerService, ProjectSchema, ShotService, type Project } from '../../src/domain';
 import { executeDesktopAutomation } from '../../src/renderer/shell/desktopAutomationCommands';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { DesktopAutomationRendererRequestSchema } from '../../src/shared/desktop-automation-api';
 import { sealComposition } from '../../src/domain/services/CompositionService';
 import { facePlacementFixture } from '../helpers/facePlacementFixture';
-import { buildProject, IDS } from './domain/testProject';
+import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 
 const id = (n: number) => `13801000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const projectNow = () => editorProjectStore.getSnapshot()!.project;
@@ -413,6 +413,150 @@ it('creates and stages a typed-reference scene through one atomic batch', () => 
   ] })).toMatchObject({ ok: true, data: { changed: false } });
   expect(editorProjectStore.getSnapshot()).toBe(stableSnapshot);
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('resolves nested layer references in the same batch before applying the native edits', () => {
+  const base = buildProjectWithAnimation();
+  const { edit } = open(base);
+  const shotId = { ref: 'scene' };
+  const pivot = { ref: 'pivot' }, prop = { ref: 'prop' };
+  const create = { name: 'shot.create', title: 'Second', durationMs: 4000, as: 'scene' };
+  const control = { name: 'layer.place', shotId, source: { kind: 'control' }, as: 'pivot' };
+  const image = { name: 'layer.place', shotId, source: { kind: 'image', assetId: IDS.assetChar2 }, as: 'prop' };
+  const animation = { name: 'layer.place', shotId, source: { kind: 'animation', animationId: IDS.animation, startTimeMs: 0 } };
+  const operations = [create, control, image,
+    { name: 'layer.edit', shotId, layerId: prop, edit: { kind: 'parent', scope: 'base', timeMs: 0, parentLayerId: pivot } },
+    { name: 'layer.keyframe', shotId, layerId: pivot, edit: { kind: 'place-points', anchorLayerId: prop, keys: [
+      { timeMs: 0, localPoint: { x: 35, y: 55 }, stagePoint: { x: 355, y: 435 } },
+      { timeMs: 500, localPoint: { x: 35, y: 55 }, stagePoint: { x: 395, y: 475 } },
+    ] } },
+    { name: 'layer.keyframe', shotId, layerId: pivot, edit: { kind: 'easing', timeMs: 0, property: 'transform.offsetX',
+      trackTarget: { kind: 'layer', layerId: pivot }, curve: { kind: 'preset', easing: 'ease-in' } } },
+    { ...control, as: 'other' },
+    { name: 'layer.edit', shotId, layerId: prop, edit: { kind: 'parent-key.set', timeMs: 800, parentLayerId: { ref: 'other' } } },
+    { name: 'preset.apply', shotId, layerId: prop, presetId: 'fade-in', parameters: { durationMs: 500 } },
+    { ...animation, as: 'start' }, { ...animation, as: 'end' },
+    { name: 'layer.temporal.edit', shotId, layerId: { ref: 'start' },
+      edit: { kind: 'animation.source-loop', firstFrame: 0, lastFrame: 0, throughLayerId: { ref: 'end' } } },
+    { name: 'camera.edit', shotId, edit: { kind: 'mode', mode: 'manual' } },
+    { name: 'camera.edit', shotId, edit: { kind: 'preset.apply', motion: {
+      preset: 'a-to-b', startTimeMs: 250, durationMs: 1000, startTargetLayerId: prop, targetLayerId: { ref: 'end' }, targetZoom: 1.6,
+    } } },
+  ];
+  const result = edit({ name: 'batch', operations });
+  if (!result.ok) throw new Error(result.message);
+  const refs = result.data.references as Record<string, string>;
+  const after = projectNow();
+  const scene = after.shots.find(row => row.id === refs.scene)!;
+  expect(scene.layers.find(row => row.id === refs.prop)).toMatchObject({
+    parentLayerId: refs.pivot, parentKeys: [{ parentLayerId: refs.other }],
+  });
+  expect(scene.layers.find(row => row.id === refs.pivot)?.shotMotion?.tracks[0]).toMatchObject({
+    target: { kind: 'layer', layerId: refs.pivot }, keys: [expect.objectContaining({ interpolationToNext: 'ease-in' }), expect.anything()],
+  });
+  expect(scene.camera?.keys.length).toBeGreaterThan(0);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  expect(editorProjectStore.undo()).toBe(true);
+  expect(projectNow()).toEqual(base);
+  expect(editorProjectStore.redo()).toBe(true);
+  expect(projectNow()).toEqual(after);
+});
+
+it('composes two newly keyed images and checks their nested source references before committing', () => {
+  const { edit } = open(buildProject());
+  const shotId = IDS.shot;
+  const place = (as: string) => ({ name: 'layer.place', shotId, source: { kind: 'image', assetId: IDS.assetBg }, as });
+  const key = (ref: string, frame: number, value: number) => ({ name: 'layer.keyframe', shotId, layerId: { ref },
+    edit: { kind: 'upsert', timeMs: frameTimeMs(frame), values: { 'transform.offsetX': value } } });
+  const sources = [place('first'), place('second'), place('out'), key('first', 2, 0), key('first', 12, 20),
+    key('second', 2, 0), key('second', 12, 40)];
+  const compose = (ref: string) => ({ name: 'layer.keyframe', shotId, layerId: { ref: 'out' }, edit: {
+    kind: 'compose-position', firstLayerId: { ref: 'first' }, secondLayerId: { ref },
+    startFrame: 2, endFrame: 12, targetStartFrame: 14, mode: 'add',
+  } });
+  expect(edit({ name: 'batch', operations: [...sources, compose('first')] })).toMatchObject({ ok: false });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  const result = edit({ name: 'batch', operations: [...sources, compose('second')] });
+  if (!result.ok) throw new Error(result.message);
+  const refs = result.data.references as Record<string, string>;
+  expect(layerNow(refs.out!).shotMotion?.tracks[0]?.keys).toContainEqual(expect.objectContaining({ timeMs: frameTimeMs(24), value: 60 }));
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('retimes two newly keyed layers by nested reference while checking the exact keys and track identity', () => {
+  const { edit, session } = open(buildProject());
+  const shotId = IDS.shot, property = 'transform.offsetX';
+  const place = (as: string) => ({ name: 'layer.place', shotId, source: { kind: 'image', assetId: IDS.assetBg }, as });
+  const keys = [4, 8, 12].map((frame, index) => ({ timeMs: frameTimeMs(frame), interpolationToNext: 'linear', value: index === 1 ? 18 : 0 }));
+  const prepare = ['first', 'second'].flatMap(ref => [place(ref), ...keys.map(({ timeMs, value }) => ({
+    name: 'layer.keyframe', shotId, layerId: { ref }, edit: { kind: 'upsert', timeMs, values: { [property]: value } },
+  }))]);
+  const shift = (second: string, expectedKeys = keys) => ({ name: 'layer.keyframe', shotId, layerId: { ref: 'first' },
+    edit: { kind: 'retime-position-group', startMs: frameTimeMs(3), endMs: frameTimeMs(20), entries: [
+      { layerId: { ref: 'first' }, property, expectedKeys: keys, offsetFrames: 1 },
+      { layerId: { ref: second }, property, expectedKeys, offsetFrames: 2 },
+    ] } });
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const batch = (step: object) => request({ name: 'batch', session, expectedRevision: snapshot.revision, operations: [...prepare, step] });
+  expect(DesktopAutomationRendererRequestSchema.safeParse(batch(shift('first'))).success).toBe(false);
+  const valid = shift('second');
+  const untrusted = { ...valid, edit: { ...valid.edit, soundGroup: {
+    anchor: { layerId: { ref: 'first' }, property, timeMs: frameTimeMs(4) },
+    authorizedLayerIds: [{ ref: 'first' }], markers: [],
+    clips: [{ mode: 'follow', expected: { id: id(4), assetId: id(5), name: 'FX', role: 'sfx', startMs: 0, endMs: 200 } }],
+  } } };
+  expect(DesktopAutomationRendererRequestSchema.safeParse(batch(untrusted)).success).toBe(false);
+  for (const step of [shift('future'), shift('second', keys.map(key => ({ ...key, value: 1 })))]) {
+    expect(edit({ name: 'batch', operations: [...prepare, step] })).toMatchObject({ ok: false, message: expect.stringMatching(/Batch step 9/) });
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+  }
+  const result = edit({ name: 'batch', operations: [...prepare, shift('second')] });
+  if (!result.ok) throw new Error(result.message);
+  const refs = result.data.references as Record<string, string>;
+  for (const [layerId, frame] of [[refs.first!, 9], [refs.second!, 10]] as const) {
+    expect(layerNow(layerId).shotMotion?.tracks[0]?.keys).toContainEqual(expect.objectContaining({ timeMs: frameTimeMs(frame), value: 18 }));
+  }
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('checks nested aliases by type and declaration order without accepting them as standalone IDs', () => {
+  const { edit, session } = open(buildProject());
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const create = { name: 'shot.create', title: 'Second', durationMs: 4000, as: 'scene' };
+  const target = { shotId: IDS.shot, layerId: IDS.layerChar };
+  const wrong = { ref: 'scene' };
+  const retime = { kind: 'retime-position-group', startMs: 0, endMs: 1000, entries: [{
+    layerId: IDS.layerChar, property: 'transform.offsetX', offsetFrames: 1,
+    expectedKeys: [0, 500].map(timeMs => ({ timeMs, value: 0, interpolationToNext: 'linear' })),
+  }] };
+  const anchor = { layerId: wrong, property: 'transform.offsetX', timeMs: 500 };
+  const gaze = { layerId: IDS.layerChar, targetLayerId: wrong, originPartId: id(1), eyePartIds: [], headPartIds: [id(2)],
+    headStartFrame: 6, endFrame: 14, leadFrames: 2, eyeTravel: 10, headTravel: 5, unavailable: 'hold' };
+  for (const step of [
+    { name: 'layer.edit', ...target, edit: { kind: 'parent', scope: 'base', timeMs: 0, parentLayerId: { ref: 'later' } } },
+    { name: 'layer.edit', ...target, edit: { kind: 'parent-key.set', timeMs: 500, parentLayerId: wrong } },
+    { name: 'layer.keyframe', ...target, edit: { kind: 'place-points', anchorLayerId: wrong,
+      keys: [{ timeMs: 0, localPoint: { x: 0, y: 0 }, stagePoint: { x: 1, y: 1 } }] } },
+    { name: 'layer.temporal.edit', ...target, edit: { kind: 'animation.source-loop', firstFrame: 0, lastFrame: 0, throughLayerId: wrong } },
+    { name: 'layer.keyframe', ...target, edit: { ...retime, nativeGroup: { members: [{ kind: 'new-gaze', mode: 'follow', gaze }] } } },
+    { name: 'layer.keyframe', ...target, edit: { ...retime, nativeGroup: { anchor, members: [
+      { kind: 'listener-expression', mode: 'follow', layerId: IDS.layerChar, beginEventId: id(3), expectedReceipt: 'a'.repeat(64) },
+    ] } } },
+    { name: 'layer.keyframe', ...target, edit: { ...retime, soundGroup: { anchor, markers: [], clips: [{
+      mode: 'follow', expected: { id: id(4), assetId: id(5), name: 'FX', role: 'sfx', startMs: 0, endMs: 200 },
+    }] } } },
+    { name: 'camera.edit', shotId: IDS.shot, edit: { kind: 'preset.apply', motion: {
+      preset: 'push-in', startTimeMs: 0, durationMs: 1000, targetLayerId: wrong,
+    } } },
+    { name: 'character.part.instance.edit', ...target, layerId: wrong, partId: id(200), edit: { kind: 'appearance', visible: false } },
+    { name: 'recipe.apply', ...target, layerId: wrong, recipeId: id(201), bindings: {}, startMs: 0 },
+  ]) {
+    expect(DesktopAutomationRendererRequestSchema.safeParse(request({ ...step, session, expectedRevision: snapshot.revision })).success).toBe(false);
+    expect(edit({ name: 'batch', operations: [create, step, { name: 'layer.place', shotId: IDS.shot, source: { kind: 'control' }, as: 'later' }] }))
+      .toMatchObject({ ok: false, message: expect.stringMatching(/Batch step 2 .*earlier created Layer/) });
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  }
 });
 
 it('leaves no edit history for inverse scene edits and identifies aliases removed within the batch', () => {

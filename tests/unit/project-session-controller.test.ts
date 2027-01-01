@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, realpathSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PROJECT_SCHEMA_VERSION, type Project, migrateProject } from '../../src/domain';
 import {
   AutosaveService,
@@ -15,9 +18,9 @@ import type { RecoveryCandidate } from '../../src/shared/recovery-api';
 import type { ProjectSwitchGuardOutcome } from '../../src/shared/project-api';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
-const PROJECT_A_ROOT = 'D:\\projects\\a.pandastage';
-const PROJECT_A_ALIAS =
-  'D:\\projects\\temp\\..\\a.pandastage';
+const PROJECT_A_ROOT = realpathSync.native(mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'session-controller-')));
+afterAll(() => rmdirSync(PROJECT_A_ROOT));
+const PROJECT_A_ALIAS = `${PROJECT_A_ROOT}${path.sep}temp${path.sep}..`;
 const PROJECT_B_ROOT = 'D:\\projects\\b.pandastage';
 const PROJECT_A = migrateProject(exampleProject);
 const PROJECT_B = migrateProject({
@@ -352,7 +355,7 @@ describe('ProjectSessionController transactional switching', () => {
     const oldSnapshot = harness.store.getSnapshot();
 
     await expect(
-      harness.controller.switchProject('d:/projects/a.pandastage/'),
+      harness.controller.switchProject(`${PROJECT_A_ROOT.toLowerCase().replaceAll('\\', '/')}/`),
     ).resolves.toMatchObject({ trackedProjectRoot: PROJECT_A_ROOT });
 
     expect(harness.store.getSnapshot()).toBe(oldSnapshot);

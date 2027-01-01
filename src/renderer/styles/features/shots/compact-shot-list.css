@@ -20,6 +20,27 @@
   min-height: 0;
 }
 
+.episode-plan {
+  min-width: 0;
+  padding: var(--ui-space-1);
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.episode-plan summary { cursor: pointer; padding-block: var(--ui-space-1); }
+.episode-plan summary, .episode-plan strong { color: var(--ui-color-text-primary); }
+.episode-plan :is(summary, .episode-plan-body):focus-visible { outline: 1px solid var(--ui-color-focus-ring); }
+.episode-plan-body { max-height: min(40vh, 18rem); overflow-y: auto; }
+.episode-plan ol {
+  margin: var(--ui-space-1) 0 0;
+  padding-inline-start: 2em;
+}
+.episode-plan li { padding-block: var(--ui-space-1); }
+.episode-plan li + li { border-top: 1px solid var(--ui-color-separator); }
+.episode-plan-note { color: var(--ui-color-error-text); }
+
 .resource-shots-host .shot-manager .shot-list {
   padding: 0;
   border: 0;

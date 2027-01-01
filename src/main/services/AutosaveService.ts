@@ -1,6 +1,7 @@
 import { areJsonValuesEqual } from '../../shared/json-value-equality';
 import { mapShotOffsets } from '../../shared/export-types';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import {
   ProjectSchema,
@@ -23,6 +24,8 @@ import {
 } from './RecoveryService';
 import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
+import { pinOwnedDirectory } from './owned-directory';
+import { claimEditorLease, hasEditorLease } from './local-profile-lease';
 import type { ProjectSaveSource } from './ProjectService';
 import type { ProjectTrackedSaveRequest } from '../../shared/project-api';
 import type { RecoveryCheckpoint } from './recovery-shot-delta';
@@ -48,12 +51,43 @@ export interface AutosaveClock {
   clearInterval(handle: IntervalHandle): void;
 }
 
+interface SavedVersion {
+  project: Project;
+  revision: number;
+  directory?: { root: string; check: () => void };
+}
+
+/** Stable owner identity across edits and rollback of this particular open. */
+export type EditorSaveOwner = Readonly<SavedVersion>;
+
+function savedVersion(projectRoot: string, request: AutosaveTrackRequest): SavedVersion {
+  const saved: SavedVersion = { project: request.project, revision: request.revision };
+  try {
+    const root = realpathSync.native(projectRoot);
+    saved.directory = { root, check: pinOwnedDirectory(root) };
+  } catch { /* Keep editing and save-as available, never mutate an unverified root. */ }
+  return saved;
+}
+
+function recoveryRoot(session: AutosaveSession): string {
+  const directory = session.saved.directory;
+  try {
+    if (!directory) throw Error('无法确认打开时的工程目录。');
+    directory.check();
+    return directory.root;
+  } catch (cause) {
+    throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', session.projectRoot,
+      '原工程目录已变化，未写入或清理恢复文件。请另存副本。', { cause });
+  }
+}
+
 interface AutosaveSession {
   projectRoot: string;
   project: Project;
-  savedProject: Project;
+  saved: SavedVersion;
+  releaseLease?: () => void;
+  releaseDirtyLease?: () => void;
   openInstanceId: number | null;
-  savedRevision: number;
   updateToken: string;
   dirty: boolean;
   revision: number;
@@ -69,6 +103,17 @@ interface AutosaveSession {
   adoptedRecoveryFileNames: Set<string>;
   knownPendingHistoricalFileNames: Set<string>;
   issuedRestoreReceipts: Map<string, IssuedRestoreReceipt>;
+}
+
+function syncEditorLeases(session: AutosaveSession, dirty: boolean): void {
+  const root = session.saved.directory?.root;
+  if (root) session.releaseLease ??= claimEditorLease(root);
+  if (root && dirty) session.releaseDirtyLease ??= claimEditorLease(root, true);
+  else if (session.releaseDirtyLease) {
+    session.releaseDirtyLease();
+    session.releaseDirtyLease = undefined;
+  }
+  session.dirty = dirty;
 }
 
 export interface AutosaveServiceOptions {
@@ -90,6 +135,9 @@ export class AutosaveService {
   private readonly clock: AutosaveClock;
   private readonly onError: (error: RecoveryError) => void;
   private readonly sessions = new Map<string, AutosaveSession>();
+  // A guarded close/switch may roll back after teardown. The temporary
+  // target has no editor instance and must not displace this owner.
+  private stoppedEditor?: Pick<AutosaveSession, 'projectRoot' | 'openInstanceId' | 'saved'>;
   private readonly coordinator: ProjectOperationCoordinator;
   private readonly onSnapshotChange?: AutosaveServiceOptions['onSnapshotChange'];
 
@@ -111,12 +159,16 @@ export class AutosaveService {
       return;
     }
 
+    const stopped = this.stoppedEditor;
+    this.stoppedEditor = undefined;
+    const rollback = stopped && stopped.projectRoot === projectRoot && stopped.openInstanceId === request.openInstanceId &&
+      stopped.saved.project.id === request.project.id && stopped.saved.revision <= request.revision;
+    const saved = rollback ? stopped.saved : savedVersion(projectRoot, request);
     const session: AutosaveSession = {
       projectRoot,
       project: request.project,
-      savedProject: request.project,
+      saved,
       openInstanceId: request.openInstanceId ?? null,
-      savedRevision: request.revision,
       updateToken: randomUUID(),
       dirty: request.dirty,
       editingContext: request.editingContext,
@@ -138,6 +190,7 @@ export class AutosaveService {
       knownPendingHistoricalFileNames: new Set<string>(),
       issuedRestoreReceipts: new Map<string, IssuedRestoreReceipt>(),
     };
+    syncEditorLeases(session, request.dirty);
     this.sessions.set(projectRoot, session);
   }
 
@@ -344,6 +397,7 @@ export class AutosaveService {
     const projectRoot = path.resolve(rawProjectRoot);
     const session = this.sessions.get(projectRoot);
     if (!session || session.discarding) return;
+    if (!session.releaseLease || (session.dirty && !session.releaseDirtyLease)) syncEditorLeases(session, session.dirty);
     if (!session.importantCheckpoints.size && (!session.dirty || session.revision <= session.lastSavedRevision)) return;
     if (session.inFlight) return session.inFlight;
 
@@ -361,11 +415,12 @@ export class AutosaveService {
         const previousSessionFiles = new Set(current.sessionWrittenFileNames);
         if (typeof this.recoveryService.writeSessionRecovery === 'function') {
           const result = await this.recoveryService.writeSessionRecovery(
-            projectRoot,
+            recoveryRoot(current),
             project,
             previousSessionFiles,
             current.recoveryCheckpoint,
             editingContext,
+            current.saved.project,
           );
           const latest = this.sessions.get(projectRoot);
           if (!latest) return;
@@ -408,7 +463,7 @@ export class AutosaveService {
           }
         } else {
           const written = await this.recoveryService.writeRecovery(
-            projectRoot,
+            recoveryRoot(current),
             project,
           );
           const latest = this.sessions.get(projectRoot);
@@ -463,6 +518,15 @@ export class AutosaveService {
         throw error;
       }
     }
+    this.releaseEditor(session);
+  }
+
+  private releaseEditor(session: AutosaveSession, allowRollback = true): void {
+    const { projectRoot, openInstanceId, saved } = session;
+    if (this.sessions.get(projectRoot) !== session) return;
+    if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
+    session.releaseDirtyLease?.();
+    session.releaseLease?.();
     this.sessions.delete(projectRoot);
     this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
   }
@@ -495,14 +559,14 @@ export class AutosaveService {
         const sessionOwned = new Set(session.sessionWrittenFileNames);
         if (sessionOwned.size > 0) {
           const protectedNames = await this.recoveryService.cleanupAfterFormalSave(
-            projectRoot,
+            recoveryRoot(session),
             expectedProjectId,
             { onlyFileNames: sessionOwned },
           );
           this.retainHistoricalRecoveryFiles(projectRoot, protectedNames ?? new Set());
           const discarded = new Set([...sessionOwned].filter(name => !protectedNames?.has(name)));
           await this.recoveryService.assertDiscarded(
-            projectRoot,
+            recoveryRoot(session),
             session.project,
             { onlyFileNames: discarded },
           );
@@ -516,8 +580,7 @@ export class AutosaveService {
         if (this.sessions.get(projectRoot) !== session ||
             session.openInstanceId !== approvedInstance || session.revision !== approvedRevision) return;
         this.clock.clearInterval(session.timer);
-        this.sessions.delete(projectRoot);
-        this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
+        this.releaseEditor(session, false);
       };
       if (options.retainTracking) {
         // The native guard still has to flush the Renderer and may cancel
@@ -529,8 +592,7 @@ export class AutosaveService {
         return finish;
       }
       // Existing explicit switch/discard retains its original session teardown.
-      this.sessions.delete(projectRoot);
-      this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
+      this.releaseEditor(session);
     } catch (error) {
       session.discarding = false;
       session.timer = this.createTimer(projectRoot);
@@ -541,6 +603,7 @@ export class AutosaveService {
   async stopAll(): Promise<void> {
     const roots = [...this.sessions.keys()];
     await Promise.all(roots.map((root) => this.stop(root)));
+    this.stoppedEditor = undefined;
   }
 
   async waitForIdle(rawProjectRoot: string): Promise<void> {
@@ -550,6 +613,17 @@ export class AutosaveService {
 
   trackedProjectCount(): number {
     return this.sessions.size;
+  }
+
+  /** Background operations address physical roots, editors can open aliases.
+   * Keep the fast lexical snapshot APIs scoped to their original session. */
+  editorOwns(rawProjectRoot: string, dirtyOnly = false): boolean {
+    const root = path.resolve(rawProjectRoot);
+    let physical: string;
+    try { physical = realpathSync.native(root); } catch { physical = root; }
+    const local = [...this.sessions.values()].some(session => (!dirtyOnly || session.dirty) &&
+      path.relative(session.saved.directory?.root ?? session.projectRoot, physical) === '');
+    return local || hasEditorLease(physical, dirtyOnly) || (!dirtyOnly && hasEditorLease(physical, true));
   }
 
   getDirtyProjectSnapshot(): AutosaveTrackRequest | null {
@@ -628,8 +702,13 @@ export class AutosaveService {
 
   /** The last authoritative disk baseline, never the unsaved edit buffer. */
   getSavedProjectForRoot(rawProjectRoot: string): Project | null {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
-    return session ? structuredClone(session.savedProject) : null;
+    const saved = this.borrowSaveOwner(rawProjectRoot)?.project;
+    return saved ? structuredClone(saved) : null;
+  }
+
+  /** Main-only. Recovery writes do not advance the formal baseline. */
+  borrowSaveOwner(rawProjectRoot: string): EditorSaveOwner | null {
+    return this.sessions.get(path.resolve(rawProjectRoot))?.saved ?? null;
   }
 
   /** Adopt a transaction's verified on-disk result when its save callback
@@ -640,8 +719,8 @@ export class AutosaveService {
     if (!session || session.openInstanceId !== openInstanceId || session.project.id !== project.id ||
       (session.revision !== baseRevision && session.revision !== revision) ||
       (session.revision === revision && !projectsEqual(session.project, project)) ||
-      session.savedRevision > revision) return false;
-    if (session.savedRevision === revision) return projectsEqual(session.savedProject, project);
+      session.saved.revision > revision) return false;
+    if (session.saved.revision === revision) return projectsEqual(session.saved.project, project);
     this.markFormalSaved(rawProjectRoot, project, revision);
     return true;
   }
@@ -650,12 +729,16 @@ export class AutosaveService {
     rawProjectRoot: string,
     rawProject: Project,
     revision: number,
+    owner?: EditorSaveOwner | null,
   ): void {
     const projectRoot = path.resolve(rawProjectRoot);
     const session = this.sessions.get(projectRoot);
-    if (!session) return;
-    const project = session.project === rawProject ? session.project : ProjectSchema.parse(rawProject);
-    if (session.project.id !== project.id) {
+    // The disk write may finish between stop and a guarded rollback. Only
+    // the original owner can advance that baseline, never a reopened editor.
+    const saved = session?.saved ?? (owner && this.stoppedEditor?.projectRoot === projectRoot ? this.stoppedEditor.saved : undefined);
+    if (!saved || (owner !== undefined && owner !== saved)) return;
+    const project = session?.project === rawProject ? rawProject : ProjectSchema.parse(rawProject);
+    if (saved.project.id !== project.id) {
       throw new Error(
         `Formal save project identity mismatch at ${projectRoot}.`,
       );
@@ -665,14 +748,15 @@ export class AutosaveService {
         `Formal save revision must be a non-negative integer at ${projectRoot}.`,
       );
     }
+    saved.project = project;
+    saved.revision = revision;
+    if (!session) return;
     session.issuedRestoreReceipts.clear();
     if (
       revision < session.revision ||
       (revision === session.revision &&
         !projectsEqual(session.project, project))
     ) {
-      session.savedProject = project;
-      session.savedRevision = revision;
       session.lastSavedRevision = Math.max(
         session.lastSavedRevision,
         revision,
@@ -681,9 +765,7 @@ export class AutosaveService {
     }
     session.updateToken = randomUUID();
     session.project = project;
-    session.savedProject = project;
-    session.savedRevision = revision;
-    session.dirty = false;
+    syncEditorLeases(session, false);
     session.revision = revision;
     session.lastSavedRevision = Math.max(
       session.lastSavedRevision,
@@ -704,7 +786,7 @@ export class AutosaveService {
     session.updateToken = randomUUID();
     session.project = request.project;
     session.revision = request.revision;
-    session.dirty = request.dirty;
+    syncEditorLeases(session, request.dirty);
     session.editingContext = request.editingContext;
     session.lastSavedRevision = Math.min(
       session.lastSavedRevision, request.dirty ? request.revision - 1 : request.revision,
@@ -756,6 +838,7 @@ export class AutosaveService {
       session.openInstanceId === null &&
       request.openInstanceId !== undefined
     ) {
+      this.stoppedEditor = undefined;
       session.openInstanceId = request.openInstanceId;
     }
     if (
@@ -768,7 +851,7 @@ export class AutosaveService {
     const sameContent = request.revision === session.revision && projectsEqual(session.project, request.project);
     if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
     if (!sameContent) session.project = request.project;
-    session.dirty = request.dirty;
+    syncEditorLeases(session, request.dirty);
     session.editingContext = request.editingContext;
     session.revision = request.revision;
     if (!sameContent || session.openInstanceId !== previousInstanceId) {
@@ -782,7 +865,7 @@ export class AutosaveService {
     if (
       wasDirty &&
       !request.dirty &&
-      projectsEqual(request.project, session.savedProject)
+      projectsEqual(request.project, session.saved.project)
     ) {
       this.scheduleRecoveryCleanup(session);
     }
@@ -843,8 +926,8 @@ export class AutosaveService {
         const sessionOwned = new Set(session.sessionWrittenFileNames);
         if (sessionOwned.size === 0) return;
         const protectedNames = await this.recoveryService.cleanupAfterFormalSave?.(
-          session.projectRoot,
-          session.savedProject.id,
+          recoveryRoot(session),
+          session.saved.project.id,
           { onlyFileNames: sessionOwned },
         );
         this.retainHistoricalRecoveryFiles(session.projectRoot, protectedNames ?? new Set());
