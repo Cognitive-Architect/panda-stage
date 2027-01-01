@@ -2259,22 +2259,24 @@ export class FlaPartPreviewService {
       // Dense actors can embed the same bitmap and thousands of paths on
       // every cell. Only compact the full-frame fallback. The original
       // display list, part vectors, transforms and timeline stay editable.
-      if (actorPass && svgBytes.length * frameCount > FLA_IMPORT_LIMITS.maxSourceBytes) {
-        if (finalWidth > FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth || finalHeight > FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight ||
-            finalWidth * finalHeight > FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels) {
-          return { ok: false, code: 'RENDER_FAILED', message: 'Actor fallback exceeds the snapshot dimensions.' };
-        }
+      if (actorPass && svgBytes.length * frameCount > FLA_IMPORT_LIMITS.maxSourceBytes &&
+          finalWidth <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth && finalHeight <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight &&
+          finalWidth * finalHeight <= FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels) {
         const raster = await this.rasterizer.rasterize({
           requestId: crypto.randomUUID(), svg: finalSvg, width: finalWidth, height: finalHeight,
           pixelCount: finalWidth * finalHeight,
         }).catch(() => undefined);
         if (!execution.shouldContinue()) return interrupted();
-        if (!raster || raster.width !== finalWidth || raster.height !== finalHeight || !hasValidSnapshotPng(raster)) {
-          return { ok: false, code: 'RENDER_FAILED', message: `Actor fallback failed at frame ${ordinal}.` };
+        // A single unusually large cell need not overflow the actual batch.
+        if (raster && raster.width === finalWidth && raster.height === finalHeight &&
+            raster.pngBytes.byteLength < svgBytes.length && hasValidSnapshotPng(raster)) {
+          const size = `width="${finalWidth}" height="${finalHeight}"`;
+          const compact = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" ${size}><image ${size} href="data:image/png;base64,${Buffer.from(raster.pngBytes).toString('base64')}"/></svg>`);
+          if (compact.length < svgBytes.length) {
+            svgBytes = compact;
+            rasterizedFrames++;
+          }
         }
-        rasterizedFrames++;
-        const size = `width="${finalWidth}" height="${finalHeight}"`;
-        svgBytes = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" ${size}><image ${size} href="data:image/png;base64,${Buffer.from(raster.pngBytes).toString('base64')}"/></svg>`);
       }
       expandedBytes += svgBytes.length;
       if (expandedBytes > FLA_IMPORT_LIMITS.maxSourceBytes || svgBytes.length > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {

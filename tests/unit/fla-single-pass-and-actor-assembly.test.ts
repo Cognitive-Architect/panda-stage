@@ -373,8 +373,9 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       if (!preview.ok) throw Error(preview.error.message);
       if (preview.capability !== 'GRAPHIC_INSTANCES_READY') throw Error('Expected actor preview');
       const unitId = part.getPlan(preview.planId, sessionId, 1)!.units.find(u => u.sourceSymbolId === 'pose')!.unitId;
-      const result = await part.buildGraphicDefinitionFrameBatch({ sessionId, planId: preview.planId, generation: 1,
+      const build = () => part.buildGraphicDefinitionFrameBatch({ sessionId, planId: preview.planId, generation: 1,
         poseIdentity: preview.poseIdentity, unitId }, { sampleSingleHeldFrameZero: true });
+      const result = await build();
       if (!result.ok) throw Error(result.message);
       expect(result.batch.frames).toHaveLength(count);
       for (const [index, exposure] of result.batch.frames.slice(start).entries()) {
@@ -386,8 +387,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         const original = FLA_IMPORT_LIMITS.maxSourceBytes;
         try {
           Object.assign(FLA_IMPORT_LIMITS, { maxSourceBytes: Math.min(...result.batch.frames.map(f => f.byteLength)) * count - 1 });
-          const compact = await part.buildGraphicDefinitionFrameBatch({ sessionId, planId: preview.planId, generation: 1,
-            poseIdentity: preview.poseIdentity, unitId }, { sampleSingleHeldFrameZero: true });
+          const compact = await build();
           if (!compact.ok) throw Error(compact.message);
           expect(compact.batch.structure?.frames).toHaveLength(count);
           expect(compact.batch.frames).toHaveLength(count);
@@ -397,6 +397,12 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
             const source = result.batch.frames[frame.ordinal]!;
             expect([frame.width, frame.height, frame.sourceViewport]).toEqual([source.width, source.height, source.sourceViewport]);
           }
+          const spy = vi.spyOn(rasterizer, 'rasterize').mockRejectedValueOnce(Error('optional raster unavailable'));
+          const mixed = await build();
+          spy.mockRestore();
+          if (!mixed.ok) throw Error(mixed.message);
+          expect(mixed.batch.frames[0]!.sha256).toBe(result.batch.frames[0]!.sha256);
+          expect(mixed.batch.frames[1]!.svg).toContain('data:image/png;base64,');
         } finally { Object.assign(FLA_IMPORT_LIMITS, { maxSourceBytes: original }); }
       }
     } finally { part.close(); }
