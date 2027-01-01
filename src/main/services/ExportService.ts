@@ -3975,11 +3975,14 @@ export class ExportService {
       ? scheduleFrameHelper(() => this.drawingHelper?.(project, slot), this.renderer, config.fps) : undefined;
     let mode: NonNullable<ExportJobUpdate['drawing']>['mode'] =
       record.drawing?.mode === 'quiet' ? 'quiet' : schedule?.startBalanced ? 'balanced' : 'full';
-    let checkHelper = mode === 'quiet' ? undefined : helperFor(1);
+    // Keep the next-frame iterator available for a switch out of quiet.
+    // Scheduling a check does not acquire a window.
+    let checkHelper = helperFor(1);
     let checkExtra = mode === 'full' ? helperFor(2) : undefined;
     if (checkHelper && totalFrames >= 2 * config.fps) record.drawing = { mode, workers: 1, drawn: 0 };
     let lookahead = schedule?.startingHelpers;
     const prepareHelpers = () => {
+      if (mode === 'quiet') return;
       const remaining = record.totalFrames - record.completedFrames;
       if (!lookahead && checkHelper) {
         const helper = checkHelper(remaining);

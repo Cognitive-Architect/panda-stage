@@ -765,7 +765,7 @@ describe('ExportService', () => {
     expect(renderer.requests.map(r => r.frameIndex)).toEqual([3, 5]);
   });
 
-  it.each([[2, false, false], [3, false, false], [3, true, false], [3, false, true]] as const)(
+  it.each([[2, false, false], [3, false, false], [3, true, false], [3, false, true], [3, 'fallback', false]] as const)(
     'uses %i renderers for straight cuts, live switch %s, late helper %s, in order', async (count, toggle, late) => {
     const modes: string[] = [];
     let jobId = '';
@@ -786,6 +786,10 @@ describe('ExportService', () => {
         for await (const bytes of stream) for (let i = 0; i < bytes.length; i += 16) {
           received.push(bytes[i]);
           if (!toggle) continue;
+          if (toggle === 'fallback' && bytes[i] === 0) {
+            expect(service.getJob(jobId)?.drawing?.mode).toBe('quiet');
+            expect(helpers.every(helper => !helper.requests.length)).toBe(true);
+          }
           const mode = bytes[i] === 6 ? 'quiet' : bytes[i] === 19 ? 'balanced' : bytes[i] === 34 ? 'full' : undefined;
           if (mode) {
             expect(service.setDrawingMode('unrelated', mode)).toBe(false);
@@ -802,13 +806,19 @@ describe('ExportService', () => {
     adapter.result = { ...probeResult, width: 2, height: 2, frameCount: 96, durationSeconds: 4,
       hasAudio: false, audioStreamCount: 0 };
     const base = buildProject();
-    const shot = { ...base.shots[0]!, durationMs: 3000, dialogues: [], audioClips: [] };
+    const fallback = toggle === 'fallback';
+    const shot = { ...base.shots[0]!, durationMs: fallback ? 4000 : 3000, dialogues: [], audioClips: [] };
     const id = crypto.randomUUID();
+    if (fallback) Object.assign(primary!, {
+      encodeDirectVideoBatch: (async ({ jobId }) => ({ requestId: crypto.randomUUID(), jobId, ok: false,
+        error: 'exercise quiet fallback' })) satisfies NonNullable<FrameRenderer['encodeDirectVideoBatch']>,
+    });
     const project = { ...base, shots: [shot], activeEditorialSequenceId: id, editorialSequences: [{
       id, name: '两次出场', occurrences: [0, 500].map(start => ({ id: crypto.randomUUID(), shotId: shot.id,
         sourceInMs: start, sourceOutMs: start + 2000 })),
     }] };
     const input = { candidate: { project, projectRoot: '/project', cameraMode: 'static',
+      ...(fallback && { scope: { kind: 'shot', shotId: shot.id } }),
       renderSettings: configureFormalOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width: 2, height: 2, audio: false }, 'mp4'),
       outputIntent: { targetPath: '/output.mp4', overwriteApproved: false },
     }, media: [] } as unknown as FrozenExportInput;
@@ -816,6 +826,9 @@ describe('ExportService', () => {
     const service = new ExportService(primary!, fs, adapter, undefined, undefined, undefined, (_, slot) => {
       if (slot === 2 && late && ++extraChecks === 1) return undefined;
       return helpers[slot - 1];
+    });
+    if (fallback) service.subscribe(update => {
+      if (update.phase === 'preparing' && update.drawing?.mode === 'balanced') service.setDrawingMode(update.jobId, 'quiet');
     });
     await service.startFormalExport(input, async () => undefined).completion;
     if (late) expect(extraChecks).toBe(2);
@@ -830,7 +843,7 @@ describe('ExportService', () => {
     }
     const requests = [primary!, ...helpers].flatMap(window => window.requests).sort((a, b) => a.frameIndex - b.frameIndex);
     expect(requests).toHaveLength(96);
-    expect(requests[48]).toMatchObject({ frameIndex: 48, shotLocalTimeMs: 500, timeMs: 2000 });
+    expect(requests[48]).toMatchObject({ frameIndex: 48, shotLocalTimeMs: fallback ? 2000 : 500, timeMs: 2000 });
   });
 
   it('bounds the raw sink at two 720p frames while consuming in capture order', async () => {
