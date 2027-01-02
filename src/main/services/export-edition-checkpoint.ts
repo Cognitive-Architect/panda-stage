@@ -150,7 +150,10 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
       const retained = await entry.retain(file, signal, true, writeLimit, approved);
       if (!retained || !entry.verifiedDigest || !productionCache || signal.aborted) return;
       const info = await lstat(file).catch(() => undefined);
-      const limit = Math.min(writeLimit ?? ENCODED_TRACK_BYTES, ENCODED_TRACK_BYTES, productionCache.budgetBytes);
+      // Keep fast switching for small cuts. A large verified movie already
+      // has a private slot; avoid another whole read, hash and cache write.
+      // Other editions retain their independent GOP and soundtrack entries.
+      const limit = Math.min(writeLimit ?? ENCODED_TRACK_BYTES, 32 * 1024 ** 2, productionCache.budgetBytes);
       if (info?.isFile() && !info.isSymbolicLink() && info.size > 0 && info.size <= limit) {
         const bytes = await readFile(file, { signal }).catch(() => undefined);
         if (bytes && !signal.aborted &&

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { cacheOwner, ExportCacheBudget, planCacheWrites, segmentJoinGroups } from '../../src/main/services/export-cache-budget';
+import { openEditionCheckpoint } from '../../src/main/services/export-edition-checkpoint';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
 import { ExportVisualCache } from '../../src/main/services/export-still-shot';
 import { DesktopAutomationSocketCommandSchema } from '../../src/shared/desktop-automation-api';
@@ -236,6 +237,22 @@ it('keeps a chapter-sized edition without spending the low-space reserve', async
   const small = planCacheWrites({ profile: 'balanced' }, 456 * 1024 * 1024);
   expect(await entry.retain(source, new AbortController().signal, true, small.trackWriteBytes)).toBe(false);
   expect(await entry.available()).toBe(true);
+});
+
+it('retains a large edition only once and keeps the restored file independent of cleanup', async () => {
+  const { source, root, dir } = await fixture();
+  await mkdir(root);
+  const cache = new ProductionCacheManager({ rootDir: path.join(dir, 'production'), allowTempDirForTests: true });
+  const edition = await openEditionCheckpoint(root, 'picture', 'mix', cacheOwner(root, 'p'), true, undefined, cache);
+  const signal = new AbortController().signal;
+  await truncate(source, 32 * 1024 ** 2 + 1);
+  await edition!.retain(source, signal);
+  expect(edition!.verifiedDigest).toBeTruthy();
+  expect(cache.getMetrics().totalBytes).toBe(0);
+  const result = path.join(dir, 'final.mp4');
+  expect(await edition!.restore(result, signal)).toBe(true);
+  await rm(root, { recursive: true });
+  expect((await stat(result)).size).toBe(32 * 1024 ** 2 + 1);
 });
 
 it('keeps published files independent of private cache bytes in both directions', async () => {
