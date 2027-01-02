@@ -72,6 +72,7 @@ export interface ResourceCommands {
 
 export interface ResourceActivityDockProps {
   commandsRef?: Ref<ResourceCommands>;
+  onUpgradeBeforeImport?: (kind: 'files' | 'fla' | 'project') => void;
   onPreviewApprovedArtwork?: (preview: ApprovedArtworkShotPreview) => boolean;
   onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   snapshot: EditorProjectSnapshot;
@@ -118,7 +119,7 @@ const ACTIVITIES: readonly {
 ];
 
 export function ResourceActivityDock({
-  commandsRef,
+  commandsRef, onUpgradeBeforeImport,
   onPreviewDraft,
   onPreviewApprovedArtwork,
   snapshot,
@@ -297,6 +298,7 @@ export function ResourceActivityDock({
 
   const startImport = (kind: 'files' | 'fla' | 'project') => {
     if (flaCharacterImportCommittingRef.current) return;
+    if (onUpgradeBeforeImport) { onUpgradeBeforeImport(kind); return; }
     if (kind === 'files') setAssetImportRequest(value => value + 1);
     else if (kind === 'fla') setAssetFlaReviewRequest(value => value + 1);
     else setAssetCrossProjectImportRequest(value => value + 1);

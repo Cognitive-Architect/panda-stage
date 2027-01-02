@@ -22,7 +22,6 @@ import {
   RecoveryServiceError,
   hasUnsettledImportantVersion,
 } from './RecoveryService';
-import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { pinOwnedDirectory } from './owned-directory';
 import { claimEditorLease, hasEditorLease } from './local-profile-lease';
@@ -227,9 +226,9 @@ export class AutosaveService {
     const session = this.sessions.get(projectRoot);
     if (!session || session.project.id !== candidate.projectId) return null;
     const recoveryFilePath = path.resolve(candidate.recoveryFilePath);
-    const recoveryDirectory = path.resolve(
-      path.join(projectRoot, RECOVERY_DIRECTORY_NAME),
-    );
+    let recoveryDirectory: string;
+    try { recoveryDirectory = path.resolve(this.recoveryService.recoveryDirectory(recoveryRoot(session))); }
+    catch { return null; }
     const fileName = path.basename(recoveryFilePath);
     const match = RECOVERY_FILE_PATTERN.exec(fileName);
     if (

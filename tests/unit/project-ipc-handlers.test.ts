@@ -47,6 +47,7 @@ function projectService(): ProjectService {
     createAt: vi.fn(),
     saveAsTemplate: vi.fn(),
     saveAsCopy: vi.fn(),
+    upgradeProject: vi.fn(),
     assertOpenInstance: vi.fn(),
     inspectTemplate: vi.fn(),
     open: vi.fn(),
@@ -69,6 +70,7 @@ describe('project IPC handlers', () => {
     });
 
     expect([...electronMocks.handlers.keys()]).toEqual([
+      IPC_CHANNELS.PROJECT_CANCEL_UPGRADE,
       IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY,
       IPC_CHANNELS.PROJECT_OPEN_FOLDER,
       IPC_CHANNELS.PROJECT_CONFIRM_SWITCH,
@@ -85,6 +87,32 @@ describe('project IPC handlers', () => {
 
     remove();
     expect(electronMocks.handlers.size).toBe(0);
+  });
+
+  it('passes authenticated scoped upgrade cancellation into the native commit guard', async () => {
+    const service = projectService();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    vi.mocked(service.upgradeProject).mockImplementation(async (_request, guard) => {
+      await pending;
+      guard!();
+      throw Error('unexpected publication');
+    });
+    const published = vi.fn();
+    registerProjectIpcHandlers({ getMainWindow: () => mainWindow(), projectService: service, onUpgradePublished: published });
+    const save = electronMocks.handlers.get(IPC_CHANNELS.PROJECT_SAVE_COPY)!;
+    const cancel = electronMocks.handlers.get(IPC_CHANNELS.PROJECT_CANCEL_UPGRADE)!;
+    const id = '60000000-0000-4000-8000-000000000001';
+    const response = save(event(), { projectRoot: 'D:/projects/Episode.pandastage', project: migrateProject(exampleProject),
+      revision: 4, openInstanceId: 7, parentDirectory: 'D:/projects', projectName: 'Upgrade',
+      upgradeOperationId: id, upgradeSourceVersion: 'a'.repeat(64) });
+    await expect(cancel(event(41), { operationId: id })).rejects.toThrow('untrusted sender');
+    await expect(cancel(event(), { operationId: '60000000-0000-4000-8000-000000000002' })).resolves.toEqual({ accepted: false });
+    await expect(cancel(event(), { operationId: id })).resolves.toEqual({ accepted: true });
+    finish();
+    await expect(response).resolves.toMatchObject({ ok: false, error: { message: expect.stringContaining('已取消保存新版') } });
+    expect(published).not.toHaveBeenCalled();
+    await expect(cancel(event(), { operationId: id })).resolves.toEqual({ accepted: false });
   });
 
   it('registers every project channel through its shared invoke contract', () => {

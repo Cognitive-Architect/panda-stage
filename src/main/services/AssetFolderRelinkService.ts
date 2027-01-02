@@ -163,6 +163,7 @@ export class AssetFolderRelinkService {
     }
     this.active = undefined;
     return this.projects.withSavedSnapshot(request.projectRoot, async doc => {
+      if (doc.upgradeSourceVersion) return { ok: false, message: '请先保存为新版，再重连素材。' };
       if (doc.project.id !== request.projectId || !this.current(request)) return { ok: false, message: '工程已变化，请重新检查。' };
       const rows: Extract<AssetFolderRelinkApplyResponse, { ok: true }>['rows'] = [];
       const restored = new Map<string, AssetCanvasImageSourceChanges[number]>();

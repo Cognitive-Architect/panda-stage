@@ -477,7 +477,9 @@ export class EditorShellSession {
     if (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null) return null;
     this.lastQueuedAutosaveSnapshot = snapshot;
     const openInstanceId = this.store.getProjectInstanceId();
-    const editingContext: RecoveryEditingContext | undefined = this.captureEditingContext?.(snapshot.project);
+    const trial = snapshot.dirty && !!this.getSnapshot().upgradeSourceVersion;
+    const editingContext: RecoveryEditingContext | undefined = this.captureEditingContext?.(snapshot.project) ??
+      (trial ? { shotId: null, scopeKey: '', timeMs: 0, selectedLayerIds: [], primaryLayerId: null } : undefined);
     const request = {
       ...snapshot,
       ...(editingContext ? { editingContext } : {}),
@@ -492,6 +494,11 @@ export class EditorShellSession {
         : {}),
     };
     const update = this.autosaveUpdateQueue.then(async () => {
+      // History settles immediately after an edit emits its first store notification.
+      if (editingContext && trial &&
+          this.store.getSnapshot() === snapshot) {
+        editingContext.trialHistory = this.store.history.trialHistory(snapshot.project);
+      }
       // Resolve the baseline after queued acknowledgements, not when the
       // edit is enqueued. Recovery adoption keeps its verified full request.
       if (!adoptedRecovery && openInstanceId !== null && this.lastAutosaveBaseline &&
@@ -731,7 +738,9 @@ export class EditorShellSession {
     }
 
     const editingContext = this.resolveRecoveryContext?.(response.candidate) ?? response.candidate.editingContext;
-    this.store.restore(response.candidate.project);
+    const history = this.getSnapshot().upgradeSourceVersion && response.candidate.editingContext?.trialHistory;
+    if (history) this.store.restore(response.candidate.project, history);
+    else this.store.restore(response.candidate.project);
     if (editingContext) this.restoreEditingContext?.(response.candidate.project, editingContext);
     const restoredSnapshot = this.store.getSnapshot();
     if (restoredSnapshot) {
@@ -1239,10 +1248,12 @@ export function EditorShell(): React.JSX.Element {
   const handoffRecovery = useRef<ProjectHandoffRecovery>({});
   const pendingHistoricalCopies = useRef(new Map<string, RecoveryProtectedCopyRequest>());
   const newProjectOpener = useRef<HTMLButtonElement | null>(null);
+  const upgradeOperation = useRef<{ id: string; cancelled: boolean; dispatched: boolean } | null>(null);
   const [projectTemplateMode, setProjectTemplateMode] = useState<
     | { kind: 'save-template' }
     | { kind: 'from-template'; templateRoot: string; summary: ProjectTemplateSummary }
     | { kind: 'save-copy' }
+    | { kind: 'upgrade'; version: string; instance: number; resumeImport?: 'files' | 'fla' | 'project'; closeAfter?: boolean }
     | { kind: 'save-recovery-copy'; target: Pick<RecoveryProtectedCopyRequest, 'projectRoot' | 'projectId' | 'recoveryFilePath' | 'savedAtMs' | 'snapshotSha256'> }
     | { kind: 'handoff' }
     | null
@@ -2599,6 +2610,19 @@ export function EditorShell(): React.JSX.Element {
     setNewProjectStatus('');
   };
 
+  const cancelNewProjectDialog = (): void => {
+    const operation = upgradeOperation.current;
+    if (!operation) { cancelNewProject(); return; }
+    if (operation.cancelled) return;
+    operation.cancelled = true;
+    setNewProjectStatus('正在取消，保留当前试改及原稿…');
+    if (operation.dispatched) {
+      void window.pandaStage.project.cancelUpgrade({ operationId: operation.id }).catch(() => {
+        setNewProjectStatus('正在核对保存结果，请等待。');
+      });
+    }
+  };
+
   const requestSaveTemplate = (): void => {
     requestNewProject();
     setProjectTemplateMode({ kind: 'save-template' });
@@ -2725,6 +2749,10 @@ export function EditorShell(): React.JSX.Element {
       );
       return;
     }
+    if (upgradeOperation.current) return;
+    const operation = projectTemplateMode?.kind === 'upgrade'
+      ? { id: crypto.randomUUID(), cancelled: false, dispatched: false } : null;
+    upgradeOperation.current = operation;
     setBusy(true);
     try {
       if (projectTemplateMode?.kind === 'save-recovery-copy') {
@@ -2784,8 +2812,9 @@ export function EditorShell(): React.JSX.Element {
         setStatus('模板已保存。');
         return;
       }
-      if (projectTemplateMode?.kind === 'save-copy') {
-        setNewProjectStatus('正在保存工程副本…');
+      if (projectTemplateMode?.kind === 'save-copy' || projectTemplateMode?.kind === 'upgrade') {
+        const upgrade = projectTemplateMode.kind === 'upgrade' ? projectTemplateMode : null;
+        setNewProjectStatus(upgrade ? '正在保存新版…' : '正在保存工程副本…');
         const snapshot = editorProjectStore.getSnapshot();
         const openInstanceId = editorProjectStore.getProjectInstanceId();
         if (!snapshot || openInstanceId === null) {
@@ -2807,7 +2836,14 @@ export function EditorShell(): React.JSX.Element {
           setNewProjectStatus('工程会话已变化，请重新确认保存副本。');
           return;
         }
+        if (upgrade && (upgrade.instance !== openInstanceId || upgrade.version !== session.getSnapshot().upgradeSourceVersion)) {
+          setNewProjectStatus('原稿已变化，请重新核对。');
+          return;
+        }
+        if (operation?.cancelled) { cancelNewProject(); return; }
+        if (operation) operation.dispatched = true;
         const response = await window.pandaStage.project.saveCopy({
+          ...(upgrade && operation && { upgradeSourceVersion: upgrade.version, upgradeOperationId: operation.id }),
           projectRoot: current.projectRoot,
           project: current.project,
           revision: current.revision,
@@ -2816,6 +2852,12 @@ export function EditorShell(): React.JSX.Element {
           projectName,
         });
         if (!response.ok) {
+          if (operation?.cancelled) {
+            // Do not treat a failed/unknown publication as a successful upgrade.
+            cancelNewProject();
+            setStatus(response.error.message);
+            return;
+          }
           setNewProjectStatus(
             response.error.code === 'PROJECT_ALREADY_EXISTS'
               ? '该文件夹已存在同名项目，请更换名称。'
@@ -2831,8 +2873,30 @@ export function EditorShell(): React.JSX.Element {
         setNewProjectName('');
         setNewProjectParentDirectoryTouched(false);
         setNewProjectNameTouched(false);
-        if (conflictInstance === openInstanceId) setProtectedCopy(current);
-        setStatus(`已保存工程副本“${response.value.project.name}”。`);
+        if (upgrade) {
+          try {
+            const opened = await switchToProject(response.value.projectRoot, '新版已保存，原稿保持不变。', false, {
+              check: () => { editorProjectStore.assertSnapshotCurrent({ snapshot: current, projectInstanceId: openInstanceId,
+                onStale: () => new Error('原稿已变化，请核对新版。') }); },
+              publishedUpgrade: { projectRoot: response.value.projectRoot, sourceVersion: upgrade.version },
+            });
+            if (!opened) setStatus('新版已保存，暂未切换。请稍后打开新版。');
+            else if (upgrade.closeAfter && !operation?.cancelled)
+              await finishCloseProject('save-and-close', true);
+            else if (upgrade.resumeImport && !operation?.cancelled) {
+              const instance = editorProjectStore.getProjectInstanceId();
+              const kind = upgrade.resumeImport;
+              requestAnimationFrame(() => {
+                if (instance === editorProjectStore.getProjectInstanceId() &&
+                    editorProjectStore.getSnapshot()?.projectRoot === response.value.projectRoot)
+                  resourceCommands.current?.importAssets(kind);
+              });
+            }
+          } catch { setStatus('新版已保存，未能自动切换。请核对当前编辑后打开新版。'); }
+        } else {
+          if (conflictInstance === openInstanceId) setProtectedCopy(current);
+          setStatus(`已保存工程副本“${response.value.project.name}”。`);
+        }
         return;
       }
       if (projectTemplateMode?.kind === 'from-template') setNewProjectStatus('正在从模板创建工程…');
@@ -2874,6 +2938,7 @@ export function EditorShell(): React.JSX.Element {
           ? '无法保存工程副本，请检查项目和存放文件夹后重试。'
           : projectCreateErrorMessage(error));
     } finally {
+      if (upgradeOperation.current === operation) upgradeOperation.current = null;
       setBusy(false);
     }
   };
@@ -4028,6 +4093,12 @@ export function EditorShell(): React.JSX.Element {
     }
     if (!projectSnapshot) return;
     const dirtyBeforeClose = projectSnapshot.dirty;
+    if (choice === 'save-and-close' && dirtyBeforeClose && session.getSnapshot().upgradeSourceVersion) {
+      setCloseConfirmOpen(false);
+      setCloseConfirmStatus('');
+      await saveProject(undefined, true);
+      return;
+    }
     setBusy(true);
     try {
       if (choice === 'save-and-close' && dirtyBeforeClose) {
@@ -4294,9 +4365,20 @@ export function EditorShell(): React.JSX.Element {
     }
   };
 
-  const saveProject = async (): Promise<void> => {
-    if (!projectSnapshot?.dirty) return;
+  const saveProject = async (resumeImport?: 'files' | 'fla' | 'project', closeAfter = false): Promise<void> => {
+    const version = session.getSnapshot().upgradeSourceVersion;
     const instance = editorProjectStore.getProjectInstanceId();
+    if (version && instance !== null && projectSnapshot) {
+      if (blockSessionChangeDuringExport()) return;
+      const root = projectSnapshot.projectRoot;
+      const separator = Math.max(root.lastIndexOf('/'), root.lastIndexOf('\\'));
+      requestNewProject(fileMenuTrigger.current);
+      setProjectTemplateMode({ kind: 'upgrade', version, instance, resumeImport, closeAfter });
+      setNewProjectParentDirectory(root.slice(0, separator + 1));
+      setNewProjectName(root.slice(separator + 1).replace(/\.pandastage$/iu, '') + '-新版');
+      return;
+    }
+    if (!projectSnapshot?.dirty) return;
     const sequence = latestSave.current + 1;
     try {
       const result = await saveWithActivity();
@@ -4614,6 +4696,7 @@ export function EditorShell(): React.JSX.Element {
                           <ResourceActivityDock
                             key={`resource:${projectSnapshot.projectRoot}`}
                             commandsRef={resourceCommands}
+                            onUpgradeBeforeImport={sessionSnapshot.upgradeSourceVersion ? kind => void saveProject(kind) : undefined}
                             onPreviewDraft={openDraftPreview}
                             onPreviewApprovedArtwork={openApprovedArtworkShotPreview}
                             panelVisible={panelVisibility.assets !== false}
@@ -4871,8 +4954,18 @@ export function EditorShell(): React.JSX.Element {
         <NewProjectDialog
           busy={busy}
           mode={projectTemplateMode?.kind}
+          onIndependentCopy={projectTemplateMode?.kind === 'upgrade' && projectTemplateMode.closeAfter ? undefined : requestSaveCopy}
+          onContinueUpgrade={sessionSnapshot.upgradeDestination && !(projectTemplateMode?.kind === 'upgrade' && projectTemplateMode.closeAfter) ? () => {
+            const destination = session.getSnapshot().upgradeDestination;
+            const current = editorProjectStore.getSnapshot();
+            if (!destination || !current || projectTemplateMode?.kind !== 'upgrade' ||
+                projectTemplateMode.instance !== editorProjectStore.getProjectInstanceId()) return;
+            cancelNewProject();
+            void switchToRecentProject(destination, current.project.id).catch(error => setStatus(projectOpenErrorMessage(error)));
+          } : undefined}
           recheckingCopy={projectTemplateMode?.kind === 'save-recovery-copy' && Boolean(findPendingHistoricalCopy(projectTemplateMode.target))}
-          onCancel={cancelNewProject}
+          onCancel={cancelNewProjectDialog}
+          cancellableBusy={projectTemplateMode?.kind === 'upgrade' && !!upgradeOperation.current}
           opener={newProjectOpener.current}
           onChooseParentDirectory={chooseNewProjectParentDirectory}
           onCreateProject={createProject}

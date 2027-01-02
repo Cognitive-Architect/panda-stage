@@ -320,9 +320,11 @@ export class EditorProjectStore {
     this.nextProjectInstanceId = Math.max(this.nextProjectInstanceId, id);
   }
 
-  open(projectRoot: string, rawProject: Project): void {
+  open(projectRoot: string, rawProject: Project, upgradedFrom?: EditorProjectSnapshot): void {
     this.assertNoProjectOperation();
-    this.history.clear();
+    if (upgradedFrom && (this.snapshot !== upgradedFrom || !sameSerializedValue(upgradedFrom.project, rawProject)))
+      throw new Error('升级前的编辑已变化，请先核对新版。');
+    if (!upgradedFrom) this.history.clear();
     this.compositionScopes.length = 0;
     this.compositionViewCache = null;
     const project = consumeParsedOpen(projectRoot, rawProject) ? rawProject : ProjectSchema.parse(rawProject);
@@ -474,7 +476,7 @@ export class EditorProjectStore {
     return { project, changed: true };
   }
 
-  restore(rawProject: Project): void {
+  restore(rawProject: Project, trialHistory?: string): void {
     this.assertNoProjectOperation();
     const current = this.requireSnapshot();
     const parsedProject = ProjectSchema.parse(rawProject);
@@ -482,6 +484,7 @@ export class EditorProjectStore {
     const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
     this.assertAssetDeleteCompatible(current.project, project);
     this.history.clear();
+    if (trialHistory) this.history.restoreTrial(project, trialHistory, next => this.applyHistoryProject(next));
     this.snapshot = {
       ...current,
       project,

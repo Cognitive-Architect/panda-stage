@@ -148,6 +148,10 @@ export class RecoveryService {
     this.nowMs = options.nowMs ?? Date.now;
   }
 
+  recoveryDirectory(projectRoot: string): string {
+    return this.fileSystem.recoveryDirectory(projectRoot);
+  }
+
   async writeRecovery(
     rawProjectRoot: string,
     rawProject: Project,

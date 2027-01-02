@@ -1,4 +1,5 @@
 import { migrateProject, type Project } from '../../../domain';
+import { sameSerializedValue } from '../../../shared/json-value-equality';
 import type {
   ProjectOperationResponse,
   ProjectSwitchGuardRequest,
@@ -36,12 +37,15 @@ export interface ProjectSessionApi {
 export interface AutomationProjectSwitchGuard {
   check: () => void;
   choice?: 'save' | 'discard';
+  publishedUpgrade?: { projectRoot: string; sourceVersion: string };
   /** Only for a scoped read of a specific saved target, before any switch. */
   verifyOpened?: (projectRoot: string, project: Project) => void;
 }
 
 export interface ProjectSessionSnapshot {
   trackedProjectRoot: string | null;
+  upgradeSourceVersion?: string;
+  upgradeDestination?: string;
   recoveryCandidate: RecoveryCandidate | null;
   initialAck?: { openInstanceId: number; updateToken: string };
 }
@@ -118,7 +122,7 @@ export class ProjectSessionController {
     open: (
       projectRoot: string,
     ) => Promise<
-      | { ok: true; document: { projectRoot: string; project: Project; openToken?: string } }
+      | { ok: true; document: { projectRoot: string; project: Project; openToken?: string; upgradeSourceVersion?: string; upgradeDestination?: string } }
       | { ok: false; error: { message: string } }
     >,
     automation?: AutomationProjectSwitchGuard,
@@ -150,6 +154,7 @@ export class ProjectSessionController {
         );
       }
       this.snapshot = {
+        ...this.snapshot,
         trackedProjectRoot: currentEditor.projectRoot,
         recoveryCandidate: this.visibleRecoveryCandidate(
           detected.candidate,
@@ -197,6 +202,7 @@ export class ProjectSessionController {
           );
         }
         this.snapshot = {
+          ...this.snapshot,
           trackedProjectRoot: currentEditor.projectRoot,
           recoveryCandidate: this.visibleRecoveryCandidate(
             detected.candidate,
@@ -234,7 +240,13 @@ export class ProjectSessionController {
       }
 
       checkCurrent();
-      if (currentEditor?.dirty) {
+      const published = automation?.publishedUpgrade;
+      if (published && (!currentEditor || !this.snapshot.upgradeSourceVersion ||
+          published.sourceVersion !== this.snapshot.upgradeSourceVersion ||
+          published.projectRoot !== temporaryProjectRoot || opened.document.upgradeSourceVersion ||
+          !sameSerializedValue(currentEditor.project, preparedProject)))
+        throw new ProjectSessionSwitchError('SWITCH_CANCELLED', '升级期间版本已变化，原编辑已保留。');
+      if (currentEditor?.dirty && !published) {
         if (automation && !automation.choice) {
           throw new ProjectSessionSwitchError('CURRENT_PROJECT_DIRTY', 'Project has unsaved changes.');
         }
@@ -288,9 +300,12 @@ export class ProjectSessionController {
       }
 
       checkCurrent();
-      this.store.open(temporaryProjectRoot, preparedProject);
+      if (published && currentEditor) this.store.open(temporaryProjectRoot, preparedProject, currentEditor);
+      else this.store.open(temporaryProjectRoot, preparedProject);
       this.snapshot = {
         trackedProjectRoot: temporaryProjectRoot,
+        ...(opened.document.upgradeDestination && { upgradeDestination: opened.document.upgradeDestination }),
+        ...(opened.document.upgradeSourceVersion && { upgradeSourceVersion: opened.document.upgradeSourceVersion }),
         recoveryCandidate: this.visibleRecoveryCandidate(candidate),
         ...(initialAck && { initialAck }),
       };

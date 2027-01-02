@@ -1,4 +1,6 @@
 import { ProjectCommand } from './commands/ProjectCommand';
+import { ProjectSchema, type Project } from '../domain/models/project';
+import { sameSerializedValue } from '../shared/json-value-equality';
 import type {
   ExecuteHistoryOptions,
   HistoryCoalescing,
@@ -43,6 +45,87 @@ export class HistoryStore {
     if (!Number.isInteger(depth) || depth < 1) return;
     const command = this.undoStack.at(-depth)?.command;
     return command instanceof ProjectCommand ? command.before : undefined;
+  }
+
+  /** Only for pre-upgrade drafts. Capture data, never command callbacks or another project file. */
+  trialHistory(project: Project): string | undefined {
+    const collect = (stack: HistoryEntry[], undo: boolean) => {
+      const steps: string[] = [];
+      let current = project;
+      let budget = 8 * 1024 * 1024 - 64;
+      for (const { command } of [...stack].reverse()) {
+        if (!(command instanceof ProjectCommand) ||
+            !sameSerializedValue(current, undo ? command.after : command.before)) break;
+        const next = undo ? command.before : command.after;
+        const changed = Object.keys(ProjectSchema.shape).filter(key =>
+          !sameSerializedValue(current[key as keyof Project], next[key as keyof Project]));
+        // Large sequences usually change one item, not the whole array. Preserve
+        // its exact order and unaffected siblings without serializing them again.
+        const values = changed.map(key => {
+          const from = current[key as keyof Project], to = next[key as keyof Project];
+          if (!Array.isArray(from) || !Array.isArray(to)) return to === undefined ? [key] : [key, to];
+          let first = 0, last = 0;
+          while (first < Math.min(from.length, to.length) && sameSerializedValue(from[first], to[first])) first++;
+          while (last < Math.min(from.length, to.length) - first &&
+            sameSerializedValue(from[from.length - last - 1], to[to.length - last - 1])) last++;
+          return [key, first, from.length - first - last, to.slice(first, to.length - last)];
+        });
+        const step = JSON.stringify({ label: command.label, values });
+        budget -= step.length + 1;
+        if (budget < 0) break;
+        steps.push(step);
+        current = next;
+      }
+      return steps;
+    };
+    const undo = collect(this.undoStack, true), redo = collect(this.redoStack, false);
+    const retained = (steps: string[]) => steps.reduce((size, step) => size + step.length + 1, 0);
+    let size = retained(undo) + retained(redo);
+    const limit = 8 * 1024 * 1024 - 64;
+    // Retain nearest Undo/Redo first where both fit. The budget is shared so a
+    // larger single edit does not lose Undo merely because Redo has no entries.
+    while (size > limit && (undo.length || redo.length)) {
+      const from = undo.length > redo.length ? undo : redo;
+      size -= from.pop()!.length + 1;
+    }
+    return undo.length || redo.length ? '{"undo":[' + undo.join(',') + '],"redo":[' + redo.join(',') + ']}' : undefined;
+  }
+
+  restoreTrial(project: Project, encoded: string, apply: (next: Project) => void): void {
+    if (this.undoStack.length || this.redoStack.length || encoded.length > 8 * 1024 * 1024) return;
+    try {
+      const parsed = JSON.parse(encoded);
+      const decode = (steps: unknown[], undo: boolean) => {
+        if (!Array.isArray(steps) || steps.length > this.maxDepth) throw Error();
+        let current = project;
+        return steps.map(step => {
+          if (!step || typeof step !== 'object' || !('label' in step) || !('values' in step) ||
+              typeof step.label !== 'string' || !Array.isArray(step.values)) throw Error();
+          const draft = { ...current };
+          for (const value of step.values) {
+            if (!Array.isArray(value) || ![1, 2, 4].includes(value.length) || typeof value[0] !== 'string' ||
+                !Object.hasOwn(ProjectSchema.shape, value[0])) throw Error();
+            if (value.length === 1) delete draft[value[0] as keyof Project];
+            else if (value.length === 4) {
+              const array = draft[value[0] as keyof Project];
+              const [, start, count, replacement] = value;
+              if (!Array.isArray(array) || !Number.isInteger(start) || start < 0 || start > array.length ||
+                  !Number.isInteger(count) || count < 0 || count > array.length - start || !Array.isArray(replacement)) throw Error();
+              Object.assign(draft, { [value[0]]: [...array.slice(0, start), ...replacement, ...array.slice(start + count)] });
+            } else Object.assign(draft, { [value[0]]: value[1] });
+          }
+          const next = ProjectSchema.parse(draft);
+          if (next.id !== project.id || next.createdAt !== project.createdAt) throw Error();
+          const command = new ProjectCommand(step.label, undo ? next : current, undo ? current : next, apply);
+          current = next;
+          return { command };
+        }).reverse();
+      };
+      const undo = decode(parsed.undo, true), redo = decode(parsed.redo, false);
+      this.undoStack.push(...undo);
+      this.redoStack.push(...redo);
+      this.emit();
+    } catch { /* Invalid history must not prevent recovery of the validated trial. */ }
   }
 
   readonly subscribe = (listener: Listener): (() => void) => {

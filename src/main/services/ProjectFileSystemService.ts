@@ -164,7 +164,7 @@ export class ProjectFileSystemService {
 
   async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false,
     allowMissingAsset?: (relativePath: string) => boolean, writeGuard?: () => void,
-    publication?: { ledger: OwnedTreeLedger; sourceLedger: OwnedTreeLedger; expected: ReadonlyMap<string, string> }): Promise<void> {
+    publication?: { ledger: OwnedTreeLedger; sourceLedger?: OwnedTreeLedger; expected: ReadonlyMap<string, string> }): Promise<void> {
     const copied = new Set<string>();
     const ownedDirectories = new Map<string, () => void>();
     if (writeGuard) {
@@ -215,10 +215,19 @@ export class ProjectFileSystemService {
         const assertTargetParent = prepareTargetDirectory(path.dirname(target));
         writeGuard(); assertTargetParent();
         try {
-          if (publication) {
+          if (publication && !publication.sourceLedger) {
+            // Upgrade always copies; a source may still be edited by the original software.
+            const version = await copyScopedSelectedSource(source, target, writeGuard,
+              () => { writeGuard(); assertTargetParent(); }, {
+                expectedSha256: publication.expected.get(relativePath),
+                onOwnedFile: (file, identity) => publication.ledger.trackFile(file, identity),
+                onUnverifiedFile: file => publication.ledger.forgetFile(file),
+              });
+            publication.ledger.finalizeFile(target, version);
+          } else if (publication?.sourceLedger) {
             const expectedSha256 = publication.expected.get(relativePath);
             if (!expectedSha256) throw new Error('Imported asset has no exact source digest.');
-            const assertSource = (file: string) => { writeGuard(); publication.sourceLedger.assertFile(file); };
+            const assertSource = (file: string) => { writeGuard(); publication.sourceLedger!.assertFile(file); };
             assertSource(source);
             const guard = () => { writeGuard(); assertTargetParent(); };
             const sourceProof = await verifyScopedSelectedSourceDigest(source, assertSource, expectedSha256);

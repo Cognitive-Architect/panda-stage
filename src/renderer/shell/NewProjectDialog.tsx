@@ -10,7 +10,9 @@ export interface NewProjectDialogProps {
   status: string;
   busy: boolean;
   opener?: HTMLElement | null;
-  mode?: 'project' | 'from-template' | 'save-template' | 'save-copy' | 'save-recovery-copy';
+  mode?: 'project' | 'from-template' | 'save-template' | 'save-copy' | 'save-recovery-copy' | 'upgrade';
+  onContinueUpgrade?: () => void;
+  onIndependentCopy?: () => void;
   recheckingCopy?: boolean;
   parentDirectoryTouched?: boolean;
   projectNameTouched?: boolean;
@@ -23,6 +25,7 @@ export interface NewProjectDialogProps {
   onChooseParentDirectory(): Promise<void>;
   onCreateProject(): Promise<void>;
   onCancel(): void;
+  cancellableBusy?: boolean;
 }
 
 /**
@@ -39,7 +42,7 @@ export function NewProjectDialog({
   busy,
   opener,
   mode = 'project',
-  recheckingCopy = false,
+  onContinueUpgrade, onIndependentCopy, recheckingCopy = false,
   parentDirectoryTouched = false,
   projectNameTouched = false,
   templateSummary = null,
@@ -51,6 +54,7 @@ export function NewProjectDialog({
   onChooseParentDirectory,
   onCreateProject,
   onCancel,
+  cancellableBusy = false,
 }: NewProjectDialogProps): React.JSX.Element {
   const validation = validateNewProjectInput(parentDirectory, projectName);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -73,16 +77,17 @@ export function NewProjectDialog({
       if (!isTopmostModalElement(dialogRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
-      if (!busy) onCancel();
+      if (!busy || cancellableBusy) onCancel();
     };
     // Consume Escape before background tools and subtitle editors see it.
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [busy, onCancel]);
+  }, [busy, cancellableBusy, onCancel]);
   const savingTemplate = mode === 'save-template';
   const historical = mode === 'save-recovery-copy';
   const savingCopy = mode === 'save-copy' || historical;
-  const heading = savingTemplate
+  const upgrade = mode === 'upgrade';
+  const heading = upgrade ? '保留原稿并升级' : savingTemplate
     ? '存为模板'
     : savingCopy
       ? historical ? '保存历史独立副本' : '保存工程副本'
@@ -96,7 +101,7 @@ export function NewProjectDialog({
       : '选择或输入新项目的存放文件夹';
   const nameLabel = savingTemplate ? '模板名称' : savingCopy ? '副本名称' : '项目名称';
   const namePlaceholder = savingTemplate ? '输入模板名称' : savingCopy ? '输入副本名称，无需填写后缀' : '输入项目名称，无需填写后缀';
-  const confirmLabel = recheckingCopy ? '核对原副本' : savingTemplate ? '保存模板' : savingCopy ? '保存副本' : '创建项目';
+  const confirmLabel = upgrade ? '保存并继续新版' : recheckingCopy ? '核对原副本' : savingTemplate ? '保存模板' : savingCopy ? '保存副本' : '创建项目';
   const showParentDirectoryValidation =
     parentDirectoryTouched && !validation.parentDirectory.valid;
   const showProjectNameValidation =
@@ -114,6 +119,9 @@ export function NewProjectDialog({
     >
       <div className="new-project-dialog-body">
         <h3 id="new-project-heading">{heading}</h3>
+        {upgrade && <p>将当前编辑保存到新版，旧软件仍可打开原稿。取消可继续试改。</p>}
+        {upgrade && onContinueUpgrade && <Button disabled={busy} type="button" onClick={onContinueUpgrade}>继续已有新版</Button>}
+        {upgrade && onIndependentCopy && <Button disabled={busy} type="button" onClick={onIndependentCopy}>另存独立副本</Button>}
         {savingCopy && <p>{historical ? '只复制旧稿和核对无误的原素材。当前工程与旧稿保持不变，素材授权范围不变。' : '可编辑工程副本：复制当前修订和必要素材，不是审片视频，不改变源工程或授予额外素材许可。'}</p>}
         {mode === 'from-template' && templateSummary ? (
           <p
@@ -218,7 +226,7 @@ export function NewProjectDialog({
             className="task4-hit-target"
             data-task4-core="new-project-cancel"
             data-testid="new-project-cancel"
-            disabled={busy}
+            disabled={busy && !cancellableBusy}
             onClick={onCancel}
             type="button"
           >

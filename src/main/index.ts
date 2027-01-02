@@ -62,6 +62,7 @@ import { createDirectorReviewStore } from './ipc/desktop-automation-director';
 import { registerRecoveryIpcHandlers } from './ipc/register-recovery-ipc-handlers';
 import { AutosaveService } from './services/AutosaveService';
 import { RecoveryService } from './services/RecoveryService';
+import { RecoveryFileSystemService } from './services/RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './services/ProjectOperationCoordinator';
 import { PathService } from './services/PathService';
 import { RecentProjectsService } from './services/RecentProjectsService';
@@ -613,7 +614,8 @@ async function initialize(): Promise<void> {
       return true;
     },
   });
-  const recoveryService = new RecoveryService();
+  const recoveryFiles = new RecoveryFileSystemService({}, path.join(app.getPath('userData'), 'project-trials'));
+  const recoveryService = new RecoveryService({ fileSystem: recoveryFiles });
   const pathService = new PathService();
   const recentProjectsService = new RecentProjectsService({
     configurationFilePath: path.join(
@@ -648,6 +650,7 @@ async function initialize(): Promise<void> {
   });
   const performances = createDirectorReviewStore(app.getPath('userData'));
   projectService = new ProjectService({
+    onTrialOpen: (root, version) => recoveryFiles.trackTrial(root, version),
     castNewSeriesEpisode: (document, template, recognizedDefault) => castApprovedTrials(document, template, projectService!, resourceLibrary.library, recognizedDefault),
     coordinator: projectOperationCoordinator,
     pathService,
@@ -751,8 +754,12 @@ async function initialize(): Promise<void> {
       autosaveService.track(snapshot);
       return unsavedCloseController.requestSwitch(snapshot, choice);
     },
-    onProjectAccessed: (document) =>
-      recentProjectsService.recordEntry(document),
+    onProjectAccessed: async document => {
+      const continuation = await recentProjectsService.continuation(document);
+      if (continuation) document.upgradeDestination = continuation;
+      else await recentProjectsService.recordEntry(document);
+    },
+    onUpgradePublished: (document, source, version) => recentProjectsService.recordUpgrade(document, source, version),
     onRecentProjectError: (error) => {
       console.error('Recent project update failed.', error);
     },

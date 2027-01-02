@@ -115,6 +115,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       saveTracked: invokeContract(projectInvoke.save),
       saveTemplate: invokeContract(projectInvoke.saveTemplate),
       saveCopy: invokeContract(projectInvoke.saveCopy),
+      cancelUpgrade: invokeContract(projectInvoke.cancelUpgrade),
       inspectTemplate: invokeContract(projectInvoke.inspectTemplate),
     },
     assets: {

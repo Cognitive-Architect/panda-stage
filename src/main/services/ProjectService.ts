@@ -1,4 +1,4 @@
-import { OwnedDirectoryChangedError, type OwnedTreeLedger } from './owned-directory';
+import { OwnedDirectoryChangedError, OwnedTreeLedger, pinOwnedDirectory } from './owned-directory';
 import { summarizeArsenalNoteTransfer } from '../../domain/services/ArsenalNotes';
 import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
@@ -90,6 +90,8 @@ export type ProjectSaveSource = 'explicit-save' | 'transaction';
 type SaveBase = { project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
 
 export interface ProjectServiceOptions {
+  /** Production routes pre-migration trials to application-owned recovery. */
+  onTrialOpen?: (root: string, sourceVersion?: string) => void;
   /** Select the new disk layout only for newly created projects. */
   structureFiles?: boolean;
   fileSystem?: ProjectFileSystemService;
@@ -200,12 +202,15 @@ export class ProjectService {
   private readonly borrowSaveOwner: ProjectServiceOptions['borrowSaveOwner'];
   private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
   private readonly structureFiles: boolean;
+  private readonly onTrialOpen?: ProjectServiceOptions['onTrialOpen'];
+  private readonly trialSources = new WeakSet<Project>();
   private readonly separated = new WeakSet<Project>();
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
   private lastTrackedWrite?: { root: string; version: string; project: Project; openToken?: string };
 
   constructor(options: ProjectServiceOptions = {}) {
     this.structureFiles = options.structureFiles ?? false;
+    this.onTrialOpen = options.onTrialOpen;
     this.fileSystem = options.fileSystem ?? new ProjectFileSystemService();
     this.now = options.now ?? (() => new Date());
     this.createId = options.createId ?? randomUUID;
@@ -453,6 +458,129 @@ export class ProjectService {
     this.assertAuthoritativeSaveSnapshot(source, parsed, request.revision, request.openInstanceId);
   }
 
+  /** Upgrade keeps the logical identity. The exclusive reservation stays unopenable
+   * until the native atomic project.json install; never rename over someone else's directory. */
+  async upgradeProject(request: {
+    projectRoot: string; project: Project; upgradeSourceVersion: string;
+    parentDirectory?: string; projectName?: string;
+    editor?: { openInstanceId: number; revision: number };
+  }, assertActive: () => void = () => {}): Promise<{ document: ProjectDocument; reused: boolean }> {
+    const root = this.resolveProjectRoot(request.projectRoot);
+    const source = this.resolveProjectRoot(await realpath(root));
+    const parent = request.parentDirectory ? await realpath(request.parentDirectory) : path.dirname(source);
+    const destination = this.resolveNewProjectRoot(parent, request.projectName ??
+      path.basename(source, path.extname(source)) + '-新版');
+    const relative = path.relative(source, destination);
+    if (!relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)))
+      throw new ProjectServiceError('INVALID_PROJECT_ROOT', destination, '新版不能放入原稿目录。');
+    const checkParent = pinOwnedDirectory(parent);
+    const checkSource = pinOwnedDirectory(source);
+    return this.coordinator.runExclusive(source, async () => {
+      const version = await this.fileSystem.projectFileVersion(source);
+      const validate = () => {
+        assertActive(); checkParent(); checkSource();
+        if (!version || !this.fileSystem.matchesProjectVersion(source, version) ||
+            !this.fileSystem.matchesProjectVersion(root, version)) throw this.diskChanged(source);
+      };
+      const original = await this.openReadOnly(source, undefined, true);
+      validate();
+      const project = ProjectSchema.parse(request.project);
+      if (original.project.id !== project.id || original.upgradeSourceVersion !== request.upgradeSourceVersion)
+        throw this.diskChanged(source);
+      const guard = () => {
+        validate();
+        if (request.editor) this.assertOpenInstance(root, { ...request.editor, projectId: project.id, project });
+        else if (this.getCurrentProjectSnapshot?.(root) || this.getCurrentProjectSnapshot?.(source) ||
+                 !areJsonValuesEqual(original.project, project)) throw this.diskChanged(source);
+      };
+      guard();
+      // A missing legacy file must remain relinkable on the new side. Only
+      // confirmed absences already in the original catalog qualify, never a
+      // corrupt file, denied read, or a dependency lost during publication.
+      const missing = new Set<string>();
+      if (request.editor) for (const asset of original.project.assets) {
+        try {
+          if (!await resolveProjectAssetPath(source, asset.relativePath,
+            { preservePermissionErrors: true, preserveMissingErrors: true })) throw this.diskChanged(source);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          missing.add(asset.relativePath);
+        }
+      }
+      const receipt = path.join(destination, '.upgrade-source');
+      const proof = createHash('sha256').update(JSON.stringify([source, destination,
+        project.id, request.upgradeSourceVersion, project, [...missing]])).digest('hex');
+      const existing = await lstat(destination).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (existing) {
+        const checkExisting = pinOwnedDirectory(destination);
+        const witness = await lstat(receipt);
+        if (!witness.isFile() || witness.size !== proof.length) throw this.diskChanged(destination);
+        const handle = await open(receipt, 'r');
+        try {
+          const actual = await handle.stat();
+          if (actual.ino !== witness.ino || actual.dev !== witness.dev || await handle.readFile('utf8') !== proof)
+            throw this.diskChanged(destination);
+        } finally { await handle.close(); }
+        const targetVersion = await this.fileSystem.projectFileVersion(destination);
+        const document = await this.openReadOnly(destination, undefined, true);
+        const hasher = new HashService();
+        const checked = new Map<string, string>();
+        for (const asset of [...original.project.assets, ...project.assets]) {
+          let actual = checked.get(asset.relativePath);
+          if (!actual) {
+            const location = await resolveProjectAssetPath(destination, asset.relativePath, {
+              preservePermissionErrors: true, preserveMissingErrors: true,
+            }).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT' || !missing.has(asset.relativePath)) throw error;
+              return undefined;
+            });
+            if (location === undefined) continue;
+            if (!location) throw this.diskChanged(destination);
+            actual = (await hasher.hashFile(location)).hex;
+            checked.set(asset.relativePath, actual);
+          }
+          const originalFile = !asset.sha256 && await resolveProjectAssetPath(source, asset.relativePath);
+          const expected = asset.sha256 ?? (originalFile && (await hasher.hashFile(originalFile)).hex);
+          if (expected !== actual) throw this.diskChanged(destination);
+        }
+        checkExisting(); guard();
+        if (!targetVersion || !this.fileSystem.matchesProjectVersion(destination, targetVersion) ||
+            document.upgradeSourceVersion || !areJsonValuesEqual(document.project, project)) throw this.diskChanged(destination);
+        return { document, reused: true };
+      }
+      const ledger = new OwnedTreeLedger(destination);
+      const expected = new Map<string, string>();
+      const dependencies = [...original.project.assets, ...project.assets];
+      for (const asset of dependencies) if (asset.sha256) {
+        if (expected.has(asset.relativePath) && expected.get(asset.relativePath) !== asset.sha256)
+          throw this.diskChanged(source);
+        expected.set(asset.relativePath, asset.sha256);
+      }
+      let assertTarget: (() => void) | undefined;
+      const document = await this.writeNewProject(destination, () => project, source, {
+        structureFiles: true, requireAllAssets: true, commitGuard: guard, writeGuard: validate,
+        allowMissingAsset: relative => missing.has(relative),
+        ledger, publication: { ledger, expected }, extraPaths: original.project.assets.map(asset => asset.relativePath),
+        onOwnedDirectory: check => { assertTarget = check; },
+        verifyCopy: async () => {
+          validate(); assertTarget!();
+          const handle = await open(receipt, 'wx', 0o600);
+          try {
+            ledger.trackFile(receipt, await handle.stat({ bigint: true }));
+            await handle.writeFile(proof); await handle.sync();
+          } finally { await handle.close(); }
+          ledger.finalizeDocument(receipt, proof);
+        },
+      }).catch(error => {
+        if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof Error) throw error.cause;
+        throw error;
+      });
+      return { document, reused: false };
+    });
+  }
+
   async saveAsCopy(request: {
     projectRoot: string;
     parentDirectory: string;
@@ -673,13 +801,14 @@ export class ProjectService {
     const root = await canonicalPortableProjectRoot(this.resolveProjectRoot(request.projectRoot));
     return this.coordinator.runExclusive(root, async () => {
       assertIdle();
-      const { project } = await this.openReadOnly(root);
+      const { project, upgradeSourceVersion } = await this.openReadOnly(root);
+      if (upgradeSourceVersion) throw Error('请先保存为新版，再补回素材。');
       if (project.id !== request.projectId) throw Error('Received project identity changed.');
       const { base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
       const guard = async () => {
         assertIdle();
         const saved = await this.openReadOnly(root);
-        if (stableReceiptJson(saved.project) !== stableReceiptJson(project)) throw Error('Receiving Project changed.');
+        if (saved.upgradeSourceVersion || stableReceiptJson(saved.project) !== stableReceiptJson(project)) throw Error('Receiving Project changed.');
         await readPortableReceiveReceipt(root, project.id, request.sha256);
       };
       return restorePortableManagedAsset(root, project, base, request.assetId, request.assetFile, guard, assertIdle);
@@ -700,7 +829,8 @@ export class ProjectService {
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
     options?: { structureFiles?: boolean; requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
-      allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void; onOwnedDirectory?: (check: () => void) => void; ledger?: OwnedTreeLedger; publication?: EpisodePublicationEvidence }): Promise<ProjectDocument> {
+      allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void; onOwnedDirectory?: (check: () => void) => void; ledger?: OwnedTreeLedger; publication?: EpisodePublicationEvidence | Omit<EpisodePublicationEvidence, 'sourceLedger'>;
+      extraPaths?: string[] }): Promise<ProjectDocument> {
     options?.writeGuard?.();
     let assertOwned: (() => void) | undefined;
     if (options?.writeGuard) await this.fileSystem.createProjectTree(projectRoot, options.writeGuard, check => { assertOwned = check; options.onOwnedDirectory?.(check); }, options.ledger);
@@ -714,7 +844,7 @@ export class ProjectService {
       const project = snapshot();
       if (copyFrom) {
         // Publication may move each verified source file; logical aliases share that file.
-        const paths = [...new Set(project.assets.map(asset => asset.relativePath))];
+        const paths = [...new Set([...project.assets.map(asset => asset.relativePath), ...(options?.extraPaths ?? [])])];
         if (options?.writeGuard) await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths,
           options.requireAllAssets, options.allowMissingAsset, guard, options.publication);
         else await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths, options?.requireAllAssets, options?.allowMissingAsset);
@@ -774,7 +904,9 @@ export class ProjectService {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     const version = await this.fileSystem.projectFileVersion(projectRoot);
     const document = await this.openReadOnly(rawProjectRoot);
-    await this.onProjectOpened?.(document.projectRoot, document.project);
+    this.onTrialOpen?.(document.projectRoot, document.upgradeSourceVersion);
+    if (!document.upgradeSourceVersion || !this.onTrialOpen)
+      await this.onProjectOpened?.(document.projectRoot, document.project);
     if (version && this.fileSystem.matchesProjectVersion(document.projectRoot, version)) {
       this.lastTrackedWrite = { root: document.projectRoot, version, project: document.project };
     }
@@ -783,7 +915,7 @@ export class ProjectService {
 
   /** An internal read owner may supply the exact bytes it has already pinned
    * from this root. Parsing, migration and projection rejection stay here. */
-  async openReadOnly(rawProjectRoot: string, pinnedBytes?: Uint8Array): Promise<ProjectDocument> {
+  async openReadOnly(rawProjectRoot: string, pinnedBytes?: Uint8Array, forUpgrade = false): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     let serialized: string;
     try {
@@ -809,7 +941,15 @@ export class ProjectService {
       const project = migrateProject(await hydrateProjectFile(projectRoot, input));
       if (hasStructureFiles(input)) this.separated.add(project);
       this.assertNoCompositionProjection(projectRoot, project);
-      return this.document(projectRoot, project, sourceVersion);
+      const document = this.document(projectRoot, project, sourceVersion);
+      // Production uses structural files and private trial recovery together.
+      // Current-schema inline originals are old-layout too, not writable just
+      // because they did not require a logical schema migration.
+      const trial = document.migrated || (this.structureFiles && !!this.onTrialOpen);
+      if (!hasStructureFiles(input) && (forUpgrade || trial))
+        document.upgradeSourceVersion = createHash('sha256').update(serialized).digest('hex');
+      if (this.onTrialOpen && trial && document.upgradeSourceVersion) this.trialSources.add(project);
+      return document;
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }
@@ -908,7 +1048,7 @@ export class ProjectService {
       let existingDocument: ProjectDocument;
       if (previous && last && version && last.version === version) {
         existingDocument = this.document(projectRoot, previous);
-        await this.onProjectOpened?.(projectRoot, previous);
+        if (!this.trialSources.has(previous)) await this.onProjectOpened?.(projectRoot, previous);
       } else {
         existingDocument = await this.open(projectRoot);
       }
@@ -945,6 +1085,9 @@ export class ProjectService {
       const owner = this.borrowSaveOwner?.(editorRoot ?? projectRoot);
       const version = await this.fileSystem.projectFileVersion(projectRoot);
       const existingDocument = await this.open(projectRoot);
+      // Asset transactions may copy media before calling save.
+      if (this.trialSources.has(existingDocument.project))
+        throw new ProjectServiceError('SAVE_FAILED', projectRoot, '请先保存为新版，再导入素材。');
       const base = { project: existingDocument.project, version, owner };
       return operation({
         projectRoot,
@@ -1040,6 +1183,8 @@ export class ProjectService {
     try {
       this.assertNoCompositionProjection(projectRoot, project);
       const { project: previous, version, owner } = base;
+      if (this.trialSources.has(previous))
+        throw new ProjectServiceError('SAVE_FAILED', projectRoot, '请先在编辑器中保存为新版，原稿保持不变。');
       const liveRoot = editorRoot ?? projectRoot;
       if (owner && !areJsonValuesEqual(previous, owner.project)) throw this.diskChanged(projectRoot);
       const separated = this.separated.has(previous);

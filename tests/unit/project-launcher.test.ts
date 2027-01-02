@@ -191,6 +191,14 @@ describe('Issue #415 Project Launcher copy cleanup', () => {
     );
   });
 
+  it('keeps Cancel enabled during cancellable legacy upgrade publication only', () => {
+    const normal = renderNewProjectDialog({ mode: 'save-copy', busy: true });
+    const upgrade = renderNewProjectDialog({ mode: 'upgrade', busy: true, cancellableBusy: true });
+    expect(normal).toMatch(/data-testid="new-project-cancel"[^>]*disabled/u);
+    expect(upgrade).not.toMatch(/data-testid="new-project-cancel"[^>]*disabled/u);
+    expect(upgrade).toMatch(/data-testid="new-project-confirm"[^>]*disabled/u);
+  });
+
   it('presents the save-copy dialog with copy-specific copy and validation', () => {
     const markup = renderNewProjectDialog({
       mode: 'save-copy',

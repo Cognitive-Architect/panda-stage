@@ -92,6 +92,24 @@ function createHarness() {
 }
 
 describe('EditorShell ProjectSessionController ownership', () => {
+  it('persists trial Undo even after the final shot was removed and the editor has no return address', async () => {
+    const { session, controller, store, update } = createHarness();
+    const project = migrateProject(exampleProject);
+    store.open('trial.pandastage', project);
+    controller.getSnapshot.mockReturnValue(Object.assign({
+      trackedProjectRoot: 'trial.pandastage', recoveryCandidate: null,
+    }, { upgradeSourceVersion: 'a'.repeat(64) }));
+    store.editProject(current => ({ ...current, shots: [] }), 'Delete shots');
+    await session.syncAutosave(store.getSnapshot());
+    const context = (update.mock.calls[0] as unknown as [{ editingContext: { shotId: string | null; trialHistory: string } }])[0].editingContext;
+    expect(context.shotId).toBeNull();
+    const recovered = new EditorProjectStore();
+    recovered.open('trial.pandastage', project);
+    recovered.restore(store.getSnapshot()!.project, context.trialHistory);
+    expect(recovered.undo()).toBe(true);
+    expect(recovered.getSnapshot()?.project.shots).toEqual(project.shots);
+  });
+
   it('synchronizes edits skipped while a cancelled switch unwinds', async () => {
     const { session, controller, store, update } = createHarness();
     const project = migrateProject(exampleProject);

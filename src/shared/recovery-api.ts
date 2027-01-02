@@ -41,8 +41,9 @@ const RecoveryTimeSelectionSchema = z.discriminatedUnion('kind', [
 ]);
 // Optional editor return address: not a second Project or an executable task.
 export const RecoveryEditingContextSchema = z.strictObject({
-  shotId: z.uuid(),
+  shotId: z.uuid().nullable(),
   scopeKey: z.string().max(65536),
+  trialHistory: z.string().max(8 * 1024 * 1024).optional(),
   timeMs: z.number().finite().nonnegative(),
   selectedLayerIds: z.array(z.uuid()).max(1000),
   primaryLayerId: z.uuid().nullable(),

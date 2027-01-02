@@ -1,4 +1,4 @@
-import type { BigIntStats } from 'node:fs';
+import { realpathSync, type BigIntStats } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   lstat,
@@ -91,6 +91,7 @@ export class RecoveryFileSystemService {
 
   constructor(
     private readonly faults: RecoveryFileSystemFaultInjector = {},
+    private readonly trialDirectory?: string,
   ) {}
 
   getMetrics(): RecoveryFileSystemMetrics {
@@ -103,8 +104,28 @@ export class RecoveryFileSystemService {
     };
   }
 
+  private readonly trialPaths = new Map<string, string>();
+
+  trackTrial(projectRoot: string, version?: string): void {
+    // Autosave pins the physical root, whereas the editor may have opened a
+    // junction or other alias. Both must resolve to the same private history.
+    const key = pathKey(realpathSync.native(projectRoot));
+    if (!version) { this.trialPaths.delete(key); return; }
+    if (!this.trialDirectory) throw new Error('应用恢复区不可用。');
+    this.trialPaths.set(key, path.join(this.trialDirectory, recoveryCheckpointDigest(JSON.stringify([key, version]))));
+  }
+
+  private trialPath(projectRoot: string): string | undefined {
+    if (!this.trialPaths.size) return undefined;
+    try { return this.trialPaths.get(pathKey(realpathSync.native(projectRoot))); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return this.trialPaths.get(pathKey(projectRoot));
+    }
+  }
+
   recoveryDirectory(projectRoot: string): string {
-    return path.join(projectRoot, RECOVERY_DIRECTORY_NAME);
+    return this.trialPath(projectRoot) ?? path.join(projectRoot, RECOVERY_DIRECTORY_NAME);
   }
 
   projectFilePath(projectRoot: string): string {
@@ -219,7 +240,10 @@ export class RecoveryFileSystemService {
       this.manifestCompanions.delete(key);
     }
     // Ordinary full recovery cleanup should not re-read a large Project.
-    const names = await this.listRecoveryFiles(path.dirname(path.dirname(filePath)));
+    const names = await readdir(path.dirname(filePath)).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    });
     const prefix = `.${path.basename(filePath)}.`;
     if (!names.some(name => name.startsWith(prefix) && name.endsWith('.checkpoint'))) return;
     try {
@@ -407,7 +431,9 @@ export class RecoveryFileSystemService {
   private async assertUnredirectedRecoveryDirectory(projectRoot: string): Promise<void> {
     const root = await realpath(projectRoot);
     const directory = await realpath(this.recoveryDirectory(projectRoot));
-    const expected = path.join(root, RECOVERY_DIRECTORY_NAME);
+    const trial = this.trialPath(projectRoot);
+    const expected = trial ? path.join(await realpath(this.trialDirectory!), path.basename(trial))
+      : path.join(root, RECOVERY_DIRECTORY_NAME);
     const comparable = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
     if (comparable(directory) !== comparable(expected)) throw new Error('Recovery directory is redirected.');
   }
@@ -441,6 +467,7 @@ export class RecoveryFileSystemService {
     await stat(this.projectFilePath(projectRoot));
     const directory = this.recoveryDirectory(projectRoot);
     await mkdir(directory, { recursive: true });
+    if (this.trialPath(projectRoot)) await this.assertUnredirectedRecoveryDirectory(projectRoot);
     const targetPath = path.join(directory, fileName);
     const temporaryPath = path.join(
       directory,

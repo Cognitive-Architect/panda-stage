@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { DesktopAutomationResultSchema } from '../../desktop-automation-api';
 import { WorkbenchPerformanceRequestSchema } from '../../desktop-automation-series-api';
 import { SeriesBatchActionSchema, SeriesBatchResponseSchema } from '../../series-production-api';
@@ -74,6 +75,7 @@ export const projectInvoke = {
     request: ProjectSaveCopyRequestSchema,
     response: ProjectOperationResponseSchema,
   },
+  cancelUpgrade: { channel: IPC_CHANNELS.PROJECT_CANCEL_UPGRADE, request: z.strictObject({ operationId: z.uuid() }), response: z.strictObject({ accepted: z.boolean() }) },
   seriesPerformance: { channel: IPC_CHANNELS.PROJECT_SERIES_PERFORMANCE, request: WorkbenchPerformanceRequestSchema, response: DesktopAutomationResultSchema },
   seriesProduction: { channel: IPC_CHANNELS.PROJECT_SERIES_PRODUCTION, request: SeriesBatchActionSchema, response: SeriesBatchResponseSchema },
   inspectTemplate: {

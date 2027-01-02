@@ -40,6 +40,7 @@ export const IPC_CHANNELS = Object.freeze({
   PROJECT_CREATE_AT: 'project:create-at',
   PROJECT_SAVE_TEMPLATE: 'project:save-template',
   PROJECT_SAVE_COPY: 'project:save-copy',
+  PROJECT_CANCEL_UPGRADE: 'project:cancel-upgrade',
   PROJECT_INSPECT_TEMPLATE: 'project:inspect-template',
   PROJECT_CHOOSE_DIRECTORY: 'project:choose-directory',
   PROJECT_OPEN_FOLDER: 'project:open-folder',

@@ -78,6 +78,7 @@ export interface PandaStageBridge {
     saveTracked(request: ProjectTrackedSaveRequest): Promise<ContractResponse<typeof projectInvoke.save>>;
     saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
     saveCopy: ContractInvoke<typeof projectInvoke.saveCopy>;
+    cancelUpgrade: ContractInvoke<typeof projectInvoke.cancelUpgrade>;
     inspectTemplate: ContractInvoke<typeof projectInvoke.inspectTemplate>;
     seriesPerformance: ContractInvoke<typeof projectInvoke.seriesPerformance>;
     seriesProduction: ContractInvoke<typeof projectInvoke.seriesProduction>;

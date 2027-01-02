@@ -231,6 +231,8 @@ export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend(
 });
 
 export const ProjectSaveCopyRequestSchema = ProjectSaveRequestSchema.extend({
+  upgradeSourceVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  upgradeOperationId: z.uuid().optional(),
   parentDirectory: FileSystemPathSchema,
   projectName: ProjectNameSchema,
   openInstanceId: z.number().int().positive(),
@@ -268,6 +270,8 @@ export const ProjectDocumentSchema = z
     projectFilePath: FileSystemPathSchema,
     project: ProjectSchema,
     migrated: z.boolean(),
+    upgradeDestination: FileSystemPathSchema.optional(),
+    upgradeSourceVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     sourceVersion: z.literal(READABLE_PROJECT_SCHEMA_VERSIONS),
     openToken: z.uuid().optional(),
     savedPerformanceIssues: z.array(SavedPerformanceIssueSchema).optional(),
