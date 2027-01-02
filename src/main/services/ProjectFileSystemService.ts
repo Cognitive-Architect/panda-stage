@@ -239,7 +239,7 @@ export class ProjectFileSystemService {
               });
               publication.ledger.finalizeFile(target, version);
             }
-          } else await copyFile(source, target, constants.COPYFILE_EXCL);
+          } else await copyFile(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
         }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EEXIST')
@@ -249,7 +249,9 @@ export class ProjectFileSystemService {
         assertTargetParent();
       } else {
         await mkdir(path.dirname(target), { recursive: true });
-        await copyFile(source, target);
+        // FICLONE (not FORCE) falls back to a normal independent copy on
+        // unsupported volumes. Never hard-link editable episodes or packages.
+        await copyFile(source, target, constants.COPYFILE_FICLONE);
       }
       copied.add(target);
     }

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -57,6 +57,12 @@ it('freezes a versioned template with actor and delivery slots; copies two stand
     const file = reopened.assets[0]!;
     expect(await readFile(path.join(firstEpisode.projectRoot, file.relativePath))).toEqual(Buffer.from(assetSvg));
     await service.save(firstEpisode.projectRoot, ProjectSchema.parse({ ...reopened, name: '本集专用名称' }));
+    // A reflink and a fallback copy must both remain independent, unlike
+    // hardlinks. Edit in-place, then take the first episode offline.
+    await writeFile(path.join(firstEpisode.projectRoot, file.relativePath), 'changed locally');
+    await rename(firstEpisode.projectRoot, path.join(parent, 'offline'));
+    expect(await readFile(path.join(secondEpisode.projectRoot, file.relativePath))).toEqual(Buffer.from(assetSvg));
+    expect(await readFile(path.join(template.projectRoot, file.relativePath))).toEqual(Buffer.from(assetSvg));
     expect((await service.openReadOnly(secondEpisode.projectRoot)).project.name).toBe('第二集');
     expect(await service.readSeriesTemplate(template.projectRoot)).toEqual(frozen);
     expect((await service.openReadOnly(origin.projectRoot)).project).toEqual(source);

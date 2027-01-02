@@ -4771,6 +4771,14 @@ it('publishes only explicitly selected saved trial parts as pending version with
   expect((await projects.openReadOnly(explicitOld)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }] });
   expect(await readFile(path.join(source.sourceRoot, 'project.json'))).toEqual(sourceBytes);
   expect(await readFile(path.join(oldEpisode, 'project.json'))).toEqual(oldBytes);
+  // A director may also publish an entire approved assembly, not just trial
+  // parts. A later ordinary release is not an approval of that release.
+  const full = await library.publishCharacter({ ...input, pendingReview: true });
+  await library.decideVersion(folder, first.entry.id, full.version.id, 'approved');
+  await library.publishCharacter(input);
+  const recast = await create('approved-full-assembly');
+  expect(cast(recast.project)?.importProvenance?.library).toMatchObject({ versionId: full.version.id, mode: 'frozen' });
+  expect(cast((await projects.openReadOnly(afterPromotion.projectRoot)).project)?.importProvenance?.library?.versionId).toBe(trialVersion.id);
   phase('reopen-and-source-integrity');
 });
 
