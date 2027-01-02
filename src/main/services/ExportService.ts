@@ -2351,12 +2351,14 @@ export class ExportService {
       let checkedSilentPicture = false;
       const pictureMismatch = new Error('混音封装前后画面不一致，未发布。请重新导出。');
       let closedStarts: number[] | undefined;
+      let checkedDeliveryVersion: string | undefined;
       let inspectedSegments: DecodedMp4Segments | undefined;
       let inspectedEdition: { tool: string; file: string; packets?: string[] } | undefined;
       const probeIdentity = () => adapter.getProbeIdentity?.().catch(() => undefined);
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
         // Compare the staged delivery with the rows actually checked against
         // the published movie. Reopening the source could see a replacement.
+        checkedDeliveryVersion = undefined;
         const copied = checkedSilentPicture && sourcePackets ? await adapter.matchesMp4Picture?.(
           sourcePackets, file, record.totalFrames, signal) : undefined;
         if (copied === false) throw pictureMismatch;
@@ -2382,6 +2384,7 @@ export class ExportService {
         let result: VideoProbeResult;
         if (!usesPersistedProof && !copied && !revision?.decoded && !revision?.probe &&
             (uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
+          if (file === finalOutputStagingPath) checkedDeliveryVersion = before[1];
           ({ result, packets } = await probeLongDelivery(signal, record.totalFrames, full,
             () => adapter.mp4PictureTable!(file, record.totalFrames, signal), revision?.candidate?.rows,
             async () => Boolean(before[0] && before[1] && before[0] === await probeIdentity() && before[1] === await deliveryIdentity(file))));
@@ -3480,6 +3483,7 @@ export class ExportService {
       this.emit(record);
       await assertOutputTargetUnchanged();
       const stagedIdentity = await deliveryIdentity(finalOutputStagingPath);
+      if (checkedDeliveryVersion && stagedIdentity !== checkedDeliveryVersion) throw pictureMismatch;
       if (canReplace && targetIdentity) {
         const warning = await this.fileSystem.commitFormalOutputReplacement!(
           finalOutputStagingPath, resolvedOutputPath, targetIdentity,
