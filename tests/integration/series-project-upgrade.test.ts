@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, realpath, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it, expect, beforeAll, afterAll } from 'vitest';
@@ -44,6 +44,9 @@ async function prepareEpisodes() {
   const first = SeriesBatchReceiptSchema.parse(await worker.command(action));
   full = false;
   await writeFile(files[2]!, bytes[2]!);
+  const interrupted = path.join(root, '分集2-新版.pandastage');
+  await mkdir(interrupted);
+  await writeFile(path.join(interrupted, 'local-note.txt'), '保留');
   const conflict = new SeriesProductionService(directory, projects, source => source === originals[2]!.projectRoot);
   const retry = await conflict.command(action);
   return { projects, directory, batchId, originals, files, bytes, action, first, retry };
@@ -67,6 +70,8 @@ it('reopens the interrupted batch, reuses completed upgrades and guards a later 
   const restarted = new SeriesProductionService(directory, projects);
   const result = await restarted.command(action);
   expect(result.episodes.map(row => row.projectUpgrade?.state)).toEqual(['reused', 'reused', 'published', undefined]);
+  expect(result.episodes[1]!.projectUpgrade!.destination).toBe(path.join(root, '分集2-新版-2.pandastage'));
+  expect(await readFile(path.join(root, '分集2-新版.pandastage', 'local-note.txt'), 'utf8')).toBe('保留');
   expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(result.episodes);
   expect((await readdir(root)).filter(name => name.endsWith('-新版.pandastage'))).toHaveLength(3);
   expect(await Promise.all(files.map(file => readFile(file)))).toEqual(bytes);

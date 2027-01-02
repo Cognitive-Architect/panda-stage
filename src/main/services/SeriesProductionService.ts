@@ -1552,7 +1552,29 @@ export class SeriesProductionService {
             row.savedManifest !== digest(source.project) || !source.upgradeSourceVersion ||
             prior?.sourceVersion && source.upgradeSourceVersion !== prior.sourceVersion)
           throw new Error('原稿版本或身份已变化，或已是新格式，请重新核对。');
-        const result = await this.projects.upgradeProject({ projectRoot: root, project: source.project,
+        // A killed writer may leave a reserved directory but no published manifest.
+        // Never reclaim unknown files. Use a deterministic sibling; after success
+        // keep using its exact receipt even if the interrupted directory disappears.
+        const actualSource = await realpath(root);
+        check();
+        const base = path.basename(actualSource, path.extname(actualSource)) + '-新版';
+        let projectName = base;
+        for (let attempt = 1; ; attempt++) {
+          const candidate = path.join(path.dirname(actualSource), projectName + PROJECT_ROOT_EXTENSION);
+          if (prior?.destination) {
+            if (portablePathKey(candidate) === portablePathKey(prior.destination)) break;
+          } else {
+            const probe = (file: string) => lstat(file).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT') throw error;
+            });
+            const directory = await probe(candidate);
+            if (!directory?.isDirectory() || directory.isSymbolicLink() ||
+                await probe(path.join(candidate, 'project.json'))) break;
+          }
+          if (attempt >= 32) throw new Error('请核对已占用的分集升级目录。');
+          projectName = base + '-' + (attempt + 1);
+        }
+        const result = await this.projects.upgradeProject({ projectRoot: root, project: source.project, projectName,
           upgradeSourceVersion: source.upgradeSourceVersion }, check);
         check();
         row.projectUpgrade = { state: result.reused ? 'reused' : 'published', destination: result.document.projectRoot,
