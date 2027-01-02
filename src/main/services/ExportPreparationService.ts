@@ -868,7 +868,8 @@ export class ExportPreparationService {
       const visualProject = { ...project, shots: selectedShots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, cameraMode,
-        { imagesOnly, workbench: output !== undefined, audioGroups, audioOnly });
+        { imagesOnly, workbench: output !== undefined, audioGroups, audioOnly, scope,
+          outputLayerId: actor?.selection.layerId ?? sequence?.selectedLayer?.id });
       const advisory = new Map<string, ExportMediaAdvisory>();
       const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
         actor?.selection.layerId ?? sequence?.selectedLayer?.id, request.checkProduction && !audioOnly

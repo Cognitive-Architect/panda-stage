@@ -288,6 +288,11 @@ const FlaGraphicDefinitionNativeBaseObject = z.object({
   frames: z.array(FlaGraphicFrameSchema).min(1).max(FLA_GRAPHIC_MAX_FRAMES),
   /** Optional so older SVG-only Definitions keep loading unchanged. */
   structure: FlaGraphicStructureV1Schema.optional(),
+  // A missing dependency is not an empty drawable frame. The reference
+  // remains immutable until the file can be verified on a subsequent open.
+  missingStructureFile: z.strictObject({
+    version: z.literal(1), type: z.literal('structure'), length: z.int().positive().max(128 * 1024 * 1024), sha256: Sha256Schema,
+  }).optional(),
 });
 
 function validateLatestFlaGraphicDefinition(
@@ -298,6 +303,8 @@ function validateLatestFlaGraphicDefinition(
   context: z.RefinementCtx,
 ): void {
   validateFlaGraphicDefinition(definition, context);
+  if (definition.structure && definition.missingStructureFile)
+    context.addIssue({ code: 'custom', path: ['structure'], message: 'Conflicting Graphic structure sources.' });
   const native = definition.source.origin === 'native';
   if (!native) {
     if (!definition.source.basename) {
@@ -323,7 +330,7 @@ function validateLatestFlaGraphicDefinition(
     }
     definition.frames.forEach((frame, index) => {
       if (frame.drawMode === 'structure') {
-        if (frame.assetId !== undefined || !definition.structure?.frames.some(row => row.ordinal === frame.ordinal)) {
+        if (frame.assetId !== undefined || !definition.missingStructureFile && !definition.structure?.frames.some(row => row.ordinal === frame.ordinal)) {
           context.addIssue({ code: 'custom', path: ['frames', index, 'drawMode'],
             message: 'A direct Graphic frame requires its structure ordinal and must omit the media pair.' });
         }
@@ -351,7 +358,7 @@ function validateLatestFlaGraphicDefinition(
       message: 'A native FLA Graphic Definition must not claim an external FLA source.',
     });
   }
-  if (!definition.structure) {
+  if (!definition.structure && !definition.missingStructureFile) {
     context.addIssue({
       code: 'custom',
       path: ['structure'],
@@ -367,7 +374,7 @@ function validateLatestFlaGraphicDefinition(
         message: 'A native FLA Graphic frame must not reference fabricated frame media.',
       });
     }
-    if (!definition.structure!.frames.some((candidate) => candidate.ordinal === frame.ordinal)) {
+    if (!definition.missingStructureFile && !definition.structure!.frames.some((candidate) => candidate.ordinal === frame.ordinal)) {
       context.addIssue({
         code: 'custom',
         path: ['frames', index, 'ordinal'],

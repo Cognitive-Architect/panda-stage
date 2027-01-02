@@ -1,4 +1,6 @@
 import { isAutomaticSpeechDisabled, speechPerformanceMotion, speechStepChanges, type SpeechPerformance, type SpeechArrangement } from './models/speechPerformance';
+import type { EditorialSpan } from './selectors/editorialClock';
+import { editorialSourceLimits } from './selectors/editorialTiming';
 import type { ExportAudioGroup } from './selectors/editorialMix';
 import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -682,6 +684,51 @@ function issue(
   };
 }
 
+interface GraphicSelection {
+  scope?: { startMs: number; endMs: number; spans: readonly EditorialSpan[] };
+  outputLayerId?: string;
+}
+
+// Ownership references include parked takes, unused character actions and
+// retained events. Only the evaluator knows which visual a selected Shot uses.
+export function missingGraphicUses(project: Project, animationId: string, selection?: GraphicSelection): string[] {
+  const uses = new Set<string>();
+  const scope = selection?.scope;
+  const nested = reachableCompositionShots(project, project.shots, selection?.outputLayerId, true);
+  for (const [index, shot] of [...project.shots, ...nested].entries()) {
+    const span = scope?.spans[index];
+    const { sourceInMs, sourceOutMs } = span && scope
+      ? editorialSourceLimits(span, scope.startMs, scope.endMs) : { sourceInMs: 0, sourceOutMs: shot.durationMs };
+    const times = new Set([sourceInMs, ...shotVisualSampleTimes(shot)]);
+    for (const layer of shot.layers) times.add(layer.startTimeMs ?? 0);
+    for (const dialogue of shot.dialogues) {
+      const voice = resolveDialogueVoice(shot, dialogue, id => project.assets.find(row => row.id === id));
+      times.add((voice ?? dialogue).startMs);
+      times.add((voice ?? dialogue).endMs);
+      if (voice && dialogue.speechSteps?.kind === 'recording')
+        for (const time of speechStepChanges(dialogue, voice)) times.add(time);
+    }
+    for (const time of times) {
+      if (time < sourceInMs || time >= sourceOutMs) continue;
+      const evaluated = projectShotMouth(project, shot, evaluatePreparedShotAtTime(prepareShotCached(project, shot), time));
+      for (const layer of evaluated.layers) {
+        if (!layer.visible || layer.control ||
+            (index < project.shots.length && selection?.outputLayerId && layer.id !== selection.outputLayerId)) continue;
+        const owner = shot.layers.find(row => row.id === layer.id);
+        if (!owner) continue;
+        const direct = owner.source.kind === 'animation' && owner.source.animationId === animationId;
+        if (direct || layer.characterAction?.animationId === animationId ||
+            owner.particleEmitter?.appearance?.kind === 'graphic' && owner.particleEmitter.appearance.animationId === animationId ||
+            resolveLayerVisualParts(project, shot, layer, time, undefined, { collectCandidates: false }).parts.some(part =>
+              part.visible !== false && 'animationId' in part.source && part.source.animationId === animationId)) {
+          uses.add('镜头“' + shot.name + '” · ' + owner.name);
+        }
+      }
+    }
+  }
+  return [...uses];
+}
+
 /**
  * DL-04 adds whole-Project Shot sequencing to the formal export slice.
  * Project and reference validation runs before this support check; audio is
@@ -690,7 +737,7 @@ function issue(
 export function evaluateExportPreparationSupport(
   project: Project,
   cameraMode: ExportPreparationCameraMode,
-  options?: { imagesOnly: boolean; workbench?: boolean; audioGroups?: readonly ExportAudioGroup[]; audioOnly?: boolean },
+  options?: GraphicSelection & { imagesOnly: boolean; workbench?: boolean; audioGroups?: readonly ExportAudioGroup[]; audioOnly?: boolean },
 ): ExportPreparationIssue[] {
   const issues: ExportPreparationIssue[] = [];
   if (project.shots.length === 0) {
@@ -724,6 +771,14 @@ export function evaluateExportPreparationSupport(
     );
   }
 
+  if (!options?.audioOnly) {
+    for (const animation of project.animations) {
+      if (!('missingStructureFile' in animation) || !animation.missingStructureFile) continue;
+      const impacts = missingGraphicUses(project, animation.id, options);
+      if (impacts.length) issues.push(issue(impacts.join('、'), '缺少元件结构：“' + animation.name + '”。',
+        '从有效副本补回 structures/' + animation.missingStructureFile.sha256 + '.json 后重开工程。'));
+    }
+  }
   if (!options?.audioOnly) project.shots.forEach((shot) => {
     const location = '镜头“' + shot.name + '”';
     if (shot.backgroundLayerId === null && !options?.imagesOnly && !options?.workbench) {

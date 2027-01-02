@@ -120,9 +120,15 @@ export async function scanPortableFile(canonical: string, parts: string[], limit
 export async function sealPortableProject(root: string, project: Project, sourceRoot: string, origin: Project, revision: number,
   progress?: PortableProductionProgress, splitManifest = false) {
   assertPortable(project);
+  const { hydrateProjectFile, separateProject } = await import('./project-structure-files');
+  if (project.animations.some(row => 'missingStructureFile' in row && row.missingStructureFile)) throw denied();
   const source = await canonicalDirectory(sourceRoot);
   const manifest = await readPortableFile(source, ['project.json'], MAX_PACKAGE_BYTES);
-  if (stableReceiptJson(ProjectSchema.parse(JSON.parse(manifest.toString('utf8')))) !== stableReceiptJson(origin)) throw denied();
+  const verifySource = async () => {
+    const hydrated = await hydrateProjectFile(source, JSON.parse(manifest.toString('utf8')), true);
+    if (stableReceiptJson(ProjectSchema.parse(hydrated)) !== stableReceiptJson(origin)) throw denied();
+  };
+  await verifySource();
   const canonical = await canonicalDirectory(root);
   const entries: { relativePath: string; sha256: string; bytesBase64: string }[] = [];
   const paths = new Set<string>();
@@ -135,7 +141,12 @@ export async function sealPortableProject(root: string, project: Project, source
     if (remaining < 0) throw denied();
     entries.push({ relativePath, sha256: digest(bytes), bytesBase64: bytes.toString('base64') });
   };
-  append('project.json', Buffer.from(JSON.stringify(project, null, 2) + '\n'));
+  // A split handoff travels with its structures/ folder. Keep v1 entirely
+  // self-contained; v2 uses only digest-derived local paths, never the source library.
+  const detached = splitManifest && project.animations.some(animation => 'structure' in animation && animation.structure);
+  const payload = detached ? separateProject(project).manifest : project;
+  if (detached) await hydrateProjectFile(canonical, payload, true);
+  append('project.json', Buffer.from(JSON.stringify(payload) + '\n'));
   for (const asset of project.assets) {
     const parts = asset.relativePath.split(/[\\/]/u);
     if (parts[0] !== 'assets' || parts.length < 2 || parts.some(part => !part || part === '.' || part === '..' || /[:]/u.test(part))) throw denied();
@@ -168,6 +179,7 @@ export async function sealPortableProject(root: string, project: Project, source
     paths.add(key(relativePath));
     append(relativePath, bytes);
   }
+  if (detached) await verifySource();
   if (!(await readPortableFile(source, ['project.json'], MAX_PACKAGE_BYTES)).equals(manifest)) throw denied();
   const bytes = Buffer.from(JSON.stringify({ ...(splitManifest ? { version: 2, managed: [...managed.values()] } : { version: 1 }),
     kind: 'project-copy', originProjectId: origin.id, revision, projectId: project.id, entries, ...(progress && { progress: PortableProductionProgressSchema.parse(progress) }) }));
@@ -249,7 +261,10 @@ export async function readVerifiedSeal(packagePath: string, expectedSha256: stri
   }
   const manifest = entries.get('project.json');
   if (!manifest) throw denied();
-  const project = ProjectSchema.parse(JSON.parse(manifest.toString('utf8')));
+  const raw = JSON.parse(manifest.toString('utf8'));
+  const decoded = envelope.version === 2 ? await (await import('./project-structure-files')).hydrateProjectFile(parent, raw, true) : raw;
+  const project = ProjectSchema.parse(decoded);
+  if (project.animations.some(row => 'missingStructureFile' in row && row.missingStructureFile)) throw denied();
   assertPortable(project);
   if (project.id !== envelope.projectId || (envelope.progress &&
       (envelope.progress.originProjectId !== envelope.originProjectId || envelope.progress.sourceRevision !== envelope.revision ||

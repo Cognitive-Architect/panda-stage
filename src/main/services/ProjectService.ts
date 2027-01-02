@@ -496,7 +496,7 @@ export class ProjectService {
           scopedProject = { ...project, arsenalNotes: notes.length ? notes : undefined };
         }
         return await this.writeNewProject(destination, () => this.createCopySnapshot(scopedProject, request.projectName),
-          source, { requireAllAssets: true, commitGuard: check, allowMissingAsset,
+          source, { structureFiles: true, requireAllAssets: true, commitGuard: check, allowMissingAsset,
             ...(verifyCopiedAssets && { verifyCopy: (snapshot: Project) => verifyCopiedAssets(destination, snapshot) }) });
       } catch (error) {
         if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof ProjectServiceError) {
@@ -613,7 +613,7 @@ export class ProjectService {
     delete detached.seriesTemplate;
     const document = await this.coordinator.runExclusive(destination, () =>
       this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
-        requireAllAssets: !sealed.splitManifest, commitGuard: () => undefined,
+        structureFiles: true, requireAllAssets: !sealed.splitManifest, commitGuard: () => undefined,
         verifyCopy: async snapshot => {
           for (const [relative, bytes] of sealed.entries) {
             const file = path.join(destination, ...relative.split('/'));
@@ -720,13 +720,13 @@ export class ProjectService {
         else await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths, options?.requireAllAssets, options?.allowMissingAsset);
       }
       guard?.();
-      await options?.verifyCopy?.(project);
-      guard?.();
       let verify: (() => void) | undefined;
       const separated = options?.structureFiles ?? this.structureFiles;
       const text = separated
         ? await encodeProjectFile(projectRoot, project, guard ?? options?.commitGuard, undefined, options?.ledger, check => { verify = check; })
         : this.serialize(project);
+      await options?.verifyCopy?.(project);
+      guard?.();
       if (guard) await this.fileSystem.writeProjectFileAtomically(projectRoot,
         text, () => { assertOwned?.(); options!.commitGuard(); verify?.(); }, undefined, guard, assertOwned, options?.ledger);
       else await this.fileSystem.writeProjectFileAtomically(projectRoot, text,

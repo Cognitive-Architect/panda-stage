@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { linkSync, lstatSync, unlinkSync } from 'node:fs';
-import { mkdir, open, realpath } from 'node:fs/promises';
+import { mkdir, open, realpath, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain';
@@ -43,28 +43,81 @@ function mapFields(input: unknown, map: (type: Dependency['type'], data: unknown
     if (result === row) result = Array.isArray(input) ? input.slice() as unknown as typeof row : { ...row };
     Object.defineProperty(result, key, { value: next, writable: true, configurable: true, enumerable: true });
   }
+  if (row.kind === 'fla-graphic' && result.structure instanceof MissingFile) {
+    const { structure, ...definition } = result;
+    return { ...definition, missingStructureFile: structure.dep };
+  }
   return result;
 }
 
-export async function hydrateProjectFile(root: string, input: unknown): Promise<unknown> {
+class MissingFile {
+  constructor(readonly dep: Dependency) {}
+}
+
+// Look only at this project's own bounded, full recovery candidates. A
+// matching name or project alone is never sufficient: verify the exact blob.
+async function recoveredStructures(root: string, projectId: unknown, wanted: Set<string>) {
+  const found = new Map<string, unknown>();
+  if (!z.uuid().safeParse(projectId).success) return found;
+  const directory = path.join(root, 'recovery');
+  try {
+    const check = pinOwnedDirectory(directory);
+    const names = (await readdir(directory)).filter(name => name.startsWith(projectId + '.') &&
+      /^[0-9a-f-]{36}\.\d+\.recovery\.json$/iu.test(name)).sort().reverse().slice(0, 4);
+    let budget = 64 * 1024 * 1024;
+    for (const name of names) {
+      if (found.size === wanted.size) break;
+      try {
+        check();
+        const bytes = await readPortableFile(root, ['recovery', name], budget);
+        budget -= bytes.length;
+        const candidate = JSON.parse(bytes.toString('utf8'));
+        if (candidate.projectId !== projectId || candidate.project?.id !== projectId) continue;
+        mapFields(candidate.project, (type, value) => {
+          const sha = hash(Buffer.from(JSON.stringify({ type, version: 1, value })));
+          if (wanted.has(sha)) found.set(sha, value);
+          return value;
+        });
+      } catch { /* Inaccessible or partial snapshots are not evidence. */ }
+    }
+  } catch { /* No local recovery directory. */ }
+  return found;
+}
+
+export async function hydrateProjectFile(root: string, input: unknown, strict = false): Promise<unknown> {
   if (!hasStructureFiles(input)) return input;
   const { structureFiles, ...project } = input;
   const { dependencies } = Index.parse(structureFiles);
   const physical = await realpath(root);
   const values = new Map<string, unknown>();
   const checks: (() => void)[] = [];
+  const absent = new Set<string>();
   let total = 0;
   for (const dep of dependencies) {
     total += dep.length;
     if (total > 512 * 1024 * 1024 || values.has(dep.sha256)) throw fail();
     const file = path.join(physical, 'structures', leaf(dep));
-    const version = selectedSourceVersion(lstatSync(file, { bigint: true }));
+    const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stat && !strict) {
+      const directory = path.dirname(file);
+      if (lstatSync(directory, { throwIfNoEntry: false })) pinOwnedDirectory(directory)();
+      absent.add(dep.sha256);
+      values.set(dep.sha256, new MissingFile(dep));
+      continue;
+    }
+    if (!stat) throw fail();
+    const version = selectedSourceVersion(stat);
     const bytes = await readPortableFile(physical, ['structures', leaf(dep)], dep.length);
     if (bytes.length !== dep.length || hash(bytes) !== dep.sha256) throw fail();
     const data = JSON.parse(bytes.toString('utf8'));
     if (data?.type !== dep.type || data?.version !== dep.version || !data.value || typeof data.value !== 'object') throw fail();
     values.set(dep.sha256, data.value);
     checks.push(() => { if (!matchesSelectedSourceSync(file, version)) throw fail(); });
+  }
+  if (absent.size) {
+    for (const [sha, value] of await recoveredStructures(physical, project.id, absent)) values.set(sha, value);
+    for (const dep of dependencies) if (dep.type !== 'structure' && values.get(dep.sha256) instanceof MissingFile)
+      throw Error('元件覆写缺失，请补回 structures/' + leaf(dep));
   }
   checks.forEach(check => check());
   const used = new Set<number>();
@@ -79,14 +132,28 @@ export async function hydrateProjectFile(root: string, input: unknown): Promise<
   return hydrated;
 }
 
-export async function encodeProjectFile(root: string, project: Project, guard?: () => void,
-  encoder?: ProjectSnapshotEncoder, ledger?: OwnedTreeLedger, beforeCommit?: ((check: () => void) => void)) {
+export function separateProject(project: Project) {
   const dependencies: Dependency[] = [];
   const files = new Map<string, { index: number; bytes: Buffer }>();
   let total = 0;
-  const body = mapFields(project, (type, value) => {
+  const missing = new Map<string, number>();
+  const animations = project.animations.map(definition => {
+    if (!('missingStructureFile' in definition) || !definition.missingStructureFile) return definition;
+    const { missingStructureFile: dep, ...rest } = definition;
+    if (!missing.has(dep.sha256)) {
+      total += dep.length;
+      if (total > 512 * 1024 * 1024) throw fail();
+      missing.set(dep.sha256, dependencies.length);
+      dependencies.push(dep);
+    }
+    return { ...rest, structure: new MissingFile(dep) };
+  });
+  const body = mapFields(missing.size ? { ...project, animations } : project, (type, value) => {
+    if (value instanceof MissingFile) return { structureFile: missing.get(value.dep.sha256) };
+
     const bytes = Buffer.from(JSON.stringify({ type, version: 1, value }));
     const sha256 = hash(bytes);
+    if (missing.has(sha256)) throw fail();
     if (!files.has(sha256)) {
       total += bytes.length;
       if (total > 512 * 1024 * 1024) throw fail();
@@ -96,7 +163,13 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
     return { structureFile: files.get(sha256)!.index };
   }) as Project;
   const manifest = { ...body, structureFiles: Index.parse({ version: 1, dependencies }) };
-  const serialized = encoder ? encoder.encode(manifest) : JSON.stringify(manifest, null, 2) + '\n';
+  return { manifest, files };
+}
+
+export async function encodeProjectFile(root: string, project: Project, guard?: () => void,
+  encoder?: ProjectSnapshotEncoder, ledger?: OwnedTreeLedger, beforeCommit?: ((check: () => void) => void)) {
+  const { manifest, files } = separateProject(project);
+  const serialized = encoder ? encoder.encode(manifest) : JSON.stringify(manifest) + '\n';
   if (!files.size) return serialized;
   const physical = await realpath(root);
   const checkRoot = pinOwnedDirectory(physical);
@@ -108,7 +181,8 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
   if (created) ledger?.trackDirectory(directory, checkDirectory);
   const check = () => { guard?.(); checkRoot(); checkDirectory(); };
   const versions = new Map<string, string>();
-  for (const dep of dependencies) {
+  for (const dep of manifest.structureFiles.dependencies) {
+    if (!files.has(dep.sha256)) continue;
     const file = path.join(directory, leaf(dep));
     check();
     const existing = lstatSync(file, { bigint: true, throwIfNoEntry: false });

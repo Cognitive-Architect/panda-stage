@@ -1,8 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import { characterActionGraphicFixture } from '../helpers/characterActionGraphicFixture';
+import { resolveExportScope } from '../../src/shared/export-types';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
+import { sealPortableProject, publishPortableProjectSeal } from '../../src/main/services/portable-project-seal';
+import { evaluateExportPreparationSupport } from '../../src/domain/export-preparation';
 import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { LayerService, ProjectSchema, isFlaGraphicDefinition } from '../../src/domain';
+import { LayerService, ProjectSchema, ShotService, isFlaGraphicDefinition } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_CIRCLE_PATH } from '../helpers/nativeGraphicProject';
 
@@ -54,5 +60,105 @@ it('round trips a media-free imported vector frame and changes only one placed i
     manifest.structureFiles.dependencies[0].sha256 = '../outside';
     await writeFile(projectFilePath, JSON.stringify(manifest));
     await expect(service.open(root)).rejects.toThrow();
+  } finally { await rm(parent, { force: true, recursive: true }); }
+});
+
+it('seals an independent graphic copy, isolates a missing dependency and finds a matching recovery before degrading', async () => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'structure-copy-'));
+  const root = path.join(parent, 'source.pandastage');
+  const projects = new ProjectService({ structureFiles: true });
+  try {
+    const { project } = await projects.create(root, { name: 'Source' });
+    const graphic = buildSourceGraphicFixture().project.animations[0]!;
+    if (!isFlaGraphicDefinition(graphic)) throw Error();
+    const frame = graphic.frames[0]!;
+    delete frame.assetId;
+    delete frame.sha256;
+    frame.drawMode = 'structure';
+    const nodes = graphic.structure!.frames[0]!.layers[0]!.nodes;
+    nodes.splice(2);
+    for (const node of nodes) if (node.type === 'opaque') {
+      node.authored = 'native';
+      delete node.fallbackAssetId;
+    }
+    const shots = new ShotService();
+    const first = shots.create({ ...project, animations: [graphic] }, { name: 'First', durationMs: 1000 });
+    const prepared = shots.create(first, { name: 'Other', durationMs: 1000 });
+    const draft = placeGraphicLayer(prepared, first.shots[0]!.id, graphic.id).project;
+    const saved = (await projects.save(root, draft, 1)).project;
+    const request = { projectRoot: root, parentDirectory: parent, projectName: 'Copy', project: saved, revision: 1, openInstanceId: 1 };
+    const copy = await projects.saveAsCopy(request, () => undefined);
+    expect(copy.project.id).not.toBe(project.id);
+    const seal = await sealPortableProject(copy.projectRoot, copy.project, root, saved, 1, undefined, true);
+    const packagePath = await publishPortableProjectSeal(copy.projectRoot, seal);
+    const received = await projects.receivePortableCopy({ packagePath, sha256: seal.sha256,
+      parentDirectory: parent, projectName: 'Arrived', allowMissing: true });
+    const target = received.projectRoot;
+    const manifest = JSON.parse(await readFile(path.join(target, 'project.json'), 'utf8'));
+    const dep = manifest.structureFiles.dependencies.find((item: { type: string }) => item.type === 'structure');
+    const file = path.join(target, 'structures', dep.sha256 + '.json');
+    await rename(file, file + '.bak');
+    const missing = (await projects.open(target)).project;
+    expect(missing.animations[0]).toMatchObject({ missingStructureFile: dep });
+    const issues = evaluateExportPreparationSupport(missing, 'static', { imagesOnly: true });
+    expect(issues.some(row => row.problem.includes('缺少元件结构') && row.location.includes('First'))).toBe(true);
+    const unrelated = { ...missing, shots: missing.shots.slice(1) };
+    expect(evaluateExportPreparationSupport(unrelated, 'static', { imagesOnly: true })
+      .some(row => row.problem.includes('缺少元件结构'))).toBe(false);
+    await projects.save(target, { ...missing, name: 'Local' }, 2);
+    expect((await projects.open(target)).project.animations[0]).toMatchObject({ missingStructureFile: dep });
+    await rename(file + '.bak', file);
+    const repaired = (await projects.open(target)).project;
+    expect(repaired.name).toBe('Local');
+    expect(repaired.animations).toEqual(saved.animations);
+    await new RecoveryService().writeRecovery(target, repaired);
+    await rename(file, file + '.bak');
+    const recovered = (await projects.open(target)).project;
+    expect(recovered.animations).toEqual(saved.animations);
+    await projects.save(target, recovered, 3);
+    expect(await readFile(file)).toEqual(await readFile(file + '.bak'));
+    expect((await projects.open(root)).project).toEqual(saved);
+  } finally { await rm(parent, { force: true, recursive: true }); }
+});
+
+it('does not block another action of the same character, or a selected range outside the missing action', async () => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'structure-action-'));
+  const root = path.join(parent, 'actions.pandastage');
+  try {
+    const projects = new ProjectService({ structureFiles: true });
+    const { project, projectFilePath } = await projects.create(root, { name: 'Actions' });
+    const original = characterActionGraphicFixture();
+    original.id = project.id;
+    const a = original.animations[0]!;
+    if (!isFlaGraphicDefinition(a) || !a.structure) throw Error();
+    const b = structuredClone(a);
+    b.name = 'Other graphic';
+    b.id = randomUUID();
+    b.frames[0]!.drawMode = 'structure';
+    delete b.frames[0]!.assetId;
+    delete b.frames[0]!.sha256;
+    b.structure!.frames[0]!.layers[0]!.name = 'Other arm';
+    original.animations.push(b);
+    const actionId = randomUUID();
+    original.characters[0]!.actions!.push({ id: actionId, name: 'Other action', animationId: b.id,
+      placement: { offsetX: 0, offsetY: 0, scale: 1 } });
+    const withB = new ShotService().duplicate(original, original.shots[0]!.id);
+    for (const event of withB.shots[1]!.timelineEvents) if (event.type === 'character-action') event.actionId = actionId;
+    await projects.save(root, withB, 1);
+    const manifest = JSON.parse(await readFile(projectFilePath, 'utf8'));
+    const dep = manifest.structureFiles.dependencies[manifest.animations[0].structure.structureFile];
+    const file = path.join(root, 'structures', dep.sha256 + '.json');
+    await rename(file, file + '.bak');
+    const missing = (await projects.open(root)).project;
+    const check = (shot: typeof missing.shots[number], startMs = 0, endMs = shot.durationMs) => {
+      const selection = { ...missing, shots: [shot] };
+      const scope = resolveExportScope(selection, { kind: 'range', startMs, endMs });
+      return evaluateExportPreparationSupport(selection, 'static', { imagesOnly: true, scope })
+        .some(row => row.problem.includes('缺少元件结构'));
+    };
+    expect(check(missing.shots[0]!)).toBe(true);
+    expect(check(missing.shots[1]!)).toBe(false);
+    expect(check(missing.shots[0]!, 0, 250)).toBe(false);
+    expect(check(missing.shots[0]!, 300, 400)).toBe(true);
   } finally { await rm(parent, { force: true, recursive: true }); }
 });

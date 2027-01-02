@@ -1398,13 +1398,13 @@ function adaptivePartVisuals(
       if (
         !definition ||
         !isFlaGraphicDefinition(definition) ||
-        (!definition.structure && !visualSource.nodePath)
+        (!definition.structure && !definition.missingStructureFile && !visualSource.nodePath)
       ) {
         throw new Error(
           `Adaptive Part ${part.partId} references unknown or unstructured FLA Graphic Definition: ${visualSource.animationId}.`,
         );
       }
-      if (visualSource.nodePath || visualSource.regionRef || visualSource.regionVector) {
+      if (definition.missingStructureFile || visualSource.nodePath || visualSource.regionRef || visualSource.regionVector) {
         const pinnedFrameOrdinal =
           visualSource.poseFrameOrdinal ?? (definition.frames[0]?.ordinal ?? 0);
         const evaluated = definition.structure && visualSource.nodePath
@@ -2284,7 +2284,7 @@ function resolveLayerVisualPartsBase(
       if (!flaGraphic) {
         throw new Error('Cannot resolve FLA Graphic frame ' + frameOrdinal + ' for layer ' + layer.id + '.');
       }
-      const bakedAsset = flaGraphic.structureFrame
+      const bakedAsset = flaGraphic.structureFrame || animation.missingStructureFile
         ? resolveImageAsset(project, flaGraphic.frameAssetId)
         : imageAsset(project, flaGraphic.frameAssetId, layer.id);
       const parts: LayerVisualPart[] = bakedAsset
