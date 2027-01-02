@@ -178,12 +178,12 @@ export function CanvasViewport({
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
-    document.addEventListener('visibilitychange', onWindowBlur);
+    window.addEventListener('visibilitychange', onWindowBlur, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
-      document.removeEventListener('visibilitychange', onWindowBlur);
+      window.removeEventListener('visibilitychange', onWindowBlur, true);
       releaseSpace();
     };
   }, [endPan, mode, releaseSpace]);
