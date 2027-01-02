@@ -1130,7 +1130,7 @@ describe('formal tracked Project save', () => {
   });
 });
 
-it.each(['latest', 'external A', 'external B', 'unknown', 'reopen'])(
+it.each(['latest', 'external A', 'external B', 'same stamp', 'unknown', 'reopen'])(
   'freezes explicitly queued saves while continuing to edit (%s)', async mode => {
     const root = await createRoot();
     const bootstrap = new ProjectService();
@@ -1145,6 +1145,13 @@ it.each(['latest', 'external A', 'external B', 'unknown', 'reopen'])(
         if (++writing === 1) {
           entered.resolve();
           await resume.promise;
+        }
+        if (writing === 2 && mode === 'same stamp') {
+          const bytes = await readFile(targetPath, 'utf8');
+          const external = bytes.replace(/"name":\s*"A"/, value => value.replace('A', 'X'));
+          expect(external).not.toBe(bytes);
+          await writeFile(targetPath, external);
+          vi.spyOn(fileSystem, 'matchesProjectVersion').mockReturnValue(true);
         }
         if ((writing === 1 && mode === 'external A') || (writing === 2 && mode === 'external B')) {
           await writeFile(targetPath, JSON.stringify({ ...project, name: 'External' }));
@@ -1213,9 +1220,9 @@ it.each(['latest', 'external A', 'external B', 'unknown', 'reopen'])(
         ? { code: 'PROJECT_SAVE_STALE_REVISION' } : { savedRevision: 1, acknowledgement: 'stale' });
       expect(b).toMatchObject(mode === 'latest' ? { savedRevision: 3, acknowledgement: 'stale' }
         : { code: 'PROJECT_SAVE_STALE_REVISION' });
-      expect(installed).toEqual(mode === 'latest' ? [1, 3] : mode === 'external B' || mode === 'unknown' ? [1] : []);
+      expect(installed).toEqual(mode === 'latest' ? [1, 3] : mode === 'external B' || mode === 'same stamp' || mode === 'unknown' ? [1] : []);
       expect((await bootstrap.openReadOnly(root)).project.name).toBe(mode === 'latest' ? 'B'
-        : mode === 'reopen' ? 'Initial' : mode === 'unknown' ? 'A' : 'External');
+        : mode === 'reopen' ? 'Initial' : mode === 'unknown' ? 'A' : mode === 'same stamp' ? 'X' : 'External');
       expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'C' } });
       edit('Still editable');
     } finally {

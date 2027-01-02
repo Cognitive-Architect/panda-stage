@@ -4,6 +4,7 @@ import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
+import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
 import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
@@ -87,7 +88,7 @@ function portableCreativeKnowledge(sealed: Project, current: Project): PortableC
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
-type SaveBase = { project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
+type SaveBase = { lane?: SaveLane; project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
 
 export interface ProjectServiceOptions {
   /** Production routes pre-migration trials to application-owned recovery. */
@@ -143,6 +144,7 @@ interface AcceptedSave {
 }
 
 interface SaveLane {
+  installedBytes?: string;
   active: AcceptedSave;
   pending?: {
     save: AcceptedSave;
@@ -1017,7 +1019,7 @@ export class ProjectService {
 
   private async advanceSave(owner: EditorSaveOwner, lane: SaveLane, previousVersion?: string): Promise<ProjectTrackedSaveDocument> {
     try {
-      const result = await this.writeAccepted(lane.active, previousVersion);
+      const result = await this.writeAccepted(lane.active, previousVersion, lane);
       const next = lane.pending;
       if (!next) this.saving.delete(owner);
       else if (!result.fileVersion || owner.revision !== lane.active.proof.revision) {
@@ -1036,7 +1038,7 @@ export class ProjectService {
     }
   }
 
-  private writeAccepted({ project, proof, owner, epoch }: AcceptedSave, previousVersion?: string) {
+  private writeAccepted({ project, proof, owner, epoch }: AcceptedSave, previousVersion?: string, lane?: SaveLane) {
     const { projectRoot } = proof;
     const check = () => {
       if (owner && (this.borrowSaveOwner?.(projectRoot) !== owner || owner.writeEpoch !== epoch)) throw this.staleSave(proof);
@@ -1062,7 +1064,7 @@ export class ProjectService {
       }
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
-        projectRoot, project, proof.revision, 'explicit-save', { project: existingDocument.project, version, owner },
+        projectRoot, project, proof.revision, 'explicit-save', { lane, project: existingDocument.project, version, owner },
         check,
         true,
         undefined,
@@ -1225,7 +1227,16 @@ export class ProjectService {
           if (!version || !this.fileSystem.matchesProjectVersion(physicalRoot, version) ||
             (!this.pathService.same(liveRoot, physicalRoot) && !this.fileSystem.matchesProjectVersion(liveRoot, version)))
             throw this.diskChanged(projectRoot);
+          // A queued successor must not trust metadata alone: in-place edits on
+          // coarse media can keep the same inode, length and both timestamps.
+          if (base.lane?.installedBytes !== undefined) {
+            try {
+              const bytes = readFileSync(this.fileSystem.projectFilePath(physicalRoot));
+              if (!bytes.equals(Buffer.from(base.lane.installedBytes))) throw this.diskChanged(projectRoot);
+            } catch { throw this.diskChanged(projectRoot); }
+          }
         }, installed => {
+          if (base.lane) base.lane.installedBytes = serialized;
           // A transaction may restore its original document after a downstream failure.
           installedVersion = installed;
           base.version = installed;
