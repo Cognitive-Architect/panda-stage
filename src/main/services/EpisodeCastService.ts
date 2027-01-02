@@ -125,7 +125,9 @@ async function inspectActorSourceSinglePass(input: EpisodeCastInput, sample: Sta
   };
   return { sessionId: inspection.sessionId, sourceSha256, inspectionInfo };
 }
-class UnsplittableEpisodeBasis extends ActorPosePreviewRequired {}
+class UnsplittableEpisodeBasis extends ActorPosePreviewRequired {
+  remaining?: Record<string, string>;
+}
 
 async function importPoses(input: EpisodeCastInput, projectService: ProjectService, sample: StageSample) {
   const { projectRoot, flaImportService, partPreviewService } = input;
@@ -152,10 +154,14 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
       return current;
     };
     let plan = await previewPlan(1);
+    let remaining: Record<string, string> | undefined;
     if (input.optionalBasisOnly) {
       const available = new Set(plan.units.map(unit => unit.sourceSymbolId));
-      input = { ...input, poses: Object.fromEntries(Object.entries(input.poses)
-        .filter(([, symbol]) => available.has(symbol)).slice(0, 4)) };
+      const entries = Object.entries(input.poses);
+      const selected = entries.filter(([, symbol]) => available.has(symbol)).slice(0, 4);
+      const tail = entries.slice(entries.indexOf(selected.at(-1)!) + 1);
+      if (selected.length && tail.length) remaining = Object.fromEntries(tail);
+      input = { ...input, poses: Object.fromEntries(selected) };
     }
     const original = await projectService.create(projectRoot, { name: input.name });
     let project = original.project;
@@ -250,9 +256,11 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
       const definition = preferred && project.animations.find(item => item.id === preferred.animationId);
       if (definition && isFlaGraphicDefinition(definition) && definition.source.renderTargetId &&
           definition.source.sha256 === sourceSha256 && definition.source.sourceLibraryItemName) {
-        throw new UnsplittableEpisodeBasis({ kind: 'fla.inspect.preview', sourceSha256,
+        const failure = new UnsplittableEpisodeBasis({ kind: 'fla.inspect.preview', sourceSha256,
           candidateId: definition.source.renderTargetId, symbol: definition.source.sourceLibraryItemName,
           frameIndex: definition.frames[0]!.sourceFrameIndex, frameCount: definition.frames.length });
+        failure.remaining = remaining;
+        throw failure;
       }
       throw Error('没有可拆的底稿');
     }
@@ -322,6 +330,24 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
   // drawing failures. Each try is private to the existing staging owner.
   const assembled = await importPoses(input, service, sample).catch(async error => {
     if (!(error instanceof UnsplittableEpisodeBasis)) throw error;
+    // For stills the first four poses are alternatives, not required actions.
+    // Advance to a fresh batch only when all selected poses proved unsplittable.
+    let remaining = error.remaining;
+    while (remaining) {
+      const attempt = { ...input, poses: remaining,
+        projectRoot: path.join(path.dirname(input.projectRoot), randomUUID() + '.pandastage') };
+      try {
+        const result = await importPoses(attempt, service, sample);
+        if (result.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
+        input = attempt;
+        return result;
+      } catch (failure) {
+        if (failure instanceof Error && failure.message === '没有可用的装配姿势。') break;
+        if (!(failure instanceof UnsplittableEpisodeBasis)) throw failure;
+        if (failure.preview.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
+        remaining = failure.remaining;
+      }
+    }
     for (const [alias, symbol] of input.basisCandidates ?? []) {
       const attempt = { ...input, poses: { ...input.poses, [alias]: symbol },
         projectRoot: path.join(path.dirname(input.projectRoot), randomUUID() + '.pandastage') };

@@ -309,7 +309,11 @@ export class SharedExpressionLibraryCache {
           if (!seen.has(content)) sample.add(span.index);
           seen.add(content);
         }
-        if (sample.size < limit) {
+        // Repeated simple keys cannot add another mouth shape. Keep additional
+        // temporal samples for layered or nested drawings that can change in place.
+        const timeVarying = symbol.frameSpanIndex.layers.filter(layer => layer.visible).length > 1 ||
+          spans.some(span => span.sourceFrame.xml.includes('DOMSymbolInstance'));
+        if ((requested || timeVarying) && sample.size < limit) {
           const exposures = [...new Set(spans.map(s => s.index))].sort((a, b) => a - b);
           for (let i = 0; i < exposures.length && i < limit && sample.size < limit; i++)
             sample.add(exposures[Math.floor((exposures.length - 1) * i / (Math.min(limit, exposures.length) - 1 || 1))]!);
