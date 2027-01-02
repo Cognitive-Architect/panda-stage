@@ -1367,6 +1367,7 @@ export function EditorShell(): React.JSX.Element {
     };
   }, [retainedRehearsalPreview]);
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
+  const returnScreening = useRef<{ sessionId: number; shotId?: string } | null>(null);
   const genesisPreviewShotRef = useRef<string | null>(null);
   const liveEditorialPreviewSource = useRef<LiveEditorialPreviewSource | undefined>(undefined);
   const draftPreviewTime = useRef(0);
@@ -1402,6 +1403,7 @@ export function EditorShell(): React.JSX.Element {
       }
     : null;
   const productPreviewSessionId = productPreviewSessionRef.current;
+  const previewShot = returnScreening.current?.sessionId === productPreviewSessionId ? returnScreening.current.shotId : undefined;
   // Preview Camera is an editor-session mode, not Project or Preview state.
   const [autoCameraEnabled, setAutoCameraEnabled] = useState(false);
   const exportAcceptanceFlowActive = useRef(false);
@@ -3539,8 +3541,8 @@ export function EditorShell(): React.JSX.Element {
     screening.current = null;
     const matchingView = viewed && !composition && !pngSequence && !enqueue?.actorBatch && configured?.format === 'mp4' &&
       (scope?.kind === 'shot' ? scope.shotId === viewed.shotId : scope?.kind === 'project' && !viewed.shotId) ? viewed : null;
-    if (matchingView && (matchingView.instance !== initialInstanceId || matchingView.snapshot.projectRoot !== initial.projectRoot ||
-      matchingView.snapshot.project.id !== initial.project.id)) {
+    if (viewed && (viewed.instance !== initialInstanceId || viewed.snapshot.projectRoot !== initial.projectRoot ||
+      viewed.snapshot.project.id !== initial.project.id)) {
       setStatus('审片工程已切换，请重新审片。');
       return;
     }
@@ -3648,7 +3650,14 @@ export function EditorShell(): React.JSX.Element {
             setExportTaskState(previousTask);
             setExportSurfaceOpen(false);
             if (!token) setStatus('所看版本暂不可用，请重新审片。');
-            if (initialInstanceId === editorProjectStore.getProjectInstanceId()) openProductPreview();
+            if (initialInstanceId === editorProjectStore.getProjectInstanceId() && !productPreviewOpenRef.current) {
+              if (matchingView.shotId && !editorProjectStore.getSnapshot()?.project.shots.some(s => s.id === matchingView.shotId)) {
+                setStatus('所看镜头已不存在，请重新选择审片范围。');
+              } else {
+                returnScreening.current = { sessionId: productPreviewSessionRef.current + 1, shotId: matchingView.shotId };
+                openProductPreview();
+              }
+            }
             return;
           }
           reviewPin = token;
@@ -5067,7 +5076,8 @@ export function EditorShell(): React.JSX.Element {
               key={productPreviewSessionRef.current}
               autoPlay={productPreviewDraft !== null && !draftPreviewPaused.current}
               autoCameraEnabled={autoCameraEnabled}
-              initialRange={productPreviewDraft ? draftPreviewRange.current : "shot"}
+              initialRange={productPreviewDraft ? draftPreviewRange.current :
+                returnScreening.current?.sessionId === productPreviewSessionId && !returnScreening.current.shotId ? 'project' : 'shot'}
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
                 fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}
@@ -5081,7 +5091,7 @@ export function EditorShell(): React.JSX.Element {
               onClose={closeProductPreview}
               onExport={productPreviewDraft ? undefined : range => {
                 if (!productPreviewOpenRef.current || productPreviewSessionRef.current !== productPreviewSessionId) return;
-                const shotId = range === 'shot' ? genesisPreviewShotRef.current ?? currentShotId : undefined;
+                const shotId = range === 'shot' ? genesisPreviewShotRef.current ?? previewShot ?? currentShotId : undefined;
                 const cameraMode = autoCameraEnabled ? 'speaker-focus' : 'static';
                 if (openInstanceId === null || (range === 'shot' && !shotId)) return;
                 closeProductPreview();
@@ -5102,12 +5112,12 @@ export function EditorShell(): React.JSX.Element {
                 layerEffectPreview?.revision === projectSnapshot.revision
                 ? layerEffectPreview : undefined}
               projectRoot={liveEditorialPreview?.projectRoot ?? projectSnapshot.projectRoot}
-              shotId={genesisPreviewShotRef.current ?? currentShotId}
+              shotId={genesisPreviewShotRef.current ?? previewShot ?? currentShotId}
               surfaceActive={productPreviewSurfaceActive}
             />
           ) : null}
           {exportOptionsOpen ? <ExportOptionsDialog
-            key={`${openInstanceId}:${currentShotId}`}
+            key={`${openInstanceId}:${screening.current?.shotId ?? currentShotId}`}
             project={projectSnapshot.project}
             shot={projectSnapshot.project.shots.find(({ id }) => id === (screening.current?.shotId ?? currentShotId))}
             selectedLayerId={selectionStore.getSelectedLayerId()}

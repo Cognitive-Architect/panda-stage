@@ -226,3 +226,19 @@ it('preserves ordinary direct export by default and queues explicitly chosen for
     expect(onExport.mock.calls[1]).toHaveLength(4);
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
+
+it('does not turn a vanished reviewed shot into an implicit whole-project export', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), onExport = vi.fn();
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  try {
+    const props = { project, initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene',
+      initialPreviewRange: 'shot' as const, autoCameraEnabled: false, onCancel: () => undefined, onExport };
+    await act(() => root.render(createElement(ExportOptionsDialog, { ...props, shot: project.shots[0] })));
+    await act(() => root.render(createElement(ExportOptionsDialog, { ...props, shot: undefined })));
+    await act(() => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+    expect(onExport).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('所看镜头已不存在');
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});

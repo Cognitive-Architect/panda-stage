@@ -90,7 +90,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   const [subtitleAnchorY, setSubtitleAnchorY] = useState<number>();
   const edition = useMemo(() => preferences.format === 'mp4' && subtitleAnchorY !== undefined
     ? { subtitleAnchorY } : undefined, [preferences.format, subtitleAnchorY]);
-  const [scopeMode, setScopeMode] = useState<ExportScope['kind']>(shot ? initialPreviewRange : 'project');
+  const [scopeMode, setScopeMode] = useState<ExportScope['kind']>(initialPreviewRange);
   const [sequenceId, setSequenceId] = useState(project.activeEditorialSequenceId ?? project.editorialSequences?.[0]?.id ?? '');
   const [selectedSequenceRange, setSelectedSequenceRange] = useState(false);
   const [profileId, setProfileId] = useState('');
@@ -205,6 +205,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   }, []);
 
   function buildOutput() {
+    if (!chosen && scopeMode === 'shot' && !shot) throw new Error('所看镜头已不存在，请重新选择导出范围。');
       const config = { ...output, transparent: alpha, audio: output.audio && !png && !gif,
         ...((png || gif) ? { videoBitrateKbps: undefined } : {}) };
       configureFormalOutput(config, png ? 'images' : preferences.format as 'mp4' | 'webm' | 'gif', preferences.gifLoop);
