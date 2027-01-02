@@ -104,6 +104,12 @@ const PRODUCTION_SCRIPT_TIMEOUT_MS = 120_000;
 const PRODUCTION_RECEIPT_LIMIT = 128;
 const STAGED_PRODUCTION_LIMIT = 8;
 const STAGED_PRODUCTION_MAX_BYTES = 256 * 1024;
+// Only authenticated correlated streams can pack existing staging chunks.
+// The independent submit and its exact digest/schema/permission checks stay unchanged.
+const PACKED_STAGE_MAX = 384 * 1024;
+const packedStageSchema = DesktopAutomationSocketRequestSchema.extend({
+  continuation: z.array(z.base64().min(4).max(32_768)).max(15),
+});
 const STAGED_PRODUCTION_TTL_MS = 5 * 60_000;
 type ScriptApplyCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>;
 type DirectBatchCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'batch' }> & { expectedRevision: number };
@@ -2040,7 +2046,7 @@ export async function startDesktopAutomation(options: {
   }
   const projects = changeSignal(), deliveries = changeSignal(), productions = changeSignal();
   // Session-local transport evidence only. Never retain command bodies or replay results.
-  type WireReceipt = { command: string; state: 'accepted' | 'replied' | 'unknown'; ok?: boolean; outcomeUnknown?: boolean };
+  type WireReceipt = { command: string; state: 'accepted' | 'replied' | 'unknown'; ok?: boolean; outcomeUnknown?: boolean; admitted?: true };
   const wireReceipts = new Map<string, WireReceipt>();
   const tracked = new WeakSet<Promise<void>>();
   const server = createServer(wire => bindConnection(wire));
@@ -2084,42 +2090,54 @@ export async function startDesktopAutomation(options: {
     let input = Buffer.alloc(0);
     let inputBytes = 0;
     let persistent = false;
+    let acceptsPackedStage = false;
 
     async function parseLine(chunk: Buffer): Promise<void> {
       if (!wire) return;
       const socket = wire;
       const prefixBytes = inputBytes;
       const requestBytes = prefixBytes + chunk.byteLength;
-      if (requestBytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES) {
+      const packed = acceptsPackedStage && (prefixBytes ? input[0] : chunk[0]) === 0;
+      const limit = packed ? PACKED_STAGE_MAX + 4 : DESKTOP_AUTOMATION_MAX_REQUEST_BYTES;
+      if (requestBytes > limit) {
         socket.removeListener('data', parseLine);
         socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Request exceeds the local command size limit.'))}\n`);
         return;
       }
-      const newline = chunk.indexOf(10);
+      const newline = packed ? -1 : chunk.indexOf(10);
       let line = chunk;
       if (prefixBytes || newline === -1) {
         // A complete command needs no copy. Fragmented commands grow
         // amortized-linearly instead of repeatedly copying and rescanning.
         if (input.length < requestBytes) {
-          const expanded = Buffer.alloc(Math.min(DESKTOP_AUTOMATION_MAX_REQUEST_BYTES,
+          const expanded = Buffer.alloc(Math.min(limit,
             Math.max(requestBytes, 4096, input.length * 2)));
           input.copy(expanded, 0, 0, prefixBytes);
           input = expanded;
         }
         chunk.copy(input, prefixBytes);
         inputBytes = requestBytes;
-        if (newline === -1) return;
-        line = input.subarray(0, requestBytes);
+        if (packed) {
+          if (requestBytes < 4) return;
+          const length = input.readUInt32BE(0);
+          if (!length || length > PACKED_STAGE_MAX || requestBytes > length + 4) {
+            socket.removeListener('data', parseLine);
+            socket.end(JSON.stringify(failure('INVALID_REQUEST', 'Invalid packed upload length.')) + '\n');
+            return;
+          }
+          if (requestBytes < length + 4) return;
+        } else if (newline === -1) return;
+        line = input.subarray(packed ? 4 : 0, requestBytes);
       }
       input = Buffer.alloc(0);
       inputBytes = 0;
-      const end = prefixBytes + newline;
+      const end = packed ? line.length : prefixBytes + newline;
       socket.pause();
       socket.removeListener('data', parseLine);
       const received = performance.now();
       let value: unknown;
-      try { value = JSON.parse(line.subarray(0, end).toString('utf8')); } catch { /* validated below */ }
-      const parsed = DesktopAutomationSocketRequestSchema.safeParse(value);
+      try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line.subarray(0, end))); } catch { /* validated below */ }
+      const parsed = (packed ? packedStageSchema : DesktopAutomationSocketRequestSchema).safeParse(value);
       if (!parsed.success || line.subarray(end + 1).toString('utf8').trim()) {
         const mistaken = statusWithSession.safeParse(value);
         const hint = mistaken.success && 'session' in mistaken.data.command && timingSafeEqual(Buffer.from(mistaken.data.credential, 'hex'), secret)
@@ -2136,6 +2154,14 @@ export async function startDesktopAutomation(options: {
         return;
       }
       const { command, stream } = parsed.data;
+      const continuation = 'continuation' in parsed.data ? parsed.data.continuation as string[] : [];
+      if (packed && (!stream || command.name !== 'production.stage' || command.index !== 0 ||
+          command.count !== continuation.length + 1)) {
+        const result = failure('INVALID_REQUEST', 'Expected the complete staging upload.');
+        socket.end(JSON.stringify(stream ? { id: stream.id, result } : result) + '\n');
+        return;
+      }
+      if (stream && command.name === 'session.info') acceptsPackedStage = true;
       if (stream?.waitForObservationMs && command.name !== 'job.status') {
         socket.end(`${JSON.stringify({ id: stream.id, result: failure('INVALID_REQUEST', 'Only job.status may wait for an observation.') })}\n`);
         return;
@@ -2145,11 +2171,11 @@ export async function startDesktopAutomation(options: {
         return;
       }
       persistent = Boolean(stream);
-      return dispatchAuthenticated(command, received, stream);
+      return dispatchAuthenticated(command, received, stream, continuation);
     }
 
     async function dispatchAuthenticated(input: z.infer<typeof DesktopAutomationSocketCommandSchema>,
-      received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>) {
+      received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>, continuation: string[] = []) {
       const command = input.name === 'episode.compile' && input.mode === 'staged' ? readEditorUpload(input) : input;
       const authenticated = stream?.timings ? performance.now() : undefined;
       let wireReceipt: WireReceipt | undefined;
@@ -2220,6 +2246,10 @@ export async function startDesktopAutomation(options: {
         if (wireReceipt) {
           wireReceipt.state = 'replied';
           wireReceipt.ok = result.ok;
+          if (result.ok && command.name === 'episode.compile' && command.mode === 'create' &&
+              (command.action.kind === 'submit' || command.action.kind === 'submit-staged') &&
+              result.data.operationId === command.operationId && ['running', 'completed'].includes(String(result.data.status)))
+            wireReceipt.admitted = true;
           if (!result.ok && result.outcomeUnknown) wireReceipt.outcomeUnknown = true;
         }
         activeRequestId = undefined;
@@ -2321,7 +2351,7 @@ export async function startDesktopAutomation(options: {
         reply({ ok: true, data: { ...identity, processId: process.pid,
           ...(command.wireRequestId && { wireReceipt: wireReceipts.get(command.wireRequestId) ?? { state: 'unknown' } }),
           editorReady: Boolean(editor && !editor.isDestroyed() &&
-            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true } : {}),
+            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true, packedStage: 'u32be-v1' } : {}),
           changeSubscriptions: ['production.status', ...(options.exportJobs?.subscribe || options.frameObservation ? ['job.status'] : []),
             ...(options.projectChangeEvents ? ['production-context', 'shot', 'object'] : [])] } });
         return;
@@ -2704,15 +2734,17 @@ export async function startDesktopAutomation(options: {
           return;
         }
         const upload = prior ?? { session, digest, count, chunks: [], bytes: 0, expiresAt: Date.now() + STAGED_PRODUCTION_TTL_MS };
-        const data = Buffer.from(chunk, 'base64');
-        const same = upload.chunks[index]?.equals(data) === true;
-        if (!same && (index !== upload.chunks.length || upload.bytes + data.length > STAGED_PRODUCTION_MAX_BYTES)) {
+        const parts = [chunk, ...continuation].map(part => Buffer.from(part, 'base64'));
+        const additional = parts.slice(Math.max(0, upload.chunks.length - index));
+        const total = additional.reduce((bytes, part) => bytes + part.length, upload.bytes);
+        if (index > upload.chunks.length || total > STAGED_PRODUCTION_MAX_BYTES ||
+            parts.some((part, i) => index + i < upload.chunks.length && !upload.chunks[index + i]!.equals(part))) {
           reply(failure('INVALID_REQUEST', 'Chunk is out of order, conflicts with a previous chunk, or exceeds the upload size limit.'));
           return;
         }
-        if (!same) {
-          upload.chunks.push(data);
-          upload.bytes += data.length;
+        if (additional.length) {
+          upload.chunks.push(...additional);
+          upload.bytes = total;
           stagedProduction.set(key, upload);
         }
         reply({ ok: true, data: { operationId, received: upload.chunks.length, count,

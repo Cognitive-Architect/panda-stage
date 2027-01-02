@@ -135,7 +135,7 @@ it('submits one large V2 native creation sheet from parameter file and persisten
       const stream = spawn(process.execPath, [...args, ...(mode === 'stream' ? ['stream'] : ['episode.compile', '-'])]);
       try {
         const lines = createInterface({ input: stream.stdout })[Symbol.asyncIterator]();
-        if (mode === 'stream') stream.stdin.end(JSON.stringify({ id: 'same', command: { name: 'episode.compile', ...params } }) + '\n');
+        if (mode === 'stream') stream.stdin.end(JSON.stringify({ id: 'same', timings: true, command: { name: 'episode.compile', ...params } }) + '\n');
         else {
           const input = Buffer.from('\uFEFF' + JSON.stringify(params));
           const split = input.indexOf(Buffer.from('整集长稿')) + 1;
@@ -144,7 +144,7 @@ it('submits one large V2 native creation sheet from parameter file and persisten
         }
         const reply = await lines.next();
         expect(reply.done).toBe(false);
-        expect(JSON.parse(reply.value)).toMatchObject(mode === 'stream' ? { id: 'same', result: { ok: true } } : { ok: true });
+        expect(JSON.parse(reply.value)).toMatchObject(mode === 'stream' ? { id: 'same', result: { ok: true }, timing: { stageRequests: 1 } } : { ok: true });
         await new Promise<void>(resolve => { if (stream.exitCode !== null) resolve(); else stream.once('exit', () => resolve()); });
         await vi.waitFor(async () => expect((await status()).data.status).toBe('completed'), { timeout: 5000 });
       } finally { if (stream.exitCode === null) stream.kill(); }

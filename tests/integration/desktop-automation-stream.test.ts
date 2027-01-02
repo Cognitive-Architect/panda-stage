@@ -80,6 +80,23 @@ it('reads a fragmented UTF-8 command, then a complete command on the same connec
       expect(JSON.stringify(receipt)).not.toContain('panda-stream-fragments');
       socket.write(frame(randomUUID(), { name: 'session.info', wireRequestId: randomUUID() }));
       expect(await readJsonLine(lines)).toMatchObject({ result: { ok: true, data: { wireReceipt: { state: 'unknown' } } } });
+      const operationId = randomUUID();
+      const envelope = { protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: randomUUID() },
+        command: { name: 'production.stage', session: { sessionId: receipt.result.data.sessionId, purpose: 'episode.compile.create' },
+          operationId, digest: 'f'.repeat(64), index: 0, count: 2, chunk: 'YWJj' }, continuation: ['ZGVm'] };
+      const payload = Buffer.from(JSON.stringify(envelope));
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(payload.length);
+      socket.write(length.subarray(0, 1));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      socket.write(Buffer.concat([length.subarray(1), payload.subarray(0, -1)]));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      socket.write(payload.subarray(-1));
+      expect(await readJsonLine(lines)).toMatchObject({ id: envelope.stream.id, result: { ok: true, data: { received: 2, status: 'ready' } } });
+      socket.write(frame(randomUUID(), { name: 'session.info' }));
+      expect(await readJsonLine(lines)).toMatchObject({ result: { ok: true } });
+      socket.write(Buffer.from([0, 0, 0, 0]));
+      expect(await readJsonLine(lines)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     } finally {
       socket.destroy();
     }
@@ -1104,6 +1121,46 @@ it('resumes harmless reads on the same live descriptor after an idle connection 
   } finally {
     client.stop();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+it('retains legacy chunking without a negotiated upload and checks a lost receipt without re-submitting', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-legacy-'));
+  const file = path.join(dir, 'session.json');
+  const sessionId = randomUUID(), operationId = randomUUID();
+  const seen: string[] = [];
+  let submittedId: string | undefined;
+  const server = createServer(socket => {
+    socket.on('error', () => undefined);
+    createInterface({ input: socket }).on('line', line => {
+      const { stream, command } = JSON.parse(line);
+      seen.push(command.name);
+      if (command.name === 'production.submit') {
+        submittedId = stream.id;
+        socket.destroy();
+        return;
+      }
+      const data = command.name === 'session.info' ? { sessionId, stream: true,
+        ...(submittedId && command.wireRequestId === submittedId && {
+          wireReceipt: { state: 'replied', command: 'production.submit', ok: true },
+        }) } : { status: 'uploading' };
+      socket.write(JSON.stringify({ id: stream.id, result: { ok: true, data } }) + '\n');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as import('node:net').AddressInfo;
+  await writeFile(file, JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, port, credential: 'a'.repeat(64) }));
+  const client = startClient(file);
+  try {
+    const lost = await client.send({ name: 'production.submit', operationId, session: { sessionId, projectId: randomUUID(), instanceId: 1 },
+      expectedRevision: 0, script: '文'.repeat(23000) });
+    expect(lost.result).toMatchObject({ outcomeUnknown: true, operationId, wireRequestId: submittedId,
+      wireReceipt: { state: 'replied', command: 'production.submit', ok: true } });
+    expect(seen).toEqual(['session.info', 'production.stage', 'production.stage', 'production.stage', 'production.submit', 'session.info']);
+  } finally {
+    client.stop();
+    server.close();
     await rm(dir, { force: true, recursive: true });
   }
 });
