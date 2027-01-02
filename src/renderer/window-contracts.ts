@@ -38,3 +38,25 @@ export function bindWindowContracts(port: WindowPort) {
 
   return { invokeContract, subscribeValidated, subscribeStrict };
 }
+
+// Only the private responses from the validated browser bridge qualify. A
+// standalone Project passed to store.open() never grants itself this shortcut.
+const parsedOpens = new WeakMap<import('../domain').Project, string>();
+
+export async function openForEditor(projectRoot: string) {
+  const response = await window.pandaStage.project.open({ projectRoot });
+  if (response.ok && response.value.openToken) parsedOpens.set(response.value.project, response.value.projectRoot);
+  return response;
+}
+
+export async function openRecentForEditor(projectRoot: string, expectedProjectId: string, mode?: 'read-only') {
+  const response = await window.pandaStage.recentProjects.open({ projectRoot, expectedProjectId, ...(mode && { mode }) });
+  if (!mode && response.ok && response.document.openToken) parsedOpens.set(response.document.project, response.document.projectRoot);
+  return response;
+}
+
+export function consumeParsedOpen(projectRoot: string, project: import('../domain').Project): boolean {
+  const trusted = parsedOpens.get(project) === projectRoot;
+  parsedOpens.delete(project);
+  return trusted;
+}

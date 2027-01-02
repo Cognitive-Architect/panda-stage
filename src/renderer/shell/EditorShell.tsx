@@ -1,3 +1,4 @@
+import { openForEditor, openRecentForEditor } from '../window-contracts';
 import { resolveEditorialStory, type StoryLocation } from '../../domain/selectors/editorialStoryLocator';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import { projectActorDelivery } from '../../shared/actor-delivery';
@@ -984,14 +985,8 @@ function createBrowserSession(): EditorShellSession {
   return new EditorShellSession({
     store: editorProjectStore,
     sessionApi: {
-      open: (projectRoot) =>
-        window.pandaStage.project.open({ projectRoot }),
-      openRecent: (projectRoot, expectedProjectId, mode) =>
-        window.pandaStage.recentProjects.open({
-          projectRoot,
-          expectedProjectId,
-          ...(mode && { mode }),
-        }),
+      open: openForEditor,
+      openRecent: openRecentForEditor,
       trackOpened: (request) => window.pandaStage.autosave.track(request),
       track: (request) => window.pandaStage.autosave.track(request),
       stop: (projectRoot) => window.pandaStage.autosave.stop(projectRoot),

@@ -29,11 +29,12 @@ const entries = [
 
 async function mount(
   onOpenProject: (root: string, id: string) => Promise<Record<string, unknown>>,
+  list: () => Promise<unknown> = vi.fn(async () => ({ ok: true, entries })),
 ) {
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.stubGlobal('pandaStage', {
     recentProjects: {
-      list: vi.fn(async () => ({ ok: true, entries })),
+      list,
       remove: vi.fn(async () => ({ ok: true, entries: [] })),
       relocate: vi.fn(async () => ({ ok: true, status: 'cancelled' })),
     },
@@ -97,4 +98,29 @@ describe('RecentProjectsPanel truthful feedback and menu entry', () => {
     expect(source).not.toContain('role="menu"');
     expect(source).not.toContain('openMenuRoot');
   });
+});
+
+it('shows known records first and probes only visible cards without waiting for offline siblings', async () => {
+  let deliver!: (rows: { target: Element; isIntersecting: boolean }[]) => void;
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(callback: typeof deliver) { deliver = callback; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const known = [entries[0]!, { ...entries[0]!, projectRoot: 'D:/offline.pandastage' }];
+  const list = vi.fn(async (request?: { scope: 'known' | { projectRoot: string } }) => {
+    if (request?.scope === 'known') return { ok: true, entries: known.map(item => ({ ...item, status: 'checking' })) };
+    if (request?.scope.projectRoot === known[1]!.projectRoot) return new Promise<never>(() => {});
+    return { ok: true, entries };
+  });
+  await mount(vi.fn(), list);
+  const cards = container.querySelectorAll('.recent-project-card');
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(cards[1]!.textContent).toContain('D:/offline.pandastage');
+  await act(async () => deliver([{ target: cards[1]!, isIntersecting: true }, { target: cards[0]!, isIntersecting: false }]));
+  expect(list).toHaveBeenCalledTimes(2);
+  await act(async () => deliver([{ target: cards[0]!, isIntersecting: true }]));
+  expect(cards[0]!.getAttribute('data-project-status')).toBe('available');
+  expect(cards[1]!.getAttribute('data-project-status')).toBe('checking');
 });

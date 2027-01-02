@@ -1,6 +1,6 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { Box, MoreHorizontal } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RecentProjectEntry } from '../../../shared/recent-projects-api';
 import { DecorativeIcon } from '../../ui';
 
@@ -46,6 +46,8 @@ export function RecentProjectsPanel({
   onOpenProject,
 }: RecentProjectsPanelProps): React.JSX.Element {
   const [entries, setEntries] = useState<RecentProjectEntry[]>([]);
+  const listRef = useRef<HTMLUListElement>(null);
+  const [known, setKnown] = useState<RecentProjectEntry[]>([]);
   const [busyRoot, setBusyRoot] = useState<string | null>(null);
   const [status, setStatus] = useState('正在读取最近项目…');
 
@@ -55,15 +57,7 @@ export function RecentProjectsPanel({
       if (!active) return;
       if (response.ok) {
         setEntries(response.entries);
-        for (const { projectId, projectRoot, status } of response.entries) {
-          if (status !== 'checking') continue;
-          void window.pandaStage.recentProjects.list({ scope: { projectId, projectRoot } }).then(result => {
-            const checked = result.ok && result.entries[0];
-            if (!active || !checked) return;
-            setEntries(current => current.map(entry => entry.status === 'checking' &&
-              entry.projectId === checked.projectId && entry.projectRoot === checked.projectRoot ? checked : entry));
-          }).catch(() => { /* Explicit open still verifies identity. */ });
-        }
+        setKnown(response.entries);
         setStatus(
           response.entries.length === 0
             ? '还没有最近项目。'
@@ -77,6 +71,40 @@ export function RecentProjectsPanel({
       active = false;
     };
   }, [refreshToken]);
+
+  useEffect(() => {
+    if (!listRef.current) return;
+    let active = true;
+    const pending = new Map<Element, RecentProjectEntry>();
+    const verify = (card: Element) => {
+      const entry = pending.get(card);
+      if (!active || !entry) return;
+      pending.delete(card);
+      const { projectId, projectRoot } = entry;
+      void window.pandaStage.recentProjects.list({ scope: { projectId, projectRoot } }).then(result => {
+        const checked = result.ok && result.entries[0];
+        if (!active || !checked || checked.projectId !== projectId || checked.projectRoot !== projectRoot) return;
+        setEntries(current => current.map(item => item === entry ? checked : item));
+      }).catch(() => { /* Explicit open still verifies identity. */ });
+    };
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(records => {
+      for (const { isIntersecting, target } of records) if (isIntersecting) {
+        observer?.unobserve(target);
+        verify(target);
+      }
+    });
+    known.forEach((entry, index) => {
+      const card = listRef.current?.children[index];
+      if (!card || entry.status !== 'checking') return;
+      pending.set(card, entry);
+      if (observer) observer.observe(card);
+      else verify(card);
+    });
+    return () => {
+      active = false;
+      observer?.disconnect();
+    };
+  }, [known]);
 
   const openProject = async (entry: RecentProjectEntry): Promise<void> => {
     setBusyRoot(entry.projectRoot);
@@ -176,6 +204,7 @@ export function RecentProjectsPanel({
         </div>
       ) : (
         <ul
+          ref={listRef}
           className="recent-projects-list"
           data-testid="recent-projects-list"
         >

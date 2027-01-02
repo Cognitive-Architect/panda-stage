@@ -1,3 +1,4 @@
+import { consumeParsedOpen } from '../window-contracts';
 import { bindEditorSnapshot } from '../../domain/editor-project-edit';
 import { sameSerializedValue } from '../../shared/json-value-equality';
 import { shareValidatedShotInputs } from '../../domain/validated-shot-sharing';
@@ -324,7 +325,7 @@ export class EditorProjectStore {
     this.history.clear();
     this.compositionScopes.length = 0;
     this.compositionViewCache = null;
-    const project = ProjectSchema.parse(rawProject);
+    const project = consumeParsedOpen(projectRoot, rawProject) ? rawProject : ProjectSchema.parse(rawProject);
     this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
     this.savedProject = project;

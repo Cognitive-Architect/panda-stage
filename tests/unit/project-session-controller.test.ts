@@ -771,3 +771,25 @@ it('ignores a late open and preserves edits made during an unrelated read', asyn
   expect(h.store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'Edited during read' } });
   expect(h.stop).not.toHaveBeenCalled();
 });
+
+it('hands a parsed private browser response to the store once without trusting direct or read-only input', async () => {
+  const { openForEditor, openRecentForEditor } = await import('../../src/renderer/window-contracts');
+  const opened = { projectRoot: PROJECT_A_ROOT, project: PROJECT_A, openToken: crypto.randomUUID() };
+  vi.stubGlobal('window', { pandaStage: {
+    project: { open: async () => ({ ok: true, value: opened }) },
+    recentProjects: { open: async () => ({ ok: true, document: opened }) },
+  } });
+  try {
+    const store = new EditorProjectStore();
+    await openForEditor(PROJECT_A_ROOT);
+    store.open(PROJECT_A_ROOT, PROJECT_A);
+    expect(store.getSnapshot()?.project).toBe(PROJECT_A);
+    store.open(PROJECT_A_ROOT, PROJECT_A);
+    expect(store.getSnapshot()?.project).not.toBe(PROJECT_A);
+    await openRecentForEditor(PROJECT_A_ROOT, PROJECT_A.id, 'read-only');
+    store.open(PROJECT_A_ROOT, PROJECT_A);
+    expect(store.getSnapshot()?.project).not.toBe(PROJECT_A);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
