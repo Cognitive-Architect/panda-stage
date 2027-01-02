@@ -93,6 +93,7 @@ const rejectedPreparation = z.strictObject({
   gaps: z.strictObject({
     omittedDetails: z.int().positive().optional(),
     requirements: z.array(EpisodeRequirementGapSchema).optional(), shotIssues: z.array(EpisodeShotGapSchema).optional(),
+    pendingMouthAnalysis: z.array(z.int().positive()).optional(),
     missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string().max(64)),
     unverifiedAuthorizationRefs: z.array(z.int().min(1).max(128)).max(128).optional(),
     pendingDeliveryChecks: z.array(z.int().min(1).max(32)).max(32).optional(),

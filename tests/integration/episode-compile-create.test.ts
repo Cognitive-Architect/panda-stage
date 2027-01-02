@@ -860,9 +860,10 @@ it('recovers a full 512-source preparation at the same limit used for submission
       media: { ...media, extra: action.media.voice } } }).success).toBe(false);
     const store = createProductionRecoveryStore(root).episodeCompile;
     await store.reserve({ version: 1, operationId, hash, destination: output, kind: 'compile' });
-    await store.retainRejected(operationId, hash, output, { preparedMedia, gaps: { missingRecordings: [], shotKeys: ['first'] } });
+    await store.retainRejected(operationId, hash, output, { preparedMedia, gaps: { missingRecordings: [], pendingMouthAnalysis: [18], shotKeys: ['first'] } });
     const reopened = await createProductionRecoveryStore(root).episodeCompile.read(operationId);
     expect(reopened?.rejected?.preparedMedia).toEqual(preparedMedia);
+    expect(reopened?.rejected?.gaps.pendingMouthAnalysis).toEqual([18]);
     const longId = randomUUID();
     await store.reserve({ version: 1, operationId: longId, hash, destination: output, kind: 'compile' });
     const shotKeys = Array.from({ length: 31 }, (_, i) => ('s' + i).padEnd(64, 'a'));
