@@ -427,9 +427,9 @@ export class ExportPreparationService {
 
   /** Only Main may turn an approved, unused native file choice into a
    * directory/prefix for independent actor jobs. Capture the live revision. */
-  async consumeActorBatchSelection(selectionId: string, revision: number) {
+  async consumeActorBatchSelection(selectionId: string, revision: number, format: 'webm' | 'gif' = 'webm') {
     const selection = this.selection;
-    if (!selection || selection.selectionId !== selectionId || selection.videoFormat !== 'webm' || selection.pngSequence ||
+    if (!selection || selection.selectionId !== selectionId || selection.videoFormat !== format || selection.pngSequence ||
         selection.targetIdentity || selection.overwriteApproved || this.activePreparation || this.activeExportSnapshots.size) throw new Error('OUTPUT_TARGET_CHANGED');
     const snapshot = this.currentProject(selection.projectRoot, 'owned');
     if (!snapshot || snapshot.openInstanceId !== selection.openInstanceId || snapshot.project.id !== selection.projectId ||
@@ -826,7 +826,8 @@ export class ExportPreparationService {
 
     try {
       const actor = request.actorDelivery ? projectActorDelivery(sourceProject, request.actorDelivery) : undefined;
-      if (actor && (request.composition || selection.pngSequence || selection.videoFormat !== 'webm')) throw new Error('角色透明交付仅支持 WebM。');
+      if (actor && (request.composition || selection.pngSequence || (selection.videoFormat !== 'webm' && selection.videoFormat !== 'gif'))) throw new Error('角色透明交付仅支持 WebM 或 GIF。');
+      if (actor && selection.videoFormat === 'gif' && actor.selection.audio) throw new Error('角色 GIF 不支持音轨。');
       const projection = request.composition ? projectCompositionExport(sourceProject, request.composition) : undefined;
       const wanted = actor?.scope ?? projection?.scope ?? request.scope;
       const presentation = wanted?.kind === 'sequence' && wanted.profileId

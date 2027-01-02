@@ -283,12 +283,15 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
   if (actorBatch) {
     const actorDurationMs = project.shots.find(row => row.id === actorBatch.shotId)?.durationMs ?? 0;
     const actorEndFrame = exportFrameIndexAtOrAfter(actorDurationMs, project.fps);
+    const webm = actorBatch.formats?.includes('webm') ?? true;
+    const gif = actorBatch.formats?.includes('gif') ?? false;
     const config = actorPreview ? actorOutput(freeOutput, project, actorPreview.selection) : undefined;
     const patch = (value: Partial<ActorDeliveryBatch>) => { setActorBatch({ ...actorBatch, ...value }); setActorProblem(''); };
     const submit = () => {
       if (!actorReview || actorReview.problems.length || !config) return;
       try {
-        onExport({ ...preferences, format: 'webm' }, undefined, { kind: 'shot', shotId: actorBatch.shotId }, config, { actorBatch });
+        onExport({ ...preferences, format: webm ? 'webm' : 'gif' }, undefined, { kind: 'shot', shotId: actorBatch.shotId },
+          { ...config, audio: webm && actorBatch.audio }, { actorBatch });
       } catch (error) { setActorProblem(error instanceof Error ? error.message : String(error)); }
     };
     return <dialog ref={dialog} className="export-options-dialog" aria-labelledby="export-options-title" onCancel={event => { event.preventDefault(); onCancel(); }}>
@@ -300,7 +303,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
               project={actorPreview.project} projectRoot={projectRoot} shotId={actorPreview.shotId}
               embedded surfaceActive initialRange="project" initialTimeMs={actorPreview.scope.startMs}
               previewClip={actorPreview.scope} previewGeometry={{ ...config, fit: actorBatch.crop ? 'crop' : 'fit', actorCrop: actorBatch.crop }}
-              autoCameraEnabled={false} suppressAudio={!actorBatch.audio} dialogueSilence={dialogueSilence} onAutoCameraChange={() => {}} onClose={onCancel} onHandoffReady={() => {}} />
+              autoCameraEnabled={false} suppressAudio={!webm || !actorBatch.audio} dialogueSilence={dialogueSilence} onAutoCameraChange={() => {}} onClose={onCancel} onHandoffReady={() => {}} />
               : <p>当前片段无法预览，请查看具体原因。</p>}
           </div>
           <div className="export-options-fields">
@@ -318,7 +321,19 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
               <p>{range.startMs}–{range.endMs}ms</p>
               <button type="button" disabled={actorPreviewIndex === index} onClick={() => setActorPreviewIndex(index as 0 | 1)}>回看片段</button>
             </fieldset>)}
-            <label><input type="checkbox" checked={actorBatch.audio} onChange={event => patch({ audio: event.target.checked })} />带此实例已绑定对白（不带其他音效）</label>
+            <label><input type="checkbox" checked={webm} disabled={!gif}
+              onChange={event => patch({ formats: event.target.checked ? ['webm', 'gif'] : ['gif'] })} />透明 WebM</label>
+            <label><input type="checkbox" checked={gif} disabled={!webm || project.fps > 30}
+              onChange={event => patch({ formats: event.target.checked ? ['webm', 'gif'] : ['webm'] })} />GIF（无声，最高 30 fps）</label>
+            {gif && <>
+              <label><input type="checkbox" checked={actorBatch.gifLoop ?? true}
+                onChange={event => patch({ gifLoop: event.target.checked })} />循环播放 GIF</label>
+              <label>GIF 画质<select value={actorBatch.gifQuality ?? 'standard'}
+                onChange={event => patch({ gifQuality: event.target.value as ActorDeliveryBatch['gifQuality'] })}>
+                <option value="compact">小文件</option><option value="standard">标准</option><option value="high">高画质</option>
+              </select></label>
+            </>}
+            <label><input type="checkbox" disabled={!webm} checked={webm && actorBatch.audio} onChange={event => patch({ audio: event.target.checked })} />带此实例已绑定对白（不带其他音效）</label>
             <label><input type="checkbox" checked={actorBatch.subtitle} onChange={event => patch({ subtitle: event.target.checked })} />带此实例字幕</label>
             <label><input type="checkbox" checked={Boolean(actorBatch.attachedImages)} onChange={event => patch({ attachedImages: event.target.checked })} />带直接挂在角色上的随身图片</label>
             {actorPreview && <p>片段内关联对白 {actorPreview.dialogueCount} 条，沿原镜头时间，不重新配音。</p>}
@@ -327,7 +342,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
             {actorBatch.crop && <div className="export-options-range">{(['x', 'y', 'width', 'height'] as const).map(key => <label key={key}>{({ x: '左', y: '上', width: '宽', height: '高' })[key]}
               <input type="number" min={0} value={actorBatch.crop![key]} onChange={event => patch({ crop: { ...actorBatch.crop!, [key]: Number(event.target.value) } })} /></label>)}</div>}
             {actorPreview && <p>回拼：镜头原入点，舞台左 {actorPreview.placement.x}、上 {actorPreview.placement.y}，{actorPreview.placement.width}×{actorPreview.placement.height}，{project.fps}fps。</p>}
-            <p>选择新文件名前缀，两个 WebM 各带实例标识及源入出点；独立排队，不覆盖现有文件。</p>
+            <p>选择新文件名前缀，各片段按所选格式独立排队，不覆盖现有文件。</p>
             {actorReview?.problems.map(problem => <p key={problem} role="alert">{problem}</p>)}
             {Boolean(actorReview?.problems.length) && <p>如需保留不支持独立角色交付的画面关系，请返回常规导出。</p>}
             {actorProblem && <p role="alert">{actorProblem}</p>}

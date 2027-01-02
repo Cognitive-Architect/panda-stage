@@ -11,15 +11,18 @@ const Range = z.strictObject({ startMs: z.number().int().nonnegative(), endMs: z
   .refine(row => row.endMs > row.startMs, 'Choose a positive source interval.');
 const Selection = z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), subtitle: z.boolean(), audio: z.boolean(),
   attachedImages: z.boolean().optional(), crop: ExportObservationRegionSchema.optional() });
-export const ActorDeliverySegmentSchema = Selection.extend({ range: Range });
-export const ActorDeliveryBatchSchema = Selection.extend({ ranges: z.tuple([Range, Range]) })
+export const ActorDeliverySegmentSchema = Selection.extend({ range: Range, gifLoop: z.boolean().optional() });
+export const ActorDeliveryBatchSchema = Selection.extend({ ranges: z.tuple([Range, Range]),
+  formats: z.array(z.enum(['webm', 'gif'])).min(1).max(2).refine(rows => new Set(rows).size === rows.length).optional(),
+  gifLoop: z.boolean().optional(), gifQuality: z.enum(['compact', 'standard', 'high']).optional() })
   .refine(({ ranges: [a, b] }) => a.endMs < b.startMs || b.endMs < a.startMs, 'Choose two disjoint source intervals.');
 export type ActorDeliverySegment = z.infer<typeof ActorDeliverySegmentSchema>;
 export type ActorDeliveryBatch = z.infer<typeof ActorDeliveryBatchSchema>;
 
-export function actorSegment(batch: ActorDeliveryBatch, index: 0 | 1): ActorDeliverySegment {
-  const { ranges, ...selection } = ActorDeliveryBatchSchema.parse(batch);
-  return { ...selection, range: ranges[index] };
+export function actorSegment(batch: ActorDeliveryBatch, index: 0 | 1, format: 'webm' | 'gif' = 'webm'): ActorDeliverySegment {
+  const { ranges, shotId, layerId, subtitle, audio, crop, attachedImages, gifLoop } = ActorDeliveryBatchSchema.parse(batch);
+  return { shotId, layerId, subtitle, audio: format === 'webm' && audio, range: ranges[index],
+    ...(crop && { crop }), ...(attachedImages && { attachedImages }), ...(format === 'gif' && { gifLoop: gifLoop ?? true }) };
 }
 
 /** Read-only projection of the exact on-stage actor instance. Keep the native

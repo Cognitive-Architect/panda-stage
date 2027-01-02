@@ -44,6 +44,16 @@ it('uses the actual export options to review both disjoint actor ranges and subm
     expect(onExport.mock.calls[0]).toMatchObject([{ format: 'webm' }, undefined, { kind: 'shot', shotId: IDS.shot },
       { transparent: true, audio: false, fps: 24, width: 1920, height: 1080 },
       { actorBatch: { layerId: IDS.layerChar, ranges: [{ startMs: 0, endMs: 750 }, { startMs: 2250, endMs: 3000 }] } }]);
+    const checkbox = (label: string) => [...host.querySelectorAll<HTMLInputElement>('input[type=checkbox]')].find(el =>
+      el.parentElement?.textContent?.includes(label))!;
+    await act(() => checkbox('GIF（无声').click());
+    await act(() => button('另存两段并排队').click());
+    expect(onExport.mock.calls[1]![4].actorBatch.formats).toEqual(['webm', 'gif']);
+    await act(() => checkbox('透明 WebM').click());
+    await act(() => checkbox('循环播放 GIF').click());
+    await act(() => button('另存两段并排队').click());
+    expect(onExport.mock.calls[2]![0].format).toBe('gif');
+    expect(onExport.mock.calls[2]![4].actorBatch).toMatchObject({ formats: ['gif'], gifLoop: false });
     expect(JSON.stringify(project)).toBe(original);
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
