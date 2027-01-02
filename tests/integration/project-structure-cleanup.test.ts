@@ -121,6 +121,21 @@ it('recognizes upgrade and episode receipts and reclaims only witnessed orphans 
     await writeFile(receipt, '{}');
     await expect(run(true)).rejects.toThrow('回执');
     await writeFile(receipt, JSON.stringify({ projectId: project.id, hash: 'd'.repeat(64), shots: [], actors: [] }));
+    // Even two upgrades of the same source have distinct destination proofs.
+    const other = await upgrade.upgradeProject({ editor: { revision: 1, openInstanceId: 1 },
+      projectRoot: legacy, projectName: '另一个新版', upgradeSourceVersion: trial.upgradeSourceVersion!, project: trial.project,
+    });
+    const marker = path.join(root, '.upgrade-source');
+    const own = await readFile(marker);
+    const foreign = await readFile(path.join(other.document.projectRoot, '.upgrade-source'));
+    expect(foreign).not.toEqual(own);
+    await writeFile(marker, foreign);
+    await expect(run(true)).rejects.toThrow('升级回执');
+    await writeFile(marker, own);
+    await expect(cleanClosedStructures(service, root, project.id, () => true, async () => {
+      await writeFile(marker, foreign); return true;
+    })).rejects.toThrow('升级回执');
+    await writeFile(marker, own);
     const snapshots: string[] = [];
     await cleanClosedStructures(service, root, project.id, () => true, async (_, snapshot) => {
       snapshots.push(snapshot); return false;

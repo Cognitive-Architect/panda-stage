@@ -50,6 +50,7 @@ import { resolveProjectAssetPath } from './project-asset-path';
 import type { RecoveryProtectedCopyRequest } from '../../shared/recovery-api';
 import type { DesktopProjectHandoffWorkbenchRequest } from '../../shared/desktop-automation-api';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { recordUpgradeReceipt } from './project-structure-cleanup';
 import { encodeProjectFile, hasStructureFiles, hydrateProjectFile } from './project-structure-files';
 import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 import { claimLocalProfileLease } from './local-profile-lease';
@@ -601,6 +602,7 @@ export class ProjectService {
             await handle.writeFile(proof); await handle.sync();
           } finally { await handle.close(); }
           ledger.finalizeDocument(receipt, proof);
+          await recordUpgradeReceipt(receipt, project.id, proof, assertTarget!);
         },
       }).catch(error => {
         if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof Error) throw error.cause;

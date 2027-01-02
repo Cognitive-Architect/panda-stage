@@ -28,7 +28,7 @@ function proof(file: string, id: string, version: string) {
   const key = createHash('sha256').update(JSON.stringify(['structure-proof-v1', id, file, version,
     identity(file), identity(directory), identity(path.dirname(directory))])).digest('hex');
   return { key, category: 'structure-proof' as const, projectId: id, authorizationScope: id,
-    deliverySpecHash: path.basename(file, '.json'), dependencyHash: key, pipelineVersion: 'structure-proof-v1' };
+    deliverySpecHash: path.basename(file) === '.upgrade-source' ? version : path.basename(file, '.json'), dependencyHash: key, pipelineVersion: 'structure-proof-v1' };
 }
 
 // Only the exclusive writer records a witness in the existing protected cache.
@@ -53,6 +53,23 @@ export async function persistStructureProofs(proofs: ReturnType<typeof proof>[])
   } catch { /* Unverified structures will simply be retained on restart. */ }
 }
 
+// Keep the original 64-byte upgrade marker compatible. Bind its expected
+// content to the project, physical destination and file in the existing cache.
+export async function recordUpgradeReceipt(file: string, id: string, expected: string, check: () => void) {
+  const descriptor = recordCreatedStructure(file, id, expected, check, pinOwnedDirectory(path.dirname(file)));
+  if (descriptor) await persistStructureProofs([descriptor]);
+}
+
+async function verifiedProof(file: string, id: string, version: string) {
+  const source = store;
+  if (!source?.protection.isEncryptionAvailable()) return false;
+  const descriptor = proof(file, id, version);
+  const entry = await source.cache.get(descriptor);
+  if (!entry.hit || entry.bytes.length > 4096) return false;
+  const opened = await source.protection.decryptStringAsync(Buffer.from(entry.bytes));
+  return !opened.shouldReEncrypt && opened.result === descriptor.key;
+}
+
 export class CleanupBlocked extends Error {}
 const blocked = (message = '工程内容或依赖已变化，请核对后再整理。') => new CleanupBlocked(message);
 const receipts = ['.upgrade-source', 'episode-receipt.json'];
@@ -65,7 +82,16 @@ async function checkReceipts(root: string, id: string, actors: Set<string>) {
     if (!stat.isFile() || stat.nlink !== 1n) throw blocked();
     const value = (await readPortableFile(root, [name], name === '.upgrade-source' ? 64 : 32 * 1024 * 1024)).toString('utf8');
     if (name === '.upgrade-source') {
-      if (!hex.test(value)) throw blocked('升级回执异常，请先核对升级结果。');
+      const file = path.join(root, name);
+      const owner = created.get(file);
+      let verified = false;
+      if (hex.test(value)) {
+        try {
+          if (owner?.id === id && owner.version === value) { owner.check(); verified = true; }
+          else verified = await verifiedProof(file, id, value);
+        } catch { /* Missing or unverifiable ownership must retain retired files. */ }
+      }
+      if (!verified) throw blocked('升级回执无法核实，请先核对升级结果。');
     } else {
       const row = JSON.parse(value);
       const draft = actors.has(row.actor?.characterId) && hex.test(row.projectDigest) &&
@@ -139,11 +165,7 @@ export async function cleanClosedStructures(projects: ProjectService, root: stri
             const stat = lstatSync(file, { bigint: true });
             if (!stat.isFile() || stat.nlink !== 1n || !stat.ino) continue;
             const version = selectedSourceVersion(stat);
-            const descriptor = proof(file, id, version);
-            const entry = await store.cache.get(descriptor);
-            if (!entry.hit || entry.bytes.length > 4096) continue;
-            const opened = await store.protection.decryptStringAsync(Buffer.from(entry.bytes));
-            if (opened.shouldReEncrypt || opened.result !== descriptor.key) continue;
+            if (!await verifiedProof(file, id, version)) continue;
             candidates.push([file, { id, version, check: () => { checkRoot(); checkStructures(); } }]);
           } catch { /* Never infer ownership from a damaged or unavailable witness. */ }
         }
