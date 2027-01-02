@@ -21,7 +21,7 @@ import {
 
 import type { FlaImportService } from './FlaImportService';
 import type { FlaGraphicBatchFallback, FlaPartPreviewService } from './FlaPartPreviewService';
-import { ActorPosePreviewRequired, FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitService';
+import { ActorPosePreviewRequired, FlaGraphicInstanceCommitService, type FrameFallbacks } from './FlaGraphicInstanceCommitService';
 import { ProjectService } from './ProjectService';
 import { pinSavedFlaImageAsset, savedFlaImagePinsAreLocal, savedFlaImagePinsStillCurrent, type FlaSavedImagePin } from './fla-commit-primitives';
 import { HashService } from './HashService';
@@ -133,7 +133,7 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
   const sampled: string[] = [];
   const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0, rasterizedFrames: 0,
     frameSvgBytes: 0, frames: { structure: 0, 'local-fallback': 0, cropped: 0 },
-    writtenFallbacks: {} as Record<string, number> };
+    writtenFallbacks: {} as Record<string, number>, frameFallbacks: {} as FrameFallbacks };
   const candidates: { alias: string; animationId: string; rank: number; artwork: Pick<FlaGraphicBatchFallback, 'sourceRef' | 'vector'>[] }[] = [];
   const originalFaces = new Set<string>();
   try {
@@ -190,6 +190,11 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
         drawing.frameSvgBytes += response.frameSvgBytes;
         for (const [reason, count] of Object.entries(response.writtenFallbacks))
           drawing.writtenFallbacks[reason] = (drawing.writtenFallbacks[reason] ?? 0) + count;
+        for (const [reason, entry] of Object.entries(response.frameFallbacks)) {
+          const total = drawing.frameFallbacks[reason] ??= { frames: 0, bytes: 0 };
+          total.frames += entry.frames;
+          total.bytes += entry.bytes;
+        }
         sample('pose');
         project = response.project;
         graphicActions.push({ name: alias, animationId: response.animationId });
@@ -291,7 +296,7 @@ export interface EpisodeCastReceipt {
   readonly inspection?: { parser: string; symbolCount: number; recovered: boolean; fallback: boolean };
   readonly windowRequests?: { parser: number; snapshot?: number };
   readonly drawing?: { frames?: Record<'structure' | 'local-fallback' | 'cropped', number>;
-    writtenFallbacks?: Record<string, number>; frameSvgBytes?: number; vectors: number; svgFallbacks: number; reused: number; editableParts: number; rasterizedFrames?: number };
+    frameFallbacks?: FrameFallbacks; writtenFallbacks?: Record<string, number>; frameSvgBytes?: number; vectors: number; svgFallbacks: number; reused: number; editableParts: number; rasterizedFrames?: number };
   readonly missingFaceParts?: readonly string[];
   readonly endRssBytes?: number;
   readonly sampledPeakRssBytes?: number;

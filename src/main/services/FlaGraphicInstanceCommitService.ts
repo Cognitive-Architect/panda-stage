@@ -102,7 +102,7 @@ export interface FlaGraphicInstanceCommitServiceOptions {
 }
 
 type StagedPose = { staged: true; project: Project; animationId: string; frameSvgBytes: number;
-  writtenFallbacks: Record<string, number> };
+  writtenFallbacks: Record<string, number>; frameFallbacks: FrameFallbacks };
 
 interface PendingFrameFile {
   readonly temporaryFileName: string;
@@ -112,31 +112,33 @@ interface PendingFrameFile {
 
 // Only a fresh actor draft may drop redundant frame media. A missing mask,
 // missing artwork, or frame-space crop keeps its existing compatibility path.
-type ActorDrawMode = 'structure' | 'local-fallback' | 'cropped';
+type ActorDrawMode = 'structure' | 'local-fallback' | 'missing-mask' | 'missing-bitmap' |
+  'non-isolated' | 'unresolved-symbol' | 'missing-structure';
+export type FrameFallbacks = Record<string, { frames: number; bytes: number }>;
 function actorDrawModes(structure: FlaGraphicStructure, vectors: ReadonlySet<string>,
   isolated: ReadonlyMap<string, string>, bitmaps: ReadonlyMap<string, string>) {
   const resolved = new Map<string, ActorDrawMode>();
   const classify = (nodes: readonly FlaGraphicStructureNode[]): ActorDrawMode => {
     let mode: ActorDrawMode = 'structure';
     for (const node of nodes) {
-      if (node.clipPaths?.some(clip => !clip.shapes.length || clip.shapes.some(shape => !shape.pathData?.length))) return 'cropped';
+      if (node.clipPaths?.some(clip => !clip.shapes.length || clip.shapes.some(shape => !shape.pathData?.length))) return 'missing-mask';
       if (node.type === 'opaque') {
         if (node.fallbackScope !== 'subtree' || !node.fallbackViewBox ||
             node.fallbackViewBox.width <= 0 || node.fallbackViewBox.height <= 0 ||
-            !node.sourceRef || !isolated.has(node.sourceRef)) return 'cropped';
+            !node.sourceRef || !isolated.has(node.sourceRef)) return 'non-isolated';
         if (!vectors.has(node.sourceRef)) mode = 'local-fallback';
       } else if (node.type === 'bitmap') {
-        if (!bitmaps.has(node.bitmapRef)) return 'cropped';
+        if (!bitmaps.has(node.bitmapRef)) return 'missing-bitmap';
       } else {
         const key = node.type === 'symbol' && node.nestedDefinitionId;
         let child = key ? resolved.get(key) : undefined;
         if (!child) {
-          if (key) resolved.set(key, 'cropped');
+          if (key) resolved.set(key, 'unresolved-symbol');
           const children = key ? structure.symbolDefinitions?.[key]?.children : node.children;
-          child = children ? classify(children) : 'cropped';
+          child = children ? classify(children) : 'unresolved-symbol';
           if (key) resolved.set(key, child);
         }
-        if (child === 'cropped') return child;
+        if (child !== 'structure' && child !== 'local-fallback') return child;
         if (child === 'local-fallback') mode = child;
       }
     }
@@ -148,9 +150,10 @@ function actorDrawModes(structure: FlaGraphicStructure, vectors: ReadonlySet<str
     modes.set(frame.ordinal, classify(frame.layers.flatMap(layer => layer.nodes)));
   }
   // Shared definitions bind frame-space crops to the original first frame.
-  if ([...resolved.values()].includes('cropped')) modes.set(0, 'cropped');
+  const shared = [...resolved.values()].find(mode => mode !== 'structure' && mode !== 'local-fallback');
+  if (shared && (modes.get(0) === 'structure' || modes.get(0) === 'local-fallback')) modes.set(0, shared);
   for (const frame of structure.frames) if (frame.holdFromOrdinal !== undefined)
-    modes.set(frame.ordinal, modes.get(frame.holdFromOrdinal) ?? 'cropped');
+    modes.set(frame.ordinal, modes.get(frame.holdFromOrdinal) ?? 'missing-structure');
   return modes;
 }
 
@@ -326,7 +329,8 @@ function buildGraphicDefinition(
       ordinal: index,
       sourceFrameIndex: frame.sourceFrameIndex,
       ...(assetIds[index] && { assetId: assetIds[index], sha256: frame.sha256 }),
-      ...(modes && { drawMode: modes.get(frame.ordinal) ?? 'cropped' }),
+      ...(modes && { drawMode: modes.get(frame.ordinal) === 'structure' ? 'structure' :
+        modes.get(frame.ordinal) === 'local-fallback' ? 'local-fallback' : 'cropped' }),
       sourceViewport: frame.sourceViewport,
       offset: {
         x: frame.sourceViewport.x - anchor.x,
@@ -844,6 +848,7 @@ export class FlaGraphicInstanceCommitService {
       const isolatedAssetMap = new Map<string, string>();
       const newBitmapAssets: ImageAsset[] = [];
       const writtenFallbacks: Record<string, number> = {};
+      const frameFallbacks: FrameFallbacks = {};
       let frameSvgBytes = 0;
       const occupiedNames = collectFlaAssetFileNameIndex(current.project);
       const sourceStem = stripFlaExtension(path.basename(batch.source.basename), 'fla-graphic');
@@ -933,8 +938,8 @@ export class FlaGraphicInstanceCommitService {
             isolatedAssetMap, bitmapAssetMap) : undefined;
       if (!reused) {
         for (const frame of batch.frames) {
-          const mode = modes?.get(frame.ordinal);
-          if (mode && mode !== 'cropped') continue;
+          const mode = modes?.get(frame.ordinal) ?? 'missing-structure';
+          if (mode === 'structure' || mode === 'local-fallback') continue;
           frameSvgBytes += frame.byteLength;
           const preferred = sanitizeAssetFileName(
             `${sourceStem}-${batch.target.renderTargetId.slice(-12)}-frame${String(frame.ordinal).padStart(4, '0')}`.slice(0, 120),
@@ -976,6 +981,11 @@ export class FlaGraphicInstanceCommitService {
           });
           assets.push(asset);
           frameIds[frame.ordinal] = asset.id;
+          if (draft) {
+            const entry = frameFallbacks[mode] ??= { frames: 0, bytes: 0 };
+            entry.frames++;
+            entry.bytes += bytes.byteLength;
+          }
         }
       }
       let definition = reused ?? buildGraphicDefinition(
@@ -1051,7 +1061,7 @@ export class FlaGraphicInstanceCommitService {
       };
       if (draft) {
         this.assertCurrentPlan(request);
-        return { staged: true, project: updated, animationId: definition.id, frameSvgBytes, writtenFallbacks };
+        return { staged: true, project: updated, animationId: definition.id, frameSvgBytes, writtenFallbacks, frameFallbacks };
       }
       const baseProject = ProjectSchema.parse(updated);
       const playback = instancePlayback(batch);

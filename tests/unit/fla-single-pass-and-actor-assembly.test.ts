@@ -479,6 +479,33 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         expect(error.preview).toMatchObject({ symbol: 'pose', frameIndex: 1, frameCount: 60,
           sourceSha256: inspected.ir.source.sha256 });
         expect((await service.openReadOnly(doc.projectRoot)).project.animations).toHaveLength(0);
+        // Inject three independent fallback causes at the tail of the real
+        // batch. A held cell must also retain its own frame asset.
+        const frames = tree.frames.map(frame => {
+          if (frame.ordinal < 56) return frame;
+          if (frame.ordinal === 57) return { ...frame, holdFromOrdinal: 56, layers: [] };
+          const layer = frame.layers[0]!;
+          const { id, drawOrder, localTransform } = layer.nodes[0]!;
+          const node = frame.ordinal === 58
+            ? { id, drawOrder, localTransform, type: 'bitmap' as const, bitmapRef: 'missing.png' }
+            : { id, drawOrder, localTransform, type: 'opaque' as const, opaqueKind: 'shape' as const,
+              ...(frame.ordinal === 56 && { clipPaths: [{ shapes: [] }] }) };
+          return { ...frame, layers: [{ ...layer, nodes: [node] }] };
+        });
+        vi.mocked(part.buildGraphicDefinitionFrameBatch).mockResolvedValueOnce({ ok: true,
+          batch: { ...result.batch, structure: { ...tree, frames } } });
+        const staged = await service.transact(doc.projectRoot, transaction => commit.stageActorPose(
+          transaction, doc.project, { sessionId, planId: preview.planId, generation: 1,
+            poseIdentity: preview.poseIdentity, unitId }, {}));
+        const bytes = (i: number) => Buffer.byteLength(result.batch.frames[i]!.svg);
+        expect(staged.frameFallbacks).toEqual({
+          'missing-mask': { frames: 2, bytes: bytes(56) + bytes(57) },
+          'missing-bitmap': { frames: 1, bytes: bytes(58) },
+          'non-isolated': { frames: 1, bytes: bytes(59) },
+        });
+        expect(staged.frameSvgBytes).toBe(bytes(56) + bytes(57) + bytes(58) + bytes(59));
+        for (const frame of staged.project.animations[0]!.frames.slice(56))
+          expect(frame).toMatchObject({ drawMode: 'cropped', assetId: expect.any(String) });
         flaImportService.releaseSession(sessionId);
         const fresh = await flaImportService.inspectSource(sourcePath, crypto.randomUUID(), undefined, undefined, undefined,
           { singlePassStructure: true, actorSymbols: ['pose'] });
