@@ -1,5 +1,6 @@
 import { openForEditor, openRecentForEditor } from '../window-contracts';
 import { resolveEditorialStory, type StoryLocation } from '../../domain/selectors/editorialStoryLocator';
+import { areJsonValuesEqual } from '../../shared/json-value-equality';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import { projectActorDelivery } from '../../shared/actor-delivery';
 import { resolveSavedSeriesScene, type SavedSeriesScene } from '../../shared/series-saved-scene';
@@ -192,6 +193,7 @@ import {
 } from './projectCreateFlow';
 import {
   PROJECT_TEMPLATE_EXTENSION,
+  type ProjectDocument,
   type ProjectTemplateSummary,
 } from '../../shared/project-api';
 import { projectOpenErrorMessage } from './projectOpenFlow';
@@ -851,7 +853,7 @@ export class EditorShellSession {
   }
 
   async protectBeforeReopen(snapshot: EditorProjectSnapshot, openInstanceId: number,
-    saveCopy: typeof window.pandaStage.project.saveCopy): Promise<string> {
+    saveCopy: typeof window.pandaStage.project.saveCopy): Promise<ProjectDocument> {
     const check = () => {
       this.store.assertProjectOperationIdle();
       this.store.assertSnapshotCurrent({ snapshot, projectInstanceId: openInstanceId,
@@ -869,7 +871,13 @@ export class EditorShellSession {
       projectName: '冲突保留稿-' + crypto.randomUUID() });
     if (!result.ok) throw Error(result.error.message);
     check();
-    return result.value.projectRoot;
+    return result.value;
+  }
+
+  async verifyProtectedCopy(copy: ProjectDocument, read: typeof window.pandaStage.recentProjects.open): Promise<boolean> {
+    const result = await read({ projectRoot: copy.projectRoot, expectedProjectId: copy.project.id, mode: 'read-only' });
+    return result.ok && result.document.projectRoot === copy.projectRoot &&
+      areJsonValuesEqual(result.document.project, copy.project);
   }
 
   async saveCurrentProject(): Promise<EditorProjectSaveResult> {
@@ -1467,7 +1475,7 @@ export function EditorShell(): React.JSX.Element {
   );
   const latestSave = useRef(0);
   const [conflictInstance, setConflictInstance] = useState<number | null>(null);
-  const [protectedCopy, setProtectedCopy] = useState<EditorProjectSnapshot | null>(null);
+  const [protectedCopy, setProtectedCopy] = useState<{ snapshot: EditorProjectSnapshot; copy: ProjectDocument } | null>(null);
   const [saveActivity, setSaveActivity] = useState<{
     phase: 'idle' | 'saving' | 'failed';
     revision: number | null;
@@ -2977,7 +2985,7 @@ export function EditorShell(): React.JSX.Element {
           if (response.value.upgradeRecentFailed)
             setStatus(`新版已保存至 ${response.value.projectRoot}。最近项目列表更新失败，可直接打开该目录。`);
         } else {
-          if (conflictInstance === openInstanceId) setProtectedCopy(current);
+          if (conflictInstance === openInstanceId) setProtectedCopy({ snapshot: current, copy: response.value });
           setStatus(`已保存工程副本“${response.value.project.name}”。`);
         }
         return;
@@ -4483,8 +4491,9 @@ export function EditorShell(): React.JSX.Element {
   const reopenProtectedDisk = async () => {
     const captured = editorProjectStore.getSnapshot();
     if (!captured || conflictInstance === null || conflictInstance !== editorProjectStore.getProjectInstanceId()) return;
-    if (!await askGraphic({ title: '重新打开磁盘稿？', description: captured === protectedCopy
-      ? '当前修改已另存为工程副本。重开后显示磁盘上的版本，不会合并或覆盖任一稿。'
+    const prior = protectedCopy?.snapshot === captured ? protectedCopy.copy : undefined;
+    if (!await askGraphic({ title: '重新打开磁盘稿？', description: prior
+      ? '先核对当前修改的工程副本，再打开磁盘稿。不会合并或覆盖任一稿。'
       : '先将最新修改另存为同目录下的独立冲突保留稿，再打开磁盘稿。不会合并或覆盖任一稿。',
       confirmLabel: '重开磁盘稿', cancelLabel: '继续编辑' })) return;
     const check = () => {
@@ -4492,25 +4501,34 @@ export function EditorShell(): React.JSX.Element {
         throw Error('当前修改已变化，请重新另存副本。');
     };
     setBusy(true);
-    let copy: string | undefined;
+    let copyPath: string | undefined;
     try {
       check();
-      if (captured !== protectedCopy) {
-        copy = await session.protectBeforeReopen(captured, conflictInstance, request => window.pandaStage.project.saveCopy(request));
-        check();
-        setProtectedCopy(captured);
+      const copy = prior ?? await session.protectBeforeReopen(captured, conflictInstance, request => window.pandaStage.project.saveCopy(request));
+      check();
+      if (!prior) {
+        copyPath = copy.projectRoot;
+        setProtectedCopy({ snapshot: captured, copy });
       }
       const read = await window.pandaStage.recentProjects.open({
         projectRoot: captured.projectRoot, expectedProjectId: captured.project.id, mode: 'read-only',
       });
       if (!read.ok) throw Error(read.error.message);
       check();
+      const intact = await session.verifyProtectedCopy(copy, request => window.pandaStage.recentProjects.open(request)).catch(() => false);
+      check();
+      if (!intact) {
+        setProtectedCopy(null);
+        setStatus('无法确认工程副本，已保留当前修改。再次重开时将重新另存副本。');
+        return;
+      }
+      copyPath = copy.projectRoot;
       if (await finishCloseProject('close-without-saving', true, check)) {
         const reopened = await switchToRecentProject(captured.projectRoot, captured.project.id);
-        if (copy && reopened.status === 'opened') setStatus(`已重开磁盘稿，当前修改保存在 ${copy}。`);
+        if (reopened.status === 'opened') setStatus(`已重开磁盘稿，当前修改保存在 ${copyPath}。`);
       }
     } catch (error) {
-      setStatus((copy ? `当前修改保存在 ${copy}。` : '') + projectOpenErrorMessage(error));
+      setStatus((copyPath ? `已另存至 ${copyPath}。` : '') + projectOpenErrorMessage(error));
     } finally {
       setBusy(false);
     }

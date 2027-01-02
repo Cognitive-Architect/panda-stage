@@ -118,8 +118,19 @@ describe('EditorShell ProjectSessionController ownership', () => {
     const captured = store.getSnapshot()!;
     const instance = store.getProjectInstanceId()!;
     const projectRoot = 'D:/projects/copy.pandastage';
-    const copy = vi.fn().mockResolvedValue({ ok: true, value: { projectRoot } });
-    await expect(session.protectBeforeReopen(captured, instance, copy)).resolves.toBe(projectRoot);
+    const value = { projectRoot, project: { ...captured.project, id: crypto.randomUUID(), name: '副本' } };
+    const copy = vi.fn().mockResolvedValue({ ok: true, value });
+    const saved = await session.protectBeforeReopen(captured, instance, copy);
+    expect(saved).toBe(value);
+    // A failed reopen leaves the exact snapshot in memory, not a durable copy guarantee.
+    const read = vi.fn().mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ ok: true, document: { projectRoot, project: { ...value.project, name: '外改' } } })
+      .mockResolvedValueOnce({ ok: true, document: structuredClone(value) });
+    await expect(session.verifyProtectedCopy(saved, read)).resolves.toBe(false);
+    expect(read).toHaveBeenCalledWith({ projectRoot, expectedProjectId: value.project.id, mode: 'read-only' });
+    await expect(session.verifyProtectedCopy(saved, read)).resolves.toBe(false);
+    expect(store.getSnapshot()).toBe(captured);
+    await expect(session.verifyProtectedCopy(saved, read)).resolves.toBe(true);
     expect(copy).toHaveBeenCalledWith(expect.objectContaining({
       project: captured.project, revision: captured.revision, parentDirectory: 'D:/projects/', openInstanceId: instance,
     }));
