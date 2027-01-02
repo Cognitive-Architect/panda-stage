@@ -32,6 +32,7 @@ it('retains the nearest undo for a trial animation larger than the history budge
     }
     const { store, recovery } = await open();
     store.editProject(before => ({ ...before, animations: before.animations.map(item => ({ ...item, name: '试改' })) }));
+    store.editProject(before => ({ ...before, animations: before.animations.map(item => ({ ...item, name: '再试改' })) }));
     const trial = store.getSnapshot()!.project;
     const saved = store.getSavedProjectSnapshot()!.project;
     const trialHistory = store.history.trialHistory(trial, saved);
@@ -42,6 +43,12 @@ it('retains the nearest undo for a trial animation larger than the history budge
     const found = await restart.recovery.restore(root, candidate.recoveryFilePath, project.id);
     restart.store.restore(found.project, found.editingContext?.trialHistory);
     expect(restart.store.getSnapshot()?.dirty).toBe(true);
+    expect(restart.store.getSnapshot()?.project.animations[0]?.name).toBe('再试改');
+    expect(restart.store.undo()).toBe(true);
+    expect(restart.store.getSnapshot()?.project.animations[0]?.name).toBe('试改');
+    expect(restart.store.redo()).toBe(true);
+    expect(restart.store.getSnapshot()?.project.animations[0]?.name).toBe('再试改');
+    expect(restart.store.undo()).toBe(true);
     expect(restart.store.undo()).toBe(true);
     expect(restart.store.getSnapshot()?.project.animations[0]?.name).toBe(graphic.name);
     expect(restart.store.redo()).toBe(true);

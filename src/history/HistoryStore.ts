@@ -62,6 +62,20 @@ export class HistoryStore {
         // Large sequences usually change one item, not the whole array. Preserve
         // its exact order and unaffected siblings without serializing them again.
         const values = changed.map(key => {
+          // Renames may touch a graphic larger than the entire history budget.
+          // Pin the ordered identities and preimage; never drop a simultaneous
+          // structural edit to make the step fit.
+          if (key === 'animations' && current.animations.length === next.animations.length) {
+            const names: [number, string, string, string][] = [];
+            const namesOnly = current.animations.every((animation, index) => {
+              const target = next.animations[index]!;
+              if (animation === target) return true;
+              if (!sameSerializedValue({ ...animation, name: target.name }, target)) return false;
+              if (animation.name !== target.name) names.push([index, animation.id, animation.name, target.name]);
+              return true;
+            });
+            if (namesOnly) return [key, 'names', names];
+          }
           const from = current[key as keyof Project], to = next[key as keyof Project];
           if (!Array.isArray(from) || !Array.isArray(to)) return to === undefined ? [key] : [key, to];
           let first = 0, last = 0;
@@ -116,7 +130,22 @@ export class HistoryStore {
             if (!Array.isArray(value) || ![1, 2, 3, 4].includes(value.length) || typeof value[0] !== 'string' ||
                 !Object.hasOwn(ProjectSchema.shape, value[0])) throw Error();
             if (value.length === 1) delete draft[value[0] as keyof Project];
-            else if (value.length === 3) {
+            else if (value.length === 3 && value[0] === 'animations' && value[1] === 'names') {
+              if (!Array.isArray(value[2]) || !value[2].length) throw Error();
+              const animations = draft.animations.slice();
+              let last = -1;
+              for (const rename of value[2]) {
+                if (!Array.isArray(rename) || rename.length !== 4) throw Error();
+                const [index, id, from, to] = rename;
+                if (!Number.isInteger(index) || index <= last || index >= animations.length ||
+                    typeof to !== 'string' || from === to) throw Error();
+                const animation = animations[index]!;
+                if (animation.id !== id || animation.name !== from) throw Error();
+                animations[index] = { ...animation, name: to };
+                last = index;
+              }
+              draft.animations = animations;
+            } else if (value.length === 3) {
               if (value[1] !== 'saved' || value[2] !== true || !saved ||
                   saved.id !== project.id || saved.createdAt !== project.createdAt) throw Error();
               const key = value[0] as keyof Project;
