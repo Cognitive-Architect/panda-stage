@@ -618,7 +618,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
     editorProjectStore.assertProjectOperationIdle();
     if (command.name === 'episode.retake') {
       if (command.auditionDialogueId && command.mode !== 'plan') return fail('INVALID_REQUEST', '试听只支持预演模式。');
-      if (command.mode === 'plan' && (command.inspectBatch || command.auditionDialogueId)) {
+      if (command.mode === 'plan' && (command.lines.length > 1 || command.inspectBatch || command.auditionDialogueId)) {
         const inspected = inspectRetakeEpisode(
           current.project,
           command,

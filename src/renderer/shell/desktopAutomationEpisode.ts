@@ -1,3 +1,4 @@
+import { manualClosedMouthWindows } from '../../domain/services/RetakeBatchService';
 import type { Project } from '../../domain/models/project';
 import { recordingPermission } from '../../domain/models/eventSound';
 import { isAutomaticSpeechDisabled } from '../../domain/models/speechPerformance';
@@ -36,38 +37,30 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
   const steps = new Map<string, RecordingSteps>();
-  const inspecting = command.name === 'episode.retake' && command.mode === 'plan' && (command.inspectBatch || command.auditionDialogueId);
+  const inspecting = command.name === 'episode.retake' && command.mode === 'plan' && (command.lines.length > 1 || command.inspectBatch || command.auditionDialogueId);
   const retakes = command.name === 'episode.retake'
     ? command.lines.filter(row => !command.selectedDialogueIds || command.selectedDialogueIds.includes(row.dialogueId)) : [];
-  if (command.name !== 'episode.compile') {
-    const lines = command.name === 'episode.retake' ? retakes
-      : command.name === 'dialogue.edit' ? (command.edit.kind === 'voice.bind'
+  if (command.name !== 'episode.compile' && command.name !== 'episode.retake') {
+    const lines = command.name === 'dialogue.edit' ? (command.edit.kind === 'voice.bind'
         ? [{ shotId: command.shotId, dialogueId: command.dialogueId, assetId: command.edit.source.assetId, target: undefined }] : [])
       : command.rows.flatMap(row => row.existingDialogueId && row.manualAudioAssetId
         ? [{ shotId: command.shotId, dialogueId: row.existingDialogueId, assetId: row.manualAudioAssetId, target: undefined }] : []);
-    for (const { shotId, dialogueId, assetId, target } of lines) {
+    for (const { shotId, dialogueId, assetId } of lines) {
       try {
         if (steps.has(assetId)) continue;
-        const shot = target?.kind === 'occurrence' ? occurrenceTakeSource(snapshot.project, shotId, target).span.shot
-          : snapshot.project.shots.find(s => s.id === shotId);
+        const shot = snapshot.project.shots.find(s => s.id === shotId);
         if ('recordingFit' in command && shot?.dialogues.some(d => d.id === dialogueId && d.audioClipId)) continue;
-        const line = shot?.dialogues.find(d => d.id === dialogueId);
-        const speaker = line && shot && resolveDialogueSpeakerLayer(shot, line);
-        const compareManual = command.name === 'episode.retake' && speaker && shot?.timelineEvents.some(event =>
-          event.layerId === speaker.id && (event.type === 'mouth-cue' && event.state === 'rest' ||
-            event.type === 'mouth-pose' && event.origin === 'manual'));
-        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets,
-          compareManual && !line?.speechSteps ? 'energy' : undefined);
+        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
         if (!analysis) continue;
         steps.set(assetId, await analysis);
       } catch (error) {
         // Gap fitting reports unusable rows individually and applies the selection atomically.
-        if (!inspecting && command.name !== 'dialogue.schedule.plan' && command.name !== 'dialogue.schedule.apply')
+        if (command.name !== 'dialogue.schedule.plan' && command.name !== 'dialogue.schedule.apply')
           return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '新录音分析失败。' };
       }
       if (!live()) return changed();
     }
-    if (command.name !== 'episode.retake') return live() ? run(lengths, steps) : changed();
+    return live() ? run(lengths, steps) : changed();
   }
   const sources = command.name === 'episode.retake' ? retakes : command.sheet.version === 1
     ? [...command.sheet.lines, ...(command.sheet.sounds ?? [])] : undefined;
@@ -96,6 +89,29 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
       if (!ms || ms > asset.durationMs + 1) { if (inspecting) continue; return unavailable(); }
       lengths.set(assetId, Math.min(ms, asset.durationMs));
     } catch { if (!live()) return changed(); if (!inspecting) return unavailable(); }
+  }
+  // Decode once per recording. Mouth mode and authored closures belong to each dialogue.
+  for (const { shotId, dialogueId, assetId, target } of retakes) {
+    const duration = lengths.get(assetId);
+    if (!duration) continue;
+    try {
+      const shot = target?.kind === 'occurrence' ? occurrenceTakeSource(snapshot.project, shotId, target).span.shot
+        : snapshot.project.shots.find(s => s.id === shotId);
+      const line = shot?.dialogues.find(d => d.id === dialogueId);
+      const clip = shot?.audioClips.find(c => c.id === line?.audioClipId);
+      if (!shot || !line || !clip || clip.assetId === assetId) continue;
+      const manual = manualClosedMouthWindows(snapshot.project, shot, line, clip.startMs, clip.startMs + duration);
+      const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
+      if (analysis) steps.set(dialogueId, await analysis);
+      if (!live()) return changed();
+      if (manual.length && steps.get(dialogueId)?.mode !== 'energy') {
+        const stress = await prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets, 'energy');
+        if (stress?.mode === 'energy') steps.set('stress:' + dialogueId, stress);
+      }
+    } catch (error) {
+      if (!inspecting) return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '新录音分析失败。' };
+    }
+    if (!live()) return changed();
   }
   return live() ? run(lengths, steps) : changed();
 }

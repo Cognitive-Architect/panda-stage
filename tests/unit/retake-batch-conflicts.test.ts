@@ -224,7 +224,9 @@ describe('#2753 batch retake conflict aggregation, subtitle & manual-mouth prese
       return prepareEpisodeAudio(request, request.command, () => true, (episodeAudioMs, recordingSteps) =>
         executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, preview));
     };
-    const planned = await dispatch({ mode: 'plan', inspectBatch: true, auditionDialogueId: lines[3]!.dialogueId });
+    expect(await dispatch({ mode: 'plan' })).toMatchObject({ ok: true, data: { status: 'conflicts',
+      auditionableDialogueIds: [lines[3]!.dialogueId] } });
+    const planned = await dispatch({ mode: 'plan', auditionDialogueId: lines[3]!.dialogueId });
     expect(planned).toMatchObject({ ok: true, data: { status: 'conflicts', conflicts: [
       { kind: 'corrupt-or-missing-audio' }, { kind: 'locked-speaker' }, { kind: 'manual-mouth-collision' },
     ], auditionableDialogueIds: [lines[3]!.dialogueId] } });

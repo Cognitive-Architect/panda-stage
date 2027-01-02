@@ -157,6 +157,47 @@ export class RetakeBatchConflictError extends Error {
 
 const COMPARISON_CONTEXT_PAD_MS = 200;
 
+export function manualClosedMouthWindows(project: Project, shot: Shot, line: Dialogue, clipStartMs: number, clipEndMs: number) {
+  const speaker = resolveDialogueSpeakerLayer(shot, line);
+  if (!speaker || speaker.source.kind !== 'character') return [];
+  const { characterId } = speaker.source;
+  const character = project.characters.find(c => c.id === characterId);
+  const poseSet = character?.mouthPoseSet;
+  const closedPoseIds = new Set<string>(
+    poseSet
+      ? [poseSet.restPoseId, poseSet.analyzerMapping.rest, poseSet.analyzerMapping.closed].filter(Boolean)
+      : [],
+  );
+
+  const windows: { eventId: string; eventKind: 'mouth-pose' | 'mouth-cue'; startMs: number; endMs: number }[] = [];
+  const checkWindow = (eventId: string, eventKind: 'mouth-pose' | 'mouth-cue', startMs: number, endMs: number) => {
+    if (startMs < clipEndMs && endMs > clipStartMs) windows.push({ eventId, eventKind, startMs, endMs });
+  };
+  for (const event of shot.timelineEvents) {
+    if (event.layerId !== speaker.id) continue;
+    if (event.type === 'mouth-pose' && event.origin === 'manual') {
+      if (closedPoseIds.has(event.poseId)) {
+        checkWindow(event.id, 'mouth-pose', event.startMs, event.endMs);
+      }
+    }
+  }
+
+  const mouthCues = shot.timelineEvents
+    .filter((event) => event.type === 'mouth-cue' && event.layerId === speaker.id)
+    .sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
+  for (let i = 0; i < mouthCues.length; i++) {
+    const cue = mouthCues[i]!;
+    if (cue.type !== 'mouth-cue' || cue.state !== 'rest') continue;
+    const nextCue = mouthCues[i + 1];
+    const cueEnd = nextCue ? Math.min(clipEndMs, nextCue.startMs) : clipEndMs;
+    if (cue.startMs < clipEndMs && cueEnd > clipStartMs) {
+      checkWindow(cue.id, 'mouth-cue', cue.startMs, cueEnd);
+    }
+  }
+
+  return windows;
+}
+
 /**
  * Detect ONLY real collisions between a new recording's stress/strong opening
  * and authored manual closed/rest mouth poses or cues on the speaker layer.
@@ -171,16 +212,6 @@ export function detectManualMouthCollisions(
   newSteps?: RecordingSteps,
 ): RetakeManualMouthCollision[] {
   if (!newSteps || newSteps.kind !== 'recording') return [];
-  const speaker = resolveDialogueSpeakerLayer(shot, line);
-  if (!speaker || speaker.source.kind !== 'character') return [];
-  const character = project.characters.find((c) => c.id === speaker.source.characterId);
-  const poseSet = character?.mouthPoseSet;
-  const closedPoseIds = new Set<string>(
-    poseSet
-      ? [poseSet.restPoseId, poseSet.analyzerMapping.rest, poseSet.analyzerMapping.closed].filter(Boolean)
-      : [],
-  );
-
   const collisions: RetakeManualMouthCollision[] = [];
   const checkWindow = (
     eventId: string,
@@ -220,28 +251,9 @@ export function detectManualMouthCollisions(
     });
   };
 
-  for (const event of shot.timelineEvents) {
-    if (event.layerId !== speaker.id) continue;
-    if (event.type === 'mouth-pose' && event.origin === 'manual') {
-      if (closedPoseIds.has(event.poseId)) {
-        checkWindow(event.id, 'mouth-pose', event.startMs, event.endMs);
-      }
-    }
+  for (const win of manualClosedMouthWindows(project, shot, line, clipStartMs, clipEndMs)) {
+    checkWindow(win.eventId, win.eventKind, win.startMs, win.endMs);
   }
-
-  const mouthCues = shot.timelineEvents
-    .filter((event) => event.type === 'mouth-cue' && event.layerId === speaker.id)
-    .sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
-  for (let i = 0; i < mouthCues.length; i++) {
-    const cue = mouthCues[i]!;
-    if (cue.type !== 'mouth-cue' || cue.state !== 'rest') continue;
-    const nextCue = mouthCues[i + 1];
-    const cueEnd = nextCue ? Math.min(clipEndMs, nextCue.startMs) : clipEndMs;
-    if (cue.startMs < clipEndMs && cueEnd > clipStartMs) {
-      checkWindow(cue.id, 'mouth-cue', cue.startMs, cueEnd);
-    }
-  }
-
   return collisions;
 }
 
@@ -521,7 +533,7 @@ function applyValidatedLines(
       recordingStartMs: clip.startMs,
       durationPolicy: independentSubtitle ? 'keep' : 'adjust',
       preserveClipSettings: true,
-      recordingSteps: steps?.get(assetId),
+      recordingSteps: steps?.get(dialogueId) ?? steps?.get(assetId),
     });
 
     if (headPartIds) {
@@ -615,6 +627,7 @@ export function planRetakeBatch(
 ): RetakeBatchPlan {
   input = selectedRetakeInput(input);
   const confirmedCollisionIds = new Set(input.confirmManualMouthCollisionIds ?? []);
+  const confirmedLines = new Map<string, string>();
   const allConflicts: RetakeBatchConflict[] = [];
   const lineReports: RetakeBatchLineReport[] = [];
   const seenDialogueIds = new Set<string>();
@@ -826,19 +839,26 @@ export function planRetakeBatch(
     }
 
     // Check stepped-speech missing steps if line requires recordingSteps
-    const manualClose = speaker && shot.timelineEvents.some(event => event.layerId === speaker.id &&
-      event.startMs < clipEndMs && (event.type === 'mouth-cue' && event.state === 'rest' ||
-        event.type === 'mouth-pose' && event.origin === 'manual' && event.endMs > clip.startMs));
-    if (audioOk && !speaker?.locked && (line.speechSteps || manualClose) && !steps?.get(row.assetId)) {
+    const manualClose = manualClosedMouthWindows(evalProject, shot, line, clip.startMs, clipEndMs).length > 0;
+    const performance = steps?.get(row.dialogueId) ?? steps?.get(row.assetId);
+    const stress = steps?.get('stress:' + row.dialogueId) ?? (performance?.mode === 'open-close' ? undefined : performance);
+    if (audioOk && !speaker?.locked && ((line.speechSteps && !performance) || (manualClose && !stress))) {
       pushConflict('corrupt-or-missing-audio', '阶梯对白缺少新录音口型分析结果，保留原口型和配音。');
     }
 
     // Detect ONLY real manual closed-mouth vs new stress collisions
     const manualEventIds = collectManualMouthEventIds(shot, line, clip.startMs, clipEndMs);
     const mouthCollisions = audioOk
-      ? detectManualMouthCollisions(evalProject, shot, line, clip.startMs, clipEndMs, steps?.get(row.assetId))
+      ? detectManualMouthCollisions(evalProject, shot, line, clip.startMs, clipEndMs, stress)
       : [];
-    const unresolvedMouthCollisions = mouthCollisions.filter((c) => !confirmedCollisionIds.has(c.eventId));
+    const unresolvedMouthCollisions = mouthCollisions.filter(c => {
+      if (!confirmedCollisionIds.has(c.eventId)) return true;
+      // A persistent rest cue may cover several lines. A single event confirmation
+      // cannot approve a different line as a side effect.
+      if (confirmedLines.has(c.eventId)) return true;
+      confirmedLines.set(c.eventId, row.dialogueId);
+      return false;
+    });
     for (const collision of unresolvedMouthCollisions) {
       pushConflict('manual-mouth-collision', collision.reason, 'comparison-required', {
         eventId: collision.eventId,
