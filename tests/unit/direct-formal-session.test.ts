@@ -72,3 +72,28 @@ it('moves the mouth with the shifted dialogue of only the second occurrence', as
   )).toEqual([true, false, true]);
   session.dispose();
 });
+
+it('re-evaluates both occurrences on a direct dissolve seek and paints cross-cut text last', async () => {
+  const base = buildProject();
+  const id = randomUUID(), jobId = randomUUID();
+  const project = ProjectSchema.parse({ ...base, activeEditorialSequenceId: id,
+    editorialSequences: [{ id, name: 'Direct dissolve', occurrences: [
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 1000 },
+      { id: randomUUID(), shotId: IDS.shot, sourceInMs: 0, sourceOutMs: 800,
+        transitionIn: { kind: 'dissolve', durationMs: 100 } },
+    ], subtitleCues: [{ id: randomUUID(), startMs: 0, endMs: 1300, text: 'Across' }] }],
+  });
+  const drawImage = vi.fn();
+  vi.stubGlobal('document', { createElement: () => ({ getContext: () => ({ drawImage, save() {}, restore() {} }) }) });
+  vi.stubGlobal('createImageBitmap', async () => ({ close() {} }));
+  const draw = vi.spyOn(DirectStagePainter.prototype, 'paintFrame').mockImplementation(() => {});
+  const session = new DirectFormalSession();
+  const urls = Object.fromEntries(project.assets.filter(a => a.kind === 'image').map(a => [a.id, 'data:image/png;base64,AA==']));
+  session.loadFormal({ project, jobId, cameraMode: 'static', media: [] }, urls);
+  const result = await session.tryPaintFrame({ jobId, frameIndex: 0, timeMs: 950 }, false);
+  expect(result).not.toBeNull();
+  expect(draw.mock.calls.slice(0, 2).map(call => call[1].timeMs)).toEqual([50, 950]);
+  expect(draw.mock.calls[2]?.[2]?.captions).toMatchObject([{ text: 'Across' }]);
+  expect(drawImage.mock.calls.map(call => call[0])).toEqual([draw.mock.calls[1]![0], draw.mock.calls[0]![0], draw.mock.calls[2]![0]]);
+  session.dispose();
+});
