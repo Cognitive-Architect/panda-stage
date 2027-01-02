@@ -1,11 +1,15 @@
 import {
+  FLA_STATIC_TEXT_LIMITS,
+  layoutFlaStaticText,
+  type FlaStaticTextRenderItem,
+  type FlaStaticTextBounds,
   buildCanvasFontSpec,
   splitGraphemes,
   staticTextRunBaselineOffset,
   staticTextRunFontSize,
   type FlaStaticTextLayoutResult,
   type FlaStaticTextMeasurer,
-} from '../shared/fla-static-text';
+} from './fla-static-text';
 
 type Canvas2DLike = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -72,4 +76,58 @@ export function drawCanvasStaticText(
       }
     }
   }
+}
+
+export type StaticTextTile = { bounds: FlaStaticTextBounds; dataUri: string };
+
+export function paintStaticTextTiles(staticTexts: readonly FlaStaticTextRenderItem[]) {
+  const measureCanvas = document.createElement('canvas');
+  measureCanvas.width = 1;
+  measureCanvas.height = 1;
+  const measureCtx = measureCanvas.getContext('2d');
+  if (!measureCtx) {
+    throw new Error('snapshot static text canvas 2D context is unavailable');
+  }
+
+  const measure = createCanvasStaticTextMeasurer(measureCtx);
+
+  const tiles: StaticTextTile[] = [];
+  let totalRasterPixels = 0;
+
+  for (const item of staticTexts) {
+    const layout = layoutFlaStaticText(item.descriptor, measure);
+    if (layout.truncated) {
+      throw new Error(
+        `BUDGET_EXCEEDED: Static text line count exceeds maximum ${FLA_STATIC_TEXT_LIMITS.maxLinesPerText} lines`,
+      );
+    }
+    const { x: bx, y: by, width: bw, height: bh } = layout.bounds;
+    const desiredScale = Math.min(4, Math.max(1, item.scaleHint));
+    const maxScaleX = FLA_STATIC_TEXT_LIMITS.maxRasterDimension / Math.max(1, bw);
+    const maxScaleY = FLA_STATIC_TEXT_LIMITS.maxRasterDimension / Math.max(1, bh);
+    const effectiveScale = Math.max(0.25, Math.min(desiredScale, maxScaleX, maxScaleY));
+    const pixelWidth = Math.max(1, Math.min(FLA_STATIC_TEXT_LIMITS.maxRasterDimension, Math.ceil(bw * effectiveScale)));
+    const pixelHeight = Math.max(1, Math.min(FLA_STATIC_TEXT_LIMITS.maxRasterDimension, Math.ceil(bh * effectiveScale)));
+
+    totalRasterPixels += pixelWidth * pixelHeight;
+    if (totalRasterPixels > FLA_STATIC_TEXT_LIMITS.maxTotalRasterPixels) {
+      throw new Error('BUDGET_EXCEEDED: snapshot static text raster pixel budget exceeded');
+    }
+
+    const textCanvas = document.createElement('canvas');
+    textCanvas.width = pixelWidth;
+    textCanvas.height = pixelHeight;
+    const ctx = textCanvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('snapshot static text draw context is unavailable');
+    }
+    ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+    ctx.scale(pixelWidth / bw, pixelHeight / bh);
+    ctx.translate(-bx, -by);
+    drawCanvasStaticText(ctx, layout);
+
+    const dataUri = textCanvas.toDataURL('image/png');
+    tiles.push({ bounds: layout.bounds, dataUri });
+  }
+  return tiles;
 }

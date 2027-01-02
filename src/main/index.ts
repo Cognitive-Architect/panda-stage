@@ -48,6 +48,7 @@ import { startVisualReuse } from './services/visual-reuse-startup';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
+import { createActorTextPainter } from './services/actor-static-text';
 import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
@@ -1331,7 +1332,8 @@ async function initialize(): Promise<void> {
     sourceLookup: flaSessionSourceLookup,
   });
   flaSnapshotRenderSession = flaSnapshotSession;
-  flaPartPreviewService = new FlaPartPreviewService({
+  const paintActorText = createActorTextPainter(() => mainWindow?.webContents);
+  flaPartPreviewService = new FlaPartPreviewService({ paintActorText,
     flaImportService,
     renderSession: flaSnapshotSession,
     rasterizer: flaRasterizer,
@@ -1622,11 +1624,11 @@ async function initialize(): Promise<void> {
           cancel: id => flaSnapshotWindowManager.cancel(id),
         } });
         const renderSession = new FlaStaticSnapshotRenderSession({ rasterizer, sourceLookup: sourceLookupFor(imports) });
-        const preview = new FlaPartPreviewService({ flaImportService: imports, renderSession, rasterizer, wallTimeMs: 110000 });
+        const preview = new FlaPartPreviewService({ paintActorText, flaImportService: imports, renderSession, rasterizer, wallTimeMs: 110000 });
         return { flaImportService: imports, partPreviewService: preview, rasterizer,
           close() { preview.close(); renderSession.close(); imports.close(); } };
       },
-      partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
+      partPreviewService: new FlaPartPreviewService({ paintActorText, flaImportService, renderSession: flaSnapshotSession,
         rasterizer: flaRasterizer, wallTimeMs: 110000 }),
       rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache });
     automation = startDesktopAutomation({

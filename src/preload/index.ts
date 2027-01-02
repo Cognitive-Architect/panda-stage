@@ -1,3 +1,5 @@
+import { FLA_STATIC_TEXT_LIMITS, isValidFlaStaticTextRenderItem } from '../shared/fla-static-text';
+import { paintStaticTextTiles } from '../shared/fla-static-text-canvas';
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import { declaredMimeTypeForAssetPath } from '../shared/asset-declared-mime';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
@@ -77,6 +79,18 @@ const port: WindowPort = {
     return ipcRenderer.invoke(IPC_CHANNELS.ASSET_IMPORT_DROPPED, { ...request, candidates });
   },
 };
+
+// Isolated editor canvas. No page API, file paths, or frame SVG cross this port.
+ipcRenderer.on(IPC_CHANNELS.ACTOR_STATIC_TEXT, (event, payload: unknown) => {
+  const [reply] = event.ports;
+  if (!reply) return;
+  try {
+    if (!Array.isArray(payload) || payload.length > FLA_STATIC_TEXT_LIMITS.maxTextNodesPerComposition ||
+      !payload.every(isValidFlaStaticTextRenderItem)) return;
+    reply.postMessage(paintStaticTextTiles(payload));
+  } catch { /* Main retains the snapshot fallback. */ }
+  finally { reply.close(); }
+});
 
 ipcRenderer.on(IPC_CHANNELS.ARSENAL_ANIMATED_IMAGE, (event, payload: unknown) => {
   const [replyPort] = event.ports;

@@ -6,7 +6,7 @@ import {
   type FlaRgbaTransform,
 } from '../../../shared/fla-instance-color';
 import { layoutFlaStaticText, type FlaStaticTextLayoutResult, type FlaStaticTextMeasurer } from '../../../shared/fla-static-text';
-import { createCanvasStaticTextMeasurer, drawCanvasStaticText } from '../../fla-static-text-canvas';
+import { createCanvasStaticTextMeasurer, drawCanvasStaticText } from '../../../shared/fla-static-text-canvas';
 import {
   commandsToSvgPathD,
   evaluateFlaGraphicNodeCompositePlan,

@@ -4,6 +4,7 @@ export const IPC_CHANNELS = Object.freeze({
   APP_PING: 'app:ping',
   EDITOR_MODULES_LOADED: 'app:editor-modules-loaded',
   EDITOR_SERVICES_READY: 'app:editor-services-ready',
+  ACTOR_STATIC_TEXT: 'fla:actor-static-text',
   ARSENAL_ANIMATED_IMAGE: 'arsenal:decode-animated-image',
   HIDDEN_READY: 'hidden:ready',
   EXPORT_LOAD_PROBE: 'export:load-probe',

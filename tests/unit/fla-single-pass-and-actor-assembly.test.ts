@@ -438,7 +438,14 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       return session?.sourceBytes ? { ...session, bytes: session.sourceBytes, sha256: session.ir.source.sha256,
         basename: session.ir.source.basename, media: session.ir.media } : null;
     } } });
-    const part = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession });
+    const tileBatches: number[] = [];
+    const part = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession,
+      paintActorText: async items => {
+        if (count !== 3) return undefined;
+        tileBatches.push(items.length);
+        return items.map(() => ({ bounds: { x: 0, y: 0, width: 100, height: 30 },
+          dataUri: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR/0AAAAASUVORK5CYII=' }));
+      } });
     try {
       const inspected = await flaImportService.inspectSource(sourcePath, crypto.randomUUID(), undefined, undefined, undefined,
         { singlePassStructure: true, actorSymbols: ['pose'] });
@@ -463,7 +470,8 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       if (count === 3) {
         expect(flaImportService.parserWindowRequests).toBe(0);
         expect(rasterizer.snapshotWindowRequests).toBe(snapshotRequests);
-        expect(textRequests.filter(svg => /#FF0000|#00AA00|#0000FF/iu.test(svg))).toHaveLength(2);
+        expect(tileBatches).toEqual([2, 2]);
+        expect(textRequests.filter(svg => /#FF0000|#00AA00|#0000FF/iu.test(svg))).toHaveLength(0);
         for (const frame of result.batch.frames) {
           expect(frame.svg.match(/<image id="fla-text-/gu)).toHaveLength(2);
           expect(frame.svg).not.toContain(FLA_STATIC_TEXT_PLACEHOLDER_BASE64);

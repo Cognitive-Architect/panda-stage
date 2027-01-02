@@ -51,6 +51,8 @@ import {
   projectAffinePoint,
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
+import { composeStaticText } from '../../shared/fla-static-text-composition';
+import type { StaticTextTile } from '../../shared/fla-static-text-canvas';
 import { FLA_DEFINITION_UNIT_ID, type FlaGraphicGroupEditPreview } from '../../shared/fla-graphic-instance-api';
 import {
   FLA_STATIC_TEXT_LIMITS,
@@ -1172,6 +1174,7 @@ function canImportGraphicInstanceAtScene(unit: FlaPartPreviewUnit, sceneIndex: n
 }
 
 export interface FlaPartPreviewServiceOptions {
+  readonly paintActorText?: (items: readonly FlaStaticTextRenderItem[]) => Promise<StaticTextTile[] | undefined>;
   readonly flaImportService: FlaImportService;
   readonly renderSession: FlaStaticSnapshotRenderSession;
   readonly rasterizer: FlaStaticSnapshotRasterizer;
@@ -1703,6 +1706,7 @@ interface HeldPartPreviewResult {
 export class FlaPartPreviewService {
   private readonly flaImportService: FlaImportService;
   private readonly renderSession: FlaStaticSnapshotRenderSession;
+  private readonly paintActorText: FlaPartPreviewServiceOptions['paintActorText'];
   private readonly rasterizer: FlaStaticSnapshotRasterizer;
   private readonly now: () => Date;
   private readonly wallTimeMs: number;
@@ -1717,6 +1721,7 @@ export class FlaPartPreviewService {
     this.flaImportService = options.flaImportService;
     this.renderSession = options.renderSession;
     this.rasterizer = options.rasterizer;
+    this.paintActorText = options.paintActorText;
     this.now = options.now ?? (() => new Date());
     this.wallTimeMs = options.wallTimeMs ?? FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs;
   }
@@ -2236,16 +2241,26 @@ export class FlaPartPreviewService {
                 const index = ids.get(id);
                 return index === undefined ? tag : '<image id="' + id + '"' + images[index];
               }) };
-          } else resolvedRaster = await this.rasterizer.rasterize({
-            requestId: crypto.randomUUID(),
-            svg: rendered.svg,
-            width: rendered.width,
-            height: rendered.height,
-            pixelCount: rendered.pixelCount,
-            staticTexts: rendered.staticTexts,
-            ...(rendered.graphicFraming ? { graphicFraming: rendered.graphicFraming } : {}),
-            returnResolvedSvg: true,
-          });
+          } else {
+            // The same Chromium canvas metrics as snapshot rendering, without sending
+            // or decoding a full frame. Explicit font faces and special runs stay on fallback.
+            const ordinary = key && texts.every(item => item.descriptor.runs.every(run =>
+              !run.face && !run.rotation && (!run.characterPosition || run.characterPosition === 'normal')));
+            const tiles = ordinary ? await this.paintActorText?.(texts).catch(() => undefined) : undefined;
+            const local = tiles && composeStaticText(rendered.svg, texts, tiles, framing);
+            resolvedRaster = local ? { resolvedSvg: local.svg, width: local.width ?? rendered.width,
+              height: local.height ?? rendered.height, sourceViewport: local.sourceViewport }
+              : await this.rasterizer.rasterize({
+                requestId: crypto.randomUUID(),
+                svg: rendered.svg,
+                width: rendered.width,
+                height: rendered.height,
+                pixelCount: rendered.pixelCount,
+                staticTexts: rendered.staticTexts,
+                ...(rendered.graphicFraming ? { graphicFraming: rendered.graphicFraming } : {}),
+                returnResolvedSvg: true,
+              });
+          }
         } catch (error) {
           return {
             ok: false,
