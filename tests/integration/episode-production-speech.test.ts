@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } fr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
-import { expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CharacterService } from '../../src/domain';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
@@ -36,7 +36,12 @@ function wave(ordinal: number) {
   return bytes;
 }
 
-async function productionScenario(mode: 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged') {
+type Scenario = 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged';
+/** The durable fixture is established in the normal beforeEach hook; its
+ * operation and continuation retain separate normal test/hook deadlines.
+ * Returning the generator after the test waits through the actual owner
+ * cleanup before any following test can install a new mock. */
+async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, void> {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-episode-speech-')));
   const sources = path.join(directory, 'sources'), output = path.join(directory, 'output');
   await mkdir(sources); await mkdir(output);
@@ -142,6 +147,7 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'media-conflict
     const submit = () => connection!.run('episode.produce', { operationId, sessionId: connection!.sessionId,
       action: { kind: 'submit', parentDirectory: output, sheet } });
     const status = () => connection!.run('episode.produce', { operationId, sessionId: connection!.sessionId, action: { kind: 'status' } });
+    yield;
     await submit();
     await vi.waitFor(async () => expect((await status()).data.status).not.toBe('running'), { timeout: 6000 });
     expect((await status()).data, JSON.stringify((await status()).data)).toMatchObject({ status: 'completed', shotCount: 7 });
@@ -313,6 +319,7 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'media-conflict
     // The saved approved local copy remains part of the partial project.
     const movedOnlyA = path.join(sources, 'moved-onlyA.png');
     await rename(onlyA, movedOnlyA);
+    yield;
     if (mode === 'partial') {
       await shelf.setAgentAccess(sources, { level: 3 });
       await submitRetry();
@@ -378,13 +385,16 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'media-conflict
     const repeat = () => damaged({ kind: 'submit', parentDirectory: output, sheet: { ...retrySheet, name: '草稿缺件' } });
     failSecond = true;
     await repeat();
-    await vi.waitFor(async () => expect((await damaged({ kind: 'status' })).data.status).toBe('failed'));
+    await vi.waitFor(async () => expect((await damaged({ kind: 'status' })).data).toMatchObject({
+      status: 'failed', failedActors: ['b'], actorDrafts: [{ role: 'a' }], partialDraft: { shots: ['0'] },
+    }));
     const oldFolder = (await damaged({ kind: 'status' })).data.actorDrafts[0].folder;
     const stale = await new ProjectService().openReadOnly(path.join(output, oldFolder));
     const broken = path.join(stale.projectRoot, stale.project.assets[0]!.relativePath);
     await writeFile(broken, 'damaged');
     failSecond = false;
     await connection.stop(); connection = await start();
+    yield;
     await repeat();
     await vi.waitFor(async () => expect((await damaged({ kind: 'status' })).data).toMatchObject({
       status: 'failed', preservedDrafts: [{ role: 'a', folder: oldFolder }],
@@ -397,13 +407,25 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'media-conflict
     await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 });
   }
 }
-it('uses exact local speech requests once and maps their native recordings to each shot on reopened delivery',
-  () => productionScenario('baseline'));
-it('reuses only finished shots with duplicate labels, exact source versions and preserved director edits',
-  () => productionScenario('partial'));
-it('rejects a changed shared source and resumes only after its exact version returns',
-  () => productionScenario('media-conflict'));
-it('rejects changed retained animation definitions and resumes after the director restores the original',
-  () => productionScenario('animation-conflict'));
-it('preserves a damaged prior actor and refuses to silently rebind its completed shot',
-  () => productionScenario('damaged'));
+describe.each([
+  ['baseline', 'uses exact local speech requests once and maps their native recordings to each shot on reopened delivery'],
+  ['partial', 'reuses only finished shots with duplicate labels, exact source versions and preserved director edits'],
+  ['media-conflict', 'rejects a changed shared source and resumes only after its exact version returns'],
+  ['animation-conflict', 'rejects changed retained animation definitions and resumes after the director restores the original'],
+  ['damaged', 'preserves a damaged prior actor and refuses to silently rebind its completed shot'],
+] as const)('%s', (mode, title) => {
+  let scenario: AsyncGenerator<void, void, void> | undefined;
+  beforeEach(async () => {
+    scenario = productionScenario(mode);
+    expect((await scenario.next()).done).toBe(false);
+  }, 5000);
+  it(title, async () => {
+    expect((await scenario!.next()).done).toBe(true);
+  });
+  afterEach(async () => {
+    // Even a timed-out test cannot leave its socket/mock owner live for the
+    // next scenario. Async generator return waits for an in-flight next.
+    await scenario?.return();
+    scenario = undefined;
+  }, 5000);
+});

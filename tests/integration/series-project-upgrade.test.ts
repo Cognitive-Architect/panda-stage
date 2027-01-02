@@ -37,25 +37,33 @@ async function prepareEpisodes() {
   const files = originals.map(row => path.join(row.projectRoot!, 'project.json'));
   const bytes = await Promise.all(files.map(file => readFile(file)));
   const action = SeriesBatchActionSchema.parse({ batchId, kind: 'upgrade-projects', episodeIds: originals.slice(0, 3).map(row => row.episodeId) });
-  return { projects, directory, batchId, worker, originals, files, bytes, action };
-}
-
-beforeAll(async () => { fixture = await prepareEpisodes(); });
-afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
-
-it('publishes only explicitly selected episodes; resumable failures and reuse survive a restart', async () => {
-  const { projects, directory, batchId, worker, originals, files, bytes, action } = fixture;
-  expect(originals.map(row => row.state)).toEqual(Array(4).fill('completed'));
+  // Prepare a real interrupted batch. The restart case must also be able
+  // to run alone; no other test is responsible for advancing its journal.
   full = true;
   await writeFile(files[2]!, '{');
   const first = SeriesBatchReceiptSchema.parse(await worker.command(action));
-  expect(first.episodes.map(row => row.projectUpgrade?.state)).toEqual(['published', 'blocked', 'blocked', undefined]);
   full = false;
   await writeFile(files[2]!, bytes[2]!);
   const conflict = new SeriesProductionService(directory, projects, source => source === originals[2]!.projectRoot);
   const retry = await conflict.command(action);
+  return { projects, directory, batchId, originals, files, bytes, action, first, retry };
+}
+
+beforeAll(async () => { fixture = await prepareEpisodes(); });
+afterAll(async () => {
+  if (root) await rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 });
+});
+
+it('publishes only selected episodes and isolates space, corrupt-source and active-editor failures', () => {
+  const { originals, first, retry } = fixture;
+  expect(originals.map(row => row.state)).toEqual(Array(4).fill('completed'));
+  expect(first.episodes.map(row => row.projectUpgrade?.state)).toEqual(['published', 'blocked', 'blocked', undefined]);
   expect(retry.episodes.map(row => row.projectUpgrade?.state)).toEqual(['reused', 'published', 'blocked', undefined]);
   expect(retry.episodes[2]!.projectUpgrade).toMatchObject({ state: 'blocked', message: expect.stringContaining('关闭') });
+});
+
+it('reopens the interrupted batch, reuses completed upgrades and guards a later source change', async () => {
+  const { projects, directory, batchId, originals, files, bytes, action } = fixture;
   const restarted = new SeriesProductionService(directory, projects);
   const result = await restarted.command(action);
   expect(result.episodes.map(row => row.projectUpgrade?.state)).toEqual(['reused', 'reused', 'published', undefined]);
