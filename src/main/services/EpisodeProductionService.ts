@@ -276,7 +276,7 @@ async function checkEpisodeDelivery(root: string, project: PreparedActor['projec
   const uses = new Map<string, string[]>();
   const missing: string[] = [];
   for (const shot of project.shots) {
-    const closure = projectShotAssetClosure(project, shot.id);
+    const closure = projectShotAssetClosure(project, shot.id, 'delivery');
     if (!closure || closure.issueCount) missing.push('镜头“' + shot.name + '”的素材引用不完整');
     for (const id of closure?.assetIds ?? []) {
       const locations = uses.get(id) ?? [];

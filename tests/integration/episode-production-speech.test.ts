@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_CIRCLE_PATH } from '../helpers/nativeGraphicProject';
-import { CharacterService, isFlaGraphicDefinition, LayerService } from '../../src/domain';
+import { CharacterService, isFlaGraphicDefinition, LayerService, ProjectSchema } from '../../src/domain';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ActorPosePreviewRequired } from '../../src/main/services/FlaGraphicInstanceCommitService';
@@ -199,6 +199,20 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
     // Fresh owner / reconnect, same receipt and original operation: no new
     // local speech dispatch. It is an existing project, not an online recovery.
     await connection.stop(); connection = await start();
+    // A local video belongs to the delivery even though cross-project import excludes videos.
+    const relativePath = 'assets/local.mp4', videoId = randomUUID();
+    const bytes = Buffer.from('local-video-fixture');
+    await writeFile(path.join(root, relativePath), bytes);
+    const video = { id: videoId, kind: 'video', name: 'video', relativePath, mimeType: 'video/mp4',
+      sha256: createHash('sha256').update(bytes).digest('hex'), width: 32, height: 32, durationMs: 1000,
+      videoTiming: { codec: 'h264', timeBase: { numerator: 1, denominator: 24 }, startTick: 0, endTick: 24,
+        presentationTicks: Array.from({ length: 24 }, (_, i) => i), hasAudio: false } };
+    const extra = { ...project.shots[0]!.layers.find(layer => layer.source.kind === 'asset')!,
+      id: randomUUID(), name: 'Video', source: { kind: 'video', assetId: videoId, playbackMode: 'play-once' } };
+    await new ProjectService({ structureFiles: true }).save(root, ProjectSchema.parse({
+      ...project, assets: [...project.assets, video],
+      shots: project.shots.map((shot, i) => i === 0 ? { ...shot, layers: [...shot.layers, extra] } : shot),
+    }), 2);
     const crossKind = await connection.run('episode.compile', { mode: 'create', operationId, sessionId: connection.sessionId,
       action: { kind: 'submit', name: '另一份工程', parentDirectory: output, media: {}, recordings: {},
         sheet: { version: 2, source: { key: 'legacy-cross-kind', version: '1' }, operation: 'create',

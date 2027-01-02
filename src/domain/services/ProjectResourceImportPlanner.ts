@@ -603,6 +603,7 @@ function collectResourceClosure(
   selections: readonly ProjectResourceImportSelection[],
   catalogs: ResourceClosureCatalogs,
   observeAsset?: (asset: Asset) => void,
+  purpose: 'import' | 'delivery' = 'import',
 ): ProjectResourceImportClosure {
   const { assetsById, animationsById, charactersById, voiceProfilesById, subtitleStylesById, shotTemplatesById,
     shotsById, scenesById, motionPresets, actionRecipes } = catalogs;
@@ -651,7 +652,7 @@ function collectResourceClosure(
       return;
     }
     observeAsset?.(asset);
-    const unsupported = isAssetSupportedForCrossProjectImport(asset);
+    const unsupported = purpose === 'import' ? isAssetSupportedForCrossProjectImport(asset) : null;
     if (unsupported) {
       issues.push(`${ownerLabel}依赖的“${asset.name}”：${unsupported}`);
       return;
@@ -1059,6 +1060,7 @@ const shotDependencyCatalogs = new WeakMap<Project, ResourceClosureCatalogs>();
 const latestShotAssets = new WeakMap<Shot, {
   projectId: string;
   inputs: readonly (WeakRef<object> | undefined)[];
+  purpose: 'import' | 'delivery';
   closure: ShotAssetClosure;
 }>();
 
@@ -1067,7 +1069,7 @@ const latestShotAssets = new WeakMap<Shot, {
  * but not transferable assets still impact the Shot; unresolved branches are
  * disclosed as issues. This is not evidence of visible pixels.
  */
-export function projectShotAssetClosure(project: Project, shotId: string): ShotAssetClosure | undefined {
+export function projectShotAssetClosure(project: Project, shotId: string, purpose: 'import' | 'delivery' = 'import'): ShotAssetClosure | undefined {
   let catalogs = shotDependencyCatalogs.get(project);
   if (!catalogs) {
     catalogs = createResourceClosureCatalogs(project);
@@ -1078,15 +1080,16 @@ export function projectShotAssetClosure(project: Project, shotId: string): ShotA
   const sources: (object | undefined)[] = [project.assets, project.animations, project.characters,
     project.voiceProfiles, project.subtitleStyles, project.sharedScenes];
   const previous = latestShotAssets.get(shot);
-  if (previous?.projectId === project.id && previous.inputs.every((ref, index) =>
+  if (previous?.projectId === project.id && previous.purpose === purpose && previous.inputs.every((ref, index) =>
     ref ? sources[index] !== undefined && ref.deref() === sources[index] : sources[index] === undefined)) {
     return previous.closure;
   }
   const assetIds = new Set<string>();
   const result = collectResourceClosure(project, [{ kind: 'whole-shot', id: shotId }], catalogs,
-    asset => assetIds.add(asset.id));
+    asset => assetIds.add(asset.id), purpose);
   const closure = { assetIds, issueCount: result.issues.length };
   latestShotAssets.set(shot, {
+    purpose,
     projectId: project.id,
     inputs: sources.map(source => source ? new WeakRef(source) : undefined),
     closure,
