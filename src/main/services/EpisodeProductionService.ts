@@ -39,7 +39,7 @@ type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService'
   /** Only delivered projects use the new layout; private assembly remains inline. */
   structureFiles?: boolean;
   createActorSession?: () => Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { close(): void };
-  audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio' | 'prepareDialogueAudioBatch' | 'decodeMouthPosePcm'>>;
+  audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio' | 'prepareDialogueAudioBatch' | 'decodeMouthPosePcm' | 'decodeMouthPosePcmFromWavBytes'>>;
   productionCache?: ProductionCacheManager;
 };
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
@@ -1125,28 +1125,60 @@ export class EpisodeProductionService {
       progress.phase = '排镜';
       // Reserve the extra phonetic pass for explicitly requested multi-pose shots.
       const acoustic: Record<number, Awaited<ReturnType<typeof analyzeMouthPosePcm>>> = {};
+      const acousticByRecording = new Map<string, typeof acoustic[number]>();
       if (probe.decodeMouthPosePcm) for (const [index, block] of parsed.blocks.entries()) {
-        if (bound.shots[index]?.performance?.mouthMode !== 'acoustic') continue;
+        const direction = bound.shots[index]?.performance;
+        if (direction?.mouthMode !== 'acoustic' || direction.mode === 'protected' || direction.mode === 'thought') continue;
         for (const { ordinal } of block.dialogues) {
           const asset = prepared.project.assets.find(item => item.id === audio[ordinal]);
           if (asset?.kind !== 'audio' || !asset.sha256 || !asset.durationMs || asset.durationMs > 120_000 || !levels[ordinal]?.length) continue;
           const file = path.join(prepared.projectRoot, asset.relativePath);
-          const version = await verifyScopedSelectedSourceDigest(file, () => { assertAccess(); stageLedger.assertFile(file); }, asset.sha256);
-          if (!version.matches) throw new SelectedSourceChangedError();
+          const started = performance.now();
+          const guard = () => { assertAccess(); stageLedger.assertFile(file); };
+          const key = dialogueAnalysisCacheKey({ sha256: asset.sha256, durationMs: asset.durationMs });
+          const previous = acousticByRecording.get(key);
+          // Bind every occurrence to its own verified file even when another
+          // dialogue has already paid for the exact full-length acoustic pass.
+          guard();
+          const cap = 8 * 1024 ** 2;
+          const inMemory = !previous && probe.decodeMouthPosePcmFromWavBytes && asset.mimeType === 'audio/wav' &&
+            lstatSync(file).size <= cap;
+          const version = inMemory ? await readScopedSelectedSourceBytes(file, guard, cap) :
+            await verifyScopedSelectedSourceDigest(file, guard, asset.sha256);
+          if ('bytes' in version ? createHash('sha256').update(version.bytes).digest('hex') !== asset.sha256 : !version.matches)
+            throw new SelectedSourceChangedError();
+          version.assertCurrentSync();
+          if (previous) {
+            acoustic[ordinal] = previous;
+            analysisMs += performance.now() - started;
+            continue;
+          }
           const signal = AbortSignal.any([cancellation, AbortSignal.timeout(20_000)]);
-          const dir = await mkdtemp(path.join(tmpdir(), 'panda-mouth-'));
-          const out = path.join(dir, 'voice.s16le');
+          let dir: string | undefined;
           try {
-            await probe.decodeMouthPosePcm(file, out, 0, asset.durationMs, signal);
-            const pcm = await readFile(out, { signal });
-            if (pcm.length) acoustic[ordinal] = await analyzeMouthPosePcm(pcm, asset.durationMs, signal, 'acoustic');
+            let pcm = 'bytes' in version ? await probe.decodeMouthPosePcmFromWavBytes!(version.bytes, 0, asset.durationMs, signal) : null;
+            if (!pcm) {
+              dir = await mkdtemp(path.join(tmpdir(), 'panda-mouth-'));
+              const out = path.join(dir, 'voice.s16le');
+              version.assertCurrentSync();
+              await probe.decodeMouthPosePcm(file, out, 0, asset.durationMs, signal);
+              pcm = await readFile(out, { signal });
+            }
+            if (pcm.length) {
+              const segments = await analyzeMouthPosePcm(pcm, asset.durationMs, signal, 'acoustic');
+              acoustic[ordinal] = segments;
+              if (segments.length) acousticByRecording.set(key, segments);
+            }
           } catch (error) {
             if (cancelled()) throw new EpisodeCancelled();
             if (isControlError(error)) throw error;
             // The verified energy pass remains available.
           } finally {
-            await rm(out, { force: true });
-            await rm(dir, { recursive: true, force: true });
+            if (dir) {
+              await rm(path.join(dir, 'voice.s16le'), { force: true });
+              await rm(dir, { recursive: true, force: true });
+            }
+            analysisMs += performance.now() - started;
           }
           version.assertCurrentSync();
         }

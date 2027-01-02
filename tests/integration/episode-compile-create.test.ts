@@ -1862,20 +1862,54 @@ it.each(['sound', 'music'] as const)('rechecks the independent %s and its exact 
   });
 });
 
+async function createAcousticCastSource(source: string, background: string) {
+  const root = path.join(source, '角色.pandastage');
+  const { project: library } = await new ProjectService().create(root, { name: '角色' });
+  const png = await readFile(background), assetId = randomUUID();
+  await writeFile(path.join(root, 'assets', 'actor.png'), png);
+  const actor = new CharacterService().create({ ...library, assets: [{ id: assetId, name: '原画',
+    relativePath: 'assets/actor.png', kind: 'image', mimeType: 'image/png',
+    width: png.readUInt32BE(16), height: png.readUInt32BE(20), usage: 'character', keywords: [],
+    sha256: createHash('sha256').update(png).digest('hex') }] },
+  { name: '甲', expressions: [{ name: '默认', assetId }] });
+  const data = JSON.stringify(actor), characterId = actor.characters[0]!.id;
+  await writeFile(path.join(root, 'project.json'), data);
+  const castSource = { projectRoot: root, projectId: library.id, sha256: createHash('sha256').update(data).digest('hex') };
+  return { castSource, characterId };
+}
+
+it('shares one acoustic pass for two editable performances without staging another PCM file', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, source, wave }) => {
+    const { castSource, characterId } = await createAcousticCastSource(source, action.media.bg!);
+    const voice = Buffer.from(wave);
+    for (let i = 44; i < voice.length; i += 2) voice.writeInt16LE(Math.round(6000 * Math.sin(i / 9)), i);
+    await writeFile(action.media.voice!, voice);
+    const direct = vi.spyOn(FFmpegAdapter.prototype, 'decodeMouthPosePcmFromWavBytes');
+    const fallback = vi.spyOn(FFmpegAdapter.prototype, 'decodeMouthPosePcm');
+    try {
+      const id = randomUUID();
+      await submit(id, { ...action, recordings: { 1: 'voice', 2: 'voice' }, castSource,
+        sheet: { ...action.sheet, shots: ['first', 'second'].map(key => ({ ...action.sheet.shots[0]!, key,
+          performance: { mouthMode: 'acoustic' as const }, scene: { cast: { '0': { characterId } } },
+          script: '镜头：' + key + '\n时长：1800ms\n出场：师父\n对白：\n师父：开始了。' })) } });
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ delivery: 'editable-project' });
+      const { project } = await new ProjectService().openReadOnly(result.projectRoot);
+      const lines = project.shots.map(shot => shot.dialogues[0]!);
+      expect(lines).toHaveLength(2);
+      expect(lines[0]!.id).not.toBe(lines[1]!.id);
+      expect(lines[0]!.speechSteps).toMatchObject({ kind: 'recording', mode: 'acoustic',
+        sha256: createHash('sha256').update(voice).digest('hex') });
+      expect(lines[0]!.speechSteps).toEqual(lines[1]!.speechSteps);
+      expect(direct).toHaveBeenCalledOnce();
+      expect(fallback).not.toHaveBeenCalled();
+    } finally { direct.mockRestore(); fallback.mockRestore(); }
+  });
+});
+
 it('assembles the fast independent shot while a later reading is outstanding and retains its exact dialogue', async () => {
   await withCompileRecoveryFixture(async ({ action, submit, settle, wave, source }) => {
-    const root = path.join(source, '角色.pandastage');
-    const { project: library } = await new ProjectService().create(root, { name: '角色' });
-    const png = await readFile(action.media.bg!), assetId = randomUUID();
-    await writeFile(path.join(root, 'assets', 'actor.png'), png);
-    const actor = new CharacterService().create({ ...library, assets: [{ id: assetId, name: '原画',
-      relativePath: 'assets/actor.png', kind: 'image', mimeType: 'image/png',
-      width: png.readUInt32BE(16), height: png.readUInt32BE(20), usage: 'character', keywords: [],
-      sha256: createHash('sha256').update(png).digest('hex') }] },
-    { name: '甲', expressions: [{ name: '默认', assetId }] });
-    const data = JSON.stringify(actor), characterId = actor.characters[0]!.id;
-    await writeFile(path.join(root, 'project.json'), data);
-    const castSource = { projectRoot: root, projectId: library.id, sha256: createHash('sha256').update(data).digest('hex') };
+    const { castSource, characterId } = await createAcousticCastSource(source, action.media.bg!);
     const { AutoSubtitleAudioService } = await import('../../src/domain/services/AutoSubtitleAudioService');
     const apply = vi.spyOn(AutoSubtitleAudioService.prototype, 'apply');
     let earlyId: string | undefined;
