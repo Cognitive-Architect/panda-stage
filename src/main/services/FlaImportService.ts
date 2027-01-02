@@ -156,7 +156,7 @@ export class FlaImportService {
         requestId,
         byteLength: source.bytes.byteLength,
       });
-      const checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope);
+      const checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope, Boolean(inspectOptions?.actorSymbols?.length));
       trace = checked.trace;
       if (!checked.ok) return errorResponse(checked.error.code, checked.error.message, checked);
       const { preflight } = checked;

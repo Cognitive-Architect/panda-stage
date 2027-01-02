@@ -38,6 +38,8 @@ export interface FlaPreflightResult {
   bytes: Uint8Array;
   entries: FlaArchiveEntry[];
   containsActionScript: boolean;
+  // Owned by this strict inspection only; not copied into the project or IPC.
+  actorXml?: { text: Map<string, string>; labels: Map<string, string> };
 }
 
 export interface FlaSourceBytes {
@@ -275,7 +277,7 @@ function decodeXmlCharacterReferences(value: string): string {
   });
 }
 
-function* validateXml(text: string, entryName: string, folderReferences = false): Generator<void, boolean> {
+function* validateXml(text: string, entryName: string, folderReferences = false, labels?: Map<string, string>): Generator<void, boolean> {
   if (!text.trim()) {
     if (entryName === 'DOMDocument.xml') fail('MALFORMED_XFL', 'DOMDocument.xml is empty');
     return false;
@@ -345,6 +347,15 @@ function* validateXml(text: string, entryName: string, folderReferences = false)
     }
 
     if (depth === 0) {
+      if (labels && tagName === 'DOMSymbolItem' && /^LIBRARY\//iu.test(entryName)) {
+        // Use the root token we already validated, not a second document scan.
+        for (const [, key, , raw] of token.matchAll(/\s([A-Za-z_][\w.:-]*)\s*=\s*(["'])([\s\S]*?)\2/gu)) {
+          if (key !== 'name' || !raw) continue;
+          const name = decodeXmlCharacterReferences(raw.replaceAll('&amp;', '&#38;').replaceAll('&lt;', '&#60;')
+            .replaceAll('&gt;', '&#62;').replaceAll('&quot;', '&#34;').replaceAll('&apos;', '&#39;')).trim();
+          if (name && name.length <= 500) labels.set(entryName, name);
+        }
+      }
       rootCount += 1;
       if (rootCount > 1) fail('MALFORMED_XFL', `XML has multiple roots: ${entryName}`);
     }
@@ -393,8 +404,8 @@ function checkCancellation(signal?: AbortSignal): void {
   if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
 }
 
-async function inspectXmlAsync(text: string, name: string, signal?: AbortSignal, folderReferences = false) {
-  const check = validateXml(text, name, folderReferences);
+async function inspectXmlAsync(text: string, name: string, signal?: AbortSignal, folderReferences = false, labels?: Map<string, string>) {
+  const check = validateXml(text, name, folderReferences, labels);
   let step = check.next();
   while (!step.done) {
     await yieldToMain();
@@ -575,12 +586,16 @@ export function preflightFlaBytes(
 export async function preflightFlaBytesAsync(
   source: FlaSourceBytes | { bytes: Uint8Array; basename: string; sourcePath?: string },
   signal?: AbortSignal,
+  retainActorXml = false,
 ): Promise<FlaPreflightResult> {
   checkCancellation(signal);
   checkSourceSize(source.bytes);
   const bytes = source.sourcePath === undefined ? Uint8Array.from(source.bytes) : source.bytes;
   const { entries } = parseZip(bytes, false);
   let containsActionScript = false;
+  const actorXml = retainActorXml ? { text: new Map<string, string>(), labels: new Map<string, string>() } : undefined;
+  // Bound the transient clone sent to the worker even for gigabyte-expanded archives.
+  let remainingChars: number = FLA_IMPORT_LIMITS.maxXmlBytes;
   let xmlCount = 0;
   for (const entry of entries) {
     if (!entry.isXml) continue;
@@ -590,7 +605,11 @@ export async function preflightFlaBytesAsync(
     checkCancellation(signal);
     const text = await readFlaArchiveEntryTextAsync(bytes, entry);
     checkCancellation(signal);
-    containsActionScript = await inspectXmlAsync(text, entry.name, signal) || containsActionScript;
+    containsActionScript = await inspectXmlAsync(text, entry.name, signal, false, actorXml?.labels) || containsActionScript;
+    if (actorXml && text.length <= remainingChars && /^(?:DOMDocument\.xml$|LIBRARY\/)/iu.test(entry.name)) {
+      actorXml.text.set(entry.name, text);
+      remainingChars -= text.length;
+    }
   }
   checkCancellation(signal);
   return {
@@ -601,6 +620,7 @@ export async function preflightFlaBytesAsync(
     bytes,
     entries,
     containsActionScript,
+    ...(actorXml && { actorXml }),
   };
 }
 
