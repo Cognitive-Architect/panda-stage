@@ -1,7 +1,6 @@
-import type { RecentRead } from '../features/recovery/ProjectSessionController';
 import type { ReactNode } from 'react';
 import { ArrowRight, Box, Check, X } from 'lucide-react';
-import { RecentProjectsPanel, type RecentProjectOpenResult } from '../features/welcome/RecentProjectsPanel';
+import { RecentProjectsPanel, type RecentProjectsPanelProps } from '../features/welcome/RecentProjectsPanel';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 import { NewProjectEntry } from './NewProjectEntry';
 
@@ -21,11 +20,7 @@ export interface StartScreenProps {
   newProjectDialogOpen: boolean;
   onExportQueue?(): void;
   onOpenProjectFromChooser(): Promise<void>;
-  onOpenRecentProject(
-    projectRoot: string,
-    expectedProjectId: string,
-    read?: RecentRead,
-  ): Promise<RecentProjectOpenResult>;
+  onOpenRecentProject: RecentProjectsPanelProps['onOpenProject'];
   onRequestNewProject(): void;
   onCreateFromTemplate?(): Promise<void>;
   onRequestSaveTemplate?(): void;
