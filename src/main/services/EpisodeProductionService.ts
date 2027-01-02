@@ -1048,7 +1048,7 @@ export class EpisodeProductionService {
         const clip = creation.project.shots.find(shot => shot.id === row?.shotId)?.audioClips.find(clip => clip.id === row?.audioClipId);
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
-      const complete = plan.receipt.complete && !pendingMouthAnalysis.length && !missingAudio && !failedMedia.length;
+      const complete = plan.receipt.complete && !missingAudio && !failedMedia.length;
       const sourceCandidates = (ids?: readonly string[]) => {
         if (!ids || !cast) return {};
         const sourceActionIds = ids.flatMap(id => cast.sourceActionIds.get(id) ?? []);
@@ -1059,7 +1059,7 @@ export class EpisodeProductionService {
           ? [{ shotKey: row.key, key: item.key, message: item.message, ...sourceCandidates(item.candidates) }] : []));
       const shotIssues = plan.receipt.shots.flatMap(row => (row.missingOrConflicts ?? [])
         .filter(issue => issue.severity === 'error').map(issue => ({ shotKey: row.key, message: issue.message })));
-      if (!complete) progress.gaps = { missingRecordings, ...(pendingMouthAnalysis.length && { pendingMouthAnalysis }), ...(requirements.length && { requirements }),
+      if (!complete || pendingMouthAnalysis.length) progress.gaps = { missingRecordings, ...(pendingMouthAnalysis.length && { pendingMouthAnalysis }), ...(requirements.length && { requirements }),
         ...(shotIssues.length && { shotIssues }), ...(failedMedia.length && { failedMedia }),
         ...(plan.receipt.authorization.length && { unverifiedAuthorizationRefs: plan.receipt.authorization.map((_, index) => index + 1) }),
         ...(plan.receipt.deliveryChecks.length && { pendingDeliveryChecks: plan.receipt.deliveryChecks.map((_, index) => index + 1) }),
