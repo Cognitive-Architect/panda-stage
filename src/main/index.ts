@@ -146,14 +146,9 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 let quitting = false;
-const arsenalForeground = new ArsenalForegroundActivity();
 const hiddenWindowManager = new HiddenWindowManager({
   formalReuseIdleMs: 10 * 60_000,
-  canKeepRetake: () =>
-    !quitting &&
-    process.env.PANDA_STAGE_EXPORT_RETAKE_REUSE !== '0' &&
-    arsenalForeground.foregroundWork() !== 'playback' &&
-    freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
+  canKeepRetake: () => freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
 });
 const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.
@@ -168,6 +163,7 @@ let exportPreparationService: ExportPreparationService | null = null;
 let productionQueue: ExportQueue | undefined;
 let releaseQueueProfile: (() => void) | undefined;
 let idleRendering: IdleRenderService | undefined;
+const arsenalForeground = new ArsenalForegroundActivity();
 function recordForegroundInteraction() {
   idleRendering?.activity();
   arsenalForeground.activity();
@@ -680,7 +676,7 @@ async function initialize(): Promise<void> {
             const protectedNames = await recoveryService.cleanupAfterFormalSave(
               context?.owner?.directory?.root ?? projectRoot,
               project.id,
-              { onlyFileNames: settled },
+              { onlyFileNames: settled, formalProject: project },
             );
             if (!ownsSave()) return;
             autosaveService?.markRecoverySettled(editorRoot, new Set([...settled].filter(name => !protectedNames.has(name))));
@@ -690,6 +686,7 @@ async function initialize(): Promise<void> {
           await recoveryService.cleanupAfterFormalSave(
             projectRoot,
             project.id,
+            { formalProject: project },
           );
         }
       } catch (error) {

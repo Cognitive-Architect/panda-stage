@@ -37,11 +37,13 @@ const RECOVERY_FILE_PATTERN =
 /** A historical draft is not disposable if it is the only retained version
  * of a named Take or finalized approval. Conservative when shared dependencies differ. */
 export function hasUnsettledImportantVersion(candidate: Project, formal: Project): boolean {
+  if (candidate === formal) return false;
   const takes = candidate.shotTakes ?? [];
   const finals = candidate.shotFinals ?? [];
   if (!takes.length && !finals.length) return false;
   if (candidate.id !== formal.id) return true;
-  const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+  const same = (left: unknown, right: unknown) =>
+    left === right || JSON.stringify(left) === JSON.stringify(right);
   // A version may depend on these shared definitions. Do not claim the formal
   // file protects it if those definitions differ, even if the Take ID matches.
   for (const key of ['assets', 'characters', 'animations', 'compositions', 'sharedScenes', 'voiceProfiles', 'subtitleStyles'] as const) {
@@ -54,7 +56,9 @@ export function hasUnsettledImportantVersion(candidate: Project, formal: Project
     if (!oldShot || !savedShot || !savedSet) return true;
     for (const take of set.takes) {
       const saved = savedSet.takes.find(row => row.id === take.id && row.name === take.name);
-      if (!saved || !same(readShotTake(oldShot, take.overrides), readShotTake(savedShot, saved.overrides))) return true;
+      if (!saved) return true;
+      if (oldShot === savedShot && take.overrides === saved.overrides) continue;
+      if (!same(readShotTake(oldShot, take.overrides), readShotTake(savedShot, saved.overrides))) return true;
     }
   }
   return finals.some(final => !formal.shotFinals?.some(saved => same(final, saved)));
@@ -69,6 +73,8 @@ export interface RecoveryRetentionOptions {
   /** When provided, only remove recovery files whose basenames are in this set. */
   onlyFileNames?: ReadonlySet<string>;
   preserveFileNames?: ReadonlySet<string>;
+  /** Already-validated formal project from a completed formal save; avoids re-reading project.json. */
+  formalProject?: Project;
 }
 
 export interface RecoveryDetectOptions {
@@ -211,6 +217,7 @@ export class RecoveryService {
 
     let candidate: RecoveryCandidate;
     let checkpoint: RecoveryCheckpoint;
+    let recoveryFilePath: string;
     try {
       const baseFormalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
@@ -229,8 +236,8 @@ export class RecoveryService {
         previousCheckpoint && ownedFileNames.has(previousCheckpoint.candidateName) ? previousCheckpoint : undefined,
       );
       checkpoint = written.checkpoint;
-      const recoveryFilePath = written.recoveryFilePath;
-      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, recoveryFilePath);
+      recoveryFilePath = written.recoveryFilePath;
+      const artifactBytes = written.artifactBytes;
       candidate = { ...RecoveryCandidateHeaderSchema.parse({
         ...(artifactBytes === undefined ? {} : { artifactBytes }),
         projectRoot,
@@ -260,7 +267,8 @@ export class RecoveryService {
     for (const targetName of targets) {
       try {
         const target = path.join(recoveryDir, targetName);
-        const prior = previousCheckpoint?.candidateName === targetName
+        const prior = checkpoint.kind === 'linked' && previousCheckpoint?.candidateName === targetName &&
+          (previousCheckpoint.kind === 'full' || await this.fileSystem.hasCurrentManifest(target))
           ? previousCheckpoint.candidateProject ?? previousCheckpoint.project : undefined;
         if (prior ? hasUnsettledImportantVersion(prior, project) : await this.protectFromAutomaticCleanup(projectRoot, target, project)) {
           protectedFileNames.push(targetName);
@@ -268,6 +276,12 @@ export class RecoveryService {
         }
         await this.fileSystem.removeRecoveryCandidate(target);
         removedFileNames.push(targetName);
+        if (checkpoint.kind === 'linked' && previousCheckpoint?.candidateName === targetName) {
+          await this.fileSystem.refreshCheckpointProofAfterUnlink(
+            recoveryCheckpointPath(recoveryFilePath, checkpoint.nonce),
+            checkpoint.sha256,
+          );
+        }
       } catch (error) {
         cleanupFailures.push({
           fileName: targetName,
@@ -292,7 +306,7 @@ export class RecoveryService {
     header: RecoveryHeader,
     project: Project,
     previous?: RecoveryCheckpoint,
-  ): Promise<{ recoveryFilePath: string; checkpoint: RecoveryCheckpoint }> {
+  ): Promise<{ recoveryFilePath: string; checkpoint: RecoveryCheckpoint; artifactBytes: number }> {
     const target = path.join(this.fileSystem.recoveryDirectory(projectRoot), fileName);
     if (previous) {
       const nonce = randomUUID();
@@ -302,8 +316,14 @@ export class RecoveryService {
         const source = previous.kind === 'linked' ? recoveryCheckpointPath(prior, previous.nonce) : prior;
         if (await this.fileSystem.linkRecoveryCheckpoint(projectRoot, source, target, nonce, previous.sha256)) {
           try {
-            const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, delta, true);
-            return { recoveryFilePath, checkpoint: { ...previous, candidateName: fileName, kind: 'linked', nonce, candidateProject: project } };
+            const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(
+              projectRoot, fileName, delta, true, { companionNonce: nonce },
+            );
+            return {
+              recoveryFilePath,
+              artifactBytes: Buffer.byteLength(delta) + previous.byteLength,
+              checkpoint: { ...previous, candidateName: fileName, kind: 'linked', nonce, candidateProject: project },
+            };
           } catch (error) {
             // This transaction owns only the companion until the atomic
             // manifest is committed. The prior candidate must stay usable.
@@ -314,12 +334,17 @@ export class RecoveryService {
       }
     }
     const serialized = this.sessionEncoder.encode(header, project);
-    const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, serialized);
+    const sha256 = recoveryCheckpointDigest(serialized);
+    const byteLength = Buffer.byteLength(serialized);
+    const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(
+      projectRoot, fileName, serialized, false, { checkpointSha256: sha256 },
+    );
     return {
       recoveryFilePath,
+      artifactBytes: byteLength,
       checkpoint: {
         candidateName: fileName, kind: 'full', project,
-        byteLength: Buffer.byteLength(serialized), sha256: recoveryCheckpointDigest(serialized),
+        byteLength, sha256,
       },
     };
   }
@@ -592,7 +617,8 @@ export class RecoveryService {
     const targets = [...names].filter(name => !options?.preserveFileNames?.has(name) &&
       RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId);
     if (!targets.length) return new Set();
-    const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
+    const formal = options?.formalProject
+      ?? migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
     if (formal.id !== projectId) throw new Error('Formal project identity changed before recovery cleanup.');
     return this.cleanupRecoveriesAgainst(projectRoot, targets, formal);
   }

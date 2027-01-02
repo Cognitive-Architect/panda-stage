@@ -1,13 +1,13 @@
-import { appendFile, cp, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, cp, link, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { stagePickEditingScope } from '../../src/domain';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { RecoveryService } from '../../src/main/services/RecoveryService';
+import { RecoveryService, hasUnsettledImportantVersion } from '../../src/main/services/RecoveryService';
 import {
   RecoveryFileSystemService, recoveryCheckpointPath,
 } from '../../src/main/services/RecoveryFileSystemService';
@@ -23,6 +23,18 @@ afterEach(async () => {
 });
 
 describe('incremental session recovery', () => {
+  it('rejects a same-length replacement between syncing and installing a checkpoint', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'panda-sync-swap-'));
+    roots.push(root);
+    const files = new RecoveryFileSystemService({ afterTemporarySync: async ({temporaryPath}) => {
+      const swap = path.join(root, 'swap');
+      await writeFile(swap, 'other');
+      await rename(swap, temporaryPath);
+    } });
+    const digest = createHash('sha256').update('first').digest('hex');
+    await expect(files.writeRecoveryAtomically(root, 'candidate.json', 'first', false,
+      { checkpointSha256: digest })).rejects.toThrow('changed before publication');
+  });
   it('publishes only a small Shot receipt, reopens independently, and never overwrites formal work', async () => {
     const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-recovery-checkpoint-'));
     roots.push(parent);
@@ -426,4 +438,287 @@ it('copies only a pinned historical named version into an independently reopenab
   await expect(copy({ ...inspect, projectName: 'Never published' })).rejects.toThrow();
   await writeFile(path.join(output.projectRoot, assets[0]!.relativePath), 'mutated result bytes');
   await expect(copy(inspect)).rejects.toThrow('bytes changed');
+});
+
+describe('verified checkpoint proof reuse (#2749)', () => {
+  it('reuses process-owned checkpoint proof across consecutive delta ticks with zero disk re-hash and zero delta re-read', async () => {
+    const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-checkpoint-proof-'));
+    roots.push(parent);
+    const root = path.join(parent, 'continuous.pandastage');
+    const projects = new ProjectService();
+    const { project: created } = await projects.create(root, { name: 'Continuous edits' });
+    const seed = buildProject();
+    const { project: formal } = await projects.save(root, {
+      ...seed,
+      id: created.id,
+      shots: Array.from({ length: 30 }, (_, index) => ({
+        ...seed.shots[0]!,
+        id: `51000000-0000-4000-8000-${(index + 1).toString().padStart(12, '0')}`,
+        name: `Shot ${index + 1}`,
+      })),
+    }, 0);
+
+    let now = 4_102_444_900_000;
+    const files = new RecoveryFileSystemService();
+    const readTextSpy = vi.spyOn(files, 'readText');
+    const recovery = new RecoveryService({ nowMs: () => now, fileSystem: files });
+    const autosave = new AutosaveService({ recoveryService: recovery, clock });
+    autosave.track({ projectRoot: root, project: formal, revision: 0, openInstanceId: 1, dirty: false });
+    let token = autosave.update({ projectRoot: root, project: formal, revision: 0, openInstanceId: 1, dirty: false });
+
+    const editShot = (baseRevision: number, index: number, name: string) => {
+      const current = autosave.getProjectSnapshot(root)!.project;
+      const shot = current.shots[index]!;
+      token = autosave.updateShots({
+        projectRoot: root,
+        projectId: formal.id,
+        openInstanceId: 1,
+        baseToken: token,
+        baseRevision,
+        revision: baseRevision + 1,
+        dirty: true,
+        updatedAt: formal.updatedAt,
+        replacements: [{ index, shot: { ...shot, name } }],
+      });
+    };
+
+    // Cycle 1: writes full v1 checkpoint.
+    editShot(0, 0, 'Shot 1 initial edit');
+    await autosave.tick(root);
+    const afterFull = files.getMetrics();
+    expect(afterFull.checkpointHashCount).toBe(0);
+    expect(afterFull.checkpointHashedBytes).toBe(0);
+    expect(afterFull.writtenBytes).toBeGreaterThan(0);
+
+    // Cycle 2 (30s later): edits Shot 4 -> delta links checkpoint with 0 disk hash and 0 manifest re-read.
+    now += 30_000;
+    editShot(1, 3, 'Shot 4 cycle 2');
+    await autosave.tick(root);
+    const afterDelta1 = files.getMetrics();
+    expect(afterDelta1.checkpointProofReuseCount).toBe(1);
+    expect(afterDelta1.checkpointHashCount).toBe(0);
+    expect(afterDelta1.checkpointHashedBytes).toBe(0);
+    expect(afterDelta1.manifestReadCount).toBe(0);
+    expect(readTextSpy).not.toHaveBeenCalled();
+
+    // Idle cycle with no edits: must not write anything.
+    now += 30_000;
+    const writtenBeforeIdle = afterDelta1.writtenBytes;
+    await autosave.tick(root);
+    expect(files.getMetrics().writtenBytes).toBe(writtenBeforeIdle);
+
+    // Cycle 3 (30s later): edits Shot 9 -> still reuses proof with 0 disk hash and 0 manifest re-read.
+    now += 30_000;
+    editShot(2, 8, 'Shot 9 cycle 3');
+    await autosave.tick(root);
+    const afterDelta2 = files.getMetrics();
+    expect(afterDelta2.checkpointProofReuseCount).toBe(2);
+    expect(afterDelta2.checkpointHashCount).toBe(0);
+    expect(afterDelta2.checkpointHashedBytes).toBe(0);
+    expect(afterDelta2.manifestReadCount).toBe(0);
+    expect(readTextSpy).not.toHaveBeenCalled();
+
+    // Close & reopen recovers both edited shots from the single foundation.
+    await autosave.stop(root);
+    const reopened = await new RecoveryService().detectLatest(root, formal);
+    expect(reopened).not.toBeNull();
+    expect(reopened!.project.shots[0]?.name).toBe('Shot 1 initial edit');
+    expect(reopened!.project.shots[3]?.name).toBe('Shot 4 cycle 2');
+    expect(reopened!.project.shots[8]?.name).toBe('Shot 9 cycle 3');
+
+    // cleanupAfterFormalSave with already-validated formalProject does not re-read project.json.
+    const cleanupFiles = new RecoveryFileSystemService();
+    const cleanupReads = vi.spyOn(cleanupFiles, 'readText');
+    const cleanupRecovery = new RecoveryService({ fileSystem: cleanupFiles });
+    await projects.save(root, reopened!.project, 0);
+    const retained = await cleanupRecovery.cleanupAfterFormalSave(root, formal.id, {
+      onlyFileNames: new Set([path.basename(reopened!.recoveryFilePath)]),
+      formalProject: reopened!.project,
+    });
+    expect(retained.size).toBe(0);
+    expect(
+      cleanupReads.mock.calls.some(([filePath]) => path.basename(filePath) === 'project.json'),
+    ).toBe(false);
+  });
+
+  it('re-verifies on writable alias, same-size swap, and post-restart missing proof without trusting modified files', async () => {
+    const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-checkpoint-tamper-'));
+    roots.push(parent);
+    const root = path.join(parent, 'tamper.pandastage');
+    const projects = new ProjectService();
+    const { project: created } = await projects.create(root, { name: 'Tamper checks' });
+    const seed = buildProject();
+    const { project: formal } = await projects.save(root, {
+      ...seed,
+      id: created.id,
+      shots: Array.from({ length: 24 }, (_, index) => ({
+        ...seed.shots[0]!,
+        id: `52000000-0000-4000-8000-${(index + 1).toString().padStart(12, '0')}`,
+        name: `Shot ${index + 1}`,
+      })),
+    }, 0);
+
+    let now = 4_102_444_950_000;
+    const files = new RecoveryFileSystemService();
+    const recovery = new RecoveryService({ nowMs: () => now, fileSystem: files });
+    const autosave = new AutosaveService({ recoveryService: recovery, clock });
+    autosave.track({ projectRoot: root, project: formal, revision: 0, openInstanceId: 1, dirty: false });
+    let token = autosave.update({ projectRoot: root, project: formal, revision: 0, openInstanceId: 1, dirty: false });
+
+    const editShot = (baseRevision: number, index: number, name: string) => {
+      const current = autosave.getProjectSnapshot(root)!.project;
+      const shot = current.shots[index]!;
+      token = autosave.updateShots({
+        projectRoot: root,
+        projectId: formal.id,
+        openInstanceId: 1,
+        baseToken: token,
+        baseRevision,
+        revision: baseRevision + 1,
+        dirty: true,
+        updatedAt: formal.updatedAt,
+        replacements: [{ index, shot: { ...shot, name } }],
+      });
+    };
+
+    // Establish full checkpoint + first delta.
+    editShot(0, 0, 'Base edit');
+    await autosave.tick(root);
+    now += 30_000;
+    editShot(1, 1, 'Delta 1');
+    await autosave.tick(root);
+    expect(files.getMetrics().checkpointHashCount).toBe(0);
+    expect(files.getMetrics().checkpointProofReuseCount).toBe(1);
+
+    const delta1File = [...autosave.getSessionWrittenRecoveryFileNames(root)][0]!;
+    const delta1Path = path.join(root, 'recovery', delta1File);
+    const delta1Json = JSON.parse(await readFile(delta1Path, 'utf8'));
+    const companion1Path = recoveryCheckpointPath(delta1Path, delta1Json.checkpointNonce);
+
+    // 1) Writable hard-link alias (nlink > 1): forces re-verification of that checkpoint.
+    const aliasPath = path.join(parent, 'writable-alias.checkpoint');
+    await link(companion1Path, aliasPath);
+    now += 30_000;
+    editShot(2, 2, 'Delta after alias');
+    await autosave.tick(root);
+    expect(files.getMetrics().checkpointHashCount).toBe(1);
+    expect(files.getMetrics().checkpointProofReuseCount).toBe(1);
+
+    // Mutate bytes through the writable alias (same byte size!) -> next tick MUST NOT trust it.
+    const originalBytes = await readFile(aliasPath);
+    const tamperedSameSize = Buffer.from(originalBytes);
+    tamperedSameSize[tamperedSameSize.length - 2] = tamperedSameSize[tamperedSameSize.length - 2] === 0x20 ? 0x09 : 0x20;
+    await writeFile(aliasPath, tamperedSameSize);
+    expect((await stat(aliasPath)).size).toBe(originalBytes.length);
+
+    // Cleanup of a tampered historical candidate must retain the questionable record.
+    const tamperedDeltaFile = [...autosave.getSessionWrittenRecoveryFileNames(root)][0]!;
+    const retainedTampered = await new RecoveryService().cleanupAfterFormalSave(root, formal.id, {
+      onlyFileNames: new Set([tamperedDeltaFile]),
+      formalProject: formal,
+    });
+    expect(retainedTampered.has(tamperedDeltaFile)).toBe(true);
+    expect(await stat(path.join(root, 'recovery', tamperedDeltaFile))).toBeTruthy();
+
+    // Next autosave tick detects tampered checkpoint and falls back to fresh full v1 snapshot.
+    now += 30_000;
+    editShot(3, 3, 'Repair after alias tamper');
+    await autosave.tick(root);
+    expect(await stat(path.join(root, 'recovery', tamperedDeltaFile))).toBeTruthy();
+    const repairedAfterAlias = [...autosave.getSessionWrittenRecoveryFileNames(root)][0]!;
+    expect(JSON.parse(await readFile(path.join(root, 'recovery', repairedAfterAlias), 'utf8')).schemaVersion).toBe(1);
+    expect(files.getMetrics().checkpointHashCount).toBe(2);
+
+    // 2) Same-size in-place overwrite immediately after write -> proof invalidated, falls back to full v1.
+    const fullPath = path.join(root, 'recovery', repairedAfterAlias);
+    const fullBytes = await readFile(fullPath);
+    const inPlaceTampered = Buffer.from(fullBytes);
+    inPlaceTampered[0] = 0x58; // 'X', exact same byte length
+    await writeFile(fullPath, inPlaceTampered);
+    expect((await stat(fullPath)).size).toBe(fullBytes.length);
+
+    now += 30_000;
+    editShot(4, 4, 'Repair after same-size in-place');
+    await autosave.tick(root);
+    const repairedAfterInPlace = [...autosave.getSessionWrittenRecoveryFileNames(root)][0]!;
+    expect(JSON.parse(await readFile(path.join(root, 'recovery', repairedAfterInPlace), 'utf8')).schemaVersion).toBe(1);
+    expect(files.getMetrics().checkpointHashCount).toBe(3);
+
+    // 3) Same-size atomic file swap (different inode) -> proof invalidated, falls back to full v1.
+    const full2Path = path.join(root, 'recovery', repairedAfterInPlace);
+    const full2Bytes = await readFile(full2Path);
+    const swapTmp = path.join(parent, 'same-size-swap.tmp');
+    const swapped = Buffer.from(full2Bytes);
+    swapped[0] = 0x59; // 'Y', exact same byte length
+    await writeFile(swapTmp, swapped);
+    await rename(swapTmp, full2Path);
+    expect((await stat(full2Path)).size).toBe(full2Bytes.length);
+
+    now += 30_000;
+    editShot(5, 5, 'Repair after same-size swap');
+    await autosave.tick(root);
+    const repairedAfterSwap = [...autosave.getSessionWrittenRecoveryFileNames(root)][0]!;
+    expect(JSON.parse(await readFile(path.join(root, 'recovery', repairedAfterSwap), 'utf8')).schemaVersion).toBe(1);
+    expect(files.getMetrics().checkpointHashCount).toBe(4);
+
+    // 4) Post-restart missing proof (fresh RecoveryFileSystemService instance) -> re-verifies via SHA-256.
+    const restartedFiles = new RecoveryFileSystemService();
+    const full3Path = path.join(root, 'recovery', repairedAfterSwap);
+    const full3Bytes = await readFile(full3Path);
+    const full3Sha = createHash('sha256').update(full3Bytes).digest('hex');
+    const syntheticTarget = path.join(root, 'recovery', `${formal.id}.${now + 30_000}.recovery.json`);
+    const nonce = randomUUID();
+    expect(await restartedFiles.linkRecoveryCheckpoint(root, full3Path, syntheticTarget, nonce, full3Sha)).toBe(true);
+    expect(restartedFiles.getMetrics().checkpointHashCount).toBe(1);
+    expect(restartedFiles.getMetrics().checkpointProofReuseCount).toBe(0);
+    await restartedFiles.removeFile(recoveryCheckpointPath(syntheticTarget, nonce));
+
+    await autosave.stop(root);
+  });
+
+  it('fast-paths identical immutable objects in hasUnsettledImportantVersion while detecting real Take, Final, and catalog changes', () => {
+    const base = buildProject();
+    const withTake = editShotTake(base, base.shots[0]!.id, { kind: 'fork', name: 'Take A' });
+    const withFinal = {
+      ...withTake,
+      shotFinals: [{ shotId: withTake.shots[0]!.id, takeId: withTake.shotTakes![0]!.activeId, approvedAt: withTake.updatedAt }],
+    };
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      // Exact same immutable project skips all serialization.
+      expect(hasUnsettledImportantVersion(withFinal, withFinal)).toBe(false);
+      expect(stringifySpy).not.toHaveBeenCalled();
+
+      // Edited unrelated shot keeping shared immutable catalogs & unaffected Take shot skips catalog serialization.
+      const clonedWithSameRefs = {
+        ...withFinal,
+        name: 'Renamed only',
+      };
+      expect(hasUnsettledImportantVersion(withFinal, clonedWithSameRefs)).toBe(false);
+      expect(stringifySpy.mock.calls.some(([arg]) => arg === withFinal.assets)).toBe(false);
+      expect(stringifySpy.mock.calls.some(([arg]) => arg === withFinal.characters)).toBe(false);
+    } finally {
+      stringifySpy.mockRestore();
+    }
+
+    // Real changes to Take, Final, or shared catalogs MUST still be detected.
+    const changedAssetCatalog = {
+      ...withFinal,
+      assets: withFinal.assets.map((asset, idx) => idx === 0 ? { ...asset, name: `${asset.name} changed` } : asset),
+    };
+    expect(hasUnsettledImportantVersion(withFinal, changedAssetCatalog)).toBe(true);
+
+    const droppedFinal = { ...withFinal, shotFinals: [] };
+    expect(hasUnsettledImportantVersion(withFinal, droppedFinal)).toBe(true);
+
+    const renamedTake = {
+      ...withFinal,
+      shotTakes: withFinal.shotTakes!.map(set => ({
+        ...set,
+        takes: set.takes.map(t => ({ ...t, name: `${t.name} renamed` })),
+      })),
+    };
+    expect(hasUnsettledImportantVersion(withFinal, renamedTake)).toBe(true);
+  });
 });

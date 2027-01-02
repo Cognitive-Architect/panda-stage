@@ -1,3 +1,4 @@
+import type { BigIntStats } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   lstat,
@@ -41,14 +42,66 @@ export interface RecoveryFileSystemFaultInjector {
   beforeRemoveFile?(filePath: string): void | Promise<void>;
 }
 
+export interface RecoveryFileSystemMetrics {
+  readonly checkpointHashCount: number;
+  readonly checkpointHashedBytes: number;
+  readonly checkpointProofReuseCount: number;
+  readonly manifestReadCount: number;
+  readonly writtenBytes: number;
+}
+
+interface VerifiedCheckpointProof {
+  readonly sha256: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly birthtimeNs: bigint;
+  readonly mode: bigint;
+}
+
+interface VerifiedManifestCompanion {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly companionPath: string;
+}
+
+function pathKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 export class RecoveryFileSystemService {
   // Only retain an exact manifest-owned companion if cleanup must retry after
   // the visible manifest was already deleted in this process.
   private readonly pendingCheckpointRemovals = new Map<string, string>();
+  // Process-local proof for checkpoints written or verified in this process.
+  // Never persisted across restarts; any stat/nlink/ownership mismatch falls back to SHA-256.
+  private readonly verifiedCheckpoints = new Map<string, VerifiedCheckpointProof>();
+  private readonly manifestCompanions = new Map<string, VerifiedManifestCompanion>();
+  private checkpointHashCount = 0;
+  private checkpointHashedBytes = 0;
+  private checkpointProofReuseCount = 0;
+  private manifestReadCount = 0;
+  private writtenBytes = 0;
 
   constructor(
     private readonly faults: RecoveryFileSystemFaultInjector = {},
   ) {}
+
+  getMetrics(): RecoveryFileSystemMetrics {
+    return {
+      checkpointHashCount: this.checkpointHashCount,
+      checkpointHashedBytes: this.checkpointHashedBytes,
+      checkpointProofReuseCount: this.checkpointProofReuseCount,
+      manifestReadCount: this.manifestReadCount,
+      writtenBytes: this.writtenBytes,
+    };
+  }
 
   recoveryDirectory(projectRoot: string): string {
     return path.join(projectRoot, RECOVERY_DIRECTORY_NAME);
@@ -88,6 +141,9 @@ export class RecoveryFileSystemService {
 
   async removeFile(filePath: string): Promise<void> {
     await this.faults.beforeRemoveFile?.(filePath);
+    const key = pathKey(filePath);
+    this.verifiedCheckpoints.delete(key);
+    this.manifestCompanions.delete(key);
     await rm(filePath, { force: true });
   }
 
@@ -132,7 +188,36 @@ export class RecoveryFileSystemService {
     } catch { return undefined; }
   }
 
+  async hasCurrentManifest(filePath: string): Promise<boolean> {
+    const cached = this.manifestCompanions.get(pathKey(filePath));
+    if (!cached) return false;
+    const current = await lstat(filePath, { bigint: true }).catch(() => undefined);
+    return !!current && current.isFile() && current.ino === cached.ino && current.dev === cached.dev &&
+      current.size === cached.size && current.mtimeNs === cached.mtimeNs && current.ctimeNs === cached.ctimeNs;
+  }
+
   private async ownedCheckpointForRemoval(filePath: string): Promise<string | undefined> {
+    const key = pathKey(filePath);
+    const cached = this.manifestCompanions.get(key);
+    if (cached) {
+      try {
+        const current = await lstat(filePath, { bigint: true });
+        if (
+          current.isFile() &&
+          current.ino !== 0n &&
+          current.dev === cached.dev &&
+          current.ino === cached.ino &&
+          current.size === cached.size &&
+          current.mtimeNs === cached.mtimeNs &&
+          current.ctimeNs === cached.ctimeNs
+        ) {
+          return cached.companionPath;
+        }
+      } catch {
+        // Fall through to full inspection below.
+      }
+      this.manifestCompanions.delete(key);
+    }
     // Ordinary full recovery cleanup should not re-read a large Project.
     const names = await this.listRecoveryFiles(path.dirname(path.dirname(filePath)));
     const prefix = `.${path.basename(filePath)}.`;
@@ -140,6 +225,7 @@ export class RecoveryFileSystemService {
     try {
       const entry = await lstat(filePath);
       if (!entry.isFile() || entry.size > MAX_RECOVERY_DELTA_BYTES) return;
+      this.manifestReadCount += 1;
       const result = RecoveryShotDeltaSchema.safeParse(JSON.parse(await this.readText(filePath)));
       return result.success ? recoveryCheckpointPath(filePath, result.data.checkpointNonce) : undefined;
     } catch {
@@ -154,24 +240,95 @@ export class RecoveryFileSystemService {
     projectRoot: string, source: string, candidate: string, nonce: string, expectedDigest: string,
   ): Promise<boolean> {
     const companion = recoveryCheckpointPath(candidate, nonce);
+    const sourceKey = pathKey(source);
+    const companionKey = pathKey(companion);
     let linked = false;
     try {
       await this.assertUnredirectedRecoveryDirectory(projectRoot);
-      const sourceStat = await lstat(source);
+      const sourceStat = await lstat(source, { bigint: true });
       if (!sourceStat.isFile()) return false;
+      const proof = this.verifiedCheckpoints.get(sourceKey);
+      const proofHolds = Boolean(
+        proof &&
+        proof.sha256 === expectedDigest &&
+        sourceStat.ino !== 0n &&
+        sourceStat.nlink === 1n &&
+        sourceStat.dev === proof.dev &&
+        sourceStat.ino === proof.ino &&
+        sourceStat.size === proof.size &&
+        sourceStat.mtimeNs === proof.mtimeNs &&
+        sourceStat.ctimeNs === proof.ctimeNs &&
+        sourceStat.birthtimeNs === proof.birthtimeNs &&
+        sourceStat.mode === proof.mode,
+      );
       await link(source, companion);
       linked = true;
-      const targetStat = await lstat(companion);
+      const targetStat = await lstat(companion, { bigint: true });
       if (!targetStat.isFile() || sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) return false;
-      const checkpoint = await this.openRegularCheckpoint(companion);
-      try {
-        // Verify the exact retained input, not just its pathname/timestamp,
-        // while keeping the writer's buffer independently bounded.
-        const digest = createHash('sha256');
-        for await (const chunk of checkpoint.createReadStream({ autoClose: false })) digest.update(chunk);
-        if (digest.digest('hex') !== expectedDigest) return false;
-      } finally {
-        await checkpoint.close();
+      const postLinkProofHolds =
+        proofHolds &&
+        targetStat.nlink === 2n &&
+        targetStat.size === proof!.size &&
+        targetStat.mtimeNs === proof!.mtimeNs &&
+        targetStat.birthtimeNs === proof!.birthtimeNs &&
+        targetStat.mode === proof!.mode;
+      if (postLinkProofHolds) {
+        this.checkpointProofReuseCount += 1;
+        this.verifiedCheckpoints.set(companionKey, {
+          sha256: expectedDigest,
+          dev: targetStat.dev,
+          ino: targetStat.ino,
+          size: targetStat.size,
+          mtimeNs: targetStat.mtimeNs,
+          ctimeNs: targetStat.ctimeNs,
+          birthtimeNs: targetStat.birthtimeNs,
+          mode: targetStat.mode,
+        });
+      } else {
+        this.verifiedCheckpoints.delete(sourceKey);
+        const checkpoint = await this.openRegularCheckpoint(companion);
+        try {
+          // Verify the exact retained input, not just its pathname/timestamp,
+          // while keeping the writer's buffer independently bounded.
+          const digest = createHash('sha256');
+          let bytesHashed = 0;
+          for await (const chunk of checkpoint.createReadStream({ autoClose: false })) {
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+            bytesHashed += buf.byteLength;
+            digest.update(buf);
+          }
+          this.checkpointHashCount += 1;
+          this.checkpointHashedBytes += bytesHashed;
+          if (digest.digest('hex') !== expectedDigest) return false;
+          // Record a proof only when no external writable hard-link alias exists.
+          if (sourceStat.nlink === 1n && targetStat.ino !== 0n && targetStat.nlink === 2n) {
+            const verifiedStat = await checkpoint.stat({ bigint: true });
+            if (
+              verifiedStat.isFile() &&
+              verifiedStat.dev === targetStat.dev &&
+              verifiedStat.ino === targetStat.ino &&
+              verifiedStat.nlink === 2n &&
+              verifiedStat.size === targetStat.size &&
+              verifiedStat.mtimeNs === targetStat.mtimeNs &&
+              verifiedStat.ctimeNs === targetStat.ctimeNs &&
+              verifiedStat.birthtimeNs === targetStat.birthtimeNs &&
+              verifiedStat.mode === targetStat.mode
+            ) {
+              this.verifiedCheckpoints.set(companionKey, {
+                sha256: expectedDigest,
+                dev: verifiedStat.dev,
+                ino: verifiedStat.ino,
+                size: verifiedStat.size,
+                mtimeNs: verifiedStat.mtimeNs,
+                ctimeNs: verifiedStat.ctimeNs,
+                birthtimeNs: verifiedStat.birthtimeNs,
+                mode: verifiedStat.mode,
+              });
+            }
+          }
+        } finally {
+          await checkpoint.close();
+        }
       }
       await this.syncDirectory(path.dirname(companion));
       linked = false; // caller now owns the completed companion
@@ -181,8 +338,39 @@ export class RecoveryFileSystemService {
       // using the existing full self-contained atomic save.
       return false;
     } finally {
-      if (linked) await rm(companion, { force: true }).catch(() => undefined);
+      if (linked) {
+        this.verifiedCheckpoints.delete(companionKey);
+        await rm(companion, { force: true }).catch(() => undefined);
+      }
     }
+  }
+
+  /** Unlinking our previous hard-link sibling drops nlink 2->1 and updates ctimeNs.
+   * Refresh ctimeNs only when every immutable field still matches and nlink === 1. */
+  async refreshCheckpointProofAfterUnlink(companionPath: string, expectedDigest: string): Promise<void> {
+    const key = pathKey(companionPath);
+    const proof = this.verifiedCheckpoints.get(key);
+    if (!proof || proof.sha256 !== expectedDigest) return;
+    try {
+      const current = await lstat(companionPath, { bigint: true });
+      if (
+        current.isFile() &&
+        current.ino !== 0n &&
+        current.nlink === 1n &&
+        current.dev === proof.dev &&
+        current.ino === proof.ino &&
+        current.size === proof.size &&
+        current.mtimeNs === proof.mtimeNs &&
+        current.birthtimeNs === proof.birthtimeNs &&
+        current.mode === proof.mode
+      ) {
+        this.verifiedCheckpoints.set(key, { ...proof, ctimeNs: current.ctimeNs });
+        return;
+      }
+    } catch {
+      // Drop proof on stat error so the next tick falls back to SHA-256.
+    }
+    this.verifiedCheckpoints.delete(key);
   }
 
   async readRecoveryCheckpoint(
@@ -239,6 +427,10 @@ export class RecoveryFileSystemService {
     fileName: string,
     serializedRecovery: string,
     exclusiveTarget = false,
+    proofOptions?: {
+      readonly checkpointSha256?: string;
+      readonly companionNonce?: string;
+    },
   ): Promise<string> {
     const projectRootStats = await stat(projectRoot);
     if (!projectRootStats.isDirectory()) {
@@ -257,17 +449,41 @@ export class RecoveryFileSystemService {
     const context = { targetPath, temporaryPath };
     let handle: FileHandle | null = null;
     let temporaryFileExists = false;
+    let synced: BigIntStats | undefined;
+    let published = false;
 
     try {
       await this.faults.beforeTemporaryWrite?.(context);
       handle = await open(temporaryPath, 'wx', 0o600);
       temporaryFileExists = true;
       await handle.writeFile(serializedRecovery, 'utf8');
+      this.writtenBytes += Buffer.byteLength(serializedRecovery);
       await handle.sync();
+      if (proofOptions?.checkpointSha256) {
+        // Shift mtime slightly into the past before sealing the proof so even a
+        // same-tick in-place overwrite on NTFS/POSIX produces a distinct mtimeNs.
+        try {
+          const syncedStat = await handle.stat();
+          const back = new Date(syncedStat.mtimeMs - 2_000);
+          await handle.utimes(back, back);
+          synced = await handle.stat({ bigint: true });
+        } catch {
+          synced = undefined;
+        }
+      }
+      if (proofOptions?.companionNonce) synced = await handle.stat({ bigint: true });
       await handle.close();
       handle = null;
       await this.faults.afterTemporarySync?.(context);
       await this.faults.beforeAtomicReplace?.(context);
+      const matchesSynced = (state: BigIntStats) => synced && state.isFile() && state.dev === synced.dev &&
+        state.ino === synced.ino && state.size === synced.size && state.mtimeNs === synced.mtimeNs &&
+        state.birthtimeNs === synced.birthtimeNs && state.mode === synced.mode;
+      if (synced) {
+        const before = await lstat(temporaryPath, { bigint: true });
+        if (!matchesSynced(before) || before.nlink !== 1n || before.ctimeNs !== synced.ctimeNs)
+          throw new Error('Recovery temporary file changed before publication.');
+      }
       if (exclusiveTarget) {
         // An incremental receipt must not replace a racing writer's artifact.
         await link(temporaryPath, targetPath);
@@ -278,11 +494,48 @@ export class RecoveryFileSystemService {
         await rename(temporaryPath, targetPath);
         temporaryFileExists = false;
       }
+      published = true;
+      if (proofOptions?.checkpointSha256 && synced) {
+        try {
+          const installed = await lstat(targetPath, { bigint: true });
+          if (matchesSynced(installed) && installed.ino !== 0n && installed.nlink === 1n) {
+            this.verifiedCheckpoints.set(pathKey(targetPath), {
+              sha256: proofOptions.checkpointSha256,
+              dev: installed.dev,
+              ino: installed.ino,
+              size: installed.size,
+              mtimeNs: installed.mtimeNs,
+              ctimeNs: installed.ctimeNs,
+              birthtimeNs: installed.birthtimeNs,
+              mode: installed.mode,
+            });
+          }
+        } catch {
+          // Missing stat leaves proof unrecorded and safely falls back to SHA-256.
+        }
+      }
       return targetPath;
     } finally {
       await handle?.close().catch(() => undefined);
       if (temporaryFileExists) {
         await rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
+      if (published && exclusiveTarget && proofOptions?.companionNonce && synced) {
+        try {
+          const manifestStat = await lstat(targetPath, { bigint: true });
+          if (manifestStat.isFile() && manifestStat.ino !== 0n && manifestStat.dev === synced.dev && manifestStat.ino === synced.ino && manifestStat.size === synced.size && manifestStat.mtimeNs === synced.mtimeNs) {
+            this.manifestCompanions.set(pathKey(targetPath), {
+              dev: manifestStat.dev,
+              ino: manifestStat.ino,
+              size: manifestStat.size,
+              mtimeNs: manifestStat.mtimeNs,
+              ctimeNs: manifestStat.ctimeNs,
+              companionPath: recoveryCheckpointPath(targetPath, proofOptions.companionNonce),
+            });
+          }
+        } catch {
+          // If manifest wasn't installed or can't be stat'd, fall back to normal inspection.
+        }
       }
     }
   }
