@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { withFlaFrameCache } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
 import { describe, expect, it } from 'vitest';
 import {
   buildVariableWidthStrokeOutline,
@@ -616,16 +617,18 @@ describe('FLA VariablePointWidth SVG integration (#1260)', () => {
     const singleCommands = baselineSingle.composition.pathCommandCount;
     expect(singleCommands).toBeGreaterThan(20);
 
-    const exactSingle = await renderSingleShapeFla(multiStrokeShape(400), 'scene', {
-      maxPathCommandsPerShape: singleCommands,
-    });
-    expect(exactSingle.ok).toBe(true);
+    await withFlaFrameCache(async () => {
+      const exactSingle = await renderSingleShapeFla(multiStrokeShape(400), 'scene', {
+        maxPathCommandsPerShape: singleCommands,
+      });
+      expect(exactSingle.ok).toBe(true);
 
-    const overSingle = await renderSingleShapeFla(multiStrokeShape(400), 'scene', {
-      maxPathCommandsPerShape: singleCommands - 1,
+      const overSingle = await renderSingleShapeFla(multiStrokeShape(400), 'scene', {
+        maxPathCommandsPerShape: singleCommands - 1,
+      });
+      expect(overSingle.ok).toBe(false);
+      if (!overSingle.ok) expect(overSingle.code).toBe('BUDGET_EXCEEDED');
     });
-    expect(overSingle.ok).toBe(false);
-    if (!overSingle.ok) expect(overSingle.code).toBe('BUDGET_EXCEEDED');
 
     // Two shapes in one composition: each fits maxPathCommandsPerShape, but the 2nd (final) shape overflows composition budget
     const twoShapes = multiStrokeShape(200) + multiStrokeShape(1200);

@@ -552,12 +552,18 @@ interface ParsedShape {
 
 // Cache source geometry only. Frame-specific transforms, masks, gradient ids
 // and every composition budget are evaluated on each visit as before.
+const MAX_CACHED_PATH_COMMANDS = 200_000;
 type ShapeBatch = {
   shapes: Map<string, ParsedShape>;
   chars: number;
   commands: number;
   paths: WeakMap<ParsedShape, StyleAwareShapeRepresentation>;
   fills: WeakMap<StyleAwareShapeRepresentation, ReconstructedFills>;
+  strokes: WeakMap<StyleAwareShapeRepresentation, {
+    strokes: readonly ReconstructedSolidStroke[];
+    outlineCommands: number;
+    budget?: number;
+  }>;
 };
 const batches = new WeakMap<object, ShapeBatch>();
 function currentShapes() {
@@ -565,7 +571,7 @@ function currentShapes() {
   if (!key) return;
   let batch = batches.get(key);
   if (!batch) {
-    batch = { shapes: new Map(), chars: 0, commands: 0, paths: new WeakMap(), fills: new WeakMap() };
+    batch = { shapes: new Map(), chars: 0, commands: 0, paths: new WeakMap(), fills: new WeakMap(), strokes: new WeakMap() };
     batches.set(key, batch);
   }
   return batch;
@@ -800,7 +806,7 @@ function buildStyleAwareShapeRepresentation(
 
   const representation = { fillStyles: shape.fillStyles, strokeStyles: shape.strokeStyles, edgeReferences,
     commands, styleRuns, styleChanges, styleSourceChars };
-  if (batch && batch.commands + commands.length <= 200_000) {
+  if (batch && batch.commands + commands.length <= MAX_CACHED_PATH_COMMANDS) {
     batch.paths.set(shape, representation);
     batch.commands += commands.length;
   }
@@ -893,6 +899,13 @@ interface ReconstructedFills {
   readonly boundarySegmentCount: number;
 }
 
+function gradientName(kind: 'linear' | 'radial', style: ParsedShapeStyle, shapeId: string,
+  renderTargetId: string, frameIndex: number): string {
+  return `fla-${kind}-${crypto.createHash('sha256')
+    .update(JSON.stringify([renderTargetId, frameIndex, shapeId, style.index, style.sourceXml]), 'utf8')
+    .digest('hex')}`;
+}
+
 function parseLinearGradientPaint(
   style: ParsedShapeStyle,
   shapeId: string,
@@ -979,9 +992,7 @@ function parseLinearGradientPaint(
   }
   Object.assign(matrix, values);
 
-  const gradientId = `fla-linear-${crypto.createHash('sha256')
-    .update(JSON.stringify([renderTargetId, frameIndex, shapeId, style.index, style.sourceXml]), 'utf8')
-    .digest('hex')}`;
+  const gradientId = gradientName('linear', style, shapeId, renderTargetId, frameIndex);
   const firstColor = stops[0]?.color;
   if (!firstColor) return fail('RENDER_FAILED', 'has no usable gradient stop');
   const stopNodes = stops.map((stop) =>
@@ -1328,9 +1339,7 @@ function parseRadialGradientPaint(
   }
   const matrix: Matrix2D = { ...values };
 
-  const gradientId = 'fla-radial-' + crypto.createHash('sha256')
-    .update(JSON.stringify([renderTargetId, frameIndex, shapeId, style.index, style.sourceXml]), 'utf8')
-    .digest('hex');
+  const gradientId = gradientName('radial', style, shapeId, renderTargetId, frameIndex);
   const firstColor = stops[0]?.color;
   if (!firstColor) return fail('RENDER_FAILED', 'has no usable gradient stop');
   const stopNodes = stops.map((stop) =>
@@ -1498,7 +1507,21 @@ function reconstructFills(
 ): { readonly ok: true; readonly result: ReconstructedFills } | BuildSvgFailure {
   const cache = currentShapes()?.fills;
   const ready = cache?.get(representation);
-  if (ready) return { ok: true, result: ready };
+  if (ready) {
+    // The stitched contours and stops are local. Each placement still owns
+    // its gradient references, including when a different symbol shares XML.
+    if (!ready.fills.some(({ paint }) => 'gradientId' in paint && paint.gradientId)) {
+      return { ok: true, result: ready };
+    }
+    const fills = ready.fills.map(fill => {
+      const { paint } = fill;
+      if ('bitmapPath' in paint || !paint.gradientType || !paint.gradientId || !paint.gradientDefinition) return fill;
+      const gradientId = gradientName(paint.gradientType, fill.style, shapeId, renderTargetId, frameIndex);
+      const gradientDefinition = paint.gradientDefinition.replace(paint.gradientId, gradientId);
+      return { ...fill, paint: { ...paint, gradientId, gradientDefinition, svgPaint: `url(#${gradientId})` } };
+    });
+    return { ok: true, result: { ...ready, fills } };
+  }
   const stylesByIndex = new Map(representation.fillStyles.map((style) => [style.index, style]));
   const boundaryByStyle = new Map<number, FillBoundarySegment[]>();
   const resolvedStyles = new Map<number, ReconstructedFillPaint | BitmapFillPaint>();
@@ -1691,7 +1714,7 @@ function reconstructFills(
     contourCount += stitched.contourCount;
   }
   const result = { fills, contourCount, boundarySegmentCount: segmentCount };
-  if (cache && representation.fillStyles.every(style => style.type === 'solid')) cache.set(representation, result);
+  cache?.set(representation, result);
   return { ok: true, result };
 }
 
@@ -2317,6 +2340,13 @@ function reconstructSolidStrokes(
   frameIndex: number,
   remainingCommandBudget: { remaining: number },
 ): { readonly ok: true; readonly result: readonly ReconstructedSolidStroke[] } | BuildSvgFailure {
+  const batch = currentShapes();
+  const ready = batch?.strokes.get(representation);
+  const budget = remainingCommandBudget.remaining;
+  if (ready && (ready.budget === undefined || ready.budget === budget)) {
+    remainingCommandBudget.remaining -= ready.outlineCommands;
+    return { ok: true, result: ready.strokes };
+  }
   const boundaryByStyle = new Map<number, StrokeBoundarySegment[]>();
   let currentEdgeIndex = -1;
   let current: Point2D | null = null;
@@ -2451,6 +2481,15 @@ function reconstructSolidStrokes(
       paths: builtPaths.paths,
       segmentCount: segments.length,
     });
+  }
+  // Re-expand variable outlines when the available budget changes. Gradient
+  // strokes keep their placement-specific validation and paint identifiers.
+  const outlineCommands = budget - remainingCommandBudget.remaining;
+  if (batch && !ready && batch.commands + outlineCommands <= MAX_CACHED_PATH_COMMANDS &&
+      strokes.every(({ rendererStyle }) => !rendererStyle.gradientPaint)) {
+    const variable = strokes.some(({ rendererStyle }) => rendererStyle.variableWidthMarkers);
+    batch.strokes.set(representation, { strokes, outlineCommands, budget: variable ? budget : undefined });
+    batch.commands += outlineCommands;
   }
   return { ok: true, result: strokes };
 }
@@ -4351,7 +4390,9 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
   };
 
   const graphicBounds = framingMode === 'content' ? createBounds() : null;
-  const nonTextGraphicBounds = framingMode === 'content' ? createBounds() : null;
+  // A second bounds pass is only used when laying out static text.
+  const nonTextGraphicBounds = graphicBounds && flattened.leaves.some(({ node }) => node.kind === 'text')
+    ? createBounds() : null;
   const staticTextTransforms: Array<{
     readonly placeholderId: string;
     readonly worldTransform: Matrix2D;
