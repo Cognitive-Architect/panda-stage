@@ -102,6 +102,7 @@ interface AutosaveSession {
   inFlight: Promise<void> | null;
   recoveryCleanup: Promise<void> | null;
   discarding: boolean;
+  resumedRoot?: string;
   sessionWrittenFileNames: Set<string>;
   recoveryCheckpoint?: RecoveryCheckpoint;
   editingContext?: RecoveryEditingContext;
@@ -143,9 +144,11 @@ export class AutosaveService {
   private readonly sessions = new Map<string, AutosaveSession>();
   private readonly paths = new PathService();
 
+  // Keep ordinary sessions keyed by their exact registered path. Only a
+  // successful recovery resume can authorize a second spelling for this owner.
   private sessionAt(root: string) {
     return this.sessions.get(root) ?? (process.platform === 'win32'
-      ? [...this.sessions.values()].find(session => this.paths.same(session.projectRoot, root))
+      ? [...this.sessions.values()].find(session => session.resumedRoot === root)
       : undefined);
   }
 
@@ -184,7 +187,9 @@ export class AutosaveService {
   resumeDamaged(request: import('../../shared/recovery-api').OpenedTrackRequest): void {
     const { projectRoot, projectId, openToken, openInstanceId, resume } = request;
     const root = this.paths.resolve(projectRoot);
-    const owner = this.sessionAt(root) ?? this.stoppedEditor;
+    const owner = this.sessionAt(root) ??
+      [...this.sessions.values()].find(session => session.saved.recoveryOnly && this.paths.same(session.projectRoot, root)) ??
+      this.stoppedEditor;
     if (!resume || request.cancel || !owner?.saved.recoveryOnly || !owner.saved.directory ||
         !this.paths.same(owner.projectRoot, root) || owner.openInstanceId !== openInstanceId || owner.openToken !== openToken ||
         owner.saved.project.id !== projectId || resume.project.id !== projectId ||
@@ -192,7 +197,9 @@ export class AutosaveService {
         resume.revision < owner.saved.revision) throw Error('恢复会话已变化，无法继续自动保存。');
     owner.saved.directory.check();
     this.trackValidated({ ...resume, projectRoot: owner.projectRoot, openInstanceId });
-    this.sessionAt(owner.projectRoot)!.openToken = openToken;
+    const resumed = this.sessions.get(owner.projectRoot)!;
+    resumed.openToken = openToken;
+    resumed.resumedRoot = root;
   }
 
   /** A lost opening reply can only retract that untouched provisional registration. */
@@ -214,7 +221,7 @@ export class AutosaveService {
 
     const stopped = this.stoppedEditor;
     this.stoppedEditor = undefined;
-    const rollback = stopped && this.paths.same(stopped.projectRoot, projectRoot) && stopped.openInstanceId === request.openInstanceId &&
+    const rollback = stopped && stopped.projectRoot === projectRoot && stopped.openInstanceId === request.openInstanceId &&
       stopped.saved.project.id === request.project.id && stopped.saved.revision <= request.revision;
     const saved = rollback ? stopped.saved : savedVersion(projectRoot, request);
     if (saved.directory) saved.pinRecovery ??= this.recoveryService.editorOwner?.(saved.directory.root);
@@ -286,7 +293,7 @@ export class AutosaveService {
     const token = randomUUID();
     session.issuedRestoreReceipts.set(token, {
       token,
-      projectRoot,
+      projectRoot: session.projectRoot,
       projectId: session.project.id,
       openInstanceId: session.openInstanceId,
       recoveryFilePath,
@@ -474,7 +481,7 @@ export class AutosaveService {
     if (session.inFlight) return session.inFlight;
 
     const write = this.coordinator
-      .runExclusive(projectRoot, async () => {
+      .runExclusive(session.projectRoot, async () => {
         const current = this.sessionAt(projectRoot);
         if (!current || current.discarding) return;
         const pending = current.importantCheckpoints.entries().next().value;
@@ -632,7 +639,7 @@ export class AutosaveService {
     this.clock.clearInterval(session.timer);
     try {
       await session.inFlight?.catch(() => undefined);
-      await this.coordinator.runExclusive(projectRoot, async () => {
+      await this.coordinator.runExclusive(session.projectRoot, async () => {
         const sessionOwned = new Set(session.sessionWrittenFileNames);
         if (sessionOwned.size > 0) {
           const protectedNames = await this.recoveryService.cleanupAfterFormalSave(
@@ -831,7 +838,7 @@ export class AutosaveService {
     const session = this.sessionAt(projectRoot);
     // The disk write may finish between stop and a guarded rollback. Only
     // the original owner can advance that baseline, never a reopened editor.
-    const saved = session?.saved ?? (owner && this.stoppedEditor && this.paths.same(this.stoppedEditor.projectRoot, projectRoot) ? this.stoppedEditor.saved : undefined);
+    const saved = session?.saved ?? (owner && this.stoppedEditor?.projectRoot === projectRoot ? this.stoppedEditor.saved : undefined);
     if (!saved || (owner !== undefined && owner !== saved)) return;
     const project = session?.project === rawProject ? rawProject : ProjectSchema.parse(rawProject);
     if (saved.project.id !== project.id) {
