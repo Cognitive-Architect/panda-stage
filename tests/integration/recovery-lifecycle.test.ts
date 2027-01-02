@@ -706,7 +706,7 @@ describe('crash recovery lifecycle', () => {
     }), 'utf8');
     const options = { knownPendingFileNames: new Set([path.basename(pending.recoveryFilePath)]) };
     const detected = await service.detectLatest(projectRoot, project, options);
-    expect(detected).toEqual({ ...pending, project: ProjectSchema.parse(pendingProject), staleAgainstFormal: true });
+    expect(detected).toEqual({ ...pending, skippedUnreadable: 1, project: ProjectSchema.parse(pendingProject), staleAgainstFormal: true });
     await expect(service.restore(projectRoot, brokenPath, project.id)).rejects.toMatchObject({
       code: 'RECOVERY_SCHEMA_INVALID',
     });

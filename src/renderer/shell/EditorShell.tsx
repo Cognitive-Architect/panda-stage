@@ -2427,7 +2427,11 @@ export function EditorShell(): React.JSX.Element {
     setSaveFailureFeedbackDismissed(false);
     lastTransactionRedetectKeyRef.current = null;
     setRecentRefreshToken((current) => current + 1);
-    setStatus(nextSession.recoveryOnly ? '正式稿损坏，恢复稿尚未保存，请另存副本。' : nextSession.recoveryCandidate ? '' : cleanStatus);
+    if (nextSession.recoveryOnly && !nextSession.recoveryCandidate) {
+      setStatus('正式稿损坏，恢复稿尚未保存，请另存副本。');
+    } else {
+      setStatus(nextSession.recoveryCandidate ? '' : cleanStatus);
+    }
   };
 
   const requestUpgrade = (resumeImport?: 'files' | 'fla' | 'project', closeAfter = false, switchAfter?: TrialSwitchRequired) => {
