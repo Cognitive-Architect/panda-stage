@@ -15,7 +15,7 @@ import { EpisodeRequirementGapSchema, EpisodeShotGapSchema } from '../../shared/
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
-import { missingGraphicUses } from '../../domain/export-preparation';
+import { missingGraphicOverrides, missingGraphicUses } from '../../domain/export-preparation';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { collectProjectResourceClosure, projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareEpisodeCast } from './EpisodeCompileCast';
@@ -1322,6 +1322,8 @@ export class EpisodeProductionService {
         if (impacts.length) missing.push('缺少元件结构“' + item.name + '”：structures/' + item.missingStructureFile.sha256 +
           '.json，影响' + impacts.join('、'));
       }
+      for (const item of missingGraphicOverrides(saved.project))
+        missing.push('缺少元件手调：structures/' + item.sha256 + '.json，影响' + item.location);
       if (missing.length) throw Error([...hints, ...missing].join('；') + '。补回后可重新核对原单。');
       if (hints.length) progress.message = hints.join('；') + '，详见回执。';
       if (legacy && !legacy.projectId) await legacy.bindProject(saved.project.id);

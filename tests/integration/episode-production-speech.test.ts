@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildSourceGraphicFixture, placeGraphicLayer } from '../helpers/nativeGraphicProject';
-import { CharacterService, isFlaGraphicDefinition } from '../../src/domain';
+import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_CIRCLE_PATH } from '../helpers/nativeGraphicProject';
+import { CharacterService, isFlaGraphicDefinition, LayerService } from '../../src/domain';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ActorPosePreviewRequired } from '../../src/main/services/FlaGraphicInstanceCommitService';
@@ -334,7 +334,9 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
         node.authored = 'native'; delete node.fallbackAssetId;
       }
       const placed = placeGraphicLayer({ ...project, animations: [...project.animations, graphic] }, project.shots[0]!.id, graphic.id);
-      await service.save(root, placed.project, 1);
+      const adjusted = new LayerService().updateFlaGraphicInstanceTransform(placed.project, project.shots[0]!.id,
+        placed.layerId, 0, [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 30, ty: 5 });
+      await service.save(root, adjusted, 1);
       const manifest = JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8'));
       const dep = manifest.structureFiles.dependencies.find((item: {type: string}) => item.type === 'structure');
       const file = path.join(root, 'structures', dep.sha256 + '.json');
@@ -346,6 +348,15 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       }));
       expect((await retry({ kind: 'status' })).data.message).toContain(project.shots[0]!.name);
       await rename(file + '.away', file);
+      const override = manifest.structureFiles.dependencies.find((item: {type: string}) =>
+        item.type === 'flaGraphicInstanceTransformOverrides');
+      const adjustment = path.join(root, 'structures', override.sha256 + '.json');
+      await rename(adjustment, adjustment + '.away');
+      await submitRetry();
+      await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+        status: 'failed', message: expect.stringContaining(override.sha256),
+      }));
+      await rename(adjustment + '.away', adjustment);
       await submitRetry();
       await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
         status: 'completed', phase: '复用',
