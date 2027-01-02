@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { Project } from '../../domain';
 import { pinOwnedDirectory, type OwnedTreeLedger } from './owned-directory';
 import { readPortableFile } from './portable-project-seal';
+import { recordCreatedStructure } from './project-structure-cleanup';
 import { matchesSelectedSourceSync, selectedSourceVersion } from './selected-source-version';
 import type { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 
@@ -142,6 +143,7 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
     if (installed.ino !== identity.ino || installed.dev !== identity.dev || installed.nlink !== 1n || installed.size !== BigInt(dep.length)) throw fail();
     const version = selectedSourceVersion(installed);
     ledger?.finalizeFile(file, version);
+    recordCreatedStructure(file, project.id, version, checkRoot, checkDirectory);
     versions.set(file, version);
   }
   const verify = () => {

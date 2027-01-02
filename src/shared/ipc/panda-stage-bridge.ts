@@ -137,6 +137,7 @@ export interface PandaStageBridge {
     open: ContractInvoke<typeof recentProjectsInvoke.open>;
     remove: ContractInvoke<typeof recentProjectsInvoke.remove>;
     relocate: ContractInvoke<typeof recentProjectsInvoke.relocate>;
+    cleanup?: ContractInvoke<typeof recentProjectsInvoke.cleanup>;
   };
   readonly autosave: {
     track: ContractInvoke<typeof recoveryInvoke.autosaveTrack>;

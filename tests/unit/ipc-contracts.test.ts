@@ -131,6 +131,7 @@ describe('IPC channel registry', () => {
       'recent-projects:open',
       'recent-projects:remove',
       'recent-projects:relocate',
+      'recent-projects:cleanup',
       'autosave:track',
       'autosave:update',
       'autosave:update-shots',

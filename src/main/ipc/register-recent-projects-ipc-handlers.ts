@@ -17,9 +17,12 @@ import {
   RecentProjectsServiceError,
 } from '../services/RecentProjectsService';
 import { assertChannelTrustedSender } from './trusted-sender';
+import { cleanClosedStructures } from '../services/project-structure-cleanup';
 import { createIpcRegistrar } from './registration';
 
 export interface RecentProjectsIpcHandlerDependencies {
+  maintenanceIdle?: (root: string, id: string) => boolean;
+  confirmCleanup?: (window: BrowserWindow, root: string, count: number) => Promise<boolean>;
   getMainWindow: () => BrowserWindow | null;
   projectService: ProjectService;
   recentProjectsService: RecentProjectsService;
@@ -186,6 +189,22 @@ export function registerRecentProjectsIpcHandlers(
       }
     },
   );
+
+  const cleanup = recentProjectsInvoke.cleanup;
+  ipc.handle(cleanup, async (event, raw: unknown) => {
+    const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), cleanup.channel);
+    const { projectRoot, expectedProjectId } = cleanup.request.parse(raw);
+    try {
+      const known = await dependencies.recentProjectsService.list({ projectRoot, projectId: expectedProjectId });
+      if (!known.some(row => row.status === 'available' && row.projectRoot === projectRoot && row.projectId === expectedProjectId))
+        return { removed: null };
+      const removed = await cleanClosedStructures(dependencies.projectService, projectRoot, expectedProjectId,
+        () => window === dependencies.getMainWindow() && !window.isDestroyed() &&
+          dependencies.maintenanceIdle?.(projectRoot, expectedProjectId) === true,
+        count => dependencies.confirmCleanup?.(window, projectRoot, count) ?? Promise.resolve(false));
+      return cleanup.response.parse({ removed });
+    } catch { return { removed: null }; }
+  });
 
   return () => {
     ipc.dispose();

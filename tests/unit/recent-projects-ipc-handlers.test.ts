@@ -93,6 +93,7 @@ describe('recent projects IPC handlers', () => {
       IPC_CHANNELS.RECENT_PROJECTS_OPEN,
       IPC_CHANNELS.RECENT_PROJECTS_REMOVE,
       IPC_CHANNELS.RECENT_PROJECTS_RELOCATE,
+      IPC_CHANNELS.RECENT_PROJECTS_CLEANUP,
     ]);
     remove();
     expect(electronMocks.handlers.size).toBe(0);

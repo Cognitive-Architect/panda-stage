@@ -553,6 +553,8 @@ type OriginalDelivery = Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'>
 
 /** Runs the existing two-phase Genesis planner on each independent native Project. The active editor is never switched. */
 export class SeriesProductionService {
+  hasActiveWorkers() { return this.workers.size > 0; }
+
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly workers = new Map<string, Promise<void>>();
   // Only the current worker owns a batch journal while an episode is running.

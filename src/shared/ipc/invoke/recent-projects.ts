@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { IPC_CHANNELS } from '../channels';
 import {
   RecentProjectsListRequestSchema,
@@ -34,5 +35,10 @@ export const recentProjectsInvoke = {
     channel: IPC_CHANNELS.RECENT_PROJECTS_RELOCATE,
     request: RecentProjectsRelocateRequestSchema,
     response: RecentProjectsRelocateResponseSchema,
+  },
+  cleanup: {
+    channel: IPC_CHANNELS.RECENT_PROJECTS_CLEANUP,
+    request: RecentProjectsOpenRequestSchema.omit({ mode: true }),
+    response: z.strictObject({ removed: z.int().nonnegative().nullable() }),
   },
 } as const satisfies Record<string, InvokeContract>;

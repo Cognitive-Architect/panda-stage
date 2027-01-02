@@ -336,6 +336,7 @@ export function createDesktopExportJobs(
       return () => { listeners.delete(listener); unsubscribe?.(); };
     },
     has: (jobId: string) => jobs.has(jobId),
+    hasOutstandingExport: () => busy() || [...jobs.values()].some(job => job.phase === 'copying' || job.phase === 'prepared'),
     async cache(action: ExportCacheAction, root: string, projectId: string): Promise<DesktopAutomationResult> {
       if (action.kind !== 'inspect' && busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
       try {

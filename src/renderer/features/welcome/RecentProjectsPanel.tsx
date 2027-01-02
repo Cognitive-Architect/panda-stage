@@ -124,6 +124,18 @@ export function RecentProjectsPanel({
     }
   };
 
+  const cleanup = async (entry: RecentProjectEntry) => {
+    setBusyRoot(entry.projectRoot);
+    try {
+      const result = await window.pandaStage.recentProjects.cleanup?.({
+        projectRoot: entry.projectRoot, expectedProjectId: entry.projectId,
+      });
+      if (result?.removed == null) setStatus('请关闭工程，确认恢复稿和制作任务已处理后再整理。');
+      else setStatus(result.removed ? `已整理 ${result.removed} 个旧结构文件。` : '未删除旧结构。');
+    } catch { setStatus('整理结果待核对。'); }
+    finally { setBusyRoot(null); }
+  };
+
   const removeProject = async (
     entry: RecentProjectEntry,
   ): Promise<void> => {
@@ -314,6 +326,10 @@ export function RecentProjectsPanel({
                         <DropdownMenu.Label className="recent-project-maintenance-note">
                           从最近项目移除，不会删除磁盘上的项目。
                         </DropdownMenu.Label>
+                        {entry.status === 'available' && window.pandaStage.recentProjects.cleanup &&
+                          <DropdownMenu.Item disabled={busyRoot !== null} onSelect={() => void cleanup(entry)}>
+                            整理旧结构…
+                          </DropdownMenu.Item>}
                         <DropdownMenu.Item
                           asChild
                           disabled={busyRoot !== null}

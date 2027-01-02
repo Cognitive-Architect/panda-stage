@@ -180,6 +180,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       open: invokeContract(recentProjectsInvoke.open),
       remove: invokeContract(recentProjectsInvoke.remove),
       relocate: invokeContract(recentProjectsInvoke.relocate),
+      cleanup: invokeContract(recentProjectsInvoke.cleanup),
     },
     autosave: {
       track: invokeContract(recoveryInvoke.autosaveTrack),

@@ -101,6 +101,12 @@ function canYieldTo(index: QueueIndex, active: QueueItem, urgent: QueueItem) {
 }
 
 export class ExportQueue {
+  canCollectStructures(projectId: string): boolean {
+    return !this.stopped && !this.storageError && !this.freezing.size &&
+      !this.index.items.some(item => item.projectId === projectId &&
+        (!finished(item) || (item.snapshotId && !item.released)));
+  }
+
   private index: QueueIndex = { version: 1, resumeOnStartup: false, paused: false, items: [] };
   private current?: Current;
   private readonly freezing = new Map<string, AbortController>();

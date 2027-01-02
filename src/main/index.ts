@@ -733,6 +733,7 @@ async function initialize(): Promise<void> {
     readLiveOpeningSnapshot: root => autosaveService?.borrowValidatedSnapshot(root) ?? null,
   });
   let desktopExportJobs: ReturnType<typeof createDesktopExportJobs> | undefined;
+  let productionSettled: (() => boolean) | undefined;
   removeProjectIpcHandlers = registerProjectIpcHandlers({
     seriesContinuity,
     seriesProduction,
@@ -966,6 +967,15 @@ async function initialize(): Promise<void> {
     },
   });
   removeRecentProjectsIpcHandlers = registerRecentProjectsIpcHandlers({
+    maintenanceIdle: (root, id) => Boolean(!quitting && productionSettled?.() && productionQueue?.canCollectStructures(id) &&
+      autosaveService && !autosaveService.trackedProjectCount() && !autosaveService.editorOwns(root) &&
+      projectOperationCoordinator.queuedProjectCount() <= 1 && !seriesProduction.hasActiveWorkers() &&
+      desktopExportJobs && !desktopExportJobs.hasOutstandingExport() && !frameObservationJobs?.hasActiveCapture() &&
+      recoveryFiles.recoveryDirectory(root) === path.join(root, 'recovery')),
+    confirmCleanup: async (window, root, count) => (await dialog.showMessageBox(window, {
+      type: 'warning', buttons: ['取消', '整理旧结构'], defaultId: 0, cancelId: 0,
+      message: `永久删除这个工程中已停用的 ${count} 个旧结构文件？`, detail: root,
+    })).response === 1,
     getMainWindow: () => mainWindow,
     projectService,
     recentProjectsService,
@@ -1586,6 +1596,7 @@ async function initialize(): Promise<void> {
         rasterizer: flaRasterizer, wallTimeMs: 110000 }),
       rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache });
     automation = startDesktopAutomation({
+      registerMaintenanceCheck: check => { productionSettled = check; },
       libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       libraryKnowledge: { directory: arsenalStorage.knowledgeDirectory, assertDirectory: arsenalStorage.assertKnowledgeDirectory,
         readQueue: arsenalStorage.readKnowledgeQueue, queueOwner: arsenalStorage.queueOwner },
