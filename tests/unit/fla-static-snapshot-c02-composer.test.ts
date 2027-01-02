@@ -1,4 +1,5 @@
 import { deflateSync } from 'node:zlib';
+import { withFlaFrameCache } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
 import { describe, expect, it } from 'vitest';
 import {
   resolveFlaDisplayList,
@@ -173,6 +174,36 @@ function c02Fixture(withFrameBlur = false): {
 }
 
 describe('P0-C02 composed snapshot SVG', () => {
+  it.each(['LinearGradient', 'RadialGradient'])('keeps moving %s parts identical to independent renders (#2728)', async tag => {
+    const render = (frameIndex: number, color: string, maxPathCommandsPerShape?: number) => {
+      const matrix = { ...FLA_DISPLAY_LIST_IDENTITY_MATRIX, tx: frameIndex * 2, a: frameIndex ? -1 : 1 };
+      const shapeId = 'sleeve-' + frameIndex;
+      const paint = `<${tag}><matrix><Matrix a="1" d="1"/></matrix>` +
+        `<GradientEntry color="${color}" ratio="0"/><GradientEntry color="#ffffff" ratio="1"/></${tag}>`;
+      const shape = SHAPE_BLOCK.replace('<SolidColor color="#00ff00" alpha="1"/>', paint)
+        .replace('<edges>', '<strokes><StrokeStyle index="1"><SolidStroke weight="2"><fill>' +
+          '<SolidColor color="#111111"/></fill></SolidStroke></StrokeStyle></strokes><edges>')
+        .replace('<Edge ', '<Edge strokeStyle="1" ');
+      return buildSvgForResolvedDisplayList({
+        displayList: { kind: 'graphic', sourceName: 'coat', frameIndex, resolvedNodeCount: 1,
+          layers: [{ name: 'arm', children: [{ kind: 'shape', shapeId, worldTransform: matrix, localTransform: matrix }] }] },
+        renderTargetId: 'pose-' + frameIndex, stageWidth: 40, stageHeight: 40,
+        shapeBlocks: new Map([[shapeId, shape]]), maxPathCommandsPerShape, resolveBitmapMedia: c02Fixture().lookup,
+      });
+    };
+    const moved = render(1, '#112233');
+    const recolored = render(1, '#445566');
+    if (!moved.ok) throw new Error(moved.message);
+    expect(moved.svg).toContain('stroke="#111111"');
+    expect(moved.svg).toContain('matrix(-1 0 0 1 2 0)');
+    await withFlaFrameCache(async () => {
+      expect(render(0, '#112233').ok).toBe(true);
+      expect(render(1, '#112233')).toEqual(moved);
+      expect(render(1, '#445566')).toEqual(recolored);
+      expect(render(1, '#112233', 1)).toMatchObject({ ok: false, code: 'BUDGET_EXCEEDED' });
+    });
+  });
+
   it.each([
     ['BitmapFill', '', false],
     ['BitmapFill', ' bitmapIsClipped="true"', true],
