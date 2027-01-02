@@ -385,7 +385,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     await expect(cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer })).rejects.toMatchObject({ code: 'MALFORMED_ARCHIVE' });
   });
 
-  it.each([2, 4, 60])('keeps a looping child on a %i frame actor timeline even after a static opening', async count => {
+  it.each([2, 3, 4, 60])('keeps a looping child on a %i frame actor timeline even after a static opening', async count => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-animate-'));
     tempDirs.push(dir);
     const sourcePath = path.join(dir, 'source.fla');
@@ -408,12 +408,21 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         '<textAttrs><DOMTextAttrs size="18" fillColor="#111111"/></textAttrs></DOMTextRun></textRuns></DOMStaticText>' +
         '</elements></DOMFrame></frames></DOMLayer></layers>'));
     }
+    if (count === 3) {
+      const source = await zip.file('LIBRARY/pose.xml')!.async('string');
+      const text = (label: string, size: number) => '<DOMStaticText width="100" height="30"><textRuns>' +
+        '<DOMTextRun><characters>' + label + '</characters><textAttrs><DOMTextAttrs size="' + size +
+        '" fillColor="#111111"/></textAttrs></DOMTextRun></textRuns></DOMStaticText>';
+      zip.file('LIBRARY/pose.xml', source.replace('</layers>', '<DOMLayer name="Signs"><frames>' +
+        [18, 24, 18].map((size, i) => '<DOMFrame index="' + i + '"><elements>' + text('First', size) + text('Second', 14) +
+          '</elements></DOMFrame>').join('') + '</frames></DOMLayer></layers>'));
+    }
     await writeFile(sourcePath, await zip.generateAsync({ type: 'uint8array' }));
-    const rasterizer = createResvgFlaRasterizer(count === 2 ? { fallback: { async rasterize(input) {
+    const rasterizer = createResvgFlaRasterizer(count <= 3 ? { fallback: { async rasterize(input) {
       snapshotRequests++;
       if (input.returnResolvedSvg) textRequests.push(input.svg);
       const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR/0AAAAASUVORK5CYII=';
-      const resolvedSvg = input.svg.replace(FLA_STATIC_TEXT_PLACEHOLDER_BASE64, png);
+      const resolvedSvg = input.svg.replaceAll(FLA_STATIC_TEXT_PLACEHOLDER_BASE64, png);
       return { ...await createResvgFlaRasterizer().rasterize({ requestId: input.requestId, svg: resolvedSvg,
         width: input.width, height: input.height, pixelCount: input.pixelCount }), resolvedSvg };
     } } } : {});
@@ -445,6 +454,15 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         expect(exposure.svg.toUpperCase()).toContain('FILL="' + color + '"');
       }
       expect(result.batch.structure?.frames).toHaveLength(count);
+      if (count === 3) {
+        expect(flaImportService.parserWindowRequests).toBe(0);
+        expect(rasterizer.snapshotWindowRequests).toBe(snapshotRequests);
+        expect(textRequests.filter(svg => /#FF0000|#00AA00|#0000FF/iu.test(svg))).toHaveLength(2);
+        for (const frame of result.batch.frames) {
+          expect(frame.svg.match(/<image id="fla-text-/gu)).toHaveLength(2);
+          expect(frame.svg).not.toContain(FLA_STATIC_TEXT_PLACEHOLDER_BASE64);
+        }
+      }
       if (count === 2) {
         expect(flaImportService.parserWindowRequests).toBe(0);
         expect(rasterizer.snapshotWindowRequests).toBe(snapshotRequests);
@@ -638,6 +656,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         expect(actor.receipt.referencePose).toBe('front');
       } else expect(actor.project.animations[0]?.frames).toHaveLength(2);
       expect(actor.receipt.inspection).toMatchObject({ parser: 'saxes', symbolCount: 2, fallback: false });
+      expect(actor.receipt.windowsCreated).toEqual({ parser: 0, snapshot: 0 });
       expect(actor.receipt.windowRequests).toEqual({ parser: 0, snapshot: 0 });
       expect(actor.receipt.drawing).toMatchObject({ frameSvgBytes: 0,
         frames: { structure: 3, 'local-fallback': 0, cropped: 0 } });

@@ -1607,9 +1607,15 @@ async function initialize(): Promise<void> {
     episodeProduction = new EpisodeProductionService({ flaImportService, structureFiles: true,
       createActorSession: () => {
         const imports = flaImportService.forkActorSession();
+        let created = 0;
         const rasterizer = createResvgFlaRasterizer({ fallback: {
+          get snapshotWindowsCreated() { return created; },
           rasterize(input) {
-            const frame = actorBrowser.then(() => flaSnapshotWindowManager.rasterize(input));
+            const frame = actorBrowser.then(async () => {
+              const before = flaSnapshotWindowManager.snapshotWindowsCreated;
+              try { return await flaSnapshotWindowManager.rasterize(input); }
+              finally { created += flaSnapshotWindowManager.snapshotWindowsCreated - before; }
+            });
             actorBrowser = frame.then(() => undefined, () => undefined);
             return frame;
           },

@@ -104,6 +104,8 @@ function operationErrorResponse(
 }
 
 export class FlaImportService {
+  private createdCount = 0;
+  get parserWindowsCreated() { return this.createdCount; }
   private browserRequests = 0;
   get parserWindowRequests() { return this.browserRequests; }
 
@@ -396,9 +398,15 @@ export class FlaImportService {
 
   // The existing parser window accepts one operation at a time.
   private runParser<T>(start: () => Promise<T>): Promise<T> {
-    if (this.parserOwner) return this.parserOwner.runParser(start);
-    const result = this.parserTail.then(start);
-    this.parserTail = result.then(() => undefined, () => undefined);
+    // Count actual creations inside the shared queue, excluding work by
+    // concurrent actors. Ready-window requests do not count as cold boots.
+    const owner = this.parserOwner ?? this;
+    const result = owner.parserTail.then(async () => {
+      const before = this.parserWindowManager.parserWindowsCreated;
+      try { return await start(); }
+      finally { if (before !== undefined) this.createdCount += this.parserWindowManager.parserWindowsCreated - before; }
+    });
+    owner.parserTail = result.then(() => undefined, () => undefined);
     return result;
   }
 

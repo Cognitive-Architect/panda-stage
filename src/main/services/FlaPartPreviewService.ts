@@ -2160,11 +2160,11 @@ export class FlaPartPreviewService {
     let failedIsolationFrameIndex: number | undefined;
     let anyFrameHasPartialFidelityFeatures = false;
     let lastDrawn: (typeof frames)[number] | undefined;
-    // A single measured text run can ride over changing artwork when its
-    // full framing is identical. Never reuse the underlying frame or infer
-    // font metrics. Multi-text, effects and changed framing retain Chromium.
-    let measured: { key: string; root: string; image: string;
-      width: number; height: number; sourceViewport?: FlaStaticTextBounds } | undefined;
+    // First use of each layout still measures in Chromium. Recompose only
+    // exact measured runs inside this batch, never the previous artwork.
+    const measured = new Map<string, { root: string; images: string[];
+      width: number; height: number; sourceViewport?: FlaStaticTextBounds }>();
+    let measuredBytes = 0;
     for (let ordinal = 0; ordinal < frameCount; ordinal += 1) {
       if (!execution.shouldContinue()) return interrupted();
       // A held shape does not need SVG composition again. Nested playheads and
@@ -2213,24 +2213,29 @@ export class FlaPartPreviewService {
         anyFrameHasPartialFidelityFeatures = true;
       }
       if (rendered.staticTexts?.length) {
-        const text = rendered.staticTexts[0]!;
+        const texts = rendered.staticTexts;
         const framing = rendered.graphicFraming;
         const root = rendered.svg.match(/<svg\b[^>]*>/u)?.[0];
-        const key = actorPass && root && rendered.staticTexts.length === 1 &&
+        const ids = new Map(texts.map((item, i) => [item.placeholderId, i]));
+        const key = actorPass && root && ids.size === texts.length &&
           !rendered.hasInstanceFilters && !rendered.hasPerChannelColorTransform &&
-          !rendered.svg.includes('<filter') && /^fla-text-[a-f0-9]{24}$/u.test(text.placeholderId) &&
-          framing?.textTransforms.every(item => item.placeholderId === text.placeholderId)
-          ? JSON.stringify([root, text.descriptor, text.scaleHint, framing.nonTextBounds,
-            framing.textTransforms.map(item => item.worldTransform), framing.filterExpansion, framing.padding]) : undefined;
-        const tag = new RegExp('<image id="' + text.placeholderId + '"[^>]*>', 'u');
-        const match = key && measured?.key === key && rendered.svg.match(tag)?.[0];
+          !rendered.svg.includes('<filter') && texts.every(item => /^fla-text-[a-f0-9]{24}$/u.test(item.placeholderId)) &&
+          framing?.textTransforms.every(item => ids.has(item.placeholderId))
+          ? JSON.stringify([root, texts.map(item => [item.descriptor, item.scaleHint]), framing.nonTextBounds,
+            framing.textTransforms.map(item => [ids.get(item.placeholderId), item.worldTransform]),
+            framing.filterExpansion, framing.padding]) : undefined;
+        const prior = key && measured.get(key);
+        const tags = /<image id="(fla-text-[a-f0-9]{24})"([^>]*)>/gu;
         let resolvedRaster: Pick<FlaStaticSnapshotRasterizeOutput, 'resolvedSvg' | 'width' | 'height' | 'sourceViewport'>;
         try {
-          if (match && measured && root) {
-            const { image, root: replacement, width, height, sourceViewport } = measured;
+          if (prior && root) {
+            const { images, root: replacement, width, height, sourceViewport } = prior;
             resolvedRaster = { width, height, sourceViewport, resolvedSvg: rendered.svg
               .replace(root, () => replacement)
-              .replace(match, () => '<image id="' + text.placeholderId + '"' + image) };
+              .replace(tags, (tag, id: string) => {
+                const index = ids.get(id);
+                return index === undefined ? tag : '<image id="' + id + '"' + images[index];
+              }) };
           } else resolvedRaster = await this.rasterizer.rasterize({
             requestId: crypto.randomUUID(),
             svg: rendered.svg,
@@ -2255,11 +2260,19 @@ export class FlaPartPreviewService {
             message: `Graphic frame ${ordinal} static text could not be resolved into a finalized asset. Use PNG snapshot or frame-sequence import instead.`,
           };
         }
-        if (key && !match) {
+        if (key && !prior && measured.size < 4) {
           const updatedRoot = resolvedRaster.resolvedSvg.match(/<svg\b[^>]*>/u)?.[0];
-          const image = resolvedRaster.resolvedSvg.match(tag)?.[0]?.slice(('<image id="' + text.placeholderId + '"').length);
-          if (updatedRoot && image) measured = { key, root: updatedRoot, image,
-            width: resolvedRaster.width, height: resolvedRaster.height, sourceViewport: resolvedRaster.sourceViewport };
+          const images: string[] = [];
+          for (const [, id, image] of resolvedRaster.resolvedSvg.matchAll(tags)) {
+            const index = ids.get(id!);
+            if (index !== undefined) images[index] = image! + '>';
+          }
+          const bytes = Buffer.byteLength(key) + images.reduce((sum, image) => sum + Buffer.byteLength(image), 0);
+          if (updatedRoot && texts.every((_, i) => images[i]) && measuredBytes + bytes <= FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {
+            measuredBytes += bytes;
+            measured.set(key, { root: updatedRoot, images, width: resolvedRaster.width,
+              height: resolvedRaster.height, sourceViewport: resolvedRaster.sourceViewport });
+          }
         }
         finalSvg = resolvedRaster.resolvedSvg;
         finalWidth = resolvedRaster.width;

@@ -294,6 +294,7 @@ export interface EpisodeCastReceipt {
     readonly totalMs: number;
   };
   readonly inspection?: { parser: string; symbolCount: number; recovered: boolean; fallback: boolean };
+  readonly windowsCreated?: { parser: number; snapshot?: number };
   readonly windowRequests?: { parser: number; snapshot?: number };
   readonly drawing?: { frames?: Record<'structure' | 'local-fallback' | 'cropped', number>;
     frameFallbacks?: FrameFallbacks; writtenFallbacks?: Record<string, number>; frameSvgBytes?: number; vectors: number; svgFallbacks: number; reused: number; editableParts: number; rasterizedFrames?: number };
@@ -305,6 +306,8 @@ export interface EpisodeCastReceipt {
 
 export async function assembleT01Actor(input: EpisodeCastInput) {
   const start = performance.now();
+  const createdParserStart = input.flaImportService.parserWindowsCreated;
+  const createdSnapshotStart = input.rasterizer.snapshotWindowsCreated;
   const parserStart = input.flaImportService.parserWindowRequests;
   const snapshotStart = input.rasterizer.snapshotWindowRequests;
   const service = new ProjectService();
@@ -426,6 +429,8 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
       totalMs: Math.round(saveDone - start),
     },
     inspection: inspectionInfo,
+    windowsCreated: { parser: input.flaImportService.parserWindowsCreated - createdParserStart,
+      ...(createdSnapshotStart !== undefined && { snapshot: input.rasterizer.snapshotWindowsCreated! - createdSnapshotStart }) },
     windowRequests: { parser: input.flaImportService.parserWindowRequests - parserStart,
       ...(snapshotStart !== undefined && { snapshot: input.rasterizer.snapshotWindowRequests! - snapshotStart }) },
     drawing,

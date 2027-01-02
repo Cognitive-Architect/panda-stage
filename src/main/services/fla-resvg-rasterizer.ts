@@ -21,7 +21,7 @@ function requiresBrowserRasterizer(input: FlaStaticSnapshotRasterizeInput): bool
 }
 
 export interface ResvgFlaRasterizerOptions {
-  readonly fallback?: Pick<FlaStaticSnapshotRasterizer, 'rasterize'> & Partial<Pick<FlaStaticSnapshotRasterizer, 'cancel' | 'close'>>;
+  readonly fallback?: Pick<FlaStaticSnapshotRasterizer, 'rasterize'> & Partial<Pick<FlaStaticSnapshotRasterizer, 'cancel' | 'close' | 'snapshotWindowsCreated'>>;
 }
 
 /**
@@ -39,6 +39,7 @@ export function createResvgFlaRasterizer(
   const cancelledIds = new Set<string>();
 
   return {
+    get snapshotWindowsCreated() { return fallback ? fallback.snapshotWindowsCreated : 0; },
     get snapshotWindowRequests() { return browserRequests; },
     async rasterize(input: FlaStaticSnapshotRasterizeInput): Promise<FlaStaticSnapshotRasterizeOutput> {
       if (cancelledIds.delete(input.requestId)) {

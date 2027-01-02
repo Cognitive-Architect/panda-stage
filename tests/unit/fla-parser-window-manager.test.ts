@@ -139,6 +139,7 @@ describe('FlaParserWindowManager lifecycle containment', () => {
     expect(manager.getDiagnostics().sessionId).toBe(sessionId);
     manager.markResult(window.webContents.id, { sessionId, ir });
     await second;
+    expect(manager.parserWindowsCreated).toBe(1);
     expect(fakeState.instances).toHaveLength(1);
     await vi.waitFor(() => expect(window.isDestroyed()).toBe(true));
     manager.close();

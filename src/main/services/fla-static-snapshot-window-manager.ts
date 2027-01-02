@@ -60,6 +60,8 @@ interface PendingRasterize {
 }
 
 export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasterizer {
+  private createdCount = 0;
+  get snapshotWindowsCreated() { return this.createdCount; }
   private readonly timing: FlaStaticSnapshotWindowTiming;
   private readonly windowFactory: FlaStaticSnapshotWindowFactory;
   private window: BrowserWindow | null = null;
@@ -362,6 +364,7 @@ export class FlaStaticSnapshotWindowManager implements FlaStaticSnapshotRasteriz
         partition: `fla-snapshot-${randomUUID()}`,
       },
     });
+    this.createdCount++;
     this.window = window;
     this.ready = false;
     const developmentUrl = process.env.VITE_DEV_SERVER_URL;
