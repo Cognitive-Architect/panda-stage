@@ -118,6 +118,7 @@ export interface PandaStageBridge {
     /** Fire-and-forget: the channel answers with nothing. */
     cancelMouthPoseAnalysis(requestId: string): Promise<void>;
     analyzeDialogueSilence: ContractInvoke<typeof assetsInvoke.analyzeDialogueSilence>;
+    prepareRetakeAudio?: ContractInvoke<typeof assetsInvoke.prepareRetakeAudio>;
     getAudioInfo: ContractInvoke<typeof assetsInvoke.getAudioInfo>;
   };
   readonly projectResourceImport: {

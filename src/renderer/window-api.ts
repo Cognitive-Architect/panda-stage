@@ -157,6 +157,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
         await cancelMouthPoseAnalysis({ requestId });
       },
       analyzeDialogueSilence: invokeContract(assetsInvoke.analyzeDialogueSilence),
+      prepareRetakeAudio: invokeContract(assetsInvoke.prepareRetakeAudio),
       getAudioInfo: invokeContract(assetsInvoke.getAudioInfo),
     },
     projectResourceImport: {

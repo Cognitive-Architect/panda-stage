@@ -35,6 +35,7 @@ it('shares three pinned analyses through plan, audition and adoption across an u
         name: '台词' + silent, relativePath, sha256: createHash('sha256').update(bytes).digest('hex') };
     }));
     const base = buildProject();
+    base.characters[0]!.mouthOpenAssetId = IDS.assetChar2;
     let project = ProjectSchema.parse({ ...base, assets: [...base.assets, ...audio],
       shots: Array.from({ length: 50 }, (_, i) => ({ ...base.shots[0]!, id: randomUUID(), name: '镜' + (i + 1) })) });
     const dialogue = new DialogueService();
@@ -43,6 +44,7 @@ it('shares three pinned analyses through plan, audition and adoption across an u
         characterId: IDS.character, text: '旧句', audioAssetId: audio[0]!.id, startMs: 200, endMs: 1200,
       }] }).project;
     }
+    for (const shot of project.shots.slice(18, 21)) shot.dialogues[0]!.speechSteps = { kind: 'temporary' };
     const lines = project.shots.slice(18, 21).map((shot, i) => ({
       shotId: shot.id, dialogueId: shot.dialogues[0]!.id, expectedText: '旧句', text: '换录' + i,
       expectedAssetId: audio[0]!.id, assetId: audio[i + 1]!.id,
@@ -51,7 +53,7 @@ it('shares three pinned analyses through plan, audition and adoption across an u
     const session = { sessionId: randomUUID(), instanceId: store.getProjectInstanceId(), projectId: project.id };
     const start = store.getSnapshot()!.revision;
     const adapter = new FFmpegAdapter();
-    const service = new AssetPreviewAudioService({ borrowValidatedProject: () => store.getSnapshot()!.project, audioTiming: adapter });
+    const service = new AssetPreviewAudioService({ borrowValidatedProject: () => store.getSnapshot()!.project, audioTiming: adapter, enableValidatedHashIndex: true });
     const sources: string[] = [];
     const analyze = adapter.prepareDialogueAudioBatch.bind(adapter);
     vi.spyOn(adapter, 'prepareDialogueAudioBatch').mockImplementation(async (...args) => {
@@ -59,10 +61,11 @@ it('shares three pinned analyses through plan, audition and adoption across an u
       for (const entry of result.results.values()) sources.push(entry.source);
       return result;
     });
+    const analyzeMouthPoses = vi.fn();
     const readAudio = vi.fn((req: unknown) => service.read(req));
     vi.stubGlobal('window', { pandaStage: { assets: {
-      getAudioInfo: async (req: unknown) => assetsInvoke.getAudioInfo.response.parse(
-        await service.getInfo(assetsInvoke.getAudioInfo.request.parse(req))), readAudio,
+      prepareRetakeAudio: async (req: unknown) => assetsInvoke.prepareRetakeAudio.response.parse(
+        await service.prepareRetakeAudio(assetsInvoke.prepareRetakeAudio.request.parse(req))), readAudio, analyzeMouthPoses,
     } } });
     const call = (mode: 'plan' | 'apply', extra: object = {}) => executeAsyncQueuedDesktopAutomation({
       request: DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId: session.sessionId,
@@ -77,8 +80,13 @@ it('shares three pinned analyses through plan, audition and adoption across an u
     const before = store.getSnapshot()!.project;
     expect(await call('apply')).toMatchObject({ ok: true, data: { status: 'applied', durationDeltaMs: 0 } });
     expect(sources.filter(s => s !== 'cache')).toHaveLength(3);
+    expect(adapter.prepareDialogueAudioBatch).toHaveBeenCalledTimes(3);
     expect(readAudio).not.toHaveBeenCalled();
+    expect(analyzeMouthPoses).not.toHaveBeenCalled();
     const adopted = store.getSnapshot()!.project;
+    adopted.shots.slice(18, 21).forEach((s, i) => expect(s.dialogues[0]!.speechSteps).toMatchObject({
+      kind: 'recording', sha256: audio[i + 1]!.sha256,
+    }));
     expect(adopted.shots.filter((_, i) => i < 18 || i > 20)).toEqual(before.shots.filter((_, i) => i < 18 || i > 20));
     expect(store.undo()).toBe(true);
     expect(store.getSnapshot()!.project).toEqual(before);
@@ -91,7 +99,19 @@ it('shares three pinned analyses through plan, audition and adoption across an u
       ? { ...shot, audioClips: shot.audioClips.map(c => ({ ...c, playbackRate: 1.04 })) } : shot) }), '手改变速');
     expect(await call('apply', { expectedRevision: revision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
     expect(store.undo()).toBe(true);
-    await writeFile(path.join(root, audio[1]!.relativePath), wave(1000, 400));
+    const selectedRevision = store.getSnapshot()!.revision;
+    expect(await call('plan', { expectedRevision: selectedRevision, selectedDialogueIds: [lines[0]!.dialogueId] }))
+      .toMatchObject({ ok: true });
+    store.editProject(p => ({ ...p, name: '另改标题' }), '另改标题');
+    expect(await call('apply', { expectedRevision: selectedRevision })).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    vi.mocked(adapter.prepareDialogueAudioBatch).mockImplementationOnce(async (...args) => {
+      const batch = await analyze(...args);
+      await writeFile(path.join(root, audio[1]!.relativePath), wave(1000, 400));
+      return batch;
+    });
+    const stale = await call('apply', { expectedRevision: store.getSnapshot()!.revision });
+    expect(stale.ok).toBe(false);
+    expect(store.getSnapshot()!.project.shots[18]!.dialogues[0]!.text).toBe('旧句');
     expect(await call('plan', { expectedRevision: store.getSnapshot()!.revision })).toMatchObject({
       ok: true, data: { status: 'conflicts', conflicts: [{ dialogueId: lines[0]!.dialogueId }] },
     });

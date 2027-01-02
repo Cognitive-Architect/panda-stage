@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
+import { statSync, type BigIntStats } from 'node:fs';
 import { mkdtemp, readFile, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DialogueSilenceIntervalsSchema, type DialogueSilenceIntervals } from '../../shared/dialogue-silence';
@@ -10,7 +10,7 @@ import {
   ASSET_PREVIEW_AUDIO_MAX_BYTES,
   AssetDialogueSilenceRequestSchema,
   type AssetDialogueSilenceRequest,
-  AssetPreviewAudioInfoRequestSchema,
+  RetakeAudioRequestSchema,
   AssetPreviewAudioReadRequestSchema,
   type AssetPreviewAudioErrorResponse,
   type AssetPreviewAudioInfoResponse,
@@ -22,7 +22,6 @@ import { filesystemPermissionErrorCode } from './filesystem-permission-error';
 import { resolveProjectAssetPath } from './project-asset-path';
 
 import { MOUTH_POSE_SAMPLE_RATE, MouthPoseAnalysisRequestSchema, type MouthPoseAnalysisResponse } from '../../shared/mouth-pose-analysis-api';
-import { verifyScopedSelectedSourceDigest } from './selected-source-version';
 import { analyzeMouthPosePcm, completeVerifiedMp3Levels } from './analyze-mouth-pose-pcm';
 import { locateDialogueRecording } from '../../shared/dialogue-alignment';
 import { LocalDialogueRequestSchema, type LocalDialogueResponse } from '../../shared/local-dialogue-timing';
@@ -348,10 +347,54 @@ export class AssetPreviewAudioService {
     return joined;
   }
 
+  /** Only accept registered project assets. Reuse the preview digest index and
+   * check the whole batch again after the slowest decode has completed. */
+  async prepareRetakeAudio(raw: unknown) {
+    const { projectRoot, recordings } = RetakeAudioRequestSchema.parse(raw);
+    if (!this.audioTiming?.prepareDialogueAudioBatch) return null;
+    const resolved = this.resolveTrackedProject(projectRoot, recordings[0]!.assetId);
+    if (!resolved.ok) return [];
+    const { project } = resolved;
+    const work = [];
+    for (const { assetId, sha256 } of recordings) {
+      const asset = project.assets.find(a => a.id === assetId);
+      if (asset?.kind !== 'audio' || asset.sha256 !== sha256 || !asset.durationMs ||
+          asset.durationMs > 120_000 || !['audio/wav', 'audio/mpeg'].includes(asset.mimeType)) continue;
+      try {
+        const sourcePath = await this.resolveAssetPath(projectRoot, asset.relativePath);
+        if (!sourcePath) continue;
+        const request = { projectRoot, assetId, sha256 };
+        const before = await stat(sourcePath, { bigint: true });
+        const version = this.fileFingerprint(before);
+        if (!version || !before.isFile() || before.size <= 0n || before.size > BigInt(ASSET_PREVIEW_AUDIO_MAX_BYTES)) continue;
+        const key = this.hashIndexKey(request, project, assetId, sourcePath);
+        if (this.validatedHashes.get(key) !== version && !(await this.readProjectAudio(project, request)).ok) continue;
+        const assertCurrent = () => {
+          if (this.fileFingerprint(statSync(sourcePath, { bigint: true })) !== version) throw Error('Recording changed.');
+        };
+        assertCurrent();
+        work.push({ id: assetId, sourcePath, sha256, expectedDurationMs: asset.durationMs, assertCurrent, mimeType: asset.mimeType });
+      } catch { /* A single unreadable source stays out of this rehearsal. */ }
+    }
+    if (!work.length) return [];
+    const batch = await this.audioTiming.prepareDialogueAudioBatch(work, AbortSignal.timeout(30_000));
+    return work.flatMap(({ id, expectedDurationMs, assertCurrent, mimeType }) => {
+      try { assertCurrent(); } catch { return []; }
+      const entry = batch.results.get(id);
+      if (!entry || entry.durationMs > expectedDurationMs + 1 ||
+          (mimeType === 'audio/wav' && entry.durationMs + 1 < expectedDurationMs)) return [];
+      return [{
+        assetId: id, durationMs: Math.min(expectedDurationMs, Math.ceil(entry.durationMs)),
+        levels: mimeType === 'audio/mpeg'
+          ? completeVerifiedMp3Levels(entry.levels, entry.durationMs, expectedDurationMs) : entry.levels,
+      }];
+    });
+  }
+
   async getInfo(rawRequest: unknown): Promise<AssetPreviewAudioInfoResponse> {
-    let request: AssetPreviewAudioReadRequest & { retakeAnalysis?: true };
+    let request: AssetPreviewAudioReadRequest;
     try {
-      request = AssetPreviewAudioInfoRequestSchema.parse(rawRequest);
+      request = AssetPreviewAudioReadRequestSchema.parse(rawRequest);
     } catch {
       return this.failure(
         'ASSET_PREVIEW_AUDIO_INVALID_REQUEST',
@@ -418,30 +461,8 @@ export class AssetPreviewAudioService {
         return this.failure('ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED', request.assetId,
           'The audio source exceeds the 64 MiB audition capacity; the complete source has not been verified.');
       }
-      let retakeAnalysis;
-      if (request.retakeAnalysis && asset.durationMs && asset.durationMs <= 120_000 && this.audioTiming?.prepareDialogueAudioBatch) {
-        const version = await verifyScopedSelectedSourceDigest(sourcePath, () => {}, request.sha256);
-        if (!version.matches) return this.failure('ASSET_PREVIEW_AUDIO_HASH_MISMATCH', asset.id, 'Recording changed.');
-        // Measure the whole source without clipping it to the declared duration.
-        const batch = await this.audioTiming.prepareDialogueAudioBatch([{
-          id: asset.id, sha256: request.sha256, sourcePath, expectedDurationMs: asset.durationMs,
-          assertCurrent: version.assertCurrentSync,
-        }], AbortSignal.timeout(20_000));
-        version.assertCurrentSync();
-        const entry = batch.results.get(asset.id);
-        if (entry) {
-          if (entry.durationMs > asset.durationMs + 1 || (asset.mimeType === 'audio/wav' && entry.durationMs + 1 < asset.durationMs))
-            throw Error('Recording duration changed.');
-          retakeAnalysis = {
-            durationMs: Math.min(asset.durationMs, Math.ceil(entry.durationMs)),
-            levels: asset.mimeType === 'audio/mpeg'
-              ? completeVerifiedMp3Levels(entry.levels, entry.durationMs, asset.durationMs) : entry.levels,
-          };
-        }
-      }
       return {
         ok: true,
-        ...(retakeAnalysis && { retakeAnalysis }),
         status: 'ready',
         assetId: asset.id,
         mimeType: asset.mimeType,

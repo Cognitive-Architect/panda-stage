@@ -33,7 +33,7 @@ function rehearsalInputs(project: Project, command: Retake): string {
     command.session, command.lines, project.fps, project.shots.map(s => [s.id, s.durationMs]), shots,
     project.assets.filter(a => recordings.has(a.id)),
     project.partSourceEvidence?.filter(e => recordings.has(e.assetId)),
-    project.shotFinals?.filter(s => ids.has(s.shotId)), project.editorialSequences,
+    project.shotFinals?.filter(s => ids.has(s.shotId)), project.editorialSequences, project.shotTakes?.filter(s => ids.has(s.shotId)),
     project.characters.filter(c => actors.has(c.id)),
   ]);
 }
@@ -71,7 +71,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
         if (steps.has(assetId)) continue;
         const shot = snapshot.project.shots.find(s => s.id === shotId);
         if ('recordingFit' in command && shot?.dialogues.some(d => d.id === dialogueId && d.audioClipId)) continue;
-        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets, undefined, energy.get(assetId));
+        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
         if (!analysis) continue;
         steps.set(assetId, await analysis);
       } catch (error) {
@@ -86,26 +86,40 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   const sources = command.name === 'episode.retake' ? retakes : command.sheet.version === 1
     ? [...command.sheet.lines, ...(command.sheet.sounds ?? [])] : undefined;
   if (!sources) return { ok: false, code: 'INVALID_REQUEST', message: '整集计划不读取或解码录音。' };
+  const batched = new Set<string>();
+  if (command.name === 'episode.retake' && assets.prepareRetakeAudio) {
+    const recordings = retakes.flatMap(({ assetId }) => {
+      const asset = snapshot.project.assets.find(a => a.id === assetId);
+      if (batched.has(assetId) || asset?.kind !== 'audio' || !asset.sha256 || !asset.durationMs ||
+          asset.durationMs > 120_000 || recordingPermission(snapshot.project, asset) === 'restricted') return [];
+      batched.add(assetId);
+      return [{ assetId, sha256: asset.sha256 }];
+    });
+    if (recordings.length) {
+      const results = await assets.prepareRetakeAudio({ projectRoot: snapshot.projectRoot, recordings }).catch(() => null);
+      if (!live()) return changed();
+      if (results === null) batched.clear(); // Older installations can use the preview decoder.
+      for (const item of results ?? []) {
+        lengths.set(item.assetId, item.durationMs);
+        energy.set(item.assetId, item.levels);
+      }
+    }
+  }
   for (const { assetId } of sources) {
     if (!assetId || lengths.has(assetId)) continue;
     const asset = snapshot.project.assets.find(a => a.id === assetId);
     const unavailable = (): DesktopAutomationResult => ({ ok: false, code: 'INVALID_REQUEST',
       message: '无法使用录音 ' + assetId + '，请检查素材文件、许可和时长。' });
-    if (asset?.kind !== 'audio' || !asset.durationMs || recordingPermission(snapshot.project, asset) === 'restricted') { if (inspecting) continue; return unavailable(); }
+    if (batched.has(assetId) || asset?.kind !== 'audio' || !asset.durationMs || recordingPermission(snapshot.project, asset) === 'restricted') { if (inspecting) continue; return unavailable(); }
     if (!asset.sha256) {
       if (inspecting) continue;
       return { ok: false, code: 'INVALID_REQUEST', message: '录音 ' + assetId + ' 缺少文件版本，请刷新素材后重试。' };
     }
     try {
       const query = { projectRoot: snapshot.projectRoot, assetId, sha256: asset.sha256 };
-      const info = await assets.getAudioInfo(command.name === 'episode.retake' ? { ...query, retakeAnalysis: true } : query);
+      const info = await assets.getAudioInfo(query);
       if (!live()) return changed();
       if (!info.ok) { if (inspecting) continue; return unavailable(); }
-      if (info.retakeAnalysis) {
-        lengths.set(assetId, info.retakeAnalysis.durationMs);
-        energy.set(assetId, info.retakeAnalysis.levels);
-        continue;
-      }
       const audio = await assets.readAudio({ ...query, expectedByteLength: info.byteLength });
       if (!live()) return changed();
       if (!audio.ok || audio.bytes.byteLength !== info.byteLength) { if (inspecting) continue; return unavailable(); }
@@ -127,7 +141,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
       const clip = shot?.audioClips.find(c => c.id === line?.audioClipId);
       if (!shot || !line || !clip || clip.assetId === assetId) continue;
       const manual = manualClosedMouthWindows(snapshot.project, shot, line, clip.startMs, clip.startMs + duration);
-      const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
+      const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets, undefined, energy.get(assetId));
       if (analysis) steps.set(dialogueId, await analysis);
       if (!live()) return changed();
       if (manual.length && steps.get(dialogueId)?.mode !== 'energy') {
@@ -142,7 +156,14 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   if (!live()) return changed();
   const result = run(lengths, steps, snapshot.revision);
   if (command.name === 'episode.retake' && result.ok) {
-    rehearsal = command.mode === 'plan' && result.data.status === 'planned' && result.data.durationDeltaMs === 0
+    const equalLength = command.mode === 'plan' && !command.selectedDialogueIds && result.data.status === 'planned' &&
+      result.data.durationDeltaMs === 0 && command.lines.every(row => {
+        const shot = snapshot.project.shots.find(s => s.id === row.shotId);
+        const line = shot?.dialogues.find(d => d.id === row.dialogueId);
+        const clip = shot?.audioClips.find(c => c.id === line?.audioClipId);
+        return row.target?.kind !== 'occurrence' && clip && clip.endMs - clip.startMs === lengths.get(row.assetId);
+      });
+    rehearsal = equalLength
       ? { revision: snapshot.revision, inputs: rehearsalInputs(snapshot.project, command) } : undefined;
   }
   return result;

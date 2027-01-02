@@ -348,6 +348,12 @@ export function registerAssetLibraryIpcHandlers(
     },
   );
 
+  ipc.handle(assetsInvoke.prepareRetakeAudio, async (event, rawRequest: unknown) => {
+    const contract = assetsInvoke.prepareRetakeAudio;
+    assertUntrustedSenderOnly(event, dependencies.getMainWindow(), contract.channel);
+    return contract.response.parse(await dependencies.assetPreviewAudioService.prepareRetakeAudio(contract.request.parse(rawRequest)));
+  });
+
   ipc.handle(
     assetsInvoke.getAudioInfo,
     async (event, rawRequest: unknown) => {
