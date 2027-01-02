@@ -2,23 +2,86 @@ import { setImmediate } from 'node:timers/promises';
 import { MOUTH_POSE_SAMPLE_RATE, type MouthPoseAnalysisResponse, type MouthPoseAnalysisRequest } from '../../shared/mouth-pose-analysis-api';
 
 type Segment = NonNullable<MouthPoseAnalysisResponse>[number];
-const FRAME_MS = 40;
-const silenceThreshold = (peak: number) => Math.max(0.003, peak * 0.045);
+export const DIALOGUE_ENERGY_FRAME_MS = 40;
+const FRAME_MS = DIALOGUE_ENERGY_FRAME_MS;
+export const dialogueSilenceThreshold = (peak: number) => Math.max(0.003, peak * 0.045);
+const silenceThreshold = dialogueSilenceThreshold;
 
-/** Same time grid and rest threshold as mouth analysis. Measure stereo
- * power, not L+R, so opposite-polarity channels don't erase speech. */
-export function dialogueEnergy(clip: import('./audio-incremental-mix').DecodedStereoClip, durationMs: number) {
-  const window = clip.sampleRate * FRAME_MS / 1000 * 2;
-  const levels: { timeMs: number; level: number }[] = [];
+export interface DialogueEnergySample {
+  timeMs: number;
+  level: number;
+}
+
+export interface DialogueEnergySliceOptions {
+  readonly sourceOffsetMs?: number;
+  readonly sourceDurationMs?: number;
+  readonly playbackRate?: number;
+  readonly preservePitch?: boolean;
+}
+
+export interface DialogueAnalysisCacheKeyParams extends DialogueEnergySliceOptions {
+  readonly sha256: string;
+  readonly durationMs?: number;
+}
+
+/** Shared analysis is reusable only for identical content version, trim, and playback parameters. */
+export function dialogueAnalysisCacheKey(params: DialogueAnalysisCacheKeyParams): string {
+  const offset = params.sourceOffsetMs ?? 0;
+  const duration = params.sourceDurationMs ?? (params.durationMs !== undefined ? `cap:${params.durationMs}` : 'full');
+  const rate = params.playbackRate ?? 1;
+  const pitch = params.preservePitch ? 1 : 0;
+  return `${params.sha256}@o=${offset}@d=${duration}@r=${rate}@p=${pitch}`;
+}
+
+/** Same time grid and rest threshold as mouth analysis. Measure per-channel
+ * power (L^2 + R^2), not L+R, so opposite-polarity channels never erase speech.
+ * Window boundaries are computed from exact audio position to prevent drift. */
+export function dialogueEnergy(
+  clip: { readonly sampleRate: number; readonly frameCount: number; readonly stereo: Float32Array; readonly channels?: number },
+  durationMs: number,
+  options?: DialogueEnergySliceOptions,
+): DialogueEnergySample[] {
+  const rate = options?.playbackRate ?? 1;
+  if (!Number.isFinite(durationMs) || durationMs <= 0 || !Number.isFinite(rate) || rate <= 0 ||
+      !Number.isFinite(clip.sampleRate) || clip.sampleRate <= 0) {
+    return [];
+  }
+  const channels = clip.channels ?? 2;
+  const totalFrames = Math.min(clip.frameCount, Math.floor(clip.stereo.length / channels));
+  if (totalFrames <= 0) return [];
+  const sourceOffsetMs = Math.max(0, options?.sourceOffsetMs ?? 0);
+  const totalSourceMs = (totalFrames / clip.sampleRate) * 1000;
+  const availableSourceMs = Math.max(0, totalSourceMs - sourceOffsetMs);
+  const effectiveSourceMs = options?.sourceDurationMs !== undefined
+    ? Math.min(availableSourceMs, Math.max(0, options.sourceDurationMs))
+    : Math.min(availableSourceMs, durationMs * rate);
+  if (effectiveSourceMs <= 0) return [];
+
+  const sliceStartFrame = Math.min(totalFrames, Math.max(0, Math.round((sourceOffsetMs * clip.sampleRate) / 1000)));
+  let sliceEndFrame = Math.min(totalFrames, Math.max(sliceStartFrame, Math.round(((sourceOffsetMs + effectiveSourceMs) * clip.sampleRate) / 1000)));
+  if (sliceEndFrame === sliceStartFrame && sliceStartFrame < totalFrames) {
+    sliceEndFrame = sliceStartFrame + 1;
+  }
+
+  const analyzedDurationMs = Math.min(durationMs, effectiveSourceMs / rate);
+  const windowCount = Math.ceil(analyzedDurationMs / FRAME_MS);
+  const levels: DialogueEnergySample[] = [];
   let peak = 0;
-  for (let t = 0, start = 0; t < durationMs; t += FRAME_MS, start += window) {
-    const end = Math.min(start + window, clip.stereo.length);
+  for (let w = 0; w < windowCount; w++) {
+    const timeMs = w * FRAME_MS;
+    const srcStartMs = sourceOffsetMs + timeMs * rate;
+    const srcEndMs = Math.min(sourceOffsetMs + effectiveSourceMs, sourceOffsetMs + (timeMs + FRAME_MS) * rate);
+    const winStartFrame = Math.min(sliceEndFrame, Math.max(sliceStartFrame, Math.round((srcStartMs * clip.sampleRate) / 1000)));
+    const winEndFrame = Math.min(sliceEndFrame, Math.max(winStartFrame, Math.round((srcEndMs * clip.sampleRate) / 1000)));
+    const start = winStartFrame * channels;
+    const end = winEndFrame * channels;
     let sum = 0;
     for (let i = start; i < end; ++i) sum += clip.stereo[i]! ** 2;
-    const level = Math.sqrt(sum / Math.max(1, end - start));
+    const sampleCount = end - start;
+    const level = sampleCount > 0 ? Math.sqrt(sum / sampleCount) : 0;
     if (!Number.isFinite(level)) return [];
     peak = Math.max(level, peak);
-    levels.push({ timeMs: t, level });
+    levels.push({ timeMs, level });
   }
   const silence = silenceThreshold(peak);
   for (const sample of levels) sample.level = sample.level <= silence ? 0 : sample.level / peak;
@@ -62,11 +125,14 @@ export async function analyzeMouthPosePcm(
   const levels = new Float32Array(frameCount);
   let peak = 0;
   for (let frame = 0; frame < frameCount; frame += 1) {
+    const start = frame * FRAME_SAMPLES;
+    const end = Math.min(count, (frame + 1) * FRAME_SAMPLES);
+    const frameSamples = end - start;
     let sum = 0;
-    for (let i = frame * FRAME_SAMPLES; i < Math.min(count, (frame + 1) * FRAME_SAMPLES); i += 1) {
+    for (let i = start; i < end; i += 1) {
       sum += (pcm.readInt16LE(i * 2) / 32768) ** 2;
     }
-    levels[frame] = Math.sqrt(sum / FRAME_SAMPLES);
+    levels[frame] = frameSamples > 0 ? Math.sqrt(sum / frameSamples) : 0;
     peak = Math.max(peak, levels[frame]!);
   }
   const silence = silenceThreshold(peak);

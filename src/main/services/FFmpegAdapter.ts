@@ -442,6 +442,7 @@ export class FFmpegAdapter {
     this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? new NodeProcessRunner();
     this.incrementalAudioCache = new IncrementalAudioMixCache({
+      allowInProcessWav: !this.customRunner,
       decodeNonWavToStereo48k: async (sourcePath, opts, signal) =>
         (await this.decodeAudioClipsToStereo48k([sourcePath], opts, signal))?.[0] ?? null,
     });
@@ -462,8 +463,14 @@ export class FFmpegAdapter {
     this.encodedAudio.clear();
   }
 
-  prepareDialogueAudio(source: string, sha256: string, assertCurrent: () => void, signal?: AbortSignal) {
-    return this.incrementalAudioCache.prepareVoice(source, sha256, assertCurrent, signal);
+  prepareDialogueAudio(
+    source: string,
+    sha256: string,
+    assertCurrent: () => void,
+    signal?: AbortSignal,
+    options?: import('./audio-incremental-mix').DialogueVoiceAnalysisOptions,
+  ) {
+    return this.incrementalAudioCache.analyzeDialogueVoice(source, sha256, assertCurrent, options, signal);
   }
 
   private async decodeAudioClipsToStereo48k(
@@ -2062,13 +2069,18 @@ export class FFmpegAdapter {
         const chunkSize = chunkHeader.readUInt32LE(4);
         const contentOffset = offset + 8;
         if (id === 'fmt ' && chunkSize >= 16 && contentOffset + 16 <= fileStat.size) {
-          const fmt = Buffer.alloc(16);
-          if ((await handle.read(fmt, 0, 16, contentOffset)).bytesRead === 16) {
+          const readLen = chunkSize >= 40 && contentOffset + 40 <= fileStat.size ? 40 : 16;
+          const fmt = Buffer.alloc(readLen);
+          if ((await handle.read(fmt, 0, readLen, contentOffset)).bytesRead === readLen) {
             formatCode = fmt.readUInt16LE(0);
             channels = fmt.readUInt16LE(2);
             sampleRate = fmt.readUInt32LE(4);
             blockAlign = fmt.readUInt16LE(12);
             bitsPerSample = fmt.readUInt16LE(14);
+            if (formatCode === 0xfffe && readLen >= 40) {
+              // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID first 2 bytes carry PCM(1) or IEEE Float(3)
+              formatCode = fmt.readUInt16LE(24);
+            }
           }
         } else if (id === 'data') {
           dataBytes += Math.min(chunkSize, Math.max(0, fileStat.size - contentOffset));

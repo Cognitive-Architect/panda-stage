@@ -1737,6 +1737,68 @@ it('fills only authorized missing readings, coalesces repeated speech and shares
   });
 });
 
+it('isolates single-line WAV analysis failure without affecting valid lines or re-synthesizing (#2746)', async () => {
+  await withCompileRecoveryFixture(async ({ action, submit, settle, wave }) => {
+    const voicedA = Buffer.from(wave);
+    const voicedB = Buffer.from(wave);
+    for (let i = 44 + 1600; i < 44 + 4800; i += 2) {
+      voicedA.writeInt16LE((i % 4 ? 1 : -1) * 9000, i);
+      voicedB.writeInt16LE((i % 4 ? 1 : -1) * 11000, i);
+    }
+    const failDigest = createHash('sha256').update(voicedA).digest('hex');
+    const origPrepare = FFmpegAdapter.prototype.prepareDialogueAudio;
+    const analyzeSpy = vi.spyOn(FFmpegAdapter.prototype, 'prepareDialogueAudio').mockImplementation(function (
+      this: FFmpegAdapter,
+      source,
+      sha256,
+      assertCurrent,
+      signal,
+      options,
+    ) {
+      if (sha256 === failDigest) return Promise.reject(new Error('corrupt line analysis'));
+      return origPrepare.call(this, source, sha256, assertCurrent, signal, options);
+    });
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+      await accept(0, voicedA);
+      await accept(1, voicedB);
+    });
+    const voiceBatch = {
+      provider: 'windows-sapi' as const,
+      voice: '本机',
+      lines: [
+        { ordinal: 2, text: '开始了。', speaker: '旁白', spokenText: '坏分析句', voice: { rate: 0, pitch: 0 } },
+        { ordinal: 3, text: '开始了。', speaker: '旁白', spokenText: '正常句', voice: { rate: 0, pitch: 0 } },
+      ],
+    };
+    const request = {
+      ...action,
+      voiceBatch,
+      sheet: {
+        ...action.sheet,
+        shots: ['a', 'b', 'c'].map(key => ({
+          ...action.sheet.shots[0]!,
+          key,
+          script: action.sheet.shots[0]!.script.replace('开场', '开场' + key),
+        })),
+      },
+    };
+    try {
+      const id = randomUUID();
+      await submit(id, request);
+      const result = await settle(id);
+      expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
+      // Synthesis ran only once — never retried because of line 2's analysis failure!
+      expect(render).toHaveBeenCalledOnce();
+      const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
+      expect(receipt.audioPreparation.analyzedRecordings).toBe(2); // ordinal 1 + ordinal 3 succeeded
+      expect(receipt.audioPreparation.lines.map((row: { ordinal: number }) => row.ordinal)).toEqual([1, 3]);
+    } finally {
+      render.mockRestore();
+      analyzeSpy.mockRestore();
+    }
+  });
+});
+
 it.each(['unlink-failed', 'revoked-after-unlink'])('preserves unverified shared bytes on %s', async failure => {
   const root = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'panda-episode-ownership-')));
   const from = path.join(root, 'assembly'), to = path.join(root, 'final');

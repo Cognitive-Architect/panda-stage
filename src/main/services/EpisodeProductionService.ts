@@ -1,6 +1,6 @@
 import { renderLocalSpeech, speak } from './episode-local-voice';
 import { probeWavBytes } from './audio-inprocess-mixer';
-import { dialogueEnergy } from './analyze-mouth-pose-pcm';
+import { dialogueAnalysisCacheKey, dialogueEnergy, type DialogueEnergySliceOptions } from './analyze-mouth-pose-pcm';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import { IncrementalTtsService } from './IncrementalTtsService';
 import { cacheOwner } from './export-cache-budget';
@@ -832,24 +832,53 @@ export class EpisodeProductionService {
       let analysisMs = 0;
       const analyzed = new Map<string, Promise<ReturnType<typeof dialogueEnergy>>>();
       const probe = this.services.audioProbe;
-      const analyze = async (file: string, digest: string, durationMs: number) => {
-        if (!probe.prepareDialogueAudio || durationMs <= 0 || durationMs > 120_000) return;
-        const existing = analyzed.get(digest);
-        if (existing) { await existing; return; }
+      const isControlError = (error: unknown) =>
+        error instanceof EpisodeCancelled ||
+        error instanceof EpisodeAccessDenied ||
+        error instanceof SelectedSourceChangedError ||
+        error instanceof SelectedSourceAccessDenied ||
+        error instanceof OwnedDirectoryChangedError;
+      const analyze = async (
+        file: string,
+        digest: string,
+        durationMs: number,
+        slice?: DialogueEnergySliceOptions,
+      ): Promise<ReturnType<typeof dialogueEnergy>> => {
+        if (!probe.prepareDialogueAudio || durationMs <= 0 || durationMs > 120_000) return [];
+        const analysisKey = dialogueAnalysisCacheKey({ sha256: digest, durationMs, ...slice });
+        const existing = analyzed.get(analysisKey);
+        if (existing) return existing;
         const prepare = probe.prepareDialogueAudio.bind(probe);
         const task = (async () => {
           const start = performance.now();
           const guard = () => { assertAccess(); stageLedger.assertFile(file); };
           const version = await verifyScopedSelectedSourceDigest(file, guard, digest);
           if (!version.matches) throw new SelectedSourceChangedError();
-          const clip = await prepare(file, digest, version.assertCurrentSync, AbortSignal.timeout(30_000)).catch(() => null);
+          let preparedAudio: Awaited<ReturnType<NonNullable<typeof probe.prepareDialogueAudio>>> | null;
+          try {
+            preparedAudio = await prepare(
+              file,
+              digest,
+              version.assertCurrentSync,
+              AbortSignal.timeout(30_000),
+              { durationMs, ...slice },
+            );
+          } catch (error) {
+            if (isControlError(error)) throw error;
+            // Isolate single-line audio analysis failure without affecting other lines or re-synthesizing.
+            preparedAudio = null;
+          }
           version.assertCurrentSync();
-          const levels = clip ? dialogueEnergy(clip, durationMs) : [];
+          const levels = !preparedAudio
+            ? []
+            : 'levels' in preparedAudio
+              ? preparedAudio.levels
+              : dialogueEnergy(preparedAudio, durationMs, slice);
           analysisMs += performance.now() - start;
           return levels;
         })();
-        analyzed.set(digest, task);
-        await task;
+        analyzed.set(analysisKey, task);
+        return task;
       };
       const ingestStart = performance.now();
       const prepared = await importMedia(staging, { name, media }, [], this.services.audioProbe, assertAccess, assertSource, {
@@ -911,9 +940,8 @@ export class EpisodeProductionService {
         if (!assetId) continue;
         const asset = prepared.project.assets.find(item => item.id === assetId);
         if (asset?.kind !== 'audio' || !asset.durationMs || !asset.sha256) continue;
-        await analyze(path.join(prepared.projectRoot, asset.relativePath), asset.sha256, asset.durationMs);
-        const samples = await analyzed.get(asset.sha256);
-        if (samples?.length) levels[Number(ordinal)] = samples;
+        const samples = await analyze(path.join(prepared.projectRoot, asset.relativePath), asset.sha256, asset.durationMs);
+        if (samples.length) levels[Number(ordinal)] = samples;
       }
       progress.phase = '排镜';
       const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media);
