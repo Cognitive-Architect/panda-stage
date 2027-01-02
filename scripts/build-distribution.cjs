@@ -6,7 +6,10 @@ const projectRoot = path.resolve(__dirname, '..');
 const builderCli = require.resolve('electron-builder/cli.js');
 // Local candidates must stay local even in a tag or CI environment.
 const args = [builderCli, '--win', 'nsis', '--x64', '--publish', 'never'];
-if (process.argv.includes('--arsenal')) {
+if (process.argv.includes('--media-8')) {
+  if (process.argv.includes('--arsenal')) throw Error('Choose only one candidate configuration.');
+  args.push('--config', path.join(__dirname, 'media-8-config.cjs'));
+} else if (process.argv.includes('--arsenal')) {
   args.push('--config', path.join(__dirname, 'arsenal-preview-config.cjs'));
 }
 const override = process.env.ELECTRON_OVERRIDE_DIST_PATH?.trim();
