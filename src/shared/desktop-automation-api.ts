@@ -2261,7 +2261,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
 const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(), outputPath: ProjectPathSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional() };
 const DesktopSaveAsCommandSchema = z.strictObject({ name: z.literal('project.save-as'), ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(),
-  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), sourceOperationId: z.uuid().optional(),
+  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), recoveryCopy: z.literal(true).optional(), sourceOperationId: z.uuid().optional(),
   // Absent preserves the ordinary/legacy full copy. An explicit empty set excludes all local notes.
   handoffNoteIds: z.array(z.uuid()).max(4096).refine(ids => new Set(ids).size === ids.length).optional() });
 const JobIdentity = { jobId: z.uuid(), jobType: z.enum(['export', 'queue', 'observation']).optional() };

@@ -782,7 +782,7 @@ export class ProjectService {
   }
 
   async inspectPortableCopy(packagePath: string, sha256: string, assetOffset?: number) {
-    const seal = await readPortableProjectSeal(packagePath, sha256);
+    const seal = await readPortableProjectSeal(packagePath, sha256, true);
     const { entries, managed, splitManifest, project, progress, originProjectId, sealedProjectId, revision } = seal;
     const identity = { originProjectId, sealedProjectId, revision, sha256 };
     const { missingManagedFiles } = await portableDelivery(packagePath, seal);
@@ -790,7 +790,7 @@ export class ProjectService {
       assetFiles: managed.size, shotCount: project.shots.length,
       creativeKnowledge: portableCreativeKnowledge(project, project),
       missingManagedFiles, dependencyState: missingManagedFiles ? 'missing-until-explicitly-restored' : 'sealed-assets-present',
-      ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: missingManagedFiles === managed.size ? 'sealed-manifest-digest-only' : 'verified-managed-files',
+      ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: missingManagedFiles - seal.missingStructures.size === managed.size ? 'sealed-manifest-digest-only' : 'verified-managed-files',
         managedManifest: portableManagedManifestPage(seal, assetOffset) }),
       productionState: progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false,
       ...(progress && { sourceProgress: progress }) };
@@ -805,7 +805,7 @@ export class ProjectService {
   }
 
   async receivePortableCopy(request: ReceiveRequest, receiveId?: string) {
-    const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
+    const sealed = await readPortableProjectSeal(request.packagePath, request.sha256, request.allowMissing);
     const { missingManagedFiles, copyMedia } = await portableDelivery(request.packagePath, sealed);
     if (missingManagedFiles && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
     const parent = await realpath(request.parentDirectory);
@@ -818,12 +818,12 @@ export class ProjectService {
     const parentUnchanged = pinOwnedDirectory(parent);
     const document = await this.coordinator.runExclusive(destination, () =>
       this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
-        structureFiles: true, requireAllAssets: !missingManagedFiles, ledger, writeGuard: parentUnchanged,
+        structureFiles: true, requireAllAssets: missingManagedFiles === sealed.missingStructures.size, ledger, writeGuard: parentUnchanged,
         commitGuard: () => ledger.assertFinalizedFiles(),
         verifyCopy: async snapshot => {
           await copyMedia(destination, ledger);
           await retainPortableReceiveReceipt(destination, snapshot.id, request.packagePath, request.sha256,
-            receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id), ledger);
+            receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id), ledger, sealed.missingStructures);
         },
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,

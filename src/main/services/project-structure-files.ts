@@ -100,7 +100,7 @@ async function recoveredStructures(root: string, projectId: unknown, wanted: Set
   return found;
 }
 
-export async function hydrateProjectFile(root: string, input: unknown, strict = false): Promise<unknown> {
+export async function hydrateProjectFile(root: string, input: unknown, strict: boolean | Set<string> = false): Promise<unknown> {
   if (!hasStructureFiles(input)) return input;
   const { structureFiles, ...project } = input;
   const { dependencies } = Index.parse(structureFiles);
@@ -113,14 +113,15 @@ export async function hydrateProjectFile(root: string, input: unknown, strict = 
     // ENOENT for a child of a regular file or a dangling junction.
     checks.push(pinOwnedDirectory(directory));
   }
-  const absent = new Set<string>();
+  // Handoff callers collect only actual absences, never read adjacent private recovery data.
+  const absent = strict instanceof Set ? strict : new Set<string>();
   let total = 0;
   for (const dep of dependencies) {
     total += dep.length;
     if (total > 512 * 1024 * 1024 || values.has(dep.sha256)) throw fail();
     const file = path.join(physical, 'structures', leaf(dep));
     const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    if (!stat && !strict) {
+    if (!stat && strict !== true) {
       const directory = path.dirname(file);
       if (lstatSync(directory, { throwIfNoEntry: false })) pinOwnedDirectory(directory)();
       absent.add(dep.sha256);
@@ -136,7 +137,7 @@ export async function hydrateProjectFile(root: string, input: unknown, strict = 
     values.set(dep.sha256, data.value);
     checks.push(() => { if (!matchesSelectedSourceSync(file, version)) throw fail(); });
   }
-  if (absent.size) {
+  if (absent.size && strict === false) {
     for (const [sha, value] of await recoveredStructures(physical, project.id, absent)) values.set(sha, value);
   }
   checks.forEach(check => check());

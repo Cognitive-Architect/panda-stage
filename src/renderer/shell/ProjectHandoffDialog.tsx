@@ -24,7 +24,7 @@ const identity = z.object({ originProjectId: z.uuid(), sealedProjectId: z.uuid()
 const manifestPage = z.object({
   assets: z.array(z.object({ assetId: z.uuid(), name: z.string().optional(), byteCount: z.int().nonnegative(), sha256: sha,
     state: z.enum(['verified', 'missing', 'missing-or-changed']).optional() })),
-  structures: z.array(z.object({ sha256: sha, byteCount: z.int().nonnegative() })).optional(), structureTotal: z.int().optional(),
+  structures: z.array(z.object({ missing: z.boolean().optional(), sha256: sha, byteCount: z.int().nonnegative() })).optional(), structureTotal: z.int().optional(),
   assetTotal: z.int().nonnegative(), nextAssetOffset: z.int().nullable(),
 });
 const sourceProgressSchema = z.object({ operationId: z.uuid(), sourceRevision: z.int().nonnegative(),
@@ -95,6 +95,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   const [directory, setDirectory] = useState('');
   const [name, setName] = useState('');
   const [split, setSplit] = useState(false);
+  const [recoveryCopy, setRecoveryCopy] = useState(false);
   const [sourceOperation, setSourceOperation] = useState('');
   const [authorizedSource, setAuthorizedSource] = useState<string>();
   const sourceKey = source ? JSON.stringify([source.projectId, source.instanceId, source.revision, source.dirty]) : '';
@@ -198,7 +199,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
       if (session.projectId !== source.projectId || session.instanceId !== source.instanceId) throw Error('当前工程已变更，请重新选择。');
       const command: SealCommand = { name: 'project.save-as', session, expectedRevision: source.revision,
         jobId: crypto.randomUUID(), parentDirectory: directory.trim(), projectName: name.trim(), sealPackage: true, handoffNoteIds: selectedNoteIds,
-        ...(split && { splitManifest: true }), ...(sourceOperation.trim() && { sourceOperationId: sourceOperation.trim() }) };
+        ...(split && { splitManifest: true }), ...(split && recoveryCopy && { recoveryCopy: true }), ...(sourceOperation.trim() && { sourceOperationId: sourceOperation.trim() }) };
       setSealCommand(command); setSealReceipt(undefined); setSealAuthorized(false);
       // A lost IPC reply is not proof of a failed write. Keep the exact request for status-only lookup.
       const result = await window.pandaStage.desktopAutomation.projectHandoff({ kind: 'seal', command, authorize: 'local-copy' });
@@ -206,15 +207,15 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
         if (!result.outcomeUnknown) setSealCommand(undefined);
         throw Error(result.message);
       }
-      showSeal(sealReceiptSchema.parse(result.data));
+      showSeal(sealReceiptSchema.parse(result.data), command);
     });
   }
 
-  function showSeal(receipt: z.infer<typeof sealReceiptSchema>) {
+  function showSeal(receipt: z.infer<typeof sealReceiptSchema>, command = sealCommand) {
     setSealReceipt(receipt);
     if (receipt.status === 'completed' && receipt.packagePath && receipt.packageRef) {
       clearPackageInspection(); setPackagePath(receipt.packagePath); setDigest(receipt.packageRef.sha256);
-      setNotice('已封存独立副本，保留原工程。可复制封存路径及原摘要进行接收。');
+      setNotice(command?.recoveryCopy ? '已封存恢复副本，请按缺件清单补齐元件。' : '已封存独立副本，保留原工程。可复制封存路径及原摘要进行接收。');
     } else if (receipt.status === 'failed') setNotice(receipt.error ?? '封存失败；原工程不变。');
     else setNotice('封存尚未结算，请查询原作业。');
   }
@@ -358,7 +359,8 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
         <p>{source ? <>{source.name} · 修订 {source.revision} · {source.dirty ? '未保存，请先保存' : '已保存'}</> : '请先打开并保存源工程。'}</p>
         <fieldset disabled={busy || sealUnsettled || !source || source.dirty}>
           {destination}
-          <label><input type="checkbox" checked={split} onChange={e => { setSplit(e.target.checked); setSealAuthorized(false); }} />分离素材清单（接收后另补素材）</label>
+          <label><input type="checkbox" checked={split} onChange={e => { setSplit(e.target.checked); setRecoveryCopy(false); setSealAuthorized(false); }} />分离素材清单（接收后另补素材）</label>
+          {split && <label><input type="checkbox" checked={recoveryCopy} onChange={e => { setRecoveryCopy(e.target.checked); setSealAuthorized(false); }} />封存恢复副本，允许缺少元件</label>}
           <label className="new-project-field">已停止、明确授权的生产操作 ID（选填）
             <input value={sourceOperation} onChange={e => { setSourceOperation(e.target.value); setSealAuthorized(false); }} /></label>
           {!!source?.notes.length && <details>
@@ -399,7 +401,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
             <ul>{inspect.managedManifest.assets.map(row => <li key={row.assetId}>{row.name && <strong>{row.name} · </strong>}<code>{row.assetId}</code> · {row.byteCount} 字节 · <code>{row.sha256}</code></li>)}</ul>
             {inspect.managedManifest.structures && <>
               <p>请一并传输 {inspect.managedManifest.structureTotal} 份元件文件，放在清单旁的 structures 目录。</p>
-              <ul>{inspect.managedManifest.structures.map(row => <li key={row.sha256}><code>{row.sha256}.json</code> · {row.byteCount} 字节</li>)}</ul>
+              <ul>{inspect.managedManifest.structures.map(row => <li key={row.sha256}>{row.missing && '缺件 · '}<code>{row.sha256}.json</code> · {row.byteCount} 字节</li>)}</ul>
             </>}
             {sourceOffset > 0 && <Button type="button" variant="secondary" onClick={() => void inspectPackage(Math.max(0, sourceOffset - 64))}>上一页</Button>}
             {inspect.managedManifest.nextAssetOffset !== null && <Button type="button" variant="secondary" onClick={() => void inspectPackage(inspect.managedManifest!.nextAssetOffset!)}>下一页</Button>}
@@ -415,7 +417,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
               {range.nextOffset !== null && <Button type="button" variant="secondary" onClick={() => void readRange(range.nextOffset!)}>读取下一段</Button>}</p>}
           </details>
           {destination}
-          {inspect.missingManagedFiles > 0 && <label><input type="checkbox" checked={allowMissing} onChange={e => { setAllowMissing(e.target.checked); setReceiveAuthorized(false); }} />明确允许缺件接收，缺失素材相关范围待补证</label>}
+          {inspect.missingManagedFiles > 0 && <label><input type="checkbox" checked={allowMissing} onChange={e => { setAllowMissing(e.target.checked); setReceiveAuthorized(false); }} />接收为缺件恢复副本</label>}
           <label><input type="checkbox" checked={receiveAuthorized} onChange={e => setReceiveAuthorized(e.target.checked)} />我确认获准接收到所选独立目录。</label>
           <Button type="button" disabled={receiveUnknown || !receiveAuthorized || !directory.trim() || !name.trim() || (inspect.missingManagedFiles > 0 && !allowMissing)}
             onClick={() => void receive()}>接收独立工程</Button>

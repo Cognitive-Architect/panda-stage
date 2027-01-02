@@ -100,7 +100,7 @@ type Pose = { animationId: string; actionId: string; width: number; height: numb
 // Single-pass inspection without JSZip temp archive recompression (#2728).
 // Single-key 60-frame held root poses are shortened in-memory during frame batch build.
 type StageSample = (stage: string, rssBytes?: number) => void;
-async function inspectActorSourceSinglePass(input: EpisodeCastInput, sample: StageSample) {
+async function inspectActorSourceSinglePass(input: EpisodeCastInput, sample: StageSample, basisAttempts: object) {
   const { flaImportService, sourcePath } = input;
   const inspection = await flaImportService.inspectSource(
     sourcePath,
@@ -108,7 +108,7 @@ async function inspectActorSourceSinglePass(input: EpisodeCastInput, sample: Sta
     undefined,
     undefined,
     input.assertSourceAccess,
-    { singlePassStructure: true, actorSymbols: Object.values(input.poses), optionalBasisOnly: input.optionalBasisOnly, onSample: sample },
+    { basisAttempts, singlePassStructure: true, actorSymbols: Object.values(input.poses), optionalBasisOnly: input.optionalBasisOnly, onSample: sample },
   );
   if (!inspection.ok) throw Error(inspection.error.message);
   const session = flaImportService.getSession(inspection.sessionId);
@@ -129,9 +129,9 @@ class UnsplittableEpisodeBasis extends ActorPosePreviewRequired {
   remaining?: Record<string, string>;
 }
 
-async function importPoses(input: EpisodeCastInput, projectService: ProjectService, sample: StageSample) {
+async function importPoses(input: EpisodeCastInput, projectService: ProjectService, sample: StageSample, basisAttempts: object) {
   const { projectRoot, flaImportService, partPreviewService } = input;
-  const { sessionId, inspectionInfo, sourceSha256 } = await inspectActorSourceSinglePass(input, sample);
+  const { sessionId, inspectionInfo, sourceSha256 } = await inspectActorSourceSinglePass(input, sample, basisAttempts);
   const sampled: string[] = [];
   const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0, rasterizedFrames: 0,
     frameSvgBytes: 0, frames: { structure: 0, 'local-fallback': 0, cropped: 0 },
@@ -328,13 +328,14 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
   // A shot may only use an unsplittable silhouette. Retry only when that
   // selection cannot provide a basis, never in response to authorization or
   // drawing failures. Each try is private to the existing staging owner.
-  const assembled = await importPoses(input, service, sample).catch(async error => {
+  const basisAttempts = {};
+  const assembled = await importPoses(input, service, sample, basisAttempts).catch(async error => {
     if (!(error instanceof UnsplittableEpisodeBasis)) throw error;
     // For stills the first four poses are alternatives, not required actions.
     // Advance to a fresh batch only when all selected poses proved unsplittable.
     const retry = async (poses: Record<string, string>) => {
       const attempt = { ...input, poses, projectRoot: path.join(path.dirname(input.projectRoot), randomUUID() + '.pandastage') };
-      const result = await importPoses(attempt, service, sample);
+      const result = await importPoses(attempt, service, sample, basisAttempts);
       if (result.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
       input = attempt;
       return result;

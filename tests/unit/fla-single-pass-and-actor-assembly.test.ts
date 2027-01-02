@@ -19,6 +19,7 @@ import {
 } from '../../src/domain/fla-shape-ir';
 import { FlaStructureIRSchema } from '../../src/shared/fla-import-api';
 import { FLA_IMPORT_LIMITS } from '../../src/shared/fla-import-limits';
+import * as sourceReader from '../../src/main/services/fla-import-preflight-service';
 import { preflightFlaBytesAsync } from '../../src/main/services/fla-import-preflight-service';
 import { parseFlaStructureSinglePass } from '../../src/main/services/fla-single-pass-structure';
 import { FlaImportService } from '../../src/main/services/FlaImportService';
@@ -356,23 +357,25 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     const later = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer, names: ['Smile'] });
     expect(later.mouthPoses['大张口']?.sha256).toBe(multi.mouthPoses['大张口']!.sha256);
     expect(Object.keys(later.images)).toEqual(['Smile']);
-    // Put all eight repeating candidates physically before the three-state symbol.
-    zip.remove('LIBRARY/Other.xml');
-    const twins = Array.from({ length: 8 }, (_, i) => 'Alpha' + i);
-    const alternating = Array.from({ length: 8 }, (_, i) => '<DOMFrame index="' + i +
-      '"><elements>' + eyes + nose + (i % 2 ? open : closed) + jaw + '</elements></DOMFrame>').join('');
-    for (const name of twins) zip.file('LIBRARY/' + name + '.xml',
-      xml.replace(/<frames>.*?<\/frames>/u, '<frames>' + alternating + '</frames>')
-        .replace('</layers>', '<DOMLayer name="Held"><frames><DOMFrame index="0" duration="8"><elements>' +
-          eyes + '</elements></DOMFrame></frames></DOMLayer></layers>').replaceAll('Smile', name));
-    zip.file('LIBRARY/Other.xml', triple.replaceAll('Smile', 'Other'));
-    zip.file('DOMDocument.xml', '<DOMDocument><symbols>' + ['Smile', ...twins, 'Other'].map(
-      name => '<Include href="' + name + '.xml"/>').join('') + '</symbols></DOMDocument>');
-    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
-    const ninth = await new SharedExpressionLibraryCache().loadCoreExpressions({ faceLibraryPath: file, rasterizer, names: ['Smile'] });
-    expect(ninth.mouthPoses['大张口']?.sha256).toBe(multi.mouthPoses['大张口']!.sha256);
-    expect(Object.keys(ninth.images)).toEqual(['Smile']);
-    for (const name of twins) zip.remove('LIBRARY/' + name + '.xml');
+    // Move the only three-state candidate behind repeated layered poses each time.
+    for (const count of [8, 9, 10, 12]) {
+      zip.remove('LIBRARY/Other.xml');
+      const twins = Array.from({ length: count }, (_, i) => 'Alpha' + i);
+      const alternating = Array.from({ length: 8 }, (_, i) => '<DOMFrame index="' + i +
+        '"><elements>' + eyes + nose + (i % 2 ? open : closed) + jaw + '</elements></DOMFrame>').join('');
+      for (const name of twins) zip.file('LIBRARY/' + name + '.xml',
+        xml.replace(/<frames>.*?<\/frames>/u, '<frames>' + alternating + '</frames>')
+          .replace('</layers>', '<DOMLayer name="Held"><frames><DOMFrame index="0" duration="8"><elements>' +
+            eyes + '</elements></DOMFrame></frames></DOMLayer></layers>').replaceAll('Smile', name));
+      zip.file('LIBRARY/Other.xml', triple.replaceAll('Smile', 'Other'));
+      zip.file('DOMDocument.xml', '<DOMDocument><symbols>' + ['Smile', ...twins, 'Other'].map(
+        name => '<Include href="' + name + '.xml"/>').join('') + '</symbols></DOMDocument>');
+      await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+      const lateCandidate = await new SharedExpressionLibraryCache().loadCoreExpressions({ faceLibraryPath: file, rasterizer, names: ['Smile'] });
+      expect(lateCandidate.mouthPoses['大张口']?.sha256).toBe(multi.mouthPoses['大张口']!.sha256);
+      expect(Object.keys(lateCandidate.images)).toEqual(['Smile']);
+      for (const name of twins) zip.remove('LIBRARY/' + name + '.xml');
+    }
     zip.remove('LIBRARY/Other.xml');
     zip.file('DOMDocument.xml', '<DOMDocument><symbols><Include href="Smile.xml"/></symbols></DOMDocument>');
     zip.file('LIBRARY/Smile.xml', xml.replace(/<frames>.*?<\/frames>/u, '<frames>' +
@@ -702,10 +705,14 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     }
     expect(bindings.size).toBe(3);
     expect(expressionAssets.size).toBe(1);
+    const reads = vi.spyOn(sourceReader, 'readFlaSourceBytes');
     const still = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer, flaImportService,
       partPreviewService, name: '静图演员', optionalBasisOnly: true,
       poses: { a: 'turn', b: 'two', c: 'three', d: 'four', missing: 'absent', front: 'pose' },
       projectRoot: path.join(dir, 'still.pandastage') });
+    const sourceReads = reads.mock.calls.filter(([file]) => file === sourcePath).length;
+    reads.mockRestore();
+    expect(sourceReads).toBe(1);
     expect(still.receipt.referencePose).toBe('front');
     expect(still.project.characters).toHaveLength(1);
     const fallback = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer,

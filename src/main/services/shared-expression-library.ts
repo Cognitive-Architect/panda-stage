@@ -283,6 +283,9 @@ export class SharedExpressionLibraryCache {
         (n, layer) => layer.visible ? Math.max(n, layer.spans.length) : n, 0) }))
       .filter(p => p.changes > 1).sort((a, b) => Math.min(3, b.changes) - Math.min(3, a.changes))
       .map(p => p.name) : [];
+    // Only skip exact duplicate optional timelines. Requested expressions
+    // still need their own binding and nested symbols can depend on context.
+    const sampledTimelines = new Set<string>();
     let remaining = 64;
     // Leave room for at least nine alternatives even when the first eight
     // are layered timelines with eight keys each.
@@ -293,6 +296,11 @@ export class SharedExpressionLibraryCache {
       const symbol = symbols.find(s => s.sourceLibraryItemName === name) ??
         symbols.find(s => s.sourceLibraryItemName === expressionSymbols.get(name));
       if (!symbol) { missing.push(name); continue; }
+      if (!requested && !symbol.hasNestedSymbol) {
+        const timeline = symbol.timelineXml.replace(/^([\s]*<DOMTimeline\s+)name="[^"]*"/u, '$1');
+        if (sampledTimelines.has(timeline)) continue;
+        sampledTimelines.add(timeline);
+      }
       const { sourceLibraryItemName, userLabel, frameCount } = symbol;
       const spans = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans : []);
       const frames: FaceFrame[] = [];

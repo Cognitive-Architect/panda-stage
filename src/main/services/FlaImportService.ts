@@ -1,6 +1,6 @@
 import { libraryItemKey, makeSymbolAliasIndex, resolveSymbolAlias } from '../../shared/fla-xfl-symbol-aliases';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -30,7 +30,7 @@ import {
 } from '../../shared/fla-performance-profile';
 import type { FlaAssetCommitSession } from './FlaAssetCommitService';
 import { readFlaEmbeddedVideo } from './fla-native-video';
-import { SelectedSourceAccessDenied } from './selected-source-version';
+import { matchesSelectedSource, SelectedSourceAccessDenied } from './selected-source-version';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import {
   FlaPreflightError,
@@ -111,6 +111,10 @@ export class FlaImportService {
 
   private readonly parserWindowManager: FlaParserWindowManager;
   private readonly defaultSinglePassStructure: boolean;
+  // Each episode actor owns one token across its private basis attempts.
+  private readonly actorReads = new WeakMap<object, {
+    file: string; version: string; checked: Awaited<ReturnType<typeof preflightFlaWithRecovery>>;
+  }>();
   private readonly sessions = new Map<string, InspectionSession>();
   private readonly sessionReleasedListeners = new Set<(sessionId: string) => void>();
   private active: ActiveInspection | null = null;
@@ -153,7 +157,7 @@ export class FlaImportService {
 
   async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
     scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void,
-    inspectOptions?: { readonly singlePassStructure?: boolean; readonly actorSymbols?: readonly string[]; readonly optionalBasisOnly?: boolean;
+    inspectOptions?: { readonly basisAttempts?: object; readonly singlePassStructure?: boolean; readonly actorSymbols?: readonly string[]; readonly optionalBasisOnly?: boolean;
       readonly onSample?: (stage: 'read' | 'preflight' | 'parse', rssBytes: number) => void }): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
@@ -165,14 +169,28 @@ export class FlaImportService {
     let trace: FlaInspectionTrace | undefined;
     this.active = active;
     try {
-      const sourceReadStartedAt = startFlaProfile();
-      const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion, assertSourceAccess);
-      inspectOptions?.onSample?.('read', process.memoryUsage.rss());
-      finishFlaProfile('fla.source.file-read', sourceReadStartedAt, {
-        requestId,
-        byteLength: source.bytes.byteLength,
-      });
-      const checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope, Boolean(inspectOptions?.actorSymbols?.length));
+      const batch = !scope && !expectedSourceVersion && inspectOptions?.actorSymbols?.length
+        ? inspectOptions.basisAttempts : undefined;
+      const prior = batch && this.actorReads.get(batch);
+      let checked: Awaited<ReturnType<typeof preflightFlaWithRecovery>>;
+      if (prior) {
+        try { assertSourceAccess?.(sourcePath, true); } catch (error) { throw new SelectedSourceAccessDenied(error); }
+        if (await realpath(sourcePath) !== prior.file || !await matchesSelectedSource(prior.file, prior.version))
+          return errorResponse('SOURCE_CHANGED', 'The selected FLA changed.');
+        try {
+          assertSourceAccess?.(sourcePath, false);
+          if (sourcePath !== prior.file) assertSourceAccess?.(prior.file, false);
+        } catch (error) { throw new SelectedSourceAccessDenied(error); }
+        checked = prior.checked;
+      } else {
+        const sourceReadStartedAt = startFlaProfile();
+        const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion, assertSourceAccess);
+        inspectOptions?.onSample?.('read', process.memoryUsage.rss());
+        finishFlaProfile('fla.source.file-read', sourceReadStartedAt, { requestId, byteLength: source.bytes.byteLength });
+        checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope, Boolean(inspectOptions?.actorSymbols?.length));
+        if (batch && checked.ok && source.fileVersion)
+          this.actorReads.set(batch, { file: source.sourcePath, version: source.fileVersion, checked });
+      }
       trace = checked.trace;
       if (!checked.ok) return errorResponse(checked.error.code, checked.error.message, checked);
       const { preflight } = checked;

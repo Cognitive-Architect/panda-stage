@@ -43,6 +43,7 @@ export interface FlaPreflightResult {
 }
 
 export interface FlaSourceBytes {
+  readonly fileVersion?: string;
   sourcePath: string;
   basename: string;
   byteLength: number;
@@ -949,7 +950,7 @@ export async function readFlaSourceBytes(
       guard();
       const digest = sha256(bytes);
       if (expected.digest && digest !== expected.digest) return changed();
-      return { sourcePath, basename: basename(sourcePath), byteLength: bytes.byteLength, sha256: digest, bytes };
+      return { sourcePath, fileVersion: expected.metadata, basename: basename(sourcePath), byteLength: bytes.byteLength, sha256: digest, bytes };
     } catch (error) {
       if (error instanceof FlaPreflightError || error instanceof SelectedSourceAccessDenied) throw error;
       if (!(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
@@ -958,7 +959,7 @@ export async function readFlaSourceBytes(
   }
   let stat;
   try {
-    stat = await fs.stat(sourcePath);
+    stat = await fs.stat(sourcePath, { bigint: true });
   } catch {
     fail('UNSUPPORTED_FLA_CONTAINER', 'The selected FLA source is not readable');
   }
@@ -987,5 +988,6 @@ export async function readFlaSourceBytes(
     byteLength: ownedBytes.byteLength,
     sha256: sha256(ownedBytes),
     bytes: ownedBytes,
+    fileVersion: selectedSourceVersion(stat),
   };
 }

@@ -48,11 +48,11 @@ async function canonicalDirectory(directory: string) {
 
 export async function canonicalPortableProjectRoot(root: string) { return canonicalDirectory(root); }
 
-function assertPortable(value: unknown): void {
+function assertPortable(value: unknown, allowMarkers = false): void {
   if (typeof value === 'string' && /^(?:[A-Za-z]:[\\/]|[\\/]|file:)/iu.test(value)) throw denied();
-  if (value && typeof value === 'object' && 'missingOverrideFiles' in value && Array.isArray(value.missingOverrideFiles)) throw denied();
-  if (Array.isArray(value)) value.forEach(assertPortable);
-  else if (value && typeof value === 'object') Object.values(value).forEach(assertPortable);
+  if (!allowMarkers && value && typeof value === 'object' && ('missingOverrideFiles' in value || 'missingStructureFile' in value)) throw denied();
+  if (Array.isArray(value)) value.forEach(child => assertPortable(child, allowMarkers));
+  else if (value && typeof value === 'object') Object.values(value).forEach(child => assertPortable(child, allowMarkers));
 }
 
 async function withPortableFile<T>(canonical: string, parts: string[], limit: number,
@@ -121,14 +121,24 @@ export async function scanPortableFile(canonical: string, parts: string[], limit
 
 /** Called inside the existing native copy transaction, before publication. */
 export async function sealPortableProject(root: string, project: Project, sourceRoot: string, origin: Project, revision: number,
-  progress?: PortableProductionProgress, splitManifest = false) {
-  assertPortable(project);
+  progress?: PortableProductionProgress, splitManifest = false, recoveryCopy = false) {
+  if (recoveryCopy && !splitManifest) throw denied();
+  assertPortable(project, recoveryCopy);
   const { hydrateProjectFile, separateProject } = await import('./project-structure-files');
-  if (project.animations.some(row => 'missingStructureFile' in row && row.missingStructureFile)) throw denied();
+  const separated = splitManifest && (recoveryCopy || project.animations.some(animation => 'structure' in animation && animation.structure))
+    ? separateProject(project) : undefined;
+  const expectedMissing = new Set(separated?.manifest.structureFiles.dependencies
+    .filter(dep => !separated.files.has(dep.sha256)).map(dep => dep.sha256));
+  const verifyStructures = async (directory: string, value: unknown) => {
+    const missing = new Set<string>();
+    const result = await hydrateProjectFile(directory, value, recoveryCopy ? missing : true);
+    if (missing.size !== expectedMissing.size || [...missing].some(id => !expectedMissing.has(id))) throw denied();
+    return result;
+  };
   const source = await canonicalDirectory(sourceRoot);
   const manifest = await readPortableFile(source, ['project.json'], MAX_PACKAGE_BYTES);
   const verifySource = async () => {
-    const hydrated = await hydrateProjectFile(source, JSON.parse(manifest.toString('utf8')), true);
+    const hydrated = await verifyStructures(source, JSON.parse(manifest.toString('utf8')));
     if (stableReceiptJson(ProjectSchema.parse(hydrated)) !== stableReceiptJson(origin)) throw denied();
   };
   await verifySource();
@@ -146,9 +156,8 @@ export async function sealPortableProject(root: string, project: Project, source
   };
   // A split handoff travels with its structures/ folder. Keep v1 entirely
   // self-contained; v2 uses only digest-derived local paths, never the source library.
-  const detached = splitManifest && project.animations.some(animation => 'structure' in animation && animation.structure);
-  const payload = detached ? separateProject(project).manifest : project;
-  if (detached) await hydrateProjectFile(canonical, payload, true);
+  const payload = separated?.manifest ?? project;
+  if (separated) await verifyStructures(canonical, payload);
   append('project.json', Buffer.from(JSON.stringify(payload) + '\n'));
   for (const asset of project.assets) {
     const parts = asset.relativePath.split(/[\\/]/u);
@@ -182,12 +191,12 @@ export async function sealPortableProject(root: string, project: Project, source
     paths.add(key(relativePath));
     append(relativePath, bytes);
   }
-  if (detached) await verifySource();
+  if (separated) await verifySource();
   if (!(await readPortableFile(source, ['project.json'], MAX_PACKAGE_BYTES)).equals(manifest)) throw denied();
   const bytes = Buffer.from(JSON.stringify({ ...(splitManifest ? { version: 2, managed: [...managed.values()] } : { version: 1 }),
     kind: 'project-copy', originProjectId: origin.id, revision, projectId: project.id, entries, ...(progress && { progress: PortableProductionProgressSchema.parse(progress) }) }));
   if (bytes.length > MAX_PACKAGE_BYTES) throw denied();
-  return { bytes, sha256: digest(bytes) };
+  return { bytes, sha256: digest(bytes), ...(expectedMissing.size && { expectedMissing }) };
 }
 
 
@@ -243,7 +252,8 @@ const portableParts = (relativePath: string) => {
 
 /** Recipient verifies explicitly chosen immutable local bytes, never a source path
  * supplied by the package. The optional read-only progress summary is never execution authorization. */
-export async function readVerifiedSeal(packagePath: string, expectedSha256: string) {
+export async function readVerifiedSeal(packagePath: string, expectedSha256: string,
+  recovery?: true | ReadonlySet<string>) {
   if (!path.isAbsolute(packagePath) || path.extname(packagePath).toLowerCase() !== '.json') throw denied();
   const absolute = path.resolve(packagePath);
   const parent = await canonicalDirectory(path.dirname(absolute));
@@ -265,10 +275,14 @@ export async function readVerifiedSeal(packagePath: string, expectedSha256: stri
   const manifest = entries.get('project.json');
   if (!manifest) throw denied();
   const raw = JSON.parse(manifest.toString('utf8'));
-  const decoded = envelope.version === 2 ? await (await import('./project-structure-files')).hydrateProjectFile(parent, raw, true) : raw;
+  const missingStructures = new Set<string>();
+  if (recovery) assertPortable(raw);
+  const decoded = envelope.version === 2 ? await (await import('./project-structure-files')).hydrateProjectFile(
+    parent, raw, recovery ? missingStructures : true) : raw;
+  if (recovery && recovery !== true && (missingStructures.size !== recovery.size ||
+      [...missingStructures].some(sha => !recovery.has(sha)))) throw denied();
   const project = ProjectSchema.parse(decoded);
-  if (project.animations.some(row => 'missingStructureFile' in row && row.missingStructureFile)) throw denied();
-  assertPortable(project);
+  assertPortable(project, missingStructures.size > 0);
   if (project.id !== envelope.projectId || (envelope.progress &&
       (envelope.progress.originProjectId !== envelope.originProjectId || envelope.progress.sourceRevision !== envelope.revision ||
         envelope.progress.units.some(unit => unit.assetIds.some(id => !project.assets.some(asset => asset.id === id)))))) throw denied();
@@ -304,20 +318,21 @@ export async function readVerifiedSeal(packagePath: string, expectedSha256: stri
   if (expected.size !== managed.size || [...managed.keys()].some(name => !expected.has(name))) throw denied();
   // hydrateProjectFile(strict) checked every digest, type, reference and length.
   const structures: { sha256: string; length: number }[] = envelope.version === 2 ? raw.structureFiles?.dependencies ?? [] : [];
-  return { project, entries, managed, structures, splitManifest: envelope.version === 2,
+  return { project, entries, managed, structures, missingStructures, splitManifest: envelope.version === 2,
     originProjectId: envelope.originProjectId, sealedProjectId: envelope.projectId,
     revision: envelope.revision, sha256: expectedSha256, bytes, progress: envelope.progress };
 }
 
-export async function readPortableProjectSeal(packagePath: string, expectedSha256: string) {
-  const { project, entries, managed, structures, splitManifest, originProjectId, sealedProjectId, revision, sha256, progress } = await readVerifiedSeal(packagePath, expectedSha256);
-  return { project, entries, managed, structures, splitManifest, originProjectId, sealedProjectId, revision, sha256, ...(progress && { progress }) };
+export async function readPortableProjectSeal(packagePath: string, expectedSha256: string, recovery = false) {
+  const { project, entries, managed, structures, missingStructures, splitManifest, originProjectId, sealedProjectId, revision, sha256, progress } = await readVerifiedSeal(packagePath, expectedSha256, recovery || undefined);
+  return { project, entries, managed, structures, missingStructures, splitManifest, originProjectId, sealedProjectId, revision, sha256, ...(progress && { progress }) };
 }
 
 /** Persist the exact original envelope in the explicitly chosen, newly created
  * copy root. Called inside the native copy transaction; no second copy or
  * caller-selected extra pathname, and no overwrite of an existing file. */
-export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes: Buffer; sha256: string }, ledger?: OwnedTreeLedger) {
+export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes: Buffer; sha256: string; expectedMissing?: ReadonlySet<string> },
+  ledger?: OwnedTreeLedger) {
   const canonical = await canonicalDirectory(copyRoot);
   if (digest(seal.bytes) !== seal.sha256 ||
       seal.bytes.length > MAX_PACKAGE_BYTES) throw denied();
@@ -328,7 +343,7 @@ export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes
     await handle.writeFile(seal.bytes);
     await handle.sync();
   } finally { await handle.close(); }
-  await readVerifiedSeal(file, seal.sha256);
+  await readVerifiedSeal(file, seal.sha256, seal.expectedMissing);
   return file;
 }
 
@@ -336,7 +351,7 @@ export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes
  * Freshly verify the complete bounded envelope before returning any bytes. */
 export async function readPortableProjectSealChunk(packagePath: string, sha256: string, byteOffset = 0,
   byteLimit = MAX_OBSERVATION_FRAME_CHUNK_BYTES) {
-  const { bytes, originProjectId, sealedProjectId, revision } = await readVerifiedSeal(packagePath, sha256);
+  const { bytes, originProjectId, sealedProjectId, revision } = await readVerifiedSeal(packagePath, sha256, true);
   if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || byteOffset >= bytes.length ||
       !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) throw denied();
   const chunk = bytes.subarray(byteOffset, byteOffset + byteLimit);
@@ -355,10 +370,10 @@ const ReceiveReceiptSchema = z.strictObject({
 /** Local receipt and immutable base belong to the native receiving transaction.
  * Neither is a signature, source operation journal, or cross-device consent. */
 export async function retainPortableReceiveReceipt(root: string, recipientProjectId: string, packagePath: string, sha256: string,
-  receiveRequestSha256?: string, ledger?: OwnedTreeLedger) {
-  const seal = await readVerifiedSeal(packagePath, sha256);
+  receiveRequestSha256?: string, ledger?: OwnedTreeLedger, expectedMissing?: ReadonlySet<string>) {
+  const seal = await readVerifiedSeal(packagePath, sha256, expectedMissing);
   const canonical = await canonicalDirectory(root);
-  await publishPortableProjectSeal(canonical, seal, ledger);
+  await publishPortableProjectSeal(canonical, { ...seal, expectedMissing }, ledger);
   const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId, receiveRequestSha256,
     originProjectId: seal.originProjectId, sealedProjectId: seal.sealedProjectId, sourceRevision: seal.revision, sha256 });
   const handle = await open(path.join(canonical, RECEIPT_FILENAME), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
@@ -396,7 +411,7 @@ function selectedManagedAsset(seal: PortableContent, assetId: string) {
  * an exact bounded byte range. Never trust a package path to name other files. */
 export async function readPortableManagedAssetChunk(packagePath: string, sha256: string, assetId: string,
   byteOffset = 0, byteLimit = MAX_OBSERVATION_FRAME_CHUNK_BYTES) {
-  const seal = await readPortableProjectSeal(packagePath, sha256);
+  const seal = await readPortableProjectSeal(packagePath, sha256, true);
   if (!seal.splitManifest || !Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
       !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) throw denied();
   const sidecar = seal.structures.find(dep => dep.sha256 === assetId);
@@ -477,7 +492,8 @@ export function portableManagedManifestPage(seal: PortableContent, offset = 0) {
     const { item } = selectedManagedAsset(seal, assetId);
     return { assetId, name, byteCount: item.byteCount, sha256: item.sha256 };
   });
-  const structures = seal.structures.slice(offset, offset + 64).map(({ sha256, length }) => ({ sha256, byteCount: length }));
+  const structures = seal.structures.slice(offset, offset + 64).map(({ sha256, length }) => ({ sha256, byteCount: length,
+    ...(seal.missingStructures.has(sha256) && { missing: true }) }));
   return { assets, assetTotal: seal.project.assets.length,
     ...(seal.structures.length > 0 && { structures, structureTotal: seal.structures.length }),
     nextAssetOffset: offset + 64 < Math.max(seal.project.assets.length, seal.structures.length) ? offset + 64 : null };
@@ -536,7 +552,7 @@ export async function portableDelivery(packagePath: string, seal: PortableConten
     }
   }
   return {
-    missingManagedFiles: seal.managed.size - files.length,
+    missingManagedFiles: seal.managed.size - files.length + seal.missingStructures.size,
     async copyMedia(destination: string, ledger: OwnedTreeLedger) {
       if (!files.length) return;
       const root = await canonicalDirectory(source);
