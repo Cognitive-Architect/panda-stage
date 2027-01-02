@@ -74,6 +74,7 @@ import {
   resolveProductPreviewClockTime,
   resolveProductPreviewTransportAction,
   resolveProductPreviewVisibilityPause,
+  sampleAnimationFrameTimeMs,
   type ProductPreviewClockAnchor,
   type ProductPreviewRange,
   type ProductPreviewTransportAction,
@@ -283,6 +284,9 @@ export function ProductPreviewOverlay({
   useEffect(() => { onPosition?.(displayedTimeMs); }, [displayedTimeMs, onPosition]);
   const activeShotTimeMs =
     range === 'project' ? projectPosition.shotLocalTimeMs : displayedTimeMs;
+  const sampledShotTimeMs = shot
+    ? sampleAnimationFrameTimeMs(activeShotTimeMs, shot.durationMs, project.fps)
+    : 0;
   const activeShotIndex =
     range === 'project'
       ? projectPosition.shotIndex
@@ -749,15 +753,15 @@ export function ProductPreviewOverlay({
       if (!shot) return null;
       const startedAt = previewDiagnosticNow();
       const evaluated = outputLayerId
-        ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, activeShotTimeMs, undefined, dialogueSilence, outputLayerId))
-        : evaluatePreparedShotAtTime(prepareShotCached(project, shot), activeShotTimeMs);
+        ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, sampledShotTimeMs, undefined, dialogueSilence, outputLayerId))
+        : evaluatePreparedShotAtTime(prepareShotCached(project, shot), sampledShotTimeMs);
       recordPreviewDuration('evaluate-shot', startedAt, {
-        timeMs: activeShotTimeMs,
+        timeMs: sampledShotTimeMs,
         layerCount: evaluated.layers.length,
       });
       return evaluated;
     },
-    [activeShotTimeMs, dialogueSilence, outputLayerId, project, shot],
+    [sampledShotTimeMs, dialogueSilence, outputLayerId, project, shot],
   );
   const activeCue = !outputLayerId && evaluatedShot
     ? evaluateSubtitleAtTime(cues, evaluatedShot.timeMs)
@@ -766,7 +770,7 @@ export function ProductPreviewOverlay({
     () => shot && !outputLayerId ? prepareShotCamera(project, shot, autoCameraEnabled ? 'speaker-focus' : 'static') : null,
     [project, shot, autoCameraEnabled, outputLayerId],
   );
-  const camera = cameraPlan?.(activeShotTimeMs);
+  const camera = cameraPlan?.(sampledShotTimeMs);
   const renderedShot = useMemo(
     () => {
       if (!shot || !evaluatedShot || outputLayerId) return evaluatedShot;
@@ -889,9 +893,10 @@ export function ProductPreviewOverlay({
             shot,
             renderedShot,
             new Set(degradedAssetIds),
+            imagePlan.resolvedVisualsByLayer,
           )
         : renderedShot,
-    [degradedAssetIds.join('|'), project, renderedShot, shot],
+    [degradedAssetIds.join('|'), imagePlan.resolvedVisualsByLayer, project, renderedShot, shot],
   );
   const previewDegraded =
     (degradedAssetIds.length > 0 || failedExpressionAssetIds.length > 0) &&
@@ -1340,10 +1345,10 @@ export function ProductPreviewOverlay({
                       gridAutoRows: 'minmax(0, 1fr)' }}>
                     {lenses.map(({ angle, cameraAt }) => <section key={angle} aria-label={SCENE_ANGLE_LABELS[angle]}>
                       <div className="product-preview-angle-stage">
-                        <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} camera={cameraAt(activeShotTimeMs)}
+                        <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} precomputedVisuals={imagePlan.resolvedVisualsByLayer} camera={cameraAt(sampledShotTimeMs)}
                           caption={caption} captionStyle={captionStyle} captions={captions}
                           preferDirectCanvas
-                          project={project} onError={() => setAngleComparisonError(true)}
+                          project={project} suppressDebugAttrs={playing} onError={() => setAngleComparisonError(true)}
                           onImageResourceFailure={handleImageResourceFailure} />
                       </div>
                       {onSceneCut ? <button type="button" onClick={() => writeCut(angle)}>切到{SCENE_ANGLE_LABELS[angle]}</button>
@@ -1375,6 +1380,7 @@ export function ProductPreviewOverlay({
                       captions={captions}
                       overlayCaptions={overlayCaptions}
                       evaluatedShot={renderedShot}
+                      precomputedVisuals={imagePlan.resolvedVisualsByLayer}
                       onDisplayReady={
                         initialReadiness === 'preparing'
                           ? handleInitialStageReady

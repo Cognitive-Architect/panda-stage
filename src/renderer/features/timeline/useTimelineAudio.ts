@@ -57,8 +57,14 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     entry.endMs, entry.offsetMs, entry.volume, entry.muted === true]));
   useLayoutEffect(() => { stopCandidateAudition(); }, [scheduleKey, stopCandidateAudition]);
 
+  const projectRoot = snapshot?.projectRoot ?? null;
+  const projectId = snapshot?.project.id ?? null;
+
+  // Retain the audio transport (and its bounded decoded AudioBuffer LRU) per open
+  // project instance across shot switches; dispose cleanly when disabled or when
+  // switching/reopening projects (including same-name projects).
   useLayoutEffect(() => {
-    if (!enabled || instance === null || !shotId) return;
+    if (!enabled || instance === null || !projectRoot || !projectId) return;
     const owner = new ProductPreviewAudioTransport();
     transport.current = owner;
     return () => {
@@ -66,10 +72,23 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
       for (const lease of leases.current.values()) lease.controller.abort();
       leases.current.clear();
       failures.current.clear();
+      plannedKeys.current = null;
       transport.current = null;
       owner.dispose();
     };
-  }, [enabled, instance, shotId, stopCandidateAudition]);
+  }, [enabled, instance, projectRoot, projectId, stopCandidateAudition]);
+
+  // On shot leave, immediately stop any playing audition/dialogue leases from the
+  // previous shot while returning decoded buffers to the retained transport cache.
+  useLayoutEffect(() => {
+    return () => {
+      stopCandidateAudition();
+      for (const lease of leases.current.values()) lease.controller.abort();
+      leases.current.clear();
+      failures.current.clear();
+      plannedKeys.current = null;
+    };
+  }, [shotId, stopCandidateAudition]);
 
   useLayoutEffect(() => {
     const owner = transport.current;

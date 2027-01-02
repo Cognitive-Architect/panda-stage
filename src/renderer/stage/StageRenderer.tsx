@@ -27,6 +27,7 @@ import type { DirectExportViewport } from '../../shared/stage/direct-export-view
 import {
   visualHeadGroupRenderTransform,
   type LayerVisualHeadGroup,
+  type LayerVisualParts,
   type VisualLocalRect,
 } from '../../domain/selectors/visualParts';
 import {
@@ -112,6 +113,8 @@ type StageRendererProps = StageReadiness & {
   layerEffectPreview?: LayerEffectPreview;
   project: Project;
   evaluatedShot: EvaluatedShot;
+  /** Optional precomputed per-layer visuals for this frame to avoid duplicate resolution. */
+  precomputedVisuals?: ReadonlyMap<string, LayerVisualParts>;
   assetUrls: StageAssetUrlMap;
   /** Small ordered window of upcoming Product Preview source assets to decode. */
   prewarmAssetIds?: readonly string[];
@@ -770,6 +773,7 @@ const PersistentStageParts = memo(StagePartImages, (before, after) => {
 export function StageRenderer({
   project,
   evaluatedShot,
+  precomputedVisuals,
   assetUrls,
   prewarmAssetIds = [],
   caption,
@@ -864,7 +868,11 @@ export function StageRenderer({
           .filter(([assetId, url]) => assetUrls[assetId] === url)
           .map(([assetId]) => assetId),
       );
-      const model = buildStageRenderModel(stageSize ? { ...project, ...stageSize } : project, evaluatedShot, assetUrls, failedImageAssetIds, { camera, collectCandidates: false });
+      const model = buildStageRenderModel(stageSize ? { ...project, ...stageSize } : project, evaluatedShot, assetUrls, failedImageAssetIds, {
+        camera,
+        collectCandidates: false,
+        precomputedVisuals,
+      });
       recordPreviewDuration('stage-render-model', startedAt, {
         timeMs: evaluatedShot.timeMs,
         layerCount: model.layers.length,
@@ -879,7 +887,7 @@ export function StageRenderer({
         error: error instanceof Error ? error : new Error('舞台模型无效。'),
       };
     }
-  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project, stageSize]);
+  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, precomputedVisuals, project, stageSize]);
   const layers = modelResult.model?.layers ?? [];
   const { sources, imageSourceKey } = useMemo(() => {
     const model = modelResult.model;

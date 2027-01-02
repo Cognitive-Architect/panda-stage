@@ -14,15 +14,16 @@ import { editorialSpeechShot } from '../../domain/selectors/editorialSpeech';
  * revision, the dirty flag, the selection or the history. They all take the
  * project as a readonly input and return new values.
  */
-import { frameIndexForTimeMs, frameTimeMs } from '../../domain/timeline/frame-grid';
+import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../domain/timeline/frame-grid';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import {
+  collectShotVisualCandidateAssetIds,
   listShotRuntimeImageAssets,
   projectShotMouth,
   projectShotDialogueVisual,
   resolveLayerVisualParts,
-  resolveShotVisualParts,
   type EvaluatedShot,
+  type LayerVisualParts,
   type Project,
   type Shot,
   type SubtitleStyle,
@@ -125,6 +126,8 @@ export interface ProductPreviewImagePlan {
     sourceAssetId: string;
     fallbackAssetIds: readonly string[];
   }[];
+  /** Precomputed per-layer visuals for this frame so StageRenderer skips duplicate evaluation. */
+  resolvedVisualsByLayer?: ReadonlyMap<string, LayerVisualParts>;
 }
 
 export const PRODUCT_PREVIEW_ANIMATION_PREWARM_FRAMES = 3;
@@ -364,11 +367,20 @@ export function buildProductPreviewImagePlan(
   const mouthFallbacks: ProductPreviewMouthFallback[] = [];
   const expressionFallbacks: NonNullable<ProductPreviewImagePlan['expressionFallbacks']> = [];
   const requiredWithoutExpressionFallback = new Set<string>();
+  const resolvedVisualsByLayer = new Map<string, LayerVisualParts>();
 
-  for (const visual of resolveShotVisualParts(project, shot, evaluatedShot)) {
+  for (const evaluatedLayer of evaluatedShot.layers) {
+    const visual = resolveLayerVisualParts(
+      project,
+      shot,
+      evaluatedLayer,
+      evaluatedShot.timeMs,
+      undefined,
+      { collectCandidates: false },
+    );
+    resolvedVisualsByLayer.set(visual.ownerLayerId, visual);
     const activeFace = visual.activeFace;
-    const evaluatedLayer = evaluatedShot.layers.find(layer => layer.id === visual.ownerLayerId);
-    const talking = evaluatedLayer?.talkingAnimationElapsedMs !== undefined;
+    const talking = evaluatedLayer.talkingAnimationElapsedMs !== undefined;
     const expressionFallback = activeFace?.source === 'expression' && activeFace.originalPartsFallback;
     if (activeFace && expressionFallback) {
       expressionFallbacks.push({
@@ -467,11 +479,15 @@ export function buildProductPreviewImagePlan(
     shot,
     evaluatedShot.timeMs,
   );
+  appendUnique(
+    resolvedCandidateAssetIds,
+    collectShotVisualCandidateAssetIds(project, shot),
+  );
   appendUnique(candidateAssetIds, recentAnimationAssetIds);
   appendUnique(
     candidateAssetIds,
     resolvedCandidateAssetIds.filter(
-      (assetId) => !isAnimationFrameAsset(assetId),
+      (assetId) => !reservedAssetIds.has(assetId) && !isAnimationFrameAsset(assetId),
     ),
   );
 
@@ -494,6 +510,7 @@ export function buildProductPreviewImagePlan(
     expressionFallbacks: expressionFallbacks.filter(
       (rule) => !requiredWithoutExpressionFallback.has(rule.sourceAssetId),
     ),
+    resolvedVisualsByLayer,
   };
 }
 
@@ -540,15 +557,20 @@ export function applyProductPreviewMouthFallback(
   shot: Shot,
   evaluatedShot: EvaluatedShot,
   failedMouthAssetIds: ReadonlySet<string>,
+  precomputedVisuals?: ReadonlyMap<string, LayerVisualParts>,
 ): EvaluatedShot {
   let changed = false;
   const layers = evaluatedShot.layers.map((layer) => {
-    const visual = resolveLayerVisualParts(
-      project,
-      shot,
-      layer,
-      evaluatedShot.timeMs,
-    );
+    const visual =
+      precomputedVisuals?.get(layer.id) ??
+      resolveLayerVisualParts(
+        project,
+        shot,
+        layer,
+        evaluatedShot.timeMs,
+        undefined,
+        { collectCandidates: false },
+      );
     const activeFace = visual.activeFace;
     if (
       activeFace?.source !== 'mouth' ||
@@ -651,6 +673,23 @@ export function clampProductPreviewTime(
 }
 
 /**
+ * Snaps continuous playback/interaction clock time to the work's discrete FPS
+ * frame grid so animation evaluation only recomputes once per work frame, while
+ * paused, step-frame, and playback agree on the exact same frame at any time.
+ */
+export function sampleAnimationFrameTimeMs(
+  timeMs: number,
+  durationMs: number,
+  fps?: number,
+): number {
+  const clamped = clampProductPreviewTime(timeMs, durationMs);
+  if (clamped <= 0) return 0;
+  const maximum = Math.max(0, Math.round(durationMs));
+  if (clamped >= maximum) return maximum;
+  return lastValidFrameTime(clamped, fps);
+}
+
+/**
  * Reads the current Preview position from its absolute monotonic-time anchor.
  * Long foreground stalls therefore catch up to elapsed wall time in one read;
  * only the rendered frame is skipped, never time from the master clock.
@@ -734,7 +773,7 @@ export function formatProductPreviewTimecode(timeMs: number): string {
 
 /** Step to the next distinct authoring position, even when scrubbed off-grid. */
 export function stepProductPreviewFrame(timeMs: number, durationMs: number, direction: -1 | 1): number {
-  const current = clampProductPreviewTime(timeMs, durationMs);
+  const current = sampleAnimationFrameTimeMs(timeMs, durationMs);
   const nearest = frameIndexForTimeMs(current);
   const frame = frameTimeMs(nearest);
   const index = direction === 1

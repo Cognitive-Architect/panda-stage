@@ -1,7 +1,7 @@
 import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { calculateViewportTransform } from '../../domain/geometry/viewportTransform';
-import type { CameraView, EvaluatedShot, Project, SubtitleStyle } from '../../domain';
+import type { CameraView, EvaluatedShot, LayerVisualParts, Project, SubtitleStyle } from '../../domain';
 import type { ExportDrawMode } from '../../shared/export-draw-mode';
 import type { StageAssetUrlMap } from '../../shared/stage/render-model';
 import type { DirectExportViewport } from '../../shared/stage/direct-export-viewport';
@@ -16,6 +16,7 @@ import type { StageImageResourceFailure } from './stageImageResourceSession';
 type CanvasStageProps = StageReadiness & {
   project: Project;
   evaluatedShot: EvaluatedShot;
+  precomputedVisuals?: ReadonlyMap<string, LayerVisualParts>;
   assetUrls: StageAssetUrlMap;
   prewarmAssetIds?: readonly string[];
   caption: string | null;
