@@ -28,6 +28,7 @@ export interface Mp3ProbeInfo {
   readonly sampleRate: number;
   readonly channels: number;
   readonly durationSeconds: number;
+  readonly gaplessSamples?: number;
   readonly bitrateKbps: number;
   readonly frameCount: number;
   readonly isVbr: boolean;
@@ -111,6 +112,7 @@ export function probeMp3Bytes(bytes: Uint8Array): Mp3ProbeInfo | undefined {
   const xingOffset = offset + 4 + crcBytes + xingSideInfo;
   let declaredFrames: number | undefined;
   let declaredVbr = false;
+  let paddingSamples = 0;
   const vbriOffset = offset + 36 + crcBytes;
   const tagAt = (pos: number) => Buffer.from(bytes.subarray(pos, pos + 4)).toString('ascii');
   if (xingOffset + 12 <= first.end && ['Xing', 'Info'].includes(tagAt(xingOffset))) {
@@ -120,6 +122,13 @@ export function probeMp3Bytes(bytes: Uint8Array): Mp3ProbeInfo | undefined {
     if ((flags & 2) && (lengthOffset + 4 > first.end ||
         readUint32BE(bytes, lengthOffset) > streamEnd - offset)) return undefined;
     declaredVbr = tagAt(xingOffset) === 'Xing';
+    // LAME-compatible tags store encoder delay and trailing padding as two 12-bit fields.
+    const encoder = lengthOffset + (flags & 2 ? 4 : 0) + (flags & 4 ? 100 : 0) + (flags & 8 ? 4 : 0);
+    if (encoder + 24 <= first.end && /^(LAME|Lavc|Lavf)/.test(tagAt(encoder))) {
+      const at = encoder + 21;
+      paddingSamples = (bytes[at]! << 4) + (bytes[at + 1]! >> 4)
+        + ((bytes[at + 1]! & 15) << 8) + bytes[at + 2]!;
+    }
   } else if (vbriOffset + 18 <= first.end && tagAt(vbriOffset) === 'VBRI') {
     if (readUint32BE(bytes, vbriOffset + 10) > streamEnd - offset) return undefined;
     declaredFrames = readUint32BE(bytes, vbriOffset + 14);
@@ -159,6 +168,7 @@ export function probeMp3Bytes(bytes: Uint8Array): Mp3ProbeInfo | undefined {
     sampleRate: first.sampleRate,
     channels: first.channels,
     durationSeconds: totalSamples / first.sampleRate,
+    ...(paddingSamples > 0 && paddingSamples < totalSamples && { gaplessSamples: totalSamples - paddingSamples }),
     bitrateKbps: first.bitrate,
     frameCount,
     isVbr,

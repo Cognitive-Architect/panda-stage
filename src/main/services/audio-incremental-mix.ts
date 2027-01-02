@@ -356,6 +356,96 @@ export class IncrementalAudioMixCache {
     }
   }
 
+  getCachedDialogueAnalysis(key: string): Omit<DialogueVoiceAnalysis, 'source' | 'clip'> | undefined {
+    const cached = this.analysisCache.get(key);
+    if (!cached) return undefined;
+    this.analysisCache.delete(key);
+    this.analysisCache.set(key, cached);
+    return {
+      ...cached,
+      levels: cached.levels.map((item) => ({ ...item })),
+    };
+  }
+
+  async getCachedNormalVoiceClip(sha256: string): Promise<DecodedStereoClip | null> {
+    const key = normalClipKey(sha256, false);
+    const ram = this.clipCache.get(key);
+    if (ram) return ram;
+    const persisted = await this.persistentClips?.get(key).catch(() => null);
+    if (persisted) {
+      this.clipCache.set(key, persisted, persisted.stereo.byteLength);
+      return persisted;
+    }
+    return null;
+  }
+
+  async storeDialogueAnalysis(
+    key: string,
+    entry: Omit<DialogueVoiceAnalysis, 'source' | 'clip'>,
+    normalClip?: { readonly sha256: string; readonly clip: DecodedStereoClip },
+  ): Promise<void> {
+    this.setAnalysisCache(key, {
+      ...entry,
+      levels: entry.levels.map((item) => ({ ...item })),
+    });
+    if (normalClip) {
+      const clipKey = normalClipKey(normalClip.sha256, false);
+      this.clipCache.set(clipKey, normalClip.clip, normalClip.clip.stereo.byteLength);
+      await this.persistentClips?.set(clipKey, normalClip.clip).catch(() => undefined);
+    }
+  }
+
+  async tryAnalyzeNativeWav(
+    source: string,
+    sha256: string,
+    assertCurrent: () => void,
+    options: DialogueVoiceAnalysisOptions = {},
+    signal?: AbortSignal,
+  ): Promise<DialogueVoiceAnalysis | null> {
+    if (!this.allowInProcessWav || NON_WAV_AUDIO_EXTS.has(path.extname(source).toLowerCase())) {
+      return null;
+    }
+    signal?.throwIfAborted();
+    let raw: Buffer | null = null;
+    try {
+      const input = await lstat(source);
+      if (input.isFile() && input.size <= DEFAULT_MAX_CLIP_CACHE_BYTES) {
+        raw = await readFile(source, { signal });
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+    assertCurrent();
+    if (!raw) return null;
+    let analyzed: Awaited<ReturnType<typeof analyzeWavDialogueEnergy>> | null = null;
+    try {
+      analyzed = await analyzeWavDialogueEnergy(raw, { ...options, signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+    assertCurrent();
+    if (!analyzed || analyzed.levels.length === 0) return null;
+    const key = dialogueAnalysisCacheKey({
+      sha256,
+      sourceOffsetMs: options.sourceOffsetMs,
+      sourceDurationMs: options.sourceDurationMs,
+      durationMs: options.durationMs,
+      playbackRate: options.playbackRate,
+      preservePitch: options.preservePitch,
+    });
+    const entry = {
+      sampleRate: analyzed.sampleRate,
+      durationMs: analyzed.analyzedDurationMs,
+      levels: analyzed.levels,
+    };
+    this.setAnalysisCache(key, entry);
+    return {
+      ...entry,
+      levels: entry.levels.map((item) => ({ ...item })),
+      source: 'wav-native',
+    };
+  }
+
   get bytesUsed(): number {
     return this.clipCache.bytesUsed + this.windowCache.bytesUsed;
   }

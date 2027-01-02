@@ -30,13 +30,24 @@ import {
   encodeStereoPcm16Wav,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
-import { ByteBoundedLru, IncrementalAudioMixCache, type DecodedStereoClip } from './audio-incremental-mix';
+import {
+  ByteBoundedLru,
+  IncrementalAudioMixCache,
+  type AudioDecodeOptions,
+  type DecodedStereoClip,
+  type DialogueVoiceAnalysis,
+  type DialogueVoiceAnalysisOptions,
+} from './audio-incremental-mix';
 import { HashService } from './HashService';
 import { probeMp3Bytes } from './mp3-header';
 import {
   decodeWavMouthPosePcm,
   detectWavSilences,
 } from './wav-audio-analysis';
+import {
+  dialogueAnalysisCacheKey,
+  dialogueEnergy,
+} from './analyze-mouth-pose-pcm';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -405,6 +416,77 @@ export function coalesceChangedSegmentRanges(
   return merged;
 }
 
+export interface BatchDialogueAudioItem {
+  readonly id: string;
+  readonly sourcePath: string;
+  readonly sha256: string;
+  readonly expectedDurationMs?: number;
+  readonly options?: DialogueVoiceAnalysisOptions;
+  readonly assertCurrent: () => void;
+}
+
+export type BatchDialogueAudioFailureReason =
+  | 'decode-failed'
+  | 'truncated-output'
+  | 'tool-missing'
+  | 'disk-error';
+
+export interface BatchDialogueAudioFailure {
+  readonly id: string;
+  readonly reason: BatchDialogueAudioFailureReason;
+  readonly message: string;
+}
+
+export interface BatchDialogueAudioResult {
+  readonly results: ReadonlyMap<string, DialogueVoiceAnalysis>;
+  readonly failed: ReadonlyMap<string, BatchDialogueAudioFailure>;
+  readonly ffmpegSpawns: number;
+  readonly tempBytesWritten: number;
+  readonly abortedReason?: 'tool-missing' | 'disk-error';
+}
+
+const MAX_BATCH_AUDIO_INPUTS = 64;
+const MAX_BATCH_AUDIO_CMD_CHARS = 24_000;
+const DISK_ERROR_CODES = new Set(['ENOSPC', 'EIO', 'EROFS', 'EDQUOT']);
+const TOOL_MISSING_CODES = new Set(['ENOENT', 'EACCES', 'EPERM']);
+const DISK_STDERR_PATTERN = /no space left on device|disk full|i\/o error|read-only file system|input\/output error/iu;
+
+function classifyBatchDecodeFatalError(error: unknown, stderr = ''): 'tool-missing' | 'disk-error' | null {
+  if (error instanceof FFmpegAdapterError) {
+    if (error.code === 'EXECUTABLE_NOT_FOUND') return 'tool-missing';
+    if (error.cause) {
+      const causeFatal = classifyBatchDecodeFatalError(error.cause);
+      if (causeFatal) return causeFatal;
+    }
+  }
+  const code = error && typeof error === 'object' && 'code' in error
+    ? String((error as { code?: unknown }).code ?? '')
+    : '';
+  if (TOOL_MISSING_CODES.has(code)) return 'tool-missing';
+  if (DISK_ERROR_CODES.has(code)) return 'disk-error';
+  if (stderr && DISK_STDERR_PATTERN.test(stderr)) return 'disk-error';
+  return null;
+}
+
+async function isDecodedClipTruncated(decodedMs: number, work: {
+  sourcePath: string; expectedDurationMs?: number; options: DialogueVoiceAnalysisOptions;
+}, signal?: AbortSignal): Promise<boolean> {
+  const expected = work.expectedDurationMs;
+  if (!expected || !Number.isFinite(expected) || decodedMs + 1 >= expected) return false;
+  if (path.extname(work.sourcePath).toLowerCase() !== '.mp3') return true;
+  // A container can include encoder padding. Only discount padding verified in this file.
+  const info = probeMp3Bytes(await readFile(work.sourcePath, { signal }));
+  if (!info?.gaplessSamples) return true;
+  const rate = work.options.playbackRate ?? 1;
+  const offset = work.options.sourceOffsetMs ?? 0;
+  const containerMs = (info.durationSeconds * 1000 - offset) / rate;
+  if (expected > containerMs + 1) return true;
+  const audibleMs = (info.gaplessSamples * 1000 / info.sampleRate - offset) / rate;
+  // atempo works in short overlapping windows and may end partway through one.
+  const tolerance = work.options.preservePitch && rate !== 1 ? 20 : 1;
+  return decodedMs + tolerance < Math.min(expected, audibleMs);
+}
+
 export class FFmpegAdapter {
   processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
     return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
@@ -468,9 +550,425 @@ export class FFmpegAdapter {
     sha256: string,
     assertCurrent: () => void,
     signal?: AbortSignal,
-    options?: import('./audio-incremental-mix').DialogueVoiceAnalysisOptions,
+    options?: DialogueVoiceAnalysisOptions,
   ) {
     return this.incrementalAudioCache.analyzeDialogueVoice(source, sha256, assertCurrent, options, signal);
+  }
+
+  /**
+   * Batched dialogue audio decode & energy analysis (#2747):
+   * - Serves cached hits & supported PCM WAVs with 0 FFmpeg spawns.
+   * - Deduplicates identical (sha256, trim, rate, preservePitch) lines.
+   * - Groups compatible non-WAV clips into a single batched FFmpeg decode (1 spawn for 50 clean MP3s).
+   * - Verifies output identity, order, and non-truncation; isolates corrupt inputs via binary split.
+   * - Stops splitting immediately on tool-missing, disk error, or AbortSignal and cleans all temp files.
+   */
+  async prepareDialogueAudioBatch(
+    items: readonly BatchDialogueAudioItem[],
+    signal?: AbortSignal,
+    tempRootDir?: string,
+  ): Promise<BatchDialogueAudioResult> {
+    signal?.throwIfAborted();
+    const results = new Map<string, DialogueVoiceAnalysis>();
+    const failed = new Map<string, BatchDialogueAudioFailure>();
+    let ffmpegSpawns = 0;
+    let tempBytesWritten = 0;
+    let abortedReason: 'tool-missing' | 'disk-error' | undefined;
+
+    if (items.length === 0) {
+      return { results, failed, ffmpegSpawns, tempBytesWritten };
+    }
+
+    type UniqueWorkItem = {
+      readonly cacheKey: string;
+      readonly sourcePath: string;
+      readonly sha256: string;
+      readonly expectedDurationMs?: number;
+      readonly options: DialogueVoiceAnalysisOptions;
+      readonly decodeOptions: AudioDecodeOptions;
+      readonly isNormalFull: boolean;
+      readonly members: BatchDialogueAudioItem[];
+    };
+
+    const uniqueByKey = new Map<string, UniqueWorkItem>();
+    for (const item of items) {
+      const opts = item.options ?? {};
+      const rate = opts.playbackRate ?? 1;
+      const hasTrim = (opts.sourceOffsetMs ?? 0) > 0 || opts.sourceDurationMs !== undefined;
+      const cacheKey = dialogueAnalysisCacheKey({
+        sha256: item.sha256,
+        sourceOffsetMs: opts.sourceOffsetMs,
+        sourceDurationMs: opts.sourceDurationMs,
+        durationMs: opts.durationMs,
+        playbackRate: opts.playbackRate,
+        preservePitch: opts.preservePitch,
+      });
+      const groupKey = JSON.stringify([cacheKey, item.expectedDurationMs ?? opts.durationMs]);
+      const existing = uniqueByKey.get(groupKey);
+      if (existing) {
+        existing.members.push(item);
+        continue;
+      }
+      uniqueByKey.set(groupKey, {
+        cacheKey,
+        sourcePath: item.sourcePath,
+        sha256: item.sha256,
+        expectedDurationMs: item.expectedDurationMs ?? opts.durationMs,
+        options: opts,
+        decodeOptions: {
+          playbackRate: rate,
+          preservePitch: Boolean(opts.preservePitch),
+          ...(opts.sourceOffsetMs !== undefined ? { sourceOffsetMs: opts.sourceOffsetMs } : {}),
+          ...(opts.sourceDurationMs !== undefined ? { sourceDurationMs: opts.sourceDurationMs } : {}),
+        },
+        isNormalFull: rate === 1 && !hasTrim && !opts.preservePitch,
+        members: [item],
+      });
+    }
+
+    const assertAllCurrent = (work: UniqueWorkItem) => {
+      for (const member of work.members) member.assertCurrent();
+    };
+    const recordFailure = (work: UniqueWorkItem, reason: BatchDialogueAudioFailureReason, message: string) => {
+      for (const member of work.members) {
+        failed.set(member.id, { id: member.id, reason, message });
+      }
+    };
+    const recordSuccess = (work: UniqueWorkItem, analysis: DialogueVoiceAnalysis) => {
+      for (const member of work.members) {
+        results.set(member.id, {
+          ...analysis,
+          levels: analysis.levels.map((sample) => ({ ...sample })),
+        });
+      }
+    };
+
+    const pendingDecode: UniqueWorkItem[] = [];
+    for (const work of uniqueByKey.values()) {
+      signal?.throwIfAborted();
+      assertAllCurrent(work);
+      // 1. Reuse existing analysis cache hit
+      const cached = this.incrementalAudioCache.getCachedDialogueAnalysis(work.cacheKey);
+      if (cached && !await isDecodedClipTruncated(cached.durationMs, work, signal)) {
+        recordSuccess(work, { ...cached, source: 'cache' });
+        continue;
+      }
+      // 2. Reuse existing decoded 48kHz stereo clip for normal-speed full clips
+      if (work.isNormalFull) {
+        const cachedClip = await this.incrementalAudioCache.getCachedNormalVoiceClip(work.sha256);
+        signal?.throwIfAborted();
+        assertAllCurrent(work);
+        if (cachedClip && !await isDecodedClipTruncated(cachedClip.frameCount * 1000 / cachedClip.sampleRate, work, signal)) {
+          const clipDurationMs = (cachedClip.frameCount / cachedClip.sampleRate) * 1000;
+          const targetDurationMs = work.options.durationMs !== undefined && work.options.durationMs > 0
+            ? Math.min(clipDurationMs, work.options.durationMs)
+            : clipDurationMs;
+          const levels = dialogueEnergy(cachedClip, targetDurationMs);
+          if (levels.length > 0) {
+            const entry = { sampleRate: cachedClip.sampleRate, durationMs: targetDurationMs, levels };
+            await this.incrementalAudioCache.storeDialogueAnalysis(work.cacheKey, entry);
+            recordSuccess(work, { ...entry, source: 'cache', clip: cachedClip });
+            continue;
+          }
+        }
+      }
+      // 3. In-process native WAV analysis (0 FFmpeg spawns)
+      const nativeWav = await this.incrementalAudioCache.tryAnalyzeNativeWav(
+        work.sourcePath,
+        work.sha256,
+        () => assertAllCurrent(work),
+        work.options,
+        signal,
+      );
+      if (nativeWav) {
+        recordSuccess(work, nativeWav);
+        continue;
+      }
+      // 4. Preflight readability so known-missing / empty files are isolated before batching
+      try {
+        const statInfo = await lstat(work.sourcePath);
+        if (!statInfo.isFile() || statInfo.size <= 0 || statInfo.size > 128 * 1024 ** 2) {
+          recordFailure(work, 'decode-failed', 'Audio input is missing, empty, or exceeds decode limit.');
+          continue;
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        recordFailure(work, 'decode-failed', 'Audio input could not be read.');
+        continue;
+      }
+      if (!Number.isFinite(work.decodeOptions.playbackRate) || work.decodeOptions.playbackRate <= 0) {
+        recordFailure(work, 'decode-failed', 'Invalid audio playback rate.');
+        continue;
+      }
+      pendingDecode.push(work);
+    }
+
+    // Group remaining misses by compatible FFmpeg decode filter parameters
+    const groups = new Map<string, { opts: AudioDecodeOptions; items: UniqueWorkItem[] }>();
+    for (const work of pendingDecode) {
+      const o = work.decodeOptions;
+      const gKey = JSON.stringify([
+        o.sourceOffsetMs ?? null,
+        o.sourceDurationMs ?? null,
+        o.playbackRate,
+        o.preservePitch,
+        Boolean(o.reverse),
+      ]);
+      const bucket = groups.get(gKey);
+      if (bucket) bucket.items.push(work);
+      else groups.set(gKey, { opts: o, items: [work] });
+    }
+
+    const decodeFilterArgs = (opts: AudioDecodeOptions): string => {
+      const filters: string[] = [];
+      if (opts.sourceOffsetMs !== undefined || opts.sourceDurationMs !== undefined) {
+        const startSec = this.seconds(opts.sourceOffsetMs ?? 0);
+        const durPart = opts.sourceDurationMs !== undefined
+          ? `:duration=${this.seconds(Math.max(0, opts.sourceDurationMs))}`
+          : '';
+        filters.push(`atrim=start=${startSec}${durPart}`, 'asetpts=PTS-STARTPTS');
+      }
+      if (opts.reverse) {
+        filters.push('areverse', 'asetpts=PTS-STARTPTS');
+      }
+      if (opts.playbackRate !== 1) {
+        if (opts.preservePitch) {
+          filters.push('aresample=48000');
+          let remaining = opts.playbackRate;
+          while (remaining > 2.0) {
+            filters.push('atempo=2.0');
+            remaining /= 2.0;
+          }
+          while (remaining < 0.5) {
+            filters.push('atempo=0.5');
+            remaining /= 0.5;
+          }
+          if (Math.abs(remaining - 1) > 1e-6) {
+            filters.push(`atempo=${remaining.toFixed(6)}`);
+          }
+        } else {
+          filters.push('aresample=48000', `asetrate=${Math.round(48_000 * opts.playbackRate)}`);
+        }
+      }
+      filters.push('aresample=48000');
+      return filters.join(',');
+    };
+
+    const runChunkWithIsolation = async (
+      chunk: UniqueWorkItem[],
+      opts: AudioDecodeOptions,
+      filterChain: string,
+    ): Promise<void> => {
+      signal?.throwIfAborted();
+      if (abortedReason || chunk.length === 0) return;
+      for (const work of chunk) assertAllCurrent(work);
+
+      let dir: string | undefined;
+      try {
+        dir = await mkdtemp(path.join(tempRootDir ?? tmpdir(), 'panda-adec-'));
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        const fatal = classifyBatchDecodeFatalError(error) ?? 'disk-error';
+        abortedReason = fatal;
+        for (const work of chunk) recordFailure(work, fatal, 'Temporary directory unavailable for batch audio decode.');
+        return;
+      }
+
+      const outFiles = chunk.map((_, i) => path.join(dir!, `${i}.f32`));
+      const args = [
+        '-y', '-v', 'error',
+        ...chunk.flatMap((work) => ['-i', work.sourcePath]),
+        ...outFiles.flatMap((outFile, i) => [
+          ...(outFiles.length > 1 ? ['-map', `${i}:a:0`] : []),
+          '-af', filterChain, '-ar', '48000', '-ac', '2', '-c:a', 'pcm_f32le', '-f', 'f32le', outFile,
+        ]),
+      ];
+
+      let res: ProcessResult;
+      try {
+        ffmpegSpawns += 1;
+        res = await this.runProcess(this.ffmpegPath, args, { signal });
+      } catch (error) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        dir = undefined;
+        if (signal?.aborted) throw error;
+        const fatal = classifyBatchDecodeFatalError(error);
+        if (fatal) {
+          abortedReason = fatal;
+          for (const work of chunk) recordFailure(work, fatal, 'FFmpeg executable or disk error stopped batch decode.');
+          return;
+        }
+        if (chunk.length === 1) {
+          recordFailure(chunk[0]!, 'decode-failed', 'Audio decode process failed.');
+          return;
+        }
+        const mid = Math.floor(chunk.length / 2);
+        await runChunkWithIsolation(chunk.slice(0, mid), opts, filterChain);
+        if (!abortedReason && !signal?.aborted) {
+          await runChunkWithIsolation(chunk.slice(mid), opts, filterChain);
+        }
+        return;
+      }
+
+      try {
+        signal?.throwIfAborted();
+        const stderrFatal = classifyBatchDecodeFatalError(null, res.stderr);
+        if (stderrFatal) {
+          abortedReason = stderrFatal;
+          for (const work of chunk) recordFailure(work, stderrFatal, res.stderr.trim() || 'Disk error during batch decode.');
+          return;
+        }
+        if (res.code !== 0 || (chunk.length > 1 && res.stderr.trim())) {
+          // Clean temp dir BEFORE recursing so temp disk usage stays bounded.
+          await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+          dir = undefined;
+          if (chunk.length === 1) {
+            recordFailure(chunk[0]!, 'decode-failed', res.stderr.trim() || 'FFmpeg audio decode failed.');
+            return;
+          }
+          const mid = Math.floor(chunk.length / 2);
+          await runChunkWithIsolation(chunk.slice(0, mid), opts, filterChain);
+          if (!abortedReason && !signal?.aborted) {
+            await runChunkWithIsolation(chunk.slice(mid), opts, filterChain);
+          }
+          return;
+        }
+
+        // Verify each output strictly in order: existence, non-empty alignment, and non-truncation.
+        const decodedEntries: Array<{ work: UniqueWorkItem; clip: DecodedStereoClip } | { work: UniqueWorkItem; reason: BatchDialogueAudioFailureReason; message: string }> = [];
+        for (let i = 0; i < chunk.length; i++) {
+          signal?.throwIfAborted();
+          const work = chunk[i]!;
+          const outFile = outFiles[i]!;
+          try {
+            const info = await lstat(outFile);
+            if (!info.isFile() || info.size < 8 || info.size > 128 * 1024 ** 2 || info.size % 8 !== 0) {
+              decodedEntries.push({ work, reason: 'decode-failed', message: 'Decoded audio output is missing or invalid.' });
+              continue;
+            }
+            tempBytesWritten += info.size;
+            const raw = await readFile(outFile, { signal });
+            if (raw.byteLength !== info.size || raw.byteLength < 8 || raw.byteLength % 8 !== 0) {
+              decodedEntries.push({ work, reason: 'decode-failed', message: 'Decoded audio output is misaligned.' });
+              continue;
+            }
+            const stereo = raw.byteOffset % 4 === 0
+              ? new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4)
+              : new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+            const frameCount = stereo.length / 2;
+            const decodedDurationMs = (frameCount / 48_000) * 1000;
+            if (await isDecodedClipTruncated(decodedDurationMs, work, signal)) {
+              decodedEntries.push({
+                work,
+                reason: 'truncated-output',
+                message: `Decoded audio output truncated (${Math.round(decodedDurationMs)}ms vs expected ${work.expectedDurationMs}ms).`,
+              });
+              continue;
+            }
+            decodedEntries.push({ work, clip: { sampleRate: 48_000, frameCount, stereo } });
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            const fatal = classifyBatchDecodeFatalError(error);
+            if (fatal) {
+              abortedReason = fatal;
+              for (let j = i; j < chunk.length; j++) {
+                recordFailure(chunk[j]!, fatal, 'Disk read error during batch decode.');
+              }
+              return;
+            }
+            decodedEntries.push({ work, reason: 'decode-failed', message: 'Failed to read decoded audio output.' });
+          }
+        }
+
+        // Release temp files immediately before analyzing and storing
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        dir = undefined;
+
+        const retryItems: UniqueWorkItem[] = [];
+        for (const item of decodedEntries) {
+          signal?.throwIfAborted();
+          if ('reason' in item) {
+            if (chunk.length > 1) retryItems.push(item.work);
+            else recordFailure(item.work, item.reason, item.message);
+            continue;
+          }
+          assertAllCurrent(item.work);
+          const clipDurationMs = (item.clip.frameCount / item.clip.sampleRate) * 1000;
+          const targetDurationMs = item.work.options.durationMs !== undefined && item.work.options.durationMs > 0
+            ? Math.min(clipDurationMs, item.work.options.durationMs)
+            : clipDurationMs;
+          const levels = dialogueEnergy(item.clip, targetDurationMs);
+          if (levels.length === 0) {
+            recordFailure(item.work, 'decode-failed', 'Decoded audio energy could not be computed.');
+            continue;
+          }
+          const entry = { sampleRate: item.clip.sampleRate, durationMs: targetDurationMs, levels };
+          await this.incrementalAudioCache.storeDialogueAnalysis(
+            item.work.cacheKey,
+            entry,
+            item.work.isNormalFull ? { sha256: item.work.sha256, clip: item.clip } : undefined,
+          );
+          recordSuccess(item.work, { ...entry, source: 'decoded-48k', clip: item.clip });
+        }
+
+        // Re-verify any individually truncated/missing items from a multi-file batch in isolation
+        for (const retry of retryItems) {
+          if (abortedReason || signal?.aborted) break;
+          await runChunkWithIsolation([retry], opts, filterChain);
+        }
+      } finally {
+        if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    };
+
+    for (const { opts, items: groupItems } of groups.values()) {
+      if (abortedReason || signal?.aborted) {
+        if (abortedReason) {
+          for (const work of groupItems) {
+            recordFailure(work, abortedReason, 'Batch decode halted due to prior tool or disk error.');
+          }
+        }
+        continue;
+      }
+      const filterChain = decodeFilterArgs(opts);
+      // Split only if needed to respect Windows CreateProcess command-line length (~32k)
+      let currentChunk: UniqueWorkItem[] = [];
+      let currentChars = 64;
+      const chunks: UniqueWorkItem[][] = [];
+      for (const work of groupItems) {
+        const estChars = work.sourcePath.length + filterChain.length + 140;
+        if (
+          currentChunk.length > 0 &&
+          (currentChunk.length >= MAX_BATCH_AUDIO_INPUTS || currentChars + estChars > MAX_BATCH_AUDIO_CMD_CHARS)
+        ) {
+          chunks.push(currentChunk);
+          currentChunk = [];
+          currentChars = 64;
+        }
+        currentChunk.push(work);
+        currentChars += estChars;
+      }
+      if (currentChunk.length > 0) chunks.push(currentChunk);
+
+      for (const chunk of chunks) {
+        if (abortedReason) {
+          for (const work of chunk) {
+            recordFailure(work, abortedReason, 'Batch decode halted due to prior tool or disk error.');
+          }
+          continue;
+        }
+        await runChunkWithIsolation(chunk, opts, filterChain);
+      }
+    }
+
+    signal?.throwIfAborted();
+    return {
+      results,
+      failed,
+      ffmpegSpawns,
+      tempBytesWritten,
+      ...(abortedReason ? { abortedReason } : {}),
+    };
   }
 
   private async decodeAudioClipsToStereo48k(

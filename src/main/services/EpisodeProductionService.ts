@@ -31,7 +31,10 @@ import type { AudioMetadataProbe } from './AssetMetadataService';
 import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor, type MissingEpisodeExpression } from './episode-timeline';
 
-type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio'>>; productionCache?: ProductionCacheManager };
+type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & {
+  audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio' | 'prepareDialogueAudioBatch'>>;
+  productionCache?: ProductionCacheManager;
+};
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
   receiptPath?: string; shotCount?: number; message?: string; operationId?: string;
   delivery?: 'editable-project' | 'editable-project-with-gaps'; saveStatus?: 'saved'; next?: string;
@@ -534,7 +537,7 @@ export class EpisodeProductionService {
   private activeExecution?: Promise<void>;
   get pendingExecution() { return this.activeExecution; }
 
-  private jobs = new Map<string, { hash: string; progress: Progress; compile?: boolean; cancel?: boolean; scope?: CompileScope }>();
+  private jobs = new Map<string, { hash: string; progress: Progress; compile?: boolean; cancel?: boolean; controller?: AbortController; scope?: CompileScope }>();
   constructor(private readonly services: Services) {}
 
   private compileAdmission = new ProjectOperationCoordinator();
@@ -719,7 +722,7 @@ export class EpisodeProductionService {
     }
     if (action.kind === 'cancel') {
       const accepted = job?.progress.status === 'running' && job.progress.phase !== '交付' && job.progress.phase !== '保存缺项回执';
-      if (accepted && job) job.cancel = true;
+      if (accepted && job) { job.cancel = true; job.controller?.abort(); }
       return job ? { ...job.progress, cancelAccepted: accepted } : { status: 'unknown' };
     }
     if (action.kind !== 'submit') return job?.progress ?? { status: 'unknown' };
@@ -736,10 +739,10 @@ export class EpisodeProductionService {
       try { scope = job?.scope ?? preparedScope ?? pinCompileScope(request.action, access); scope.assertGrant(access, 4); scope.assertGrant(access, 5); scope.assertCurrent(); }
       catch (error) { return { status: 'failed', message: error instanceof EpisodeAccessDenied ? error.message : new OwnedDirectoryChangedError().message }; }
     }
-    const admitted = { hash, progress, compile, cancel: false, scope };
+    const admitted = { hash, progress, compile, cancel: false, scope, controller: new AbortController() };
     this.jobs.set(operationId, admitted);
     const execute = request.name === 'episode.compile' && request.action.kind === 'submit'
-      ? this.compileMixed(request.action, hash, operationId, progress, access, scope!, () => admitted.cancel, recovery!)
+      ? this.compileMixed(request.action, hash, operationId, progress, access, scope!, admitted.controller.signal, recovery!)
       : this.produce(action as Submission, hash, progress, access, legacy);
     const settled = execute.catch(async (error: unknown) => {
       if (error instanceof StrictCompileRejected && scope && recovery && !progress.cleanupPending) {
@@ -793,7 +796,8 @@ export class EpisodeProductionService {
     return { ...progress };
   }
 
-  private async compileMixed(action: CompileSubmission, hash: string, operationId: string, progress: Progress, access: Access, scope: CompileScope, cancelled: () => boolean, recovery: EpisodeCompileRecoveryStore) {
+  private async compileMixed(action: CompileSubmission, hash: string, operationId: string, progress: Progress, access: Access, scope: CompileScope, cancellation: AbortSignal, recovery: EpisodeCompileRecoveryStore) {
+    const cancelled = () => cancellation.aborted;
     const { name, sheet, media, recordings } = action;
     const { parent, destination: dest } = scope;
     const reservation: { assertStaging?: () => void } = {};
@@ -936,12 +940,92 @@ export class EpisodeProductionService {
         ingestMs += Math.round(performance.now() - started);
       }
       const levels: Record<number, ReturnType<typeof dialogueEnergy>> = {};
-      for (const [ordinal, assetId] of Object.entries(audio)) {
+      let batchFfmpegSpawns = 0;
+      let batchTempBytesWritten = 0;
+      const pendingBatch: Array<{
+        ordinal: number;
+        file: string;
+        sha256: string;
+        durationMs: number;
+        analysisKey: string;
+      }> = [];
+      for (const [ordinalKey, assetId] of Object.entries(audio)) {
         if (!assetId) continue;
+        const ordinal = Number(ordinalKey);
         const asset = prepared.project.assets.find(item => item.id === assetId);
         if (asset?.kind !== 'audio' || !asset.durationMs || !asset.sha256) continue;
-        const samples = await analyze(path.join(prepared.projectRoot, asset.relativePath), asset.sha256, asset.durationMs);
-        if (samples.length) levels[Number(ordinal)] = samples;
+        if (asset.durationMs <= 0 || asset.durationMs > 120_000) continue;
+        const analysisKey = dialogueAnalysisCacheKey({ sha256: asset.sha256, durationMs: asset.durationMs });
+        const already = analyzed.get(analysisKey);
+        if (already) {
+          const samples = await already;
+          if (samples.length) levels[ordinal] = samples;
+        } else {
+          pendingBatch.push({
+            ordinal,
+            file: path.join(prepared.projectRoot, asset.relativePath),
+            sha256: asset.sha256,
+            durationMs: asset.durationMs,
+            analysisKey,
+          });
+        }
+      }
+      if (pendingBatch.length > 0 && probe.prepareDialogueAudioBatch) {
+        const start = performance.now();
+        const verifiedVersions = new Map<string, Awaited<ReturnType<typeof verifyScopedSelectedSourceDigest>>>();
+        for (const item of pendingBatch) {
+          if (verifiedVersions.has(item.file)) continue;
+          const guard = () => { assertAccess(); stageLedger.assertFile(item.file); };
+          const version = await verifyScopedSelectedSourceDigest(item.file, guard, item.sha256);
+          if (!version.matches) throw new SelectedSourceChangedError();
+          verifiedVersions.set(item.file, version);
+        }
+        const batchTimeout = AbortSignal.timeout(Math.max(30_000, pendingBatch.length * 1_000));
+        const batchSignal = AbortSignal.any([cancellation, batchTimeout]);
+        try {
+          const batchResult = await probe.prepareDialogueAudioBatch(
+            pendingBatch.map((item) => ({
+              id: String(item.ordinal),
+              sourcePath: item.file,
+              sha256: item.sha256,
+              expectedDurationMs: item.durationMs,
+              options: { durationMs: item.durationMs },
+              assertCurrent: () => {
+                if (cancelled()) {
+                  throw new EpisodeCancelled();
+                }
+                verifiedVersions.get(item.file)!.assertCurrentSync();
+              },
+            })),
+            batchSignal,
+          );
+          batchFfmpegSpawns += batchResult.ffmpegSpawns;
+          batchTempBytesWritten += batchResult.tempBytesWritten;
+          for (const item of pendingBatch) {
+            verifiedVersions.get(item.file)!.assertCurrentSync();
+            const entry = batchResult.results.get(String(item.ordinal));
+            const samples = entry?.levels ?? [];
+            if (!analyzed.has(item.analysisKey)) {
+              analyzed.set(item.analysisKey, Promise.resolve(samples));
+            }
+            if (samples.length) levels[item.ordinal] = samples;
+          }
+        } catch (error) {
+          if (isControlError(error)) throw error;
+          if (cancelled()) throw new EpisodeCancelled();
+          // Isolate batch decode failure cleanly without re-synthesizing.
+          for (const item of pendingBatch) {
+            if (!analyzed.has(item.analysisKey)) {
+              analyzed.set(item.analysisKey, Promise.resolve([]));
+            }
+          }
+        }
+        analysisMs += performance.now() - start;
+      } else {
+        for (const item of pendingBatch) {
+          const samples = await analyze(item.file, item.sha256, item.durationMs);
+          if (samples.length) levels[item.ordinal] = samples;
+        }
       }
       progress.phase = '排镜';
       const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media);
@@ -991,6 +1075,7 @@ export class EpisodeProductionService {
             item.dialogueIds.every(id => shot.dialogues.some(line => line.id === id)))).map(item => item.key) } }),
         audioPreparation: { analysisWorkMs: Math.round(analysisMs),
           analyzedRecordings: (await Promise.all(analyzed.values())).filter(row => row.length).length,
+          ...(batchFfmpegSpawns > 0 && { ffmpegSpawns: batchFfmpegSpawns, tempBytesWritten: batchTempBytesWritten }),
           lines: Object.entries(levels).map(([ordinal, samples]) => ({ ordinal: Number(ordinal),
             audioAssetId: audio[Number(ordinal)], windowMs: 40, windows: samples.length,
             silent: samples.filter(item => !item.level).length, emphasized: samples.filter(item => item.level >= .72).length })) },
