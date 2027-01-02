@@ -1468,7 +1468,7 @@ export class EpisodeProductionService {
         assertAccess(); assertOutput(parentDirectory, name); if (parent !== parentDirectory) assertOutput(parent, name);
       };
       const { results, assertCurrent, originals } = await prepareCast(sheet, this.services, owner, parent, staging, assertAccess,
-        assertProductionSource, progress, guardDraft, legacy);
+        assertProductionSource, progress, guardDraft, legacy, partial?.previousProject);
       const guardMerge = (includePartial = false) => {
         assertAccess();
         checkingPins = true;
@@ -1697,12 +1697,15 @@ function actorLabels(project: PreparedActor['project']) {
  * edited draft is never overwritten or silently substituted for the original. */
 async function prepareCast(sheet: EpisodeSheet, services: Services, owner: string, parent: string, staging: string,
   guard: () => void, assertSource: NonNullable<EpisodeCastInput['assertSourceAccess']>, progress: Progress,
-  guardDraft: (name: string) => void, legacy?: LegacyAdmission) {
+  guardDraft: (name: string) => void, legacy?: LegacyAdmission, storyboard?: PreparedActor['project']) {
   const results: (CastResult | undefined)[] = [];
   const witnesses: (() => void)[] = [];
   const failed: string[] = [];
   const originals = new Map<string, PreparedActor['project']['animations'][number] | PreparedActor['project']['characters'][number]>();
   const retained = new Map(legacy?.actorDrafts?.map(draft => [draft.index, draft]));
+  // Only an authenticated current receipt can opt into the existing
+  // damaged-source rebuild path. Never replace an unproven legacy draft.
+  const currentDrafts = new Set<number>();
   const restore = async (draft: ActorDraft): Promise<PreparedActor | undefined> => {
     const projectRoot = path.join(parent, draftName(draft.id) + '.pandastage');
     assertSource(projectRoot, true);
@@ -1719,6 +1722,7 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
     const { actor, projectDigest, labels } = JSON.parse(bytes.toString('utf8')) as {
       actor: Omit<PreparedActor, 'delta' | 'project' | 'projectRoot' | 'assertPrepared'>; projectDigest: string; labels?: ReturnType<typeof actorLabels>;
     };
+    if (labels) currentDrafts.add(draft.index);
     const row = sheet.cast[draft.index]!;
     const paths = [row.sourcePath, sheet.faceLibraryPath, row.extraFaceLibraryPath];
     for (const [index, digest] of [actor.receipt.sourceSha256, ...(actor.receipt.faceSourceHashes ?? [])].entries()) {
@@ -1731,12 +1735,22 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
     check(); guard();
     let original;
     if (digestActor(stableReceiptJson(project)) !== projectDigest && digestActor(JSON.stringify(project)) !== projectDigest) {
-      if (!labels) throw Error('演员草稿有新编辑，请核对后再排镜。');
-      original = { ...project, updatedAt: labels.updatedAt,
-        animations: project.animations.map((row, i) => ({ ...row, name: labels.animations[i]! })),
+      // Old receipts pinned the full actor digest but no label snapshot. The
+      // retained storyboard is a candidate source of the previous spellings,
+      // never independent proof: require the original full digest below.
+      const priorLabels = labels ?? {
+        updatedAt: project.updatedAt,
+        animations: project.animations.map(item => storyboard?.animations.find(old => old.id === item.id)?.name ?? item.name),
+        actions: project.characters.map(item => {
+          const old = storyboard?.characters.find(candidate => candidate.id === item.id);
+          return item.actions?.map(action => old?.actions?.find(candidate => candidate.id === action.id)?.name ?? action.name) ?? [];
+        }),
+      };
+      original = { ...project, updatedAt: priorLabels.updatedAt,
+        animations: project.animations.map((row, i) => ({ ...row, name: priorLabels.animations[i]! })),
         characters: project.characters.map((row, i) => ({ ...row,
-          actions: row.actions?.map((action, j) => ({ ...action, name: labels.actions[i]![j]! })) })) };
-      if (digestActor(stableReceiptJson(original)) !== projectDigest)
+          actions: row.actions?.map((action, j) => ({ ...action, name: priorLabels.actions[i]![j]! })) })) };
+      if (digestActor(stableReceiptJson(original)) !== projectDigest && digestActor(JSON.stringify(original)) !== projectDigest)
         throw new EpisodeCompileRejected('演员“' + row.name + '”的动作、绑定或草稿内容有变化，请先核对原演员草稿。');
     }
     const { assets, animations, characters, voiceProfiles } = project;
@@ -1791,6 +1805,8 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
             return undefined;
           });
           if (prior) { results[index] = { actor: prior, recovered: true }; updateProgress(); continue; }
+          if (!currentDrafts.has(index))
+            throw new EpisodeCompileRejected('无法核验演员“' + row.name + '”的原草稿或来源，请先核对' + draftName(draft.id) + '。');
           // Never replace a missing, damaged or edited result in place. Leave
           // the old folder for the director and rebuild this one role only.
           (progress.preservedDrafts ??= []).push({ role: row.role, folder: draftName(draft.id) + '.pandastage' });

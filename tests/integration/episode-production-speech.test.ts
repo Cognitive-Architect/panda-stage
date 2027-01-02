@@ -50,7 +50,7 @@ function nativeDrawing() {
   return graphic;
 }
 
-type Scenario = 'interrupted' | 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged';
+type Scenario = 'legacy' | 'interrupted' | 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged';
 /** Keep one real restart fixture per scenario. Each phase is a separate
  * product behavior with the ordinary deadline; the next phase uses the
  * exact previous durable result rather than rebuilding or mocking it. */
@@ -410,10 +410,23 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
     const folder = (await retry({ kind: 'status' })).data.actorDrafts[0].folder;
     const draft = await new ProjectService().openReadOnly(path.join(output, folder));
     expect(draft.project.characters[0]!.name).toBe('角色a');
-    if (mode === 'partial') {
+    if (mode === 'legacy') {
+      // Match 5be8288b exactly: actor and stable project digest only. The
+      // operation checkpoint pins these receipt bytes, not the new labels.
+      await connection.stop();
+      const file = path.join(draft.projectRoot, 'episode-receipt.json');
+      const { actor, projectDigest } = JSON.parse(await readFile(file, 'utf8'));
+      const legacy = JSON.stringify({ actor, projectDigest });
+      await writeFile(file, legacy);
+      const prior = JSON.parse(await readFile(checkpoint, 'utf8'));
+      prior.actorDrafts[0].digest = createHash('sha256').update(legacy).digest('hex');
+      await writeFile(checkpoint, JSON.stringify(prior));
+      connection = await start();
+    }
+    if (mode === 'partial' || mode === 'legacy') {
       const edit = new ProjectService();
       const { project } = await edit.open(draft.projectRoot);
-      project.animations[0]!.name = '导演改动画名';
+      if (mode === 'partial') project.animations[0]!.name = '导演改动画名';
       project.characters[0]!.actions![0]!.name = '导演改动作名';
       await edit.save(draft.projectRoot, project, 1);
     }
@@ -453,6 +466,21 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
       expect(payloads.length).toBe(priorPayloadCount);
       await rename(adjustment + '.away', adjustment);
       yield 'rejects missing retained instance adjustment before resuming the other actor';
+    }
+    if (mode === 'legacy') {
+      const file = path.join(draft.projectRoot, 'project.json');
+      const renamed = await readFile(file, 'utf8');
+      const changed = JSON.parse(renamed);
+      changed.characters[0].actions[0].placement.offsetX += 7;
+      const unproven = JSON.stringify(changed);
+      await writeFile(file, unproven);
+      await submitRetry(); await connection.settle();
+      const paused = (await retry({ kind: 'status' })).data;
+      expect(paused).toMatchObject({ status: 'failed', message: expect.stringContaining('角色a') });
+      expect(await readFile(file, 'utf8')).toBe(unproven);
+      expect(cast.mock.calls.filter(([input]) => input.name === '角色a')).toHaveLength(1);
+      await writeFile(file, renamed);
+      yield 'preserves ambiguous old actor edits and names the actor without rebuilding';
     }
     if (mode === 'media-conflict') {
     await writeFile(music, wave(4));
@@ -503,6 +531,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
       expect(final.project.animations[0]!.name).toBe('导演改动画名');
       expect(final.project.characters[0]!.actions![0]!.name).toBe('导演改动作名');
     }
+    if (mode === 'legacy') expect(final.project.characters[0]!.actions![0]!.name).toBe('导演改动作名');
     expect(final.project.characters[0]!.id).toBe(draft.project.characters[0]!.id);
     expect(final.project.shots[0]!.dialogues[0]!.characterId).toBe(final.project.characters[1]!.id);
     expect(final.project.shots[1]!.dialogues[0]!.characterId).toBe(final.project.characters[0]!.id);
@@ -566,6 +595,7 @@ const phases: Record<Scenario, readonly string[]> = {
     'refuses new publication after the original is moved', 'retains uncertain native publication and its recovery receipt',
     'publishes an independent replacement order', 'rejects old operation against its replacement',
     'retains uncertainty after the publication directory moves'],
+  legacy: [...partialSetup, 'preserves ambiguous old actor edits and names the actor without rebuilding', ...resume],
   partial: [...partialSetup, 'rejects resume without current source permission',
     'rejects missing retained instance adjustment before resuming the other actor', ...resume],
   'media-conflict': [...partialSetup, 'rejects the changed shared media version before publication', ...resume],
