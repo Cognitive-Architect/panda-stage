@@ -285,9 +285,10 @@ export function ProductPreviewOverlay({
   useEffect(() => { onPosition?.(displayedTimeMs); }, [displayedTimeMs, onPosition]);
   const activeShotTimeMs =
     range === 'project' ? projectPosition.shotLocalTimeMs : displayedTimeMs;
-  const sampledShotTimeMs = shot
+  // Audition windows and lens comparisons have exact, potentially sub-frame boundaries.
+  const sampledShotTimeMs = shot && !previewClip && !audition && !comparison
     ? sampleAnimationFrameTimeMs(activeShotTimeMs, shot.durationMs, project.fps)
-    : 0;
+    : activeShotTimeMs;
   const activeShotIndex =
     range === 'project'
       ? projectPosition.shotIndex

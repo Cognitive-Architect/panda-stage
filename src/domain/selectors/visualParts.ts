@@ -2952,7 +2952,8 @@ function resolveLayerVisualPartsBase(
       if (faceProjection.activeFace?.fallbackAssetId && !unavailableChecks.has(faceProjection.activeFace.fallbackAssetId)) {
         unavailableChecks.set(faceProjection.activeFace.fallbackAssetId, Boolean(isImageUnavailable?.(faceProjection.activeFace.fallbackAssetId)));
       }
-      const hasAnimatedPartGraphic = parts.some((part) => Boolean(part.flaGraphic));
+      // A bitmap fallback can become a structured graphic again on the next frame.
+      const hasAnimatedPartGraphic = parts.some(part => part.flaGraphic || part.source.kind === 'adaptive-part-fla-graphic');
       adaptivePartsVisualCache.set(layer, {
         evaluated,
         assets: project.assets,

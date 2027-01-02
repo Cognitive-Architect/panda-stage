@@ -3881,8 +3881,10 @@ describe('MainProjectAssetReader task-scoped verified freeze sharing (#2741)', (
     const dirA = await mkdtemp(path.join(os.tmpdir(), 'panda-task-share-a-'));
     const dirB = await mkdtemp(path.join(os.tmpdir(), 'panda-task-share-b-'));
     roots.push(dirA, dirB);
-    const rootA = path.join(dirA, 'SameName.pandastage');
-    const rootB = path.join(dirB, 'SameName.pandastage');
+    // Match the observation service: use the same canonical root for the task and each preparation.
+    // Windows temp directories can be returned as an 8.3 alias.
+    const rootA = path.join(await realpath(dirA), 'SameName.pandastage');
+    const rootB = path.join(await realpath(dirB), 'SameName.pandastage');
     await mkdir(path.join(rootA, 'assets'), { recursive: true });
     await mkdir(path.join(rootB, 'assets'), { recursive: true });
 

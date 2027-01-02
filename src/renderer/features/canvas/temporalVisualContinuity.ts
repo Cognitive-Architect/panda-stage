@@ -129,9 +129,7 @@ function resolveVisual(
   isImageUnavailable?: (assetId: string) => boolean,
 ): LayerVisualParts | null {
   try {
-    return resolveLayerVisualParts(project, shot, evaluated, timeMs, isImageUnavailable, {
-      collectCandidates: false,
-    });
+    return resolveLayerVisualParts(project, shot, evaluated, timeMs, isImageUnavailable);
   } catch {
     // Invalid/missing Project references are represented by the existing
     // Canvas missing state. They must not produce a half visual.
