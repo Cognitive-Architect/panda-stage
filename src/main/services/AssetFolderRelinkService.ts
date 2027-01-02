@@ -11,8 +11,11 @@ import type { AssetImportRevisionSnapshot } from './AssetImportService';
 import { HashService } from './HashService';
 import { inspectGenesisAsset } from './genesis-asset-health';
 import type { ProjectService } from './ProjectService';
-import { selectedSourceVersion, withSelectedSourceDigest } from './selected-source-version';
+import { queryWindowsFileAvailability } from './windows-volume';
+import { selectedSourceVersion, splitSelectedSourceVersion, withSelectedSourceDigest } from './selected-source-version';
 
+type ActorBinding = { id: string; name: string; basename: string; digest: string;
+  apply: (root: string, relativePath: string, version: string, current: () => boolean) => Promise<boolean> };
 type PlannedRow = Extract<AssetFolderRelinkResponse, { ok: true }>['rows'][number];
 type Candidate = { id: string; filename: string; label: string; version: string; hash: string };
 const MAX_SCAN_ENTRIES = 4096;
@@ -60,9 +63,10 @@ async function safeAssetsRoot(root: string, allowMissing: boolean) {
 export class AssetFolderRelinkService {
   private readonly hashes = new HashService();
   private readonly files = new AssetImportFileSystemService();
-  private active?: { scope: AssetFolderRelinkScope; token: string; root: string; source: string; assets: Map<string, Asset>; rows: PlannedRow[]; candidates: Map<string, Candidate> };
+  private active?: { scope: AssetFolderRelinkScope; token: string; root: string; source: string; assets: Map<string, Asset>; actors: Map<string, ActorBinding>; rows: PlannedRow[]; candidates: Map<string, Candidate> };
   constructor(private readonly projects: ProjectService, private readonly snapshot: (root: string) => AssetImportRevisionSnapshot | null,
-    private readonly onImagesRestored?: (changes: AssetCanvasImageSourceChanges) => void) {}
+    private readonly onImagesRestored?: (changes: AssetCanvasImageSourceChanges) => void,
+    private readonly actorBindings?: (scope: AssetFolderRelinkScope) => Promise<ActorBinding[]>) {}
 
   private current(scope: AssetFolderRelinkScope) {
     const current = this.snapshot(scope.projectRoot);
@@ -101,6 +105,14 @@ export class AssetFolderRelinkService {
     }
     const expected = new Set([...assets.values()].flatMap(asset => asset.sha256 ? [asset.sha256] : []));
     let scanLimited = false, incomplete = false, count = 0, bytes = 0;
+    const actors = new Map<string, ActorBinding>();
+    if (saved.characters.length && this.actorBindings) {
+      const bindings = await this.actorBindings(scope).catch(() => { incomplete = true; return []; });
+      for (const binding of bindings) {
+        actors.set(binding.id, binding);
+        expected.add(binding.digest);
+      }
+    }
     const names = new Map<string, number>();
     if (expected.size) {
       const pending = [source];
@@ -114,7 +126,9 @@ export class AssetFolderRelinkService {
           const filename = path.join(directory, file.name);
           if (!(file.isDirectory() || file.isFile()) || await realpath(filename).catch(() => '') !== filename || !inside(source, filename)) continue;
           if (file.isDirectory()) { pending.push(filename); continue; }
-          if (!declaredMimeTypeForAssetPath(filename)) continue;
+          if (actors.size && /\.fla$/iu.test(filename)) {
+            if (await queryWindowsFileAvailability(filename) !== 'local') { incomplete = true; continue; }
+          } else if (!assets.size || !declaredMimeTypeForAssetPath(filename)) continue;
           const details = await lstat(filename, { bigint: true });
           if (!details.isFile()) continue;
           if (bytes + Number(details.size) > MAX_SCAN_BYTES) { scanLimited = true; break; }
@@ -129,13 +143,22 @@ export class AssetFolderRelinkService {
         }
       }
     }
+    for (const actor of actors.values()) {
+      const name = actor.basename.toLowerCase();
+      const matches = [...candidates.values()].filter(candidate => /\.fla$/iu.test(candidate.filename) && candidate.hash === actor.digest)
+        .sort((a, b) => a.label.localeCompare(b.label));
+      const sameNameConflicts = (names.get(name) ?? 0) -
+        matches.filter(item => path.basename(item.filename).toLowerCase() === name).length;
+      if (matches.length || sameNameConflicts) rows.push({ assetId: actor.id, actorSource: true, name: actor.name,
+        status: matches.length ? 'matched' : 'conflict', sameNameConflicts, candidates: matches.map(({ id, label }) => ({ id, label })) });
+    }
     for (const row of rows) {
       const asset = assets.get(row.assetId);
       if (!asset) continue;
       const name = path.basename(asset.relativePath).toLowerCase();
       // Every exact digest match is an interchangeable copy. Prefer the original
       // basename, then a stable relative-path order rather than directory traversal.
-      const matching = [...candidates.values()].filter(candidate => candidate.hash === asset.sha256).sort((a, b) => {
+      const matching = [...candidates.values()].filter(candidate => candidate.hash === asset.sha256 && !/\.fla$/iu.test(candidate.filename)).sort((a, b) => {
         const sameName = (candidate: Candidate) => path.basename(candidate.filename).toLowerCase() === name;
         const byName = Number(sameName(b)) - Number(sameName(a));
         const left = a.label.replaceAll('\\', '/'), right = b.label.replaceAll('\\', '/');
@@ -147,7 +170,7 @@ export class AssetFolderRelinkService {
     }
     if (!this.current(scope)) return { ok: false, message: '工程已变化，请重新检查。' };
     const token = randomUUID();
-    this.active = { scope, token, root, source, assets, rows, candidates };
+    this.active = { scope, token, root, source, assets, actors, rows, candidates };
     return { ok: true, token, rows, scanLimited: scanLimited || incomplete };
   }
 
@@ -180,6 +203,18 @@ export class AssetFolderRelinkService {
       for (const choice of request.choices) {
         const asset = plan.assets.get(choice.assetId)!, candidate = plan.candidates.get(choice.candidateId)!;
         try {
+          const actor = plan.actors.get(choice.assetId);
+          if (actor) {
+            const current = () => !!this.current(request);
+            if (candidate.hash !== actor.digest || !inside(plan.source, candidate.filename) ||
+              await realpath(request.projectRoot) !== plan.root || await realpath(candidate.filename) !== candidate.filename ||
+              await queryWindowsFileAvailability(candidate.filename) !== 'local') throw Error('Source changed.');
+            await this.hashes.hashFile(candidate.filename, undefined, candidate.version);
+            const linked = await actor.apply(plan.source, candidate.label.split(path.sep).join('/'),
+              splitSelectedSourceVersion(candidate.version).metadata, current);
+            rows.push({ assetId: actor.id, status: linked ? 'restored' : 'unavailable' });
+            continue;
+          }
           const assertScope = async (allowMissing: boolean) => {
             const live = this.current(request);
             if (!live || !sameAsset(asset, live.project.assets.find(row => row.id === asset.id)) ||
@@ -206,7 +241,7 @@ export class AssetFolderRelinkService {
           });
           rows.push({ assetId: asset.id, status: 'restored' });
           notifyReadyImages(asset);
-        } catch { rows.push({ assetId: asset.id, status: 'unavailable' }); }
+        } catch { rows.push({ assetId: choice.assetId, status: 'unavailable' }); }
       }
       const changes = [...restored.values()];
       for (let index = 0; index < changes.length; index += ASSET_CANVAS_IMAGE_CHANGE_BATCH_LIMIT) {

@@ -32,11 +32,12 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
     return () => { current = false; };
   }, [busy, invoke, relativePath, archiveEntry, sourceVersion, libraryItemName, projectRoot, projectId, openInstanceId, revision, offset, refresh]);
   const blocked = busy || pending;
-  function write(detach?: string) {
-    if (blocked || !report || report.projectId !== projectId || (!detach && (!report.supportsBinding || !preview || !characterId))) return;
+  function write(detach?: string, update?: 'replace' | 'undo') {
+    const role = update === 'replace' ? report?.mapping?.characterId : characterId;
+    if (blocked || !report || report.projectId !== projectId || (!detach && (!report.supportsBinding || !preview || !role))) return;
     setPending(true); setError('');
-    const action = detach ? { type: 'actor-work-detach' as const, anchor, scope, id: detach }
-      : { type: 'actor-work-bind' as const, anchor, scope, characterId, jobId: preview!.jobId, previewId: preview!.previewId };
+    const action = detach ? { type: 'actor-work-detach' as const, anchor, scope, id: detach, ...(update === 'undo' && { undoUpdate: report.undoMapping }) }
+      : { type: 'actor-work-bind' as const, anchor, scope, characterId: role!, ...(update === 'replace' && { replaceMapping: report.mapping!.id }), jobId: preview!.jobId, previewId: preview!.previewId };
     void invoke({ kind: 'shelf', action }).then(value => {
       if (value?.kind !== 'actor-work' || value.projectId !== projectId) throw Error('未能核对映射。');
       setReport(undefined); setRefresh(n => n + 1);
@@ -63,7 +64,12 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
         </details>
         {report.mapping.role && <p>本作品的配音资料（非试听证明）：{report.mapping.role.voices.map(item => item.name).join('、') || '未登记'}
           {report.mapping.role.voiceCount > report.mapping.role.voices.length ? ' · 另有资料' : ''}</p>}
-        <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id)}>只撤掉本作品映射</Button>
+        {report.mapping.status === 'needs-recheck' && report.supportsBinding && <>
+          <p>{report.relocatedMapping ? '候选原映射来自同名 FLA，请确认确为同一演员素材。' : '确认采用预览中的同名元件为本作原件。'}已有动作、画面和校准不会重装。</p>
+          <Button variant="secondary" disabled={blocked || !preview} onClick={() => write(undefined, 'replace')}>确认更新本作品映射</Button>
+        </>}
+        {report.undoMapping && <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id, 'undo')}>撤销本次映射更新</Button>}
+        {!report.relocatedMapping && <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id)}>只撤掉本作品映射</Button>}
       </> : <><label>选择本作品已保存角色<select aria-label="本作品角色" value={characterId} disabled={blocked}
         onChange={event => setCharacter(event.target.value)}><option value="">选择角色</option>
         {report.roles.map(role => <option key={role.id} value={role.id}>{role.name}</option>)}</select></label>

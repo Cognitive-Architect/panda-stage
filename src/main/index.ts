@@ -1169,7 +1169,7 @@ async function initialize(): Promise<void> {
   const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
     genesisScript, genesisVisual, genesisCompletion,
-    folderRelink: new AssetFolderRelinkService(projectService, genesisOptions.getSnapshot, publishCanvasImageSourceChanges),
+    folderRelink: new AssetFolderRelinkService(projectService, genesisOptions.getSnapshot, publishCanvasImageSourceChanges, libraryShelf.actorBindings),
     chooseRelinkFolder: async window => {
       const selection = await dialog.showOpenDialog(window, { title: '选择搬移后的素材目录', buttonLabel: '检查此目录', properties: ['openDirectory'] });
       return selection.canceled ? null : selection.filePaths[0] ?? null;

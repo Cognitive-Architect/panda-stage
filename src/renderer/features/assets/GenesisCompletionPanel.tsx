@@ -112,7 +112,7 @@ export function GenesisCompletionPanel() {
       revision: current.revision, openInstanceId: instance, token: source.plan.token, choices });
     if (!result.ok) throw Error(result.message);
     const restored = result.rows.filter(row => row.status === 'restored').length;
-    const unresolved = result.rows.filter(row => row.status === 'unavailable').map(row => current.project.assets.find(asset => asset.id === row.assetId)?.name ?? row.assetId);
+    const unresolved = result.rows.filter(row => row.status === 'unavailable').map(row => source.plan.rows.find(item => item.assetId === row.assetId)?.name ?? '未确认的素材');
     if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
     setRelink(undefined); setPreview(undefined);
     // Preserve the latest health observation, including an explicit
@@ -130,7 +130,9 @@ export function GenesisCompletionPanel() {
     try { await recheckAffected(instance, affected, merged); }
     catch { rechecked = false; }
     if (editorProjectStore.getSnapshot() !== current || editorProjectStore.getProjectInstanceId() !== instance) return;
-    setStatus(`恢复 ${restored} 项原文件，未改变素材引用。${unresolved.length ? `未恢复：${unresolved.join('、')}，可重新检查。` : ''}${rechecked ? '' : '本次文件复查未完成，可重新检查。'}`);
+    const notice = source.plan.rows.some(item => item.actorSource) ? `接回 ${restored} 项原件，未改变作品画面。` :
+      `恢复 ${restored} 项原文件，未改变素材引用。`;
+    setStatus(`${notice}${unresolved.length ? `未恢复：${unresolved.join('、')}，可重新检查。` : ''}${rechecked ? '' : '本次文件复查未完成，可重新检查。'}`);
   };
   const chooseDirectory = (automatic: boolean) => exclusive(async instance => {
     setRelink(undefined);
@@ -141,7 +143,7 @@ export function GenesisCompletionPanel() {
     // A directory plan is evidence of missing files only when it was
     // collected. Record it now; a later explicit check may supersede it.
     const observed: CompletionHealth = { ...health };
-    for (const row of plan.rows) observed[row.assetId] = 'missing';
+    for (const row of plan.rows) if (!row.actorSource) observed[row.assetId] = 'missing';
     setChecked({ base: current, health: observed });
     const pending = { base: current, plan, choices: Object.fromEntries(plan.rows.flatMap(row =>
       row.status === 'matched' ? [[row.assetId, row.candidates[0]!.id]] : [])) };
@@ -174,8 +176,10 @@ export function GenesisCompletionPanel() {
           {currentRelink.plan.scanLimited && <p role="status">目录检查未覆盖所有文件（范围上限或文件不可读），未匹配项可以分目录再检查。</p>}
           {!currentRelink.plan.rows.length && <p>没有需要从目录恢复的已保存素材。</p>}
           {!!currentRelink.plan.rows.length && <ul className="genesis-completion-items">{currentRelink.plan.rows.map(row => <li key={row.assetId}>
+            {row.actorSource && <span>演员原件 · </span>}
             <strong>{row.name}</strong> <small>{row.status === 'matched' ? (row.candidates.length > 1 ? '多个内容一致的原文件副本，已默认匹配' : '原文件已匹配') : row.status === 'ambiguous' ? '多个原文件副本' : row.status === 'conflict' ? '同名文件内容不符' : row.status === 'unverified' ? '原始指纹或共用路径待核实' : '未找到原文件'}</small>
             {row.sameNameConflicts > 0 && <p>有 {row.sameNameConflicts} 个同名不同内容的文件，未采用。</p>}
+            {row.actorSource && row.sameNameConflicts > 0 && <p>请在百宝阁预览同名元件，再确认更新本作品映射。</p>}
             {row.candidates.length > 0 && <select aria-label={`${row.name}的原文件`} disabled={busy} value={currentRelink.choices[row.assetId] ?? ''}
               onChange={event => setRelink(previous => previous && { ...previous, choices: { ...previous.choices, [row.assetId]: event.target.value } })}>
               <option value="">保留缺失</option>
