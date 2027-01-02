@@ -935,6 +935,13 @@ export class EditorShellSession {
   private async registerCurrentOpenInstance(): Promise<void> {
     const snapshot = this.store.getSnapshot();
     if (!snapshot) return;
+    const { initialAck } = this.controller.getSnapshot();
+    if (initialAck && !snapshot.dirty && snapshot.revision === 0 &&
+        this.store.getProjectInstanceId() === initialAck.openInstanceId) {
+      this.lastAutosaveSnapshot = snapshot;
+      this.lastAutosaveBaseline = { snapshot, token: initialAck.updateToken, instanceId: initialAck.openInstanceId };
+      return;
+    }
     await this.syncAutosave(snapshot);
     await this.flushAutosave();
   }
@@ -985,6 +992,7 @@ function createBrowserSession(): EditorShellSession {
           expectedProjectId,
           ...(mode && { mode }),
         }),
+      trackOpened: (request) => window.pandaStage.autosave.track(request),
       track: (request) => window.pandaStage.autosave.track(request),
       stop: (projectRoot) => window.pandaStage.autosave.stop(projectRoot),
       detect: (projectRoot) =>

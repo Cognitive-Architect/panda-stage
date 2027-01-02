@@ -14,7 +14,7 @@ import type { projectResourceImportInvoke } from './invoke/project-resource-impo
 import type { autorigInvoke } from './invoke/autorig';
 import type { AssetCanvasImageSourceChanges } from '../asset-canvas-image-api';
 import type { AssetImportProjectRequest, AssetImportResponse } from '../asset-import-api';
-import type { AutosaveTrackRequest, AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
+import type { AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
 import type { ProjectTrackedSaveRequest } from '../project-api';
 import type { ExportJobUpdate } from '../export-types';
 import type {
@@ -133,13 +133,13 @@ export interface PandaStageBridge {
     applyAppearance: ContractInvoke<typeof projectResourceImportInvoke.applyAppearance>;
   };
   readonly recentProjects: {
-    list(): Promise<ContractResponse<typeof recentProjectsInvoke.list>>;
+    list(request?: Parameters<ContractInvoke<typeof recentProjectsInvoke.list>>[0]): Promise<ContractResponse<typeof recentProjectsInvoke.list>>;
     open: ContractInvoke<typeof recentProjectsInvoke.open>;
     remove: ContractInvoke<typeof recentProjectsInvoke.remove>;
     relocate: ContractInvoke<typeof recentProjectsInvoke.relocate>;
   };
   readonly autosave: {
-    track(request: AutosaveTrackRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveTrack>>;
+    track: ContractInvoke<typeof recoveryInvoke.autosaveTrack>;
     update(request: AutosaveUpdateRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveUpdate>>;
     updateShots: ContractInvoke<typeof recoveryInvoke.autosaveUpdateShots>;
     stop(projectRoot: string): Promise<ContractResponse<typeof recoveryInvoke.autosaveStop>>;

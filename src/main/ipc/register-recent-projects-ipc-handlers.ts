@@ -66,11 +66,11 @@ export function registerRecentProjectsIpcHandlers(
         dependencies.getMainWindow(),
         recentProjectsInvoke.list.channel,
       );
-      recentProjectsInvoke.list.request.parse(rawRequest);
+      const { scope } = recentProjectsInvoke.list.request.parse(rawRequest);
       try {
         return recentProjectsInvoke.list.response.parse({
           ok: true,
-          entries: await dependencies.recentProjectsService.list(),
+          entries: await dependencies.recentProjectsService.list(scope),
         } satisfies RecentProjectsListResponse);
       } catch (error) {
         return recentProjectsInvoke.list.response.parse({
@@ -112,7 +112,7 @@ export function registerRecentProjectsIpcHandlers(
         }
         return recentProjectsInvoke.open.response.parse({
           ok: true,
-          document,
+          document: request.mode === 'read-only' ? document : dependencies.projectService.offerOpened?.(document) ?? document,
         } satisfies RecentProjectsOpenResponse);
       } catch (error) {
         return recentProjectsInvoke.open.response.parse({

@@ -752,3 +752,22 @@ it.each([true, false])('validates the reopened saved document before switching, 
   expect(harness.confirmSwitch).not.toHaveBeenCalled();
   expect(harness.stop).not.toHaveBeenCalled();
 });
+
+it('ignores a late open and preserves edits made during an unrelated read', async () => {
+  const h = createHarness();
+  const document = await h.open(PROJECT_A_ROOT);
+  let release!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  h.open.mockImplementationOnce(async () => { await pause; return document; });
+  const stale = h.controller.switchProject(PROJECT_A_ROOT);
+  await h.controller.switchProject(PROJECT_B_ROOT);
+  release();
+  await expect(stale).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+  expect(h.store.getSnapshot()?.project.id).toBe(PROJECT_B.id);
+  expect(h.track).toHaveBeenCalledTimes(1);
+  const next = h.controller.switchProject(PROJECT_A_ROOT);
+  h.store.editProject(project => ({ ...project, name: 'Edited during read' }), 'manual');
+  await expect(next).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+  expect(h.store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'Edited during read' } });
+  expect(h.stop).not.toHaveBeenCalled();
+});

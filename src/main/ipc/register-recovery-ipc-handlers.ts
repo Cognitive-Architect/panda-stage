@@ -76,6 +76,25 @@ export function registerRecoveryIpcHandlers(
       );
       const request = recoveryInvoke.autosaveTrack.request.parse(rawRequest);
       try {
+        if ('openToken' in request) {
+          return await runExclusive(request.projectRoot, async () => {
+            if (request.cancel) {
+              dependencies.autosaveService.cancelOpened(request);
+              return recoveryInvoke.autosaveTrack.response.parse({ ok: true });
+            }
+            const { project, check } = dependencies.projectService.claimOpened(request);
+            const candidate = await dependencies.recoveryService.detectOpened(request.projectRoot, project);
+            check();
+            dependencies.onProjectContextChanged?.();
+            const updateToken = dependencies.autosaveService.trackOpened(request.projectRoot, project, request.openInstanceId, request.openToken);
+            if (candidate && !candidate.staleAgainstFormal) {
+              dependencies.autosaveService.recordKnownPendingHistoricalFile(request.projectRoot, candidate.recoveryFilePath);
+            }
+            return recoveryInvoke.autosaveTrack.response.parse({ ok: true, opened: {
+              candidate, updateToken, openInstanceId: request.openInstanceId,
+            } });
+          });
+        }
         const document = await dependencies.projectService.open(
           request.projectRoot,
         );

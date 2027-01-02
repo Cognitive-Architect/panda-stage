@@ -186,7 +186,7 @@ export class ProjectService {
   private readonly structureFiles: boolean;
   private readonly separated = new WeakSet<Project>();
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
-  private lastTrackedWrite?: { root: string; version: string; project: Project };
+  private lastTrackedWrite?: { root: string; version: string; project: Project; openToken?: string };
 
   constructor(options: ProjectServiceOptions = {}) {
     this.structureFiles = options.structureFiles ?? false;
@@ -732,6 +732,26 @@ export class ProjectService {
       await this.fileSystem.removeNewProjectRoot(projectRoot).catch(() => undefined);
       throw error;
     }
+  }
+
+  /** Only offer the exact validated object we just opened to the editor. */
+  offerOpened(document: ProjectDocument): ProjectDocument {
+    const last = this.lastTrackedWrite;
+    if (!last || last.project !== document.project || last.root !== document.projectRoot) return document;
+    last.openToken = randomUUID();
+    return { ...document, openToken: last.openToken };
+  }
+
+  claimOpened(request: import('../../shared/recovery-api').OpenedTrackRequest) {
+    const last = this.lastTrackedWrite;
+    if (!last || !last.openToken || last.openToken !== request.openToken ||
+        last.root !== request.projectRoot || last.project.id !== request.projectId) throw this.diskChanged(request.projectRoot);
+    delete last.openToken;
+    const check = () => {
+      if (!this.fileSystem.matchesProjectVersion(last.root, last.version)) throw this.diskChanged(last.root);
+    };
+    check();
+    return { project: last.project, check };
   }
 
   async open(rawProjectRoot: string): Promise<ProjectDocument> {

@@ -110,6 +110,12 @@ export const AutosaveTrackRequestSchema = z
   })
   .strict();
 
+export const OpenedTrackRequestSchema = z.strictObject({
+  projectRoot: FileSystemPathSchema, projectId: z.uuid(), openToken: z.uuid(),
+  openInstanceId: z.int().positive(), cancel: z.literal(true).optional(),
+});
+export type OpenedTrackRequest = z.infer<typeof OpenedTrackRequestSchema>;
+export const TrackRequestSchema = z.union([OpenedTrackRequestSchema, AutosaveTrackRequestSchema]);
 export const AutosaveUpdateRequestSchema = AutosaveTrackRequestSchema;
 export const AUTOSAVE_MAX_SHOT_REPLACEMENTS = 32;
 export const AutosaveShotUpdateRequestSchema = z.strictObject({
@@ -183,6 +189,14 @@ export const RecoveryProtectedCopyResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), value: ProjectDocumentSchema }),
   z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema, outcomeUnknown: z.literal(true).optional() }),
 ]);
+
+export const TrackResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), opened: z.strictObject({
+    openInstanceId: z.int().positive(), updateToken: z.uuid(), candidate: RecoveryCandidateSchema.nullable(),
+  }).optional() }),
+  z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema }),
+]);
+export type TrackResponse = z.infer<typeof TrackResponseSchema>;
 
 export const RecoveryAcknowledgeResponseSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true) }).strict(),

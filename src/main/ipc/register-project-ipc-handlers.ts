@@ -286,7 +286,7 @@ export function registerProjectIpcHandlers(
         );
         dependencies.onProjectContextChanged?.();
         await recordProjectAccess(dependencies, value);
-        return projectInvoke.open.response.parse({ ok: true, value });
+        return projectInvoke.open.response.parse({ ok: true, value: dependencies.projectService.offerOpened?.(value) ?? value });
       } catch (error) {
         return failure(error, request.projectRoot, 'OPEN_FAILED');
       }

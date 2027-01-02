@@ -1,3 +1,10 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { ProjectSessionController } from '../../src/renderer/features/recovery/ProjectSessionController';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { TrackResponseSchema } from '../../src/shared/recovery-api';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { migrateProject } from '../../src/domain';
@@ -23,14 +30,14 @@ vi.mock('electron', () => ({
 }));
 
 import { registerRecoveryIpcHandlers } from '../../src/main/ipc/register-recovery-ipc-handlers';
-import type { AutosaveService } from '../../src/main/services/AutosaveService';
+import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
 import {
   HistoricalAssetError,
   ProjectServiceError,
-  type ProjectService,
+  ProjectService,
 } from '../../src/main/services/ProjectService';
-import type { RecoveryService } from '../../src/main/services/RecoveryService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
 const project = migrateProject(exampleProject);
@@ -427,4 +434,53 @@ describe('recovery IPC handlers', () => {
       services.autosaveService.issueRestoreAdoptionToken,
     ).toHaveBeenCalledWith(projectRoot, candidate);
   });
+});
+
+it('opens, registers and detects recovery from one formal read and rejects a replaced file', async () => {
+  const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'open-editor-'));
+  const root = path.join(parent, 'Opening.pandastage');
+  const fileSystem = new ProjectFileSystemService();
+  const projectService = new ProjectService({ fileSystem });
+  const recoveryService = new RecoveryService();
+  const autosaveService = new AutosaveService({ recoveryService });
+  const remove = registerRecoveryIpcHandlers({ getMainWindow: () => mainWindow(), projectService, recoveryService, autosaveService });
+  const track = electronMocks.handlers.get(IPC_CHANNELS.AUTOSAVE_TRACK)!;
+  const store = new EditorProjectStore();
+  let drop = true;
+  const session = new ProjectSessionController({
+    open: async folder => ({ ok: true, value: projectService.offerOpened(await projectService.open(folder)) }),
+    trackOpened: async request => {
+      const response = TrackResponseSchema.parse(await track(event(), request));
+      if (drop && response.ok && response.opened) {
+        drop = false;
+        throw Error('lost reply');
+      }
+      return response;
+    },
+    stop: async folder => { await autosaveService.stop(folder); return { ok: true }; },
+    track: vi.fn(), confirmSwitch: vi.fn(), detect: vi.fn(), openRecent: vi.fn(),
+  }, store);
+  try {
+    await projectService.create(root, { name: 'Original' });
+    const reads = vi.spyOn(fileSystem, 'readProjectFile');
+    await expect(session.switchProject(root)).rejects.toThrow('lost reply');
+    expect(autosaveService.getProjectSnapshotIdentity(root)).toBeNull();
+    reads.mockClear();
+    const opened = await session.switchProject(root);
+    expect(opened.initialAck?.openInstanceId).toBe(2);
+    await track(event(), { projectRoot: root, openInstanceId: 2, projectId: store.getSnapshot()!.project.id,
+      openToken: 'a0000000-0000-4000-8000-000000000001', cancel: true });
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(opened.initialAck).toMatchObject({ openInstanceId: store.getProjectInstanceId() });
+    expect(autosaveService.getProjectSnapshotIdentity(root)).toMatchObject({ revision: 0, openInstanceId: store.getProjectInstanceId() });
+    await session.closeProject();
+    const before = projectService.offerOpened(await projectService.open(root));
+    await writeFile(before.projectFilePath, JSON.stringify({ ...before.project, name: 'External edit' }));
+    expect(await track(event(), { projectRoot: root, openInstanceId: 2, projectId: before.project.id, openToken: before.openToken })).toMatchObject({ ok: false });
+    expect(autosaveService.getProjectSnapshotIdentity(root)).toBeNull();
+  } finally {
+    remove();
+    await autosaveService.stop(root);
+    await rm(parent, { recursive: true, force: true });
+  }
 });

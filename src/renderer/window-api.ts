@@ -176,7 +176,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       applyAppearance: invokeContract(projectResourceImportInvoke.applyAppearance),
     },
     recentProjects: {
-      list: () => invokeContract(recentProjectsInvoke.list)({}),
+      list: (request = {}) => invokeContract(recentProjectsInvoke.list)(request),
       open: invokeContract(recentProjectsInvoke.open),
       remove: invokeContract(recentProjectsInvoke.remove),
       relocate: invokeContract(recentProjectsInvoke.relocate),

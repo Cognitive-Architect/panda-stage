@@ -355,8 +355,12 @@ export class RecoveryService {
     rawFormalProject: Project,
     options?: RecoveryDetectOptions,
   ): Promise<RecoveryCandidate | null> {
+    return this.detectOpened(rawProjectRoot, ProjectSchema.parse(rawFormalProject), options);
+  }
+
+  /** Formal project is owned and already validated by Main; historical files remain untrusted. */
+  async detectOpened(rawProjectRoot: string, formalProject: Project, options?: RecoveryDetectOptions): Promise<RecoveryCandidate | null> {
     const projectRoot = path.resolve(rawProjectRoot);
-    const formalProject = ProjectSchema.parse(rawFormalProject);
     const excludeFileNames = options?.excludeFileNames;
     const knownPendingFileNames = options?.knownPendingFileNames;
     const parsedCreatedAt = Date.parse(formalProject.createdAt);

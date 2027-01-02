@@ -269,6 +269,7 @@ export const ProjectDocumentSchema = z
     project: ProjectSchema,
     migrated: z.boolean(),
     sourceVersion: z.literal(READABLE_PROJECT_SCHEMA_VERSIONS),
+    openToken: z.uuid().optional(),
     savedPerformanceIssues: z.array(SavedPerformanceIssueSchema).optional(),
   })
   .strict();

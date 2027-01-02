@@ -85,6 +85,7 @@ interface AutosaveSession {
   projectRoot: string;
   project: Project;
   saved: SavedVersion;
+  openToken?: string;
   releaseLease?: () => void;
   releaseDirtyLease?: () => void;
   openInstanceId: number | null;
@@ -151,7 +152,29 @@ export class AutosaveService {
   }
 
   track(rawRequest: AutosaveTrackRequest): void {
-    const request = this.parseRequest(rawRequest);
+    this.trackValidated(this.parseRequest(rawRequest));
+  }
+
+  /** One-shot Main handoff; never accepts a renderer-supplied project. */
+  trackOpened(projectRoot: string, project: Project, openInstanceId: number, openToken: string): string {
+    if (this.sessions.has(path.resolve(projectRoot))) throw Error('工程已在编辑，请重新核对。');
+    this.trackValidated({ projectRoot, project, openInstanceId, revision: 0, dirty: false });
+    const session = this.sessions.get(path.resolve(projectRoot))!;
+    session.openToken = openToken;
+    this.onSnapshotChange?.(session.projectRoot, project.id, openInstanceId, 0);
+    return session.updateToken;
+  }
+
+  /** A lost opening reply can only retract that untouched provisional registration. */
+  cancelOpened(request: import('../../shared/recovery-api').OpenedTrackRequest): void {
+    const session = this.sessions.get(path.resolve(request.projectRoot));
+    if (!session || session.openToken !== request.openToken || session.openInstanceId !== request.openInstanceId ||
+        session.project.id !== request.projectId || session.dirty || session.revision !== 0) return;
+    this.clock.clearInterval(session.timer);
+    this.releaseEditor(session, false);
+  }
+
+  private trackValidated(request: AutosaveTrackRequest): void {
     const projectRoot = path.resolve(request.projectRoot);
     const existing = this.sessions.get(projectRoot);
     if (existing) {

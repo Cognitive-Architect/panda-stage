@@ -51,10 +51,19 @@ export function RecentProjectsPanel({
 
   useEffect(() => {
     let active = true;
-    void window.pandaStage.recentProjects.list().then((response) => {
+    void window.pandaStage.recentProjects.list({ scope: 'known' }).then((response) => {
       if (!active) return;
       if (response.ok) {
         setEntries(response.entries);
+        for (const { projectId, projectRoot, status } of response.entries) {
+          if (status !== 'checking') continue;
+          void window.pandaStage.recentProjects.list({ scope: { projectId, projectRoot } }).then(result => {
+            const checked = result.ok && result.entries[0];
+            if (!active || !checked) return;
+            setEntries(current => current.map(entry => entry.status === 'checking' &&
+              entry.projectId === checked.projectId && entry.projectRoot === checked.projectRoot ? checked : entry));
+          }).catch(() => { /* Explicit open still verifies identity. */ });
+        }
         setStatus(
           response.entries.length === 0
             ? '还没有最近项目。'
@@ -191,12 +200,12 @@ export function RecentProjectsPanel({
                   <div
                     className="recent-project-launcher-meta"
                     data-testid={
-                      entry.status === 'available'
+                      (entry.status === 'available' || entry.status === 'checking')
                         ? undefined
                         : 'recent-project-status'
                     }
                   >
-                    {entry.status === 'available' ? (
+                    {(entry.status === 'available' || entry.status === 'checking') ? (
                       <>
                         <span
                           className="recent-project-launcher-path recent-project-path"
@@ -231,7 +240,7 @@ export function RecentProjectsPanel({
                   className="recent-projects-actions recent-project-actions"
                   data-testid="recent-projects-actions"
                 >
-                  {entry.status === 'available' ? (
+                  {(entry.status === 'available' || entry.status === 'checking') ? (
                     <button
                       className="task4-hit-target recent-project-action-primary"
                       data-task4-core="recent-open"

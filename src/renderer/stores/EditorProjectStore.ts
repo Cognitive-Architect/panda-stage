@@ -314,6 +314,11 @@ export class EditorProjectStore {
     return () => this.changeListeners.delete(listener);
   };
 
+  nextOpenInstance(): number { return this.nextProjectInstanceId + 1; }
+  abandonOpenInstance(id: number): void {
+    this.nextProjectInstanceId = Math.max(this.nextProjectInstanceId, id);
+  }
+
   open(projectRoot: string, rawProject: Project): void {
     this.assertNoProjectOperation();
     this.history.clear();

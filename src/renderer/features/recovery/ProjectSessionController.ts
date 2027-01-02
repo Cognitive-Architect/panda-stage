@@ -6,7 +6,7 @@ import type {
 } from '../../../shared/project-api';
 import type { RecentProjectsOpenResponse } from '../../../shared/recent-projects-api';
 import type {
-  AutosaveTrackRequest,
+  AutosaveTrackRequest, OpenedTrackRequest, TrackResponse,
   RecoveryAcknowledgeResponse,
   RecoveryCandidate,
   RecoveryDetectResponse,
@@ -22,6 +22,7 @@ export interface ProjectSessionApi {
     expectedProjectId: string,
     mode?: 'read-only',
   ): Promise<RecentProjectsOpenResponse>;
+  trackOpened?(request: OpenedTrackRequest): Promise<TrackResponse>;
   track(
     request: AutosaveTrackRequest,
   ): Promise<RecoveryAcknowledgeResponse>;
@@ -42,6 +43,7 @@ export interface AutomationProjectSwitchGuard {
 export interface ProjectSessionSnapshot {
   trackedProjectRoot: string | null;
   recoveryCandidate: RecoveryCandidate | null;
+  initialAck?: { openInstanceId: number; updateToken: string };
 }
 
 export class ProjectSessionSwitchError extends Error {
@@ -70,6 +72,8 @@ export class ProjectSessionController {
     trackedProjectRoot: null,
     recoveryCandidate: null,
   };
+  private generation = 0;
+  private transferring = false;
   private readonly ignoredRecoveryFiles = new Set<string>();
 
   constructor(
@@ -104,27 +108,41 @@ export class ProjectSessionController {
 
   }
 
+  private beginRead(): number {
+    if (this.transferring) throw new ProjectSessionSwitchError('SWITCH_CANCELLED', '正在切换工程。');
+    return ++this.generation;
+  }
+
   private async switchWith(
     rawProjectRoot: string,
     open: (
       projectRoot: string,
     ) => Promise<
-      | { ok: true; document: { projectRoot: string; project: unknown } }
+      | { ok: true; document: { projectRoot: string; project: Project; openToken?: string } }
       | { ok: false; error: { message: string } }
     >,
     automation?: AutomationProjectSwitchGuard,
   ): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     automation?.check();
+    const generation = this.beginRead();
     const requestedRoot = rawProjectRoot.trim();
     const currentEditor = this.store.getSnapshot();
     const originalInstance = this.store.getProjectInstanceId();
+    let currentForRollback = currentEditor;
+    const checkCurrent = () => {
+      automation?.check();
+      if (this.generation !== generation || originalInstance !== this.store.getProjectInstanceId() ||
+          this.store.getSnapshot() !== currentForRollback) {
+        throw new ProjectSessionSwitchError('SWITCH_CANCELLED', '工程或编辑内容已变化，请重新打开。');
+      }
+    };
     if (
       currentEditor && !automation?.verifyOpened &&
       this.sameRoot(currentEditor.projectRoot, requestedRoot)
     ) {
       const detected = await this.api.detect(currentEditor.projectRoot);
-      automation?.check();
+      checkCurrent();
       if (!detected.ok) {
         throw new ProjectSessionSwitchError(
           'DETECT_FAILED',
@@ -142,12 +160,13 @@ export class ProjectSessionController {
 
     let temporaryProjectRoot: string | null = null;
     let temporaryTracked = false;
+    let registration: OpenedTrackRequest | undefined;
     let oldStopAttempted = false;
     let discardedCurrentSession = false;
-    let currentForRollback = currentEditor;
+    let ownsTransfer = false;
     try {
       const opened = await open(requestedRoot);
-      automation?.check();
+      checkCurrent();
       if (!opened.ok) {
         throw new ProjectSessionSwitchError(
           'OPEN_FAILED',
@@ -156,7 +175,9 @@ export class ProjectSessionController {
         );
       }
       // Validate the opened project document against the current formal schema.
-      const preparedProject = migrateProject(opened.document.project);
+      const openToken = opened.document.openToken;
+      const preparedProject = openToken && this.api.trackOpened
+        ? opened.document.project : migrateProject(opened.document.project);
       automation?.verifyOpened?.(opened.document.projectRoot, preparedProject);
       if (
         currentEditor &&
@@ -168,7 +189,7 @@ export class ProjectSessionController {
         const detected = await this.api.detect(
           currentEditor.projectRoot,
         );
-        automation?.check();
+        checkCurrent();
         if (!detected.ok) {
           throw new ProjectSessionSwitchError(
             'DETECT_FAILED',
@@ -184,30 +205,35 @@ export class ProjectSessionController {
         return this.snapshot;
       }
 
+      // Out-of-order reads can be abandoned. Once ownership starts moving,
+      // keep stop/rollback exclusive so a late cleanup never stops a new owner.
+      this.transferring = ownsTransfer = true;
       temporaryProjectRoot = opened.document.projectRoot;
-      temporaryTracked = true;
-      const tracked = await this.api.track({
-        projectRoot: temporaryProjectRoot,
-        project: preparedProject,
-        dirty: false,
-        revision: 0,
-      });
-      if (!tracked.ok) {
-        throw new ProjectSessionSwitchError(
-          'TRACK_FAILED',
-          tracked.error.message,
-        );
+      let initialAck: ProjectSessionSnapshot['initialAck'];
+      let candidate: RecoveryCandidate | null;
+      if (openToken && this.api.trackOpened) {
+        const openInstanceId = this.store.nextOpenInstance();
+        registration = { projectRoot: temporaryProjectRoot, projectId: preparedProject.id, openInstanceId, openToken };
+        temporaryTracked = true;
+        const result = await this.api.trackOpened(registration);
+        if (!result.ok) throw new ProjectSessionSwitchError('TRACK_FAILED', result.error.message);
+        if (result.opened?.openInstanceId !== openInstanceId) {
+          throw new ProjectSessionSwitchError('TRACK_FAILED', '打开回执不匹配。');
+        }
+        initialAck = { openInstanceId, updateToken: result.opened.updateToken };
+        candidate = result.opened.candidate;
+      } else {
+        temporaryTracked = true;
+        const tracked = await this.api.track({
+          projectRoot: temporaryProjectRoot, project: preparedProject, dirty: false, revision: 0,
+        });
+        if (!tracked.ok) throw new ProjectSessionSwitchError('TRACK_FAILED', tracked.error.message);
+        const detected = await this.api.detect(temporaryProjectRoot);
+        if (!detected.ok) throw new ProjectSessionSwitchError('DETECT_FAILED', detected.error.message);
+        candidate = detected.candidate;
       }
 
-      const detected = await this.api.detect(temporaryProjectRoot);
-      if (!detected.ok) {
-        throw new ProjectSessionSwitchError(
-          'DETECT_FAILED',
-          detected.error.message,
-        );
-      }
-
-      automation?.check();
+      checkCurrent();
       if (currentEditor?.dirty) {
         if (automation && !automation.choice) {
           throw new ProjectSessionSwitchError('CURRENT_PROJECT_DIRTY', 'Project has unsaved changes.');
@@ -248,7 +274,7 @@ export class ProjectSessionController {
         }
       }
 
-      automation?.check();
+      checkCurrent();
       const oldProjectRoot = this.snapshot.trackedProjectRoot;
       if (oldProjectRoot) {
         oldStopAttempted = true;
@@ -261,23 +287,33 @@ export class ProjectSessionController {
         }
       }
 
-      automation?.check();
+      checkCurrent();
       this.store.open(temporaryProjectRoot, preparedProject);
       this.snapshot = {
         trackedProjectRoot: temporaryProjectRoot,
-        recoveryCandidate: this.visibleRecoveryCandidate(
-          detected.candidate,
-        ),
+        recoveryCandidate: this.visibleRecoveryCandidate(candidate),
+        ...(initialAck && { initialAck }),
       };
       temporaryTracked = false;
       return this.snapshot;
     } catch (error) {
       const rollbackFailures: string[] = [];
-      if (temporaryTracked && temporaryProjectRoot) {
+      // Reattach the original owner before stop can replace its rollback slot.
+      if (
+        (oldStopAttempted || discardedCurrentSession) &&
+        currentForRollback
+      ) {
         try {
-          const rollback = await this.api.stop(temporaryProjectRoot);
-          if (!rollback.ok) {
-            rollbackFailures.push(rollback.error.message);
+          const rollbackInstanceId = this.store.getProjectInstanceId();
+          const latest = this.store.getSnapshot();
+          const restored = await this.api.track({
+            ...(latest?.projectRoot === currentForRollback.projectRoot ? latest : currentForRollback),
+            ...(rollbackInstanceId === null
+              ? {}
+              : { openInstanceId: rollbackInstanceId }),
+          });
+          if (!restored.ok) {
+            rollbackFailures.push(restored.error.message);
           }
         } catch (rollbackError) {
           rollbackFailures.push(
@@ -287,21 +323,14 @@ export class ProjectSessionController {
           );
         }
       }
-      if (
-        (oldStopAttempted || discardedCurrentSession) &&
-        currentForRollback
-      ) {
+      if (temporaryTracked && temporaryProjectRoot) {
         try {
-          const rollbackInstanceId = this.store.getProjectInstanceId();
-          const latest = this.store.getSnapshot();
-          const restored = await this.api.track({
-            ...(automation && latest?.projectRoot === currentForRollback.projectRoot ? latest : currentForRollback),
-            ...(rollbackInstanceId === null
-              ? {}
-              : { openInstanceId: rollbackInstanceId }),
-          });
-          if (!restored.ok) {
-            rollbackFailures.push(restored.error.message);
+          if (registration) this.store.abandonOpenInstance(registration.openInstanceId);
+          const rollback = registration
+            ? await this.api.trackOpened!({ ...registration, cancel: true })
+            : await this.api.stop(temporaryProjectRoot);
+          if (!rollback.ok) {
+            rollbackFailures.push(rollback.error.message);
           }
         } catch (rollbackError) {
           rollbackFailures.push(
@@ -319,6 +348,8 @@ export class ProjectSessionController {
         );
       }
       throw error;
+    } finally {
+      if (ownsTransfer) this.transferring = false;
     }
   }
 
@@ -339,6 +370,17 @@ export class ProjectSessionController {
   async closeProject(check?: () => void): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     check?.();
+    this.beginRead();
+    this.transferring = true;
+    try {
+      return await this.closeTracked(check);
+    } finally {
+      this.transferring = false;
+    }
+  }
+
+  private async closeTracked(check?: () => void): Promise<ProjectSessionSnapshot> {
+    const before = this.store.getSnapshot();
     const trackedProjectRoot = this.snapshot.trackedProjectRoot;
     if (trackedProjectRoot) {
       const stopped = await this.api.stop(trackedProjectRoot);
@@ -349,8 +391,11 @@ export class ProjectSessionController {
           stopped.error.message,
         );
       }
-      if (check) {
-        try { check(); } catch (error) {
+      {
+        try {
+          check?.();
+          if (before !== this.store.getSnapshot()) throw new ProjectSessionSwitchError('SWITCH_CANCELLED', '关闭期间有新修改。');
+        } catch (error) {
           const snapshot = this.store.getSnapshot();
           const openInstanceId = this.store.getProjectInstanceId();
           if (snapshot && snapshot.projectRoot === trackedProjectRoot && openInstanceId !== null) {

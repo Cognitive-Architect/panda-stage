@@ -82,10 +82,13 @@ export class RecentProjectsService {
     return this.configurationFilePath;
   }
 
-  async list(): Promise<RecentProjectEntry[]> {
+  async list(scope?: 'known' | { projectId: string; projectRoot: string }): Promise<RecentProjectEntry[]> {
     const config = await this.readConfig();
+    if (scope === 'known') return config.entries.map(entry => ({ ...entry, status: 'checking' }));
+    const entries = scope ? config.entries.filter(entry =>
+      entry.projectRoot === scope.projectRoot && entry.projectId === scope.projectId) : config.entries;
     return Promise.all(
-      config.entries.map(async (entry) => ({
+      entries.map(async (entry) => ({
         ...entry,
         status: await this.inspectStatus(entry),
       })),
