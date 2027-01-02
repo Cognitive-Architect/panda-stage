@@ -140,8 +140,8 @@ export class ProjectFileSystemService {
   }
 
   /** Fixed local NTFS only. Unsupported media and unavailable helpers need byte comparison. */
-  projectJournal(projectRoot: string): Promise<string | undefined> {
-    return localImageJournalVersion(this.projectFilePath(projectRoot)).catch(() => undefined);
+  projectJournal(projectRoot: string, file = this.projectFilePath(projectRoot)): Promise<string | undefined> {
+    return localImageJournalVersion(file).catch(() => undefined);
   }
 
   /** Synchronous, like the other guards immediately before atomic replacement. */
@@ -311,6 +311,8 @@ export class ProjectFileSystemService {
       await handle.close();
       handle = null;
       finalizeDocument(temporaryPath);
+      // Seal the private synced inode before it becomes visible as project.json.
+      const writtenJournal = useJournal && written ? await this.projectJournal(projectRoot, temporaryPath) : undefined;
       await this.faults.afterTemporarySync?.(context);
       await this.faults.beforeAtomicReplace?.(context);
       try {
@@ -346,11 +348,11 @@ export class ProjectFileSystemService {
         const journal = useJournal ? await this.projectJournal(projectRoot) : undefined;
         const version = await this.projectFileVersion(projectRoot, written.ino);
         if (version) {
-          // A different writer can win between rename and the first journal
-          // query. Never bind that writer's USN to our serialized snapshot.
-          const [, , size, modified] = version.split('/');
-          const unchanged = size === String(written.size) && modified === String(written.mtimeNs);
-          onInstalledVersion(version, unchanged ? journal : undefined);
+          // A writer can win between rename and the first journal query even
+          // when it restores timestamps. Only an unchanged journal from our
+          // private synced inode can identify the installed bytes. Rename may
+          // itself advance USN; then the next save uses its exact byte witness.
+          onInstalledVersion(version, journal && journal === writtenJournal ? journal : undefined);
         }
       }
     } finally {

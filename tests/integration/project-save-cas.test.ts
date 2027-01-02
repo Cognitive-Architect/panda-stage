@@ -5,6 +5,7 @@ import {
   rename,
   rm,
   symlink,
+  stat,
   utimes,
   writeFile,
 } from 'node:fs/promises';
@@ -1141,12 +1142,14 @@ it.each(['latest', 'external A', 'external B', 'same stamp', 'first stamp', 'nex
     const entered = deferred(), resume = deferred();
     const installed: number[] = [];
     let writing = 0;
+    let syncedMtime: bigint | undefined;
     const fileSystem = new ProjectFileSystemService({
-      async beforeAtomicReplace({ targetPath }) {
+      async beforeAtomicReplace({ targetPath, temporaryPath }) {
         if (++writing === 1) {
           entered.resolve();
           await resume.promise;
         }
+        if (mode === 'after install' && writing === 2) syncedMtime = (await stat(temporaryPath, { bigint: true })).mtimeNs;
         if ((writing === 2 && mode === 'same stamp') || (writing === 1 && mode === 'first stamp') ||
             (writing === 3 && mode === 'next stamp')) {
           const bytes = await readFile(targetPath, 'utf8');
@@ -1163,12 +1166,23 @@ it.each(['latest', 'external A', 'external B', 'same stamp', 'first stamp', 'nex
     });
     if (mode === 'after install') {
       let journal = 'original';
-      vi.spyOn(fileSystem, 'projectJournal').mockImplementation(async folder => {
-        const file = fileSystem.projectFilePath(folder);
+      vi.spyOn(fileSystem, 'projectJournal').mockImplementation(async (folder, target) => {
+        const file = target ?? fileSystem.projectFilePath(folder);
         const text = await readFile(file, 'utf8');
-        if (writing === 2 && /"name":\s*"B"/.test(text)) {
+        if (!target && writing === 2 && /"name":\s*"B"/.test(text)) {
+          const before = await stat(file);
           await writeFile(file, text.replace(/"name":\s*"B"/, value => value.replace('B', 'X')));
-          await utimes(file, 1, 1);
+          await utimes(file, before.atime, before.mtime);
+          // Simulate the original metadata tuple despite the in-place write.
+          const version = fileSystem.projectFileVersion.bind(fileSystem);
+          const pinned = await version(folder);
+          vi.spyOn(fileSystem, 'projectFileVersion').mockImplementation(async (root, inode) => {
+            const live = await version(root, inode);
+            if (!live || live !== pinned) return live;
+            return live.split('/').map((field, i) => i === 3 ?
+              String(syncedMtime) : field).join('/');
+          });
+          vi.spyOn(fileSystem, 'matchesProjectVersion').mockReturnValue(true);
           journal = 'outside';
         }
         return journal;
