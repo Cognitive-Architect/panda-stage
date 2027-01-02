@@ -17,6 +17,7 @@ import { editorialSpeechShot } from '../../domain/selectors/editorialSpeech';
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../domain/timeline/frame-grid';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import {
+  mapProjectTime,
   collectShotVisualCandidateAssetIds,
   listShotRuntimeImageAssets,
   projectShotMouth,
@@ -770,6 +771,18 @@ export function formatProductPreviewTimecode(timeMs: number): string {
   ).padStart(2, '0')}`;
 }
 
+
+export function stepProjectPreviewFrame(project: Project, timeMs: number, direction: -1 | 1): number {
+  const position = mapProjectTime(project, timeMs);
+  const { shot, shotStartMs, shotLocalTimeMs, totalDurationMs } = position;
+  if (!shot || project.activeEditorialSequenceId) return stepProductPreviewFrame(timeMs, totalDurationMs, direction);
+  const visible = sampleAnimationFrameTimeMs(shotLocalTimeMs, shot.durationMs, project.fps);
+  if (visible === 0 && direction < 0 && shotStartMs > 0) {
+    const previous = mapProjectTime(project, shotStartMs - 1);
+    return previous.shotStartMs + lastValidFrameTime(previous.shotLocalTimeMs, project.fps);
+  }
+  return shotStartMs + stepProductPreviewFrame(visible, shot.durationMs, direction);
+}
 
 /** Step to the next distinct authoring position, even when scrubbed off-grid. */
 export function stepProductPreviewFrame(timeMs: number, durationMs: number, direction: -1 | 1): number {

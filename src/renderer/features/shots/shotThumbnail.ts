@@ -98,6 +98,7 @@ export function collectShotThumbnailInputRefs(
     const character = charactersById.get(characterId);
     refs.push(character ?? `missing-character:${characterId}`);
     if (!character) return;
+    if (character.skins?.length) refs.push(project.assets, project.animations);
     if (character.mode === 'adaptive-parts') {
       for (const part of character.parts) {
         const visualSource = resolveCharacterPartVisualSource(part);
@@ -136,6 +137,7 @@ export function collectShotThumbnailInputRefs(
       pushAnimation(layer.source.animationId);
     } else if (layer.source.kind === 'character') {
       pushCharacter(layer.source.characterId);
+      if (layer.characterAppearance) refs.push(project.assets, project.animations);
       if (layer.characterPartOverrides) {
         for (const override of Object.values(layer.characterPartOverrides)) {
           const source = override?.visual?.source;

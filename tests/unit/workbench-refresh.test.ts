@@ -373,7 +373,7 @@ describe('W0-2a (#2744): playback & scrubbing selective refresh and visible-fram
             availableBytes: 10_000_000_000,
             writable: true,
             rendererReady: true,
-            policy: { profile: 'balanced', maxBytes: 2_000_000_000, retentionDays: 7 },
+            policy: { profile: 'balanced' }, removedBytes: 0, failed: 0,
           },
         };
       }
@@ -564,7 +564,8 @@ describe('W0-2a (#2744): playback & scrubbing selective refresh and visible-fram
           offsetX: 0,
           offsetY: 0,
           container: { width: 800, height: 600 },
-          stage: { width: 1920, height: 1080 },
+          logical: { width: 1920, height: 1080 },
+          displayWidth: 1920, displayHeight: 1080, contentWidth: 1920, contentHeight: 1080,
           mode: 'fit',
         },
         context: 'ctx-1',

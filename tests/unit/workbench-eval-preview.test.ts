@@ -19,6 +19,7 @@ import {
   gateProductPreviewImagePrewarm,
   sampleAnimationFrameTimeMs,
   stepProductPreviewFrame,
+  stepProjectPreviewFrame,
 } from '../../src/renderer/shell/productPreviewModel';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -301,6 +302,9 @@ describe('W0-2b (#2745): shared frame evaluation, next-shot prefetch, fps sampli
     const stressed = resolveLayerVisualParts(project, shot, { ...layerEval, mouthHeight: 1.8 }, 83, undefined, { collectCandidates: false });
     expect(stressed.parts).not.toBe(opening.parts);
     expect(stepProductPreviewFrame(60, 2000, -1)).toBe(0);
+    const offGrid = { ...project, shots: [{ ...shot, durationMs: 1010 }, project.shots[1]!] };
+    expect(stepProjectPreviewFrame(offGrid, 1055, -1)).toBe(1010);
+    expect(stepProjectPreviewFrame(offGrid, 1010, -1)).toBe(1000);
     expect(first.resources.candidates).toEqual([]);
 
     // 2. Separate candidate prefetch returns alternate expression & mouth assets and caches per project/shot.

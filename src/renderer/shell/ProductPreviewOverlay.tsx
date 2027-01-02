@@ -66,6 +66,7 @@ import {
   formatProductPreviewTimecode,
   parseProductPreviewTimecode,
   stepProductPreviewFrame,
+  stepProjectPreviewFrame,
   isProductPreviewMouthFallbackFailure,
   listProductPreviewAssetIds,
   projectProductPreviewDialogue,
@@ -659,8 +660,9 @@ export function ProductPreviewOverlay({
     const current = anchor
       ? resolveProductPreviewClockTime(anchor, performance.now(), durationMs).timeMs
       : timeMsRef.current;
-    applyTransportAction({ type: 'seek', timeMs: stepProductPreviewFrame(current, durationMs, direction) });
-  }, [applyTransportAction, durationMs]);
+    applyTransportAction({ type: 'seek', timeMs: range === 'project'
+      ? stepProjectPreviewFrame(project, current, direction) : stepProductPreviewFrame(current, durationMs, direction) });
+  }, [applyTransportAction, durationMs, range, project]);
 
   const toggleFullscreen = (): void => {
     const overlay = overlayRef.current;
