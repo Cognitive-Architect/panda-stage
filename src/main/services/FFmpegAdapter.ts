@@ -1627,6 +1627,7 @@ export class FFmpegAdapter {
       clip: MuxAudioMixRequest['audioMixPlan']['clips'][number];
       sourcePath: string;
       channels: number;
+      pcmSkipBytes?: number;
     }> = [];
     const audioProbes = new Map<string, AudioProbeResult>();
     // A frozen mix can repeat a WAV many times. Probe each private file once
@@ -1681,7 +1682,17 @@ export class FFmpegAdapter {
           { executable: this.ffprobePath, args: [] },
         );
       }
-      audioInputs.push({ clip, sourcePath, channels: probe.channels });
+      // The stream fallback must not decode the entire prefix of a long
+      // recording just to play a short late selection. Only skip bytes for
+      // a proven 44-byte, uncompressed PCM16 header on the exact mix clock.
+      const seek = !this.customRunner && request.audioMixPlan.clips.length <= 32 &&
+        probe.durationSeconds * 48000 * 8 > 256 * 1024 ** 2 && probe.sampleRate === 48000 &&
+        clip.sourceOffsetMs > 0 && clip.sourceEndMs === undefined && !clip.reverse && !clip.playbackRate &&
+        probe.codecName === 'pcm_s16le' && probe.raw && typeof probe.raw === 'object' &&
+        'canonicalPcmChunks' in probe.raw && probe.raw.canonicalPcmChunks === true &&
+        'dataOffset' in probe.raw && probe.raw.dataOffset === 44;
+      audioInputs.push({ clip, sourcePath, channels: probe.channels,
+        ...(seek ? { pcmSkipBytes: 44 + clip.sourceOffsetMs * 48 * probe.channels * 2 } : {}) });
     }
 
     if (timing) timing.intervals.soundtrackInputsMs = Math.round(performance.now() - inputsStarted);
@@ -1827,28 +1838,14 @@ export class FFmpegAdapter {
               await waitForFallback();
               // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
               // (bypasses opening N source files and constructing a multi-input filter_complex graph).
-              const pcmTemp = `${tempPath}.f32`;
-              try {
-                await writeFile(
-                  pcmTemp,
-                  new Uint8Array(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength),
-                  { flag: 'wx', signal },
-                );
-                const encRes = await this.runProcess(
-                  this.ffmpegPath,
-                  [
-                    '-y', '-v', 'error',
-                    '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', pcmTemp,
-                    '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
-                    tempPath,
-                  ],
-                  { signal },
-                );
-                if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
-                if (encRes.code === 0) handled = true;
-              } finally {
-                await rm(pcmTemp, { force: true }).catch(() => undefined);
-              }
+              const pcm = Buffer.from(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength);
+              const encRes = await this.runProcess(this.ffmpegPath, [
+                '-y', '-v', 'error',
+                '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', 'pipe:0',
+                '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempPath,
+              ], { signal, input: Readable.from([pcm]) });
+              if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+              if (encRes.code === 0 && !encRes.stderr.trim()) handled = true;
             }
             if (handled) {
               await this.commitTemporaryOutput(tempPath, outputPath, request.overwrite, [], syntheticResult);
@@ -3731,6 +3728,7 @@ export class FFmpegAdapter {
       clip: MuxAudioMixRequest['audioMixPlan']['clips'][number];
       sourcePath: string;
       channels: number;
+      pcmSkipBytes?: number;
     }>;
     durationMs: number;
     preserveSilentTail: boolean;
@@ -3753,8 +3751,11 @@ export class FFmpegAdapter {
     // The filter graph still has one branch per clip, in authoring order.
     // Only the reader of the same frozen recording is shared.
     const readers = new Map<string, number>();
-    for (const { sourcePath } of request.audioInputs) {
-      if (request.reuseWaveInputs && readers.has(sourcePath)) continue;
+    const shareReaders = request.reuseWaveInputs && !request.audioInputs.some(input => input.pcmSkipBytes);
+    for (const { sourcePath, pcmSkipBytes, channels } of request.audioInputs) {
+      if (shareReaders && readers.has(sourcePath)) continue;
+      if (pcmSkipBytes) args.push('-f', 's16le', '-ar', '48000', '-ac', String(channels),
+        '-skip_initial_bytes', String(pcmSkipBytes));
       readers.set(sourcePath, readers.size);
       args.push('-i', sourcePath);
     }
@@ -3795,7 +3796,7 @@ export class FFmpegAdapter {
     const stereo = request.exactStereo || (mixChannels === 2 && request.audioInputs.some(input => input.channels === 1))
       ? ',aformat=sample_rates=48000:channel_layouts=stereo' : '';
     const filters = request.audioInputs.map(({ clip }, index) => {
-      const inputIndex = (request.reuseWaveInputs ? readers.get(request.audioInputs[index]!.sourcePath)! : index) + (request.videoPath ? 1 : 0);
+      const inputIndex = (shareReaders ? readers.get(request.audioInputs[index]!.sourcePath)! : index) + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
       const span = packed?.spans.get(index);
       const delay = span?.delay ?? clip.startMs;
@@ -3858,7 +3859,7 @@ export class FFmpegAdapter {
           + (clip.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '') + rateFilter
           + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000${stereo},${place}`;
       }
-      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},${place}`;
+      return `[${inputIndex}:a:0]atrim=start=${this.seconds(request.audioInputs[index]!.pcmSkipBytes ? 0 : clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},${place}`;
     });
     const mixedInputs = packed ? packed.lanes.map((lane, i) => {
       const sources = lane.map(index => `[clip_${index}]`).join('');
