@@ -94,6 +94,7 @@ export interface DialogueVoiceAnalysis {
 }
 
 export interface MixPlanIncrementallyOptions {
+  readonly localWindows?: boolean;
   readonly isPreview?: boolean;
   /** Optional content-hash map keyed by `clip.sourcePath` (e.g., frozen SHA-256). */
   readonly contentKeys?: ReadonlyMap<string, string>;
@@ -161,6 +162,7 @@ function windowClipDescriptor(
     clampedEndMs - windowStartMs,
     clip.sourceOffsetMs,
     effectiveSourceEndMs,
+    ...(rate !== 1 ? [clip.sourceEndMs ?? (clip.endMs - clip.startMs) * rate + clip.sourceOffsetMs] : []),
     clip.volume,
     clipGainEnvelopeToWindow(clip.gainEnvelope, clip.startMs, windowStartMs, clampedEndMs),
     rate,
@@ -263,6 +265,27 @@ export function analyzeAudioMixImpact(
     affectedEndMs,
     hasBgmOverlap,
   };
+}
+
+// A connected group must keep all overlaps in the original authoring order.
+// A gap needs no samples: the destination is already silent. Keep fixed windows
+// on very dense mixes to bound the number of clip-list scans.
+function planMixRanges(plan: ExportAudioMixPlan, duration: number, width: number, local: boolean) {
+  const ranges: { startMs: number; endMs: number }[] = [];
+  if (local) {
+    for (const { startMs, endMs } of [...plan.clips].sort((a, b) => a.startMs - b.startMs)) {
+      const last = ranges.at(-1);
+      if (last && startMs < last.endMs) last.endMs = Math.max(last.endMs, endMs);
+      else ranges.push({ startMs, endMs });
+      if (ranges.length > 256) {
+        ranges.length = 0;
+        break;
+      }
+    }
+  }
+  if (!ranges.length) ranges.push({ startMs: 0, endMs: duration });
+  return ranges.flatMap(({ startMs, endMs }) => Array.from({ length: Math.ceil((endMs - startMs) / width) },
+    (_, i) => ({ startMs: startMs + i * width, endMs: Math.min(endMs, startMs + (i + 1) * width) })));
 }
 
 export class ByteBoundedLru<V> {
@@ -632,14 +655,14 @@ export class IncrementalAudioMixCache {
       };
     }
 
-    const totalWindows = Math.ceil(mixDurationMs / this.windowMs);
+    const ranges = planMixRanges(plan, mixDurationMs, this.windowMs, !!options.localWindows);
+    const totalWindows = ranges.length;
     const windowKeys: string[] = [];
     const missedWindows: number[] = [];
     let reusedWindows = 0;
 
     for (let w = 0; w < totalWindows; w++) {
-      const startMs = w * this.windowMs;
-      const endMs = Math.min(mixDurationMs, startMs + this.windowMs);
+      const { startMs, endMs } = ranges[w]!;
       const startFrame = Math.round(startMs * (TARGET_SAMPLE_RATE / 1000));
       const endFrame = Math.min(totalFrames, Math.round(endMs * (TARGET_SAMPLE_RATE / 1000)));
       const expectedSamples = (endFrame - startFrame) * 2;
@@ -692,8 +715,7 @@ export class IncrementalAudioMixCache {
       };
 
       for (const w of missedWindows) {
-        const startMs = w * this.windowMs;
-        const endMs = Math.min(mixDurationMs, startMs + this.windowMs);
+        const { startMs, endMs } = ranges[w]!;
         for (const clip of plan.clips) {
           if (clip.endMs <= startMs || clip.startMs >= endMs) continue;
           const { key, decodeOptions } = clipDecodeSpecFor(clip);
@@ -793,8 +815,7 @@ export class IncrementalAudioMixCache {
 
       for (const w of missedWindows) {
         signal?.throwIfAborted();
-        const winStartMs = w * this.windowMs;
-        const winEndMs = Math.min(mixDurationMs, winStartMs + this.windowMs);
+        const { startMs: winStartMs, endMs: winEndMs } = ranges[w]!;
         const winStartFrame = Math.round(winStartMs * (TARGET_SAMPLE_RATE / 1000));
         const winEndFrame = Math.min(totalFrames, Math.round(winEndMs * (TARGET_SAMPLE_RATE / 1000)));
         const winFrames = winEndFrame - winStartFrame;

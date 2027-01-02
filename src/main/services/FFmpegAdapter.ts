@@ -1722,7 +1722,7 @@ export class FFmpegAdapter {
         const mixed = hashComplete
           ? await this.incrementalAudioCache
               .mixPlan(plan, {
-                contentKeys, preservePitchDefault: false, signal, isPreview: timing?.isPreview,
+                contentKeys, preservePitchDefault: false, signal, isPreview: timing?.isPreview, localWindows: true,
                 batch: {
                   accepts: file => {
                     const probe = audioProbes.get(path.resolve(file));
@@ -1744,6 +1744,12 @@ export class FFmpegAdapter {
           : null;
         if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
         if (mixed) {
+          if (timing) {
+            timing.intervals.audioReusedWindows = mixed.stats.reusedWindows;
+            timing.intervals.audioRecomputedWindows = mixed.stats.recomputedWindows;
+            timing.intervals.audioDecodedHits = mixed.stats.decodedCacheHits;
+            timing.intervals.audioDecodedMisses = mixed.stats.decodedCacheMisses;
+          }
           const tempPath = createTemporaryOutputPath(outputPath);
           const syntheticResult: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };
           try {
