@@ -218,6 +218,22 @@ export class AutosaveService {
     this.sessions.set(projectRoot, session);
   }
 
+  /** Resolve the selected project's recovery address through its existing
+   * owner. A lexical alias is accepted only while it still pins this open's
+   * physical root, and only for that owner's exact recovery directory. */
+  private matchesRestoreOwner(session: AutosaveSession, recoveryFilePath: string): boolean {
+    try {
+      const physicalRoot = recoveryRoot(session);
+      if (path.relative(physicalRoot, realpathSync.native(session.projectRoot)) !== '') return false;
+      const physicalRecovery = path.resolve(this.recoveryService.recoveryDirectory(physicalRoot));
+      const directory = path.dirname(recoveryFilePath);
+      if (path.relative(physicalRecovery, directory) === '') return true;
+      const lexicalRecovery = path.resolve(this.recoveryService.recoveryDirectory(session.projectRoot));
+      return path.relative(lexicalRecovery, directory) === '' &&
+        path.relative(physicalRecovery, realpathSync.native(directory)) === '';
+    } catch { return false; }
+  }
+
   issueRestoreAdoptionToken(
     rawProjectRoot: string,
     candidate: RecoveryCandidate,
@@ -226,13 +242,10 @@ export class AutosaveService {
     const session = this.sessions.get(projectRoot);
     if (!session || session.project.id !== candidate.projectId) return null;
     const recoveryFilePath = path.resolve(candidate.recoveryFilePath);
-    let recoveryDirectory: string;
-    try { recoveryDirectory = path.resolve(this.recoveryService.recoveryDirectory(recoveryRoot(session))); }
-    catch { return null; }
     const fileName = path.basename(recoveryFilePath);
     const match = RECOVERY_FILE_PATTERN.exec(fileName);
     if (
-      path.dirname(recoveryFilePath) !== recoveryDirectory ||
+      !this.matchesRestoreOwner(session, recoveryFilePath) ||
       match?.groups?.projectId !== session.project.id
     ) {
       return null;
@@ -954,6 +967,7 @@ export class AutosaveService {
       receipt.projectRoot === session.projectRoot &&
       receipt.projectId === session.project.id &&
       receipt.recoveryFilePath === resolvedPath &&
+      this.matchesRestoreOwner(session, resolvedPath) &&
       sameInstance &&
       session.revision === receipt.issuedAtRevision &&
       request.revision > receipt.issuedAtRevision &&

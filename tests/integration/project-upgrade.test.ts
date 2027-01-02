@@ -2,7 +2,7 @@ import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { AssetFolderRelinkService } from '../../src/main/services/AssetFolderRelinkService';
 import { createHash } from 'node:crypto';
 import { ShotService } from '../../src/domain/services/ShotService';
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -18,7 +18,7 @@ const parents: string[] = [];
 afterEach(async () => { for (const directory of parents.splice(0)) await rm(directory, { recursive: true, force: true }); });
 
 async function legacy() {
-  const parent = await mkdtemp(path.join(os.tmpdir(), 'upgrade-'));
+  const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'upgrade-')));
   parents.push(parent);
   const root = path.join(parent, '旧稿.pandastage');
   const initial = await new ProjectService().create(root, { name: '旧稿' });
