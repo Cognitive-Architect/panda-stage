@@ -203,9 +203,6 @@ export function buildEditorDirectStagePlan(
       if (part.visible === false) continue;
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
       if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
-      if (part.compositionClips && part.compositionClips.length > 0) {
-        return { supported: false, reason: 'composition-clips' };
-      }
 
       if (part.flaGraphic) {
         if (evaluated.pinWarp || part.bitmapSkin) {
@@ -241,6 +238,7 @@ export function buildEditorDirectStagePlan(
           drawOrder: part.drawOrder,
           asset: syntheticAsset,
           sourceUrl: '',
+          compositionClips: part.compositionClips,
           flaGraphic: part.flaGraphic,
           render: buildLocalPartRender(part, true),
         });
@@ -279,6 +277,7 @@ export function buildEditorDirectStagePlan(
         drawOrder: part.drawOrder,
         asset: partAsset,
         sourceUrl: sha256 ?? borrowedAssetKey,
+        compositionClips: part.compositionClips,
         ...(part.flaGraphic ? { flaGraphic: part.flaGraphic } : {}),
         ...(part.bitmapSkin ? { bitmapSkin: part.bitmapSkin } : {}),
         render: isBackgroundPart ? render : buildLocalPartRender(part, true),

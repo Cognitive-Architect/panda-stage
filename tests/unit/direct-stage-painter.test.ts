@@ -118,6 +118,38 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it('applies each nested ancestor clip only to its own instance and keys the parent matrix', () => {
+    const { model } = buildSampleModel();
+    const layer = model.layers.find(l => !l.render.isBackground && !l.visual?.headGroup)!;
+    const original = layer.parts[0]!;
+    const clip = { maskLayerId: 'parent', fillRule: 'evenodd' as const, paths: [{ d: 'M0 0L5 0L0 5Z' }],
+      empty: false, issues: [] };
+    const matrix = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 10 };
+    layer.parts = [{ ...original, compositionClips: [{ clip, matrix }, { clip, matrix: { ...matrix, a: -1 } }] },
+      { ...original, id: 'other', render: { ...original.render, scaleX: -1 } }];
+    const frame = { ...model, layers: [layer] };
+    const painter = new DirectStagePainter();
+    painter.setAssetBitmap(original.asset.id, {} as ImageBitmap);
+    const stack: number[] = [];
+    const counts: number[] = [];
+    let depth = 0;
+    const noop = () => {};
+    const ctx = { save: () => stack.push(depth), restore: () => { depth = stack.pop()!; }, clearRect: noop,
+      drawImage: () => counts.push(depth), setTransform: noop, rotate: noop, translate: noop,
+      transform: noop, scale: noop, clip: () => depth++ };
+    vi.stubGlobal('Path2D', class { addPath() {} });
+    try {
+      expect(canDirectPaintModel(frame).supported).toBe(true);
+      const key = buildLocalEffectsCacheKey(layer, null);
+      const sig = buildDirectFrameSignature(frame, null, []);
+      matrix.tx = 13;
+      expect(buildLocalEffectsCacheKey(layer, null)).not.toBe(key);
+      expect(buildDirectFrameSignature(frame, null, [])).not.toBe(sig);
+      painter.paintFrame({ getContext: () => ctx } as unknown as HTMLCanvasElement, frame);
+      expect(counts).toEqual([2, 0]);
+    } finally { painter.dispose(); vi.unstubAllGlobals(); }
+  });
+
   it('decouples local visual-effect cache keys from outer transform, opacity, and camera motion', () => {
     const { model: modelA } = buildSampleModel((project) => {
       const layer = project.shots[0]!.layers[1]!;

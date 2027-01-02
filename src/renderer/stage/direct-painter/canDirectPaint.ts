@@ -88,7 +88,8 @@ export function canDirectPaintModel(
       }
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
       if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
-      if (part.compositionClips && part.compositionClips.length > 0) {
+      if (part.compositionClips?.length && (layer.visual?.headGroup || layer.visual?.flaGraphic ||
+          layer.render.isBackground || typeof Path2D === 'undefined' || typeof Path2D.prototype.addPath !== 'function')) {
         return { supported: false, reason: 'composition-clips' };
       }
     }
@@ -130,7 +131,7 @@ export function buildLocalEffectsCacheKey(
       p.render.skewX ?? 0,
       p.render.skewY ?? 0,
       p.render.opacity,
-      p.bitmapSkin ?? null,
+      p.bitmapSkin ?? null, p.compositionClips,
       buildFlaGraphicSignature(p.flaGraphic),
     ]);
   const fx = layer.visualEffects

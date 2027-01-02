@@ -183,7 +183,7 @@ function buildSinglePartRunKey(part: StageRenderPart): string {
     part.render.skewX ?? 0,
     part.render.skewY ?? 0,
     part.render.opacity,
-    part.bitmapSkin ?? null,
+    part.bitmapSkin ?? null, part.compositionClips,
     buildFlaGraphicSignature(part.flaGraphic),
   ]);
 }
@@ -1386,6 +1386,19 @@ export class DirectStagePainter {
     mesh: EvaluatedPinWarpMesh | null,
     partScale = 1,
   ): void {
+    if (part.compositionClips?.length) {
+      ctx.save();
+      try {
+        for (const { clip, matrix } of part.compositionClips) {
+          const { a, b, c, d, tx: e, ty: f } = matrix;
+          const projected = new Path2D();
+          projected.addPath(new Path2D(clip.paths.map(path => path.d).join(' ')), { a, b, c, d, e, f });
+          ctx.clip(projected, clip.fillRule);
+        }
+        this.paintSinglePart(ctx, { ...part, compositionClips: undefined }, mesh, partScale);
+      } finally { ctx.restore(); }
+      return;
+    }
     if (part.flaGraphic) {
       const partCanvas = renderFlaGraphicSurface(
         part.flaGraphic,

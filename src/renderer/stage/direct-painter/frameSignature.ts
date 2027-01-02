@@ -39,7 +39,7 @@ export function buildDirectFrameSignature(
         const partFlaSig = buildFlaGraphicSignature(part.flaGraphic);
         if (part.flaGraphic && partFlaSig === undefined) finite = false;
         return [part.id, part.asset.id, part.asset.sha256, part.sourceUrl,
-          part.drawOrder, part.render, part.bitmapSkin, partFlaSig];
+          part.drawOrder, part.render, part.bitmapSkin, part.compositionClips, partFlaSig];
       }),
       layer.visual && {
         head: layer.visual.headGroup,
