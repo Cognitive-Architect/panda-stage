@@ -331,9 +331,11 @@ export function CharacterBonePoseOverlay({
     window.addEventListener('keydown', onKey, true);
     const onBlur = (): void => cancelDrag();
     window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onBlur);
     return () => {
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onBlur);
     };
   }, [activeDrag]);
 

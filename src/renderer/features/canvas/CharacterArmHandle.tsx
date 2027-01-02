@@ -73,9 +73,11 @@ export function CharacterArmHandle({ snapshot, address, chainId, tipLabel = '手
       }
     }
     window.addEventListener('blur', cancelFromWindow);
+    document.addEventListener('visibilitychange', cancelFromWindow);
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('blur', cancelFromWindow);
+      document.removeEventListener('visibilitychange', cancelFromWindow);
       window.removeEventListener('keydown', onKey, true);
     };
   }, [clear, dragging]);

@@ -494,7 +494,7 @@ describe('character bone Canvas overlay', () => {
     }
   });
 
-  it.each(['Escape', 'blur'])('cancels with %s and rejects late release without writing Project, revision, dirty or History', async (reason) => {
+  it.each(['Escape', 'blur', 'visibilitychange'])('cancels with %s and rejects late release without writing Project, revision, dirty or History', async (reason) => {
     const fixture = overlayFixture();
     const previews: (Project | null)[] = [];
     const host = document.createElement('div');
@@ -534,7 +534,8 @@ describe('character bone Canvas overlay', () => {
       ));
       expect(previews.at(-1)).not.toBeNull();
       await act(async () => {
-        window.dispatchEvent(reason === 'blur'
+        if (reason === 'visibilitychange') document.dispatchEvent(new Event(reason));
+        else window.dispatchEvent(reason === 'blur'
           ? new Event('blur')
           : new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       });
