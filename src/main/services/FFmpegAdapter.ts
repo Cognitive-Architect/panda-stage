@@ -506,11 +506,18 @@ export function segmentDecodeKeys({ starts, rows }: DecodedMp4Segments): string[
   for (const [index, from] of starts.entries()) {
     const end = starts[index + 1] ?? frames;
     const hash = createHash('sha256').update(JSON.stringify([rows[frames], end - from, delay]));
+    // B-frames may be decoded before earlier presentation slots. Require
+    // a bijection over this closed GOP's slots and bind each relative PTS
+    // to the corresponding decode-order payload; never sort the rows.
+    const presentations = new Uint8Array(end - from);
     for (let i = from; i < end; i++) {
       const [, pts, dts, duration, size, flags, digest] = rows[i]!.split('|');
-      if (Number(pts) !== i * 1000 || Number(dts) !== i * 1000 + delay || duration !== '1000' ||
-          !(Number(size) > 0) || (i === from && !flags?.startsWith('K'))) return;
-      hash.update(JSON.stringify([i - from, size, flags, digest]));
+      const presentation = Number(pts) / 1000 - from;
+      if (!Number.isSafeInteger(presentation) || presentation < 0 || presentation >= presentations.length ||
+          presentations[presentation] || Number(dts) !== i * 1000 + delay || duration !== '1000' ||
+          !(Number(size) > 0) || (i === from && (presentation !== 0 || !flags?.startsWith('K')))) return;
+      presentations[presentation] = 1;
+      hash.update(JSON.stringify([i - from, presentation, size, flags, digest]));
     }
     keys.push(hash.digest('hex'));
   }

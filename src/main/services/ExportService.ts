@@ -439,7 +439,9 @@ export class ExportService {
   private readonly directDrawingKeysByOwner = new Map<string, Map<string, string>>();
   private readonly loadedDrawingKeyOwners = new Set<string>();
   private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
-  private lastDecodedSegments?: { owner: string; tool: string; keys: string[] };
+  // A checked segmented delivery can guide lazy renderer startup even
+  // if it does not qualify for reusable, content-bound decode keys.
+  private lastDecodedSegments?: { owner: string; tool: string; keys?: string[] };
   private cacheChange?: Promise<unknown>;
 
 
@@ -2380,7 +2382,7 @@ export class ExportService {
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
         const tool = before?.[0];
         const prior = closedStarts && tool && before?.[1]
-          ? this.lastDecodedSegments?.owner === owner && this.lastDecodedSegments.tool === tool
+          ? this.lastDecodedSegments?.owner === owner && this.lastDecodedSegments.tool === tool && this.lastDecodedSegments.keys
             ? this.lastDecodedSegments.keys
             : this.productionCache && this.pictureProtection && this.visualIntermediate?.active
               ? await segmentReceipt(owner, tool, this.pictureProtection, this.productionCache).load().catch(() => undefined)
@@ -3536,11 +3538,11 @@ export class ExportService {
       if ((!restoredEdition || verified) && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) {
           const keys = segmentDecodeKeys(inspectedSegments);
-          if (keys && record.publishedFileIdentity && inspectedEdition && stagedIdentity === inspectedEdition.file &&
+          if (record.publishedFileIdentity && inspectedEdition && stagedIdentity === inspectedEdition.file &&
               (verified || await probeIdentity() === inspectedEdition.tool)) {
             const tool = inspectedEdition.tool;
             this.lastDecodedSegments = { owner, tool, keys };
-            if (cachePlan?.writable && this.productionCache && this.pictureProtection && this.visualIntermediate?.active) {
+            if (keys && cachePlan?.writable && this.productionCache && this.pictureProtection && this.visualIntermediate?.active) {
               await segmentReceipt(owner, tool, this.pictureProtection, this.productionCache).save(keys).catch(() => undefined);
             }
           }

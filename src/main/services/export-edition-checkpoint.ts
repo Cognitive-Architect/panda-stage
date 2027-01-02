@@ -172,7 +172,7 @@ export function segmentReceipt(owner: string, tool: string, protection: PictureP
   const descriptor = {
     key: 'decoded-gops:' + owner, category: 'video-segment' as const, projectId: owner,
     authorizationScope: owner, dependencyHash: digest(tool), deliverySpecHash: 'avc1-closed',
-    pipelineVersion: 'decoded-gops-v1', allowCrossEpisodeReuse: false, extension: 'json',
+    pipelineVersion: 'decoded-gops-v2', allowCrossEpisodeReuse: false, extension: 'json',
   };
   const seal = (keys: string[]) => digest([descriptor, keys]);
   return {

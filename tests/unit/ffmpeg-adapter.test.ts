@@ -13,6 +13,7 @@ import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   FFmpegAdapter,
+  segmentDecodeKeys,
   FFmpegAdapterError,
   NodeProcessRunner,
   type ProcessResult,
@@ -202,6 +203,22 @@ describe('FFmpegAdapter', () => {
     abort.abort(new Error('Stopped'));
     await expect(new FFmpegAdapter({ runner: new FakeRunner([]) })
       .checkMp4Revision('out.mp4', 8, 24, starts, { rows, starts }, abort.signal)).rejects.toThrow('Stopped');
+  });
+
+  it('binds reordered B-frames to distinct presentation slots inside each independent GOP', () => {
+    const make = (pts: number[], shift = 0) => ({
+      starts: shift ? [0, shift] : [0],
+      rows: [...Array.from({ length: shift }, (_, i) => i), ...pts.map(time => time + shift)].map((time, i) =>
+        `packet|${time * 1000}|${(i - 2) * 1000}|1000|130|${i === 0 || i === shift ? 'K__' : '___'}|SHA256:${String(i < shift ? 9 : i - shift + 1).repeat(64)}`)
+        .concat('stream|h264|avc1|1/24000|SHA256:' + 'a'.repeat(64)),
+    });
+    const key = segmentDecodeKeys(make([0, 3, 1, 2]))?.[0];
+    expect(key).toMatch(/^[a-f0-9]{64}$/);
+    expect(segmentDecodeKeys(make([0, 3, 1, 2], 2))?.[1]).toBe(key);
+    expect(segmentDecodeKeys(make([0, 3, 2, 1]))?.[0]).not.toBe(key);
+    expect(segmentDecodeKeys(make([0, 3, 1, 1]))).toBeUndefined();
+    expect(segmentDecodeKeys(make([0, 4, 1, 2]))).toBeUndefined();
+    expect(segmentDecodeKeys(make([1, 3, 0, 2]))).toBeUndefined();
   });
 
   it('moves independent closed groups after an extra opening frame and rechecks every changed slot', async () => {
