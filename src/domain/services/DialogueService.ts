@@ -1,3 +1,4 @@
+import { applySingleLineMouthFill } from './MouthPoseRuleService';
 import { isValidatedBatchSnapshot, markValidatedBatchSnapshot } from '../editor-project-edit';
 import { assertShotEditable } from '../models/shotFinal';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
@@ -998,10 +999,15 @@ export class DialogueService {
       ? this.prepareSource(project, input) : undefined;
     if (!sameAsset) assertRecordingEditable(shot, dialogue);
     if (existingClip && sameAsset) {
-      return crop ? this.editBoundAudio(project, {
+      const bound = crop ? this.editBoundAudio(project, {
         shotId: shot.id, dialogueId: dialogue.id, startMs: input.recordingStartMs ?? existingClip.startMs,
         sourceStartMs: crop.sourceStartMs, sourceEndMs: crop.sourceEndMs,
       }) : project;
+      if (input.recordingSteps && dialogue.speechSteps?.kind === 'temporary' &&
+          dialogue.speechSteps.reason === 'analysis-unavailable') {
+        return applySingleLineMouthFill(bound, { shotId: shot.id, dialogueId: dialogue.id, steps: input.recordingSteps });
+      }
+      return bound;
     }
 
     const steps = input.recordingSteps;

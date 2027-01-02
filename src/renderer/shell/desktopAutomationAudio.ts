@@ -1,4 +1,3 @@
-import { applySingleLineMouthFill } from '../../domain/services/MouthPoseRuleService';
 import type { RecordingSteps } from '../../domain/services/DialogueService';
 import { AudioClipService, DialogueService, integerFrameSpanMs, resolveTimelineFrameTime, type AudioClip, type Dialogue, type Project } from '../../domain';
 import { deleteMouthCueEvent, upsertMouthCueEventAtTime } from '../../domain/services/MouthCueEventService';
@@ -72,11 +71,7 @@ function applyDialogueEdit(project: Project, command: Extract<SoundCommand, { na
     case 'voice.bind':
       assertAssetAvailable(edit.source.assetId);
       next = dialogues.bindAudio(project, { ...target, ...edit.source, preserveRecordingLength: true, recordingSteps });
-      if (recordingSteps && dialogue.speechSteps?.kind === 'temporary' && dialogue.speechSteps.reason === 'analysis-unavailable' &&
-          shot.audioClips.some(clip => clip.id === dialogue.audioClipId && clip.assetId === edit.source.assetId)) {
-        next = applySingleLineMouthFill(next, { ...target, steps: recordingSteps });
-        label = '补单句口型';
-      } else label = '绑定对白配音';
+      label = '绑定对白配音';
       break;
     case 'voice.edit': {
       const clip = shot.audioClips.find(candidate => candidate.id === dialogue.audioClipId);
