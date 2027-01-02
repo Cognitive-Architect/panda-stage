@@ -93,3 +93,18 @@ it('refuses active static or transitive timed attachment to another speaking act
   expect(() => projectActorDelivery(disabledTrail, afterDetach)).not.toThrow();
 
 });
+
+it('projects only attached images in their original order and rejects a partial handoff', () => {
+  const data = characterPartAnimationFixture(), layer = new LayerService();
+  const moving = layer.setParentKey(data.project, IDS.shot, IDS.layerAsset, 250, data.layerId,
+    { target: { kind: 'character-part', partId: data.imagePartId } });
+  const selected = { shotId: IDS.shot, layerId: data.layerId, audio: false, subtitle: false,
+    attachedImages: true, range: { startMs: 250, endMs: 750 } };
+  const result = projectActorDelivery(moving, selected);
+  expect(result.propIds.has(IDS.layerAsset)).toBe(true);
+  expect(result.project.shots[0]!.layers.find(row => row.id === IDS.layerAsset)?.visible).toBe(true);
+  expect(result.project.shots[0]!.layers.map(row => row.id)).toEqual(moving.shots[0]!.layers.map(row => row.id));
+  expect(() => projectActorDelivery(moving, { ...selected, range: { startMs: 0, endMs: 500 } })).toThrow('换手');
+  expect(projectActorDelivery(moving, { ...selected, attachedImages: false }).propIds.size).toBe(0);
+  expect(actorOutput({ ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, background: '#112233' }, moving, selected).background).toBeUndefined();
+});

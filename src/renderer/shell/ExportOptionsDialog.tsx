@@ -320,6 +320,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, editingCom
             </fieldset>)}
             <label><input type="checkbox" checked={actorBatch.audio} onChange={event => patch({ audio: event.target.checked })} />带此实例已绑定对白（不带其他音效）</label>
             <label><input type="checkbox" checked={actorBatch.subtitle} onChange={event => patch({ subtitle: event.target.checked })} />带此实例字幕</label>
+            <label><input type="checkbox" checked={Boolean(actorBatch.attachedImages)} onChange={event => patch({ attachedImages: event.target.checked })} />带直接挂在角色上的随身图片</label>
             {actorPreview && <p>片段内关联对白 {actorPreview.dialogueCount} 条，沿原镜头时间，不重新配音。</p>}
             <label><input type="checkbox" checked={Boolean(actorBatch.crop)} onChange={event => patch({ crop: event.target.checked ?
               { x: 0, y: 0, width: project.width, height: project.height } : undefined })} />裁掉透明空白（固定舞台像素范围）</label>

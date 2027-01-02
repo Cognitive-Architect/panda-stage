@@ -874,6 +874,16 @@ export class ExportPreparationService {
       const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
         actor?.selection.layerId ?? sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
+      if (actor?.propIds.size) {
+        const known = new Set(media.map(entry => entry.asset.id));
+        for (const id of actor.propIds) {
+          for (const entry of collectExportPreparationMedia(visualProject, id, undefined, [])) {
+            if (known.has(entry.asset.id)) continue;
+            known.add(entry.asset.id);
+            media.push(entry);
+          }
+        }
+      }
       const editorialSupportForScope = () => {
         if (!scope) return undefined;
         const startFrame = exportFrameIndexAtOrAfter(scope.startMs, renderSettings.fps);

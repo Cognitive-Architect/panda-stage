@@ -10,7 +10,7 @@ import type { ExportOutputConfiguration } from './export-output-profile';
 const Range = z.strictObject({ startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() })
   .refine(row => row.endMs > row.startMs, 'Choose a positive source interval.');
 const Selection = z.strictObject({ shotId: z.uuid(), layerId: z.uuid(), subtitle: z.boolean(), audio: z.boolean(),
-  crop: ExportObservationRegionSchema.optional() });
+  attachedImages: z.boolean().optional(), crop: ExportObservationRegionSchema.optional() });
 export const ActorDeliverySegmentSchema = Selection.extend({ range: Range });
 export const ActorDeliveryBatchSchema = Selection.extend({ ranges: z.tuple([Range, Range]) })
   .refine(({ ranges: [a, b] }) => a.endMs < b.startMs || b.endMs < a.startMs, 'Choose two disjoint source intervals.');
@@ -73,6 +73,23 @@ export function projectActorDelivery(project: Project, raw: ActorDeliverySegment
   if (crop && (!observationRegionFits(crop, project.width, project.height) || crop.width % 2 || crop.height % 2)) {
     throw new Error('裁切区域须在舞台内，且输出宽高为偶数。');
   }
+  // Include only direct image children that stay with this instance over
+  // the entire selection, never another actor's half of a handoff.
+  const propIds = new Set<string>();
+  if (selection.attachedImages) {
+    for (const row of shot.layers) {
+      if (row.source.kind !== 'asset' || row.id === shot.backgroundLayerId || row.particleEmitter) continue;
+      const parents = [startMs, ...(row.parentKeys ?? []).map(key => key.timeMs)
+        .filter(t => t > startMs && t < endMs)].map(t => resolveLayerParentBindingAtTime(row, t).parentLayerId);
+      if (!parents.includes(layer.id)) continue;
+      if (parents.some(id => id !== layer.id) || row.maskTargets?.length ||
+          shot.layers.some(other => other.maskTargets?.includes(row.id)) ||
+          row.effectStack?.some(effect => isTemporalLayerEffect(effect.settings))) {
+        throw new Error('随身图片含换手、遮罩或历史效果，请缩短区间或取消随身图片。');
+      }
+      propIds.add(row.id);
+    }
+  }
   const lines = shot.dialogues.filter(line => resolveDialogueSpeakerLayer(shot, line)?.id === layer.id);
   const ids = new Set(lines.map(line => line.id));
   // Keep voice clips even for the silent output: original lip performance
@@ -80,16 +97,16 @@ export function projectActorDelivery(project: Project, raw: ActorDeliverySegment
   const clips = new Set(lines.flatMap(line => [line.audioClipId, ...line.voiceSplice?.clips.map(clip => clip.id) ?? []]));
   const projectedShot = { ...shot, camera: undefined, backgroundLayerId: null, reviewMarks: undefined,
     dialogueAnchors: undefined, creativeIntents: undefined, retainedBeyondDuration: undefined,
-    layers: shot.layers.map(row => row.id === layer.id ? row : { ...row, visible: false }),
+    layers: shot.layers.map(row => row.id === layer.id || propIds.has(row.id) ? row : { ...row, visible: false }),
     dialogues: lines.map(line => selection.subtitle ? line : { ...line, subtitleHidden: true }),
     audioClips: shot.audioClips.filter(clip => clip.role === 'dialogue' && clips.has(clip.id)),
     timelineEvents: shot.timelineEvents.filter(event =>
-      (event.type !== 'visibility' || event.layerId === layer.id) && (event.type !== 'mouth-pose' || !event.dialogueId || ids.has(event.dialogueId))),
+      (event.type !== 'visibility' || event.layerId === layer.id || propIds.has(event.layerId)) && (event.type !== 'mouth-pose' || !event.dialogueId || ids.has(event.dialogueId))),
   };
   const view = ProjectSchema.parse({ ...project, shots: [projectedShot], shotTakes: undefined, shotFinals: undefined,
     shotSplitReceipts: undefined, editorialSequences: undefined, activeEditorialSequenceId: undefined,
     genesisScriptSources: undefined, libraryInstallations: undefined });
-  return { project: view, shotId: shot.id, layerName: layer.name, selection,
+  return { project: view, propIds, shotId: shot.id, layerName: layer.name, selection,
     scope: { kind: 'range' as const, ...selection.range, ...(sampleDurationMs !== undefined && { sampleDurationMs }) }, firstFrame, dialogueCount: lines.filter(line =>
       line.startMs < selection.range.endMs && line.endMs > selection.range.startMs).length,
     placement: crop ?? { x: 0, y: 0, width: project.width, height: project.height } };
@@ -98,5 +115,5 @@ export function projectActorDelivery(project: Project, raw: ActorDeliverySegment
 export function actorOutput(output: ExportOutputConfiguration, project: Project, selection: ActorDeliverySegment): ExportOutputConfiguration {
   const { crop } = selection;
   return { ...output, width: crop?.width ?? project.width, height: crop?.height ?? project.height,
-    fps: project.fps, fit: 'fit', cropPosition: undefined, transparent: true, audio: selection.audio };
+    fps: project.fps, fit: 'fit', cropPosition: undefined, background: undefined, transparent: true, audio: selection.audio };
 }
