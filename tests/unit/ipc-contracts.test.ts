@@ -48,6 +48,7 @@ describe('IPC channel registry', () => {
       'app:ping',
       'app:editor-modules-loaded',
       'app:editor-services-ready',
+      'fla:actor-static-text',
       'arsenal:decode-animated-image',
       'hidden:ready',
       'export:load-probe',
