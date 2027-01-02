@@ -91,6 +91,12 @@ export async function hydrateProjectFile(root: string, input: unknown, strict = 
   const physical = await realpath(root);
   const values = new Map<string, unknown>();
   const checks: (() => void)[] = [];
+  const directory = path.join(physical, 'structures');
+  if (dependencies.length && lstatSync(directory, { throwIfNoEntry: false })) {
+    // Check the directory itself before probing children. Some platforms report
+    // ENOENT for a child of a regular file or a dangling junction.
+    checks.push(pinOwnedDirectory(directory));
+  }
   const absent = new Set<string>();
   let total = 0;
   for (const dep of dependencies) {

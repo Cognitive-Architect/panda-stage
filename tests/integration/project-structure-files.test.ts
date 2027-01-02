@@ -4,7 +4,7 @@ import { resolveExportScope } from '../../src/shared/export-types';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { sealPortableProject, publishPortableProjectSeal } from '../../src/main/services/portable-project-seal';
 import { evaluateExportPreparationSupport } from '../../src/domain/export-preparation';
-import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -84,7 +84,9 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     const shots = new ShotService();
     const first = shots.create({ ...project, animations: [graphic] }, { name: 'First', durationMs: 1000 });
     const prepared = shots.create(first, { name: 'Other', durationMs: 1000 });
-    const draft = placeGraphicLayer(prepared, first.shots[0]!.id, graphic.id).project;
+    const placed = placeGraphicLayer(prepared, first.shots[0]!.id, graphic.id);
+    const draft = new LayerService().updateFlaGraphicInstanceTransform(placed.project, first.shots[0]!.id, placed.layerId, 0,
+      [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 24, ty: -3 });
     const saved = (await projects.save(root, draft, 1)).project;
     const request = { projectRoot: root, parentDirectory: parent, projectName: 'Copy', project: saved, revision: 1, openInstanceId: 1 };
     const copy = await projects.saveAsCopy(request, () => undefined);
@@ -94,9 +96,44 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     const received = await projects.receivePortableCopy({ packagePath, sha256: seal.sha256,
       parentDirectory: parent, projectName: 'Arrived', allowMissing: true });
     const target = received.projectRoot;
+    const arrived = (await new ProjectService().open(target)).project;
+    expect(arrived.id).not.toBe(copy.project.id);
+    expect(arrived.shots).toEqual(saved.shots);
+    expect(arrived.animations).toEqual(saved.animations);
+    const directory = path.join(target, 'structures');
+    const copiedDirectory = path.join(directory, '..', 'original-structures');
+    // A relocated or malformed dependency directory is not a known missing file.
+    // It must fail closed, never enter the local-recovery or missing-file path.
+    await new RecoveryService().writeRecovery(target, arrived);
+    await rename(directory, copiedDirectory);
+    // Prove the backup is complete: if a malformed directory were mistaken
+    // for a missing directory, the reader would otherwise reopen this project.
+    expect((await projects.open(target)).project).toEqual(arrived);
+    await writeFile(directory, 'not a directory');
+    await expect(projects.open(target)).rejects.toThrow();
+    await rm(directory);
+    await symlink(copiedDirectory, directory, 'junction');
+    await expect(projects.open(target)).rejects.toThrow();
+    await rm(directory);
+    await rename(copiedDirectory, directory);
+    expect((await projects.open(target)).project).toEqual(arrived);
+    await rm(path.join(target, 'recovery'), { recursive: true, force: true });
     const manifest = JSON.parse(await readFile(path.join(target, 'project.json'), 'utf8'));
     const dep = manifest.structureFiles.dependencies.find((item: { type: string }) => item.type === 'structure');
     const file = path.join(target, 'structures', dep.sha256 + '.json');
+    const override = manifest.structureFiles.dependencies.find((item: { type: string }) => item.type === 'flaGraphicInstanceTransformOverrides');
+    const overrideFile = path.join(directory, override.sha256 + '.json');
+    await rename(overrideFile, overrideFile + '.bak');
+    // Unrecoverable per-instance overrides must not become silent default geometry.
+    // Recovery from an exact retained snapshot preserves the original edit.
+    await expect(projects.open(target)).rejects.toThrow();
+    await rename(overrideFile + '.bak', overrideFile);
+    await new RecoveryService().writeRecovery(target, arrived);
+    await rename(overrideFile, overrideFile + '.bak');
+    expect((await projects.open(target)).project).toEqual(arrived);
+    await rename(overrideFile + '.bak', overrideFile);
+    // Remove the recovery candidate so the subsequent missing-structure scenario is real.
+    await rm(path.join(target, 'recovery'), { recursive: true, force: true });
     await rename(file, file + '.bak');
     const missing = (await projects.open(target)).project;
     expect(missing.animations[0]).toMatchObject({ missingStructureFile: dep });
