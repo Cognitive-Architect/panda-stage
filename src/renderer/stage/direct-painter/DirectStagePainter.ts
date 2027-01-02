@@ -193,8 +193,24 @@ function quantizeTargetCacheScale(effectiveScale: number, allowSubUnity = false)
   if (allowSubUnity && effectiveScale < 1) {
     return Math.max(0.5, Math.ceil(effectiveScale * 4) / 4);
   }
-  if (effectiveScale <= 1.05) return 1;
+  if (effectiveScale <= 1) return 1;
   return Math.min(4, Math.ceil(effectiveScale * 4) / 4);
+}
+
+// Largest singular value of the actual projection. Includes parent space,
+// output fit and device pixels even for skewed or mirrored poses.
+function projectionScale(ctx: DirectCanvas2D, fallback: number) {
+  if (!ctx.getTransform) return fallback;
+  const { a, b, c, d } = ctx.getTransform();
+  const scale = (Math.hypot(a + d, b - c) + Math.hypot(a - d, b + c)) / 2;
+  return Number.isFinite(scale) && scale > 0 ? scale : fallback;
+}
+
+function graphicScale(part: StageRenderPart, scale: number) {
+  const { scaleX, scaleY, skewX, skewY } = part.render;
+  const local = Math.max(Math.abs(scaleX), Math.abs(scaleY)) *
+    (1 + Math.max(Math.abs(skewX ?? 0), Math.abs(skewY ?? 0)));
+  return quantizeTargetCacheScale(scale * Math.max(1, local), scale < 1);
 }
 
 function applyKonvaTransform(ctx: DirectCanvas2D, t: KonvaTransformLike): void {
@@ -474,8 +490,7 @@ export class DirectStagePainter {
         const head = visual.headGroup;
         const preview = !view && options.previewRasterScale && options.previewRasterScale > 0 &&
           options.previewRasterScale < 1 ? options.previewRasterScale : 1;
-        const scale = quantizeTargetCacheScale(preview * Math.max(
-          Math.abs((projection.scaleX ?? 1) * render.scaleX), Math.abs((projection.scaleY ?? 1) * render.scaleY)), preview < 1);
+        const scale = quantizeTargetCacheScale(preview * projectionScale(ctx, 1), preview < 1);
         for (const part of layer.parts) {
           if (!part.render.visible || part.render.opacity <= 0) continue;
           if (part.bitmapSkin || part.nestedGroup || part.particleBatch || part.compositionClips?.length ||
@@ -1012,7 +1027,7 @@ export class DirectStagePainter {
       Math.abs(projection.scaleY ?? 1) * Math.abs(render.scaleY),
     );
     const targetCacheScale = quantizeTargetCacheScale(
-      effectiveScale * previewRasterScale,
+      projectionScale(ctx, effectiveScale) * previewRasterScale,
       previewRasterScale < 1,
     );
 
@@ -1177,7 +1192,7 @@ export class DirectStagePainter {
       const rendered = renderFlaGraphicSurface(
         part.flaGraphic,
         this.imageSourceMap,
-        partScale,
+        graphicScale(part, partScale),
         { cropToVisible: true },
       );
       if (!rendered) return null;
@@ -1372,7 +1387,7 @@ export class DirectStagePainter {
       const partCanvas = renderFlaGraphicSurface(
         part.flaGraphic,
         this.imageSourceMap,
-        partScale,
+        graphicScale(part, partScale),
         { cropToVisible: true },
       );
       if (!partCanvas || !partCanvas.visibleRect) return;

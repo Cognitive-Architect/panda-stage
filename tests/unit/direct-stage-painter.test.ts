@@ -183,4 +183,32 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
 
     painter.dispose();
   });
+
+  it('rebuilds a projected local composite for push-in and reuses the precise hold', () => {
+    const { model } = buildSampleModel();
+    const layer = model.layers.find(l => !l.render.isBackground && l.parts.length)!;
+    const first = layer.parts[0]!;
+    layer.parts = [first, { ...first, id: 'second' }];
+    layer.render.opacity = 0.75;
+    const painter = new DirectStagePainter();
+    painter.setAssetBitmap(first.asset.id, {} as ImageBitmap);
+    const allocated: number[] = [];
+    const noop = () => {};
+    let scale = 1;
+    const ctx = { save: noop, restore: noop, clearRect: noop, drawImage: noop, setTransform: noop, scale: noop,
+      rotate: noop, translate: noop, transform: noop, getTransform: () => ({ a: 0, b: scale, c: scale, d: 0 }) };
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(public width: number, public height: number) { allocated.push(width); }
+      getContext() { return ctx; }
+    });
+    try {
+      const target = { getContext: () => ctx } as unknown as OffscreenCanvas;
+      for (scale of [1, 1.02, 1.02, 1]) painter.paintFrame(target, { ...model, layers: [layer] });
+      expect(allocated).toHaveLength(2);
+      expect(allocated[1]).toBe(Math.ceil(allocated[0]! * 1.25));
+    } finally {
+      painter.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
 });
