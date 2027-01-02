@@ -3980,3 +3980,28 @@ describe('MainProjectAssetReader task-scoped verified freeze sharing (#2741)', (
     expect(prepUntrusted.status).toBe('BLOCK');
   });
 });
+
+it('holds the watched dialogue through edits without granting a renderer-supplied old project', async () => {
+  const f = await harness();
+  const live = f.getCurrent();
+  const token = f.service.pinReview({ projectRoot: f.projectRoot, projectId: f.project.id,
+    openInstanceId: OPEN_INSTANCE_ID, revision: live.revision, cameraMode: 'static' });
+  expect(token).toBeTruthy();
+  const next = structuredClone(live.project);
+  next.shots[0]!.dialogues[0]!.text = '最新台词';
+  f.setCurrent({ ...live, project: next, revision: live.revision + 1, dirty: false });
+  const selection = await selectOutput(f);
+  const ready = await f.service.prepare({ ...requestFor(f, selection.selectionId),
+    reviewPin: token!, scope: { kind: 'project' } });
+  if (ready.status !== 'PREPARATION_READY') throw Error(JSON.stringify(ready));
+  expect(ready.candidate.revision).toBe(live.revision);
+  expect(ready.candidate.dirtyAtCapture).toBe(live.dirty);
+  expect(ready.candidate.project.shots[0]!.dialogues[0]!.text).toBe(live.project.shots[0]!.dialogues[0]!.text);
+  const acquired = await f.service.acquireCandidateForExport(ready.candidate.snapshotId);
+  expect(acquired).toBeTruthy();
+  f.service.releaseCandidateExport(ready.candidate.snapshotId);
+  const other = await selectOutput(f, 'other.mp4');
+  const rejected = await f.service.prepare({ ...requestFor(f, other.selectionId),
+    reviewPin: token!, scope: { kind: 'shot', shotId: next.shots[0]!.id } });
+  expect(rejected.status).not.toBe('PREPARATION_READY');
+});

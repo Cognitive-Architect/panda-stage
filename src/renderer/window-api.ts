@@ -265,6 +265,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       resources: invokeContract(exportPreparationInvoke.resources),
       queue: invokeContract(exportPreparationInvoke.queue),
       seriesDelivery: invokeContract(exportPreparationInvoke.seriesDelivery),
+      pinReview: invokeContract(exportPreparationInvoke.pinReview),
       probe: invokeContract(exportPreparationInvoke.probe),
       selectOutput: invokeContract(exportPreparationInvoke.selectOutput),
       prepare: async (rawRequest: Parameters<typeof prepareExport>[0]) => {

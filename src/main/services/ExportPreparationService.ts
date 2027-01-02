@@ -128,6 +128,7 @@ interface ActivePreparation {
 interface StoredCandidate {
   candidate: ExportPreparationCandidate;
   sourceSignature?: string;
+  admittedAgainst?: { revision: number; dirty: boolean };
   invalid?: boolean;
   retryExpiresAt: number;
   expiryTimer?: ReturnType<typeof setTimeout>;
@@ -403,7 +404,22 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
   }
 }
 
+type ReviewRequest = import('zod').infer<typeof import('../../shared/export-preparation-types').ReviewPinRequest>;
+
 export class ExportPreparationService {
+  // One recent screening, not an export grant. Main owns all bytes and rechecks
+  // the live instance, current permissions and exact media on normal preparation.
+  private screening?: { token: string; basis: ReviewRequest; project: Project; dirty: boolean; expires: number };
+
+  pinReview(basis: ReviewRequest) {
+    const live = this.currentProject(basis.projectRoot, 'owned');
+    if (!live || live.openInstanceId !== basis.openInstanceId || live.revision !== basis.revision ||
+      live.project.id !== basis.projectId || (basis.shotId && !live.project.shots.some(s => s.id === basis.shotId))) return null;
+    const token = randomUUID();
+    this.screening = { token, basis, project: live.project, dirty: live.dirty, expires: this.now().getTime() + EXPORT_RETRY_RETENTION_MS };
+    return token;
+  }
+
   private readonly fileStore: ExportPreparationFileStore;
   private readonly mediaReader: ExportPreparationMediaReader;
   private readonly now: () => Date;
@@ -750,7 +766,19 @@ export class ExportPreparationService {
         projectResult.error.message,
       );
     }
-    const sourceProject = projectResult.data;
+    const liveProject = projectResult.data;
+    const pin = request.reviewPin ? this.screening : undefined;
+    if (request.reviewPin && (!pin || pin.token !== request.reviewPin || pin.expires <= this.now().getTime() ||
+      pin.basis.projectRoot !== request.projectRoot || pin.basis.openInstanceId !== request.openInstanceId ||
+      pin.basis.projectId !== request.projectId || pin.basis.cameraMode !== request.cameraMode ||
+      request.actorDelivery || request.composition || selection.pngSequence || selection.videoFormat !== 'mp4' ||
+      JSON.stringify(request.dialogueSilence ?? {}) !== JSON.stringify(pin.basis.dialogueSilence ?? {}) ||
+      (pin.basis.shotId ? request.scope?.kind !== 'shot' || pin.basis.shotId !== request.scope.shotId
+        : request.scope?.kind !== 'project') ||
+      JSON.stringify(pin.project.partSourceEvidence) !== JSON.stringify(liveProject.partSourceEvidence))) {
+      return this.block(request.attemptId, [this.projectChangedIssue()], 'Screening changed or expired; review again.');
+    }
+    const sourceProject = pin?.project ?? liveProject;
     if (sourceProject.id !== request.projectId) {
       return this.block(
         request.attemptId,
@@ -768,7 +796,7 @@ export class ExportPreparationService {
     if (
       tracked.revision !== request.revision ||
       tracked.dirty !== request.dirty ||
-      !projectsEqual(tracked.project, sourceProject)
+      !projectsEqual(tracked.project, liveProject)
     ) {
       return this.block(
         request.attemptId,
@@ -880,6 +908,10 @@ export class ExportPreparationService {
       const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
         actor?.selection.layerId ?? sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
+      if (pin && media.some(({ asset }) => !asset.sha256 || !liveProject.assets.some(item =>
+        item.id === asset.id && item.relativePath === asset.relativePath && item.sha256 === asset.sha256))) {
+        return this.block(request.attemptId, [this.projectChangedIssue()], 'Reviewed media unavailable; review again.');
+      }
       if (actor?.propIds.size) {
         const known = new Set(media.map(entry => entry.asset.id));
         for (const id of actor.propIds) {
@@ -919,7 +951,7 @@ export class ExportPreparationService {
         issues.push(this.outputChangedIssue());
         return this.block(request.attemptId, issues, 'target changed before preflight');
       }
-      if (await outputConflictsWithProject(selection, sourceProject)) {
+      if (await outputConflictsWithProject(selection, sourceProject) || (pin && await outputConflictsWithProject(selection, liveProject))) {
         issues.push({
           code: 'OUTPUT_TARGET_CHANGED',
           location: '输出位置',
@@ -1099,7 +1131,7 @@ export class ExportPreparationService {
       } else if (
         currentAtEnd.revision !== request.revision ||
         currentAtEnd.dirty !== request.dirty ||
-        !projectsEqual(currentAtEnd.project, sourceProject)
+        !projectsEqual(currentAtEnd.project, liveProject)
       ) {
         issues.push(this.projectChangedIssue());
       }
@@ -1123,8 +1155,8 @@ export class ExportPreparationService {
         projectName: project.name,
         projectRoot: path.resolve(request.projectRoot),
         openInstanceId: request.openInstanceId,
-        revision: request.revision,
-        dirtyAtCapture: request.dirty,
+        revision: pin?.basis.revision ?? request.revision,
+        dirtyAtCapture: pin?.dirty ?? request.dirty,
         ...(pngSequence ? { pngSequence: pngSequence } : {}),
         capturedAt: this.now().toISOString(),
         preparationTiming: { submittedAt, preflightMs: Math.round(freezeStartedAt - startedAt),
@@ -1160,7 +1192,8 @@ export class ExportPreparationService {
       }
       this.candidates.set(snapshotId, {
         candidate: structuredClone(candidate),
-        ...(project !== sourceProject ? { sourceSignature: projectSignature(sourceProject) } : {}),
+        ...(pin && { admittedAgainst: { revision: request.revision, dirty: request.dirty } }),
+        ...(project !== liveProject ? { sourceSignature: projectSignature(liveProject) } : {}),
         retryExpiresAt: this.now().getTime() + EXPORT_RETRY_RETENTION_MS,
       });
       this.scheduleCandidateExpiry(snapshotId);
@@ -1255,8 +1288,8 @@ export class ExportPreparationService {
     }
     if (
       !allowStaleRevision &&
-      (current.revision !== candidate.revision ||
-        current.dirty !== candidate.dirtyAtCapture ||
+      (current.revision !== (stored.admittedAgainst?.revision ?? candidate.revision) ||
+        current.dirty !== (stored.admittedAgainst?.dirty ?? candidate.dirtyAtCapture) ||
         (stored.sourceSignature ? projectSignature(current.project) !== stored.sourceSignature
           : !projectsEqual(current.project, candidate.project)))
     ) {

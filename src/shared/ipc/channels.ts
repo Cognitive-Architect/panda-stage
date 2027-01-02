@@ -29,6 +29,7 @@ export const IPC_CHANNELS = Object.freeze({
   EXPORT_RESOURCE_CONTROL: 'export:resources',
   EXPORT_SERIES_DELIVERY: 'export:series-delivery',
   EXPORT_QUEUE_CONTROL: 'export:queue',
+  EXPORT_REVIEW_PIN: 'export-preparation:pin-review',
   EXPORT_PREPARATION_PROBE: 'export-preparation:probe',
   EXPORT_PREPARATION_SELECT_OUTPUT: 'export-preparation:select-output',
   EXPORT_PREPARATION_START: 'export-preparation:start',

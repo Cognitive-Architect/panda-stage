@@ -184,6 +184,12 @@ export function registerExportPreparationIpcHandlers(
       return contract.response.parse({ ok: false, problem });
     }
   });
+  ipc.handle(exportPreparationInvoke.pinReview, (event, raw: unknown) => {
+    const contract = exportPreparationInvoke.pinReview;
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    return contract.response.parse(dependencies.service.pinReview(contract.request.parse(raw)));
+  });
+
   ipc.handle(exportPreparationInvoke.probe, async (event, rawRequest: unknown) => {
     assertChannelTrustedSender(event, dependencies.getMainWindow(), exportPreparationInvoke.probe.channel);
     const request = exportPreparationInvoke.probe.request.parse(rawRequest);

@@ -1,3 +1,4 @@
+import { captureShotInputs } from '../../domain/services/ShotFinalService';
 import { openForEditor, openRecentForEditor } from '../window-contracts';
 import { resolveEditorialStory, type StoryLocation } from '../../domain/selectors/editorialStoryLocator';
 import { areJsonValuesEqual } from '../../shared/json-value-equality';
@@ -1471,6 +1472,8 @@ export function EditorShell(): React.JSX.Element {
   const [exportSurfaceOpen, setExportSurfaceOpen] = useState(false);
   const [exportQueueOpen, setExportQueueOpen] = useState(false);
   const [performanceNotesOpen, setPerformanceNotesOpen] = useState(false);
+  const screening = useRef<{ snapshot: EditorProjectSnapshot; instance: number; shotId?: string;
+    silence: DialogueSilence; cameraMode: 'static' | 'speaker-focus'; token: Promise<string | null> } | null>(null);
   const [exportOptionsOpen, setExportOptionsOpen] = useState(false);
   const [exportFromPreview, setExportFromPreview] = useState<'project' | 'shot'>('project');
   const [recentExportPreferences, setRecentExportPreferences] = useState(exportFormatPreference.read);
@@ -3532,6 +3535,15 @@ export function EditorShell(): React.JSX.Element {
     const initialInstanceId = editorProjectStore.getProjectInstanceId();
     if (!initial || initialInstanceId === null) return;
 
+    const viewed = screening.current;
+    screening.current = null;
+    const matchingView = viewed && !composition && !pngSequence && !enqueue?.actorBatch && configured?.format === 'mp4' &&
+      (scope?.kind === 'shot' ? scope.shotId === viewed.shotId : scope?.kind === 'project' && !viewed.shotId) ? viewed : null;
+    if (matchingView && (matchingView.instance !== initialInstanceId || matchingView.snapshot.projectRoot !== initial.projectRoot ||
+      matchingView.snapshot.project.id !== initial.project.id)) {
+      setStatus('审片工程已切换，请重新审片。');
+      return;
+    }
     const outputPreferences = configured ?? initial.project.exportPreferences;
     const previousTask = exportTaskRef.current;
     exportJobIdRef.current = null;
@@ -3615,7 +3627,35 @@ export function EditorShell(): React.JSX.Element {
         totalFrames: 0,
         issues: [],
       });
-      const cameraMode = autoCameraEnabled ? 'speaker-focus' : 'static';
+      let cameraMode: 'speaker-focus' | 'static' = autoCameraEnabled ? 'speaker-focus' : 'static';
+      let reviewPin: string | undefined;
+      if (matchingView) {
+        cameraMode = matchingView.cameraMode;
+      }
+      if (matchingView && matchingView.snapshot.project !== captured.project) {
+        const signature = (model: Project) => {
+          const shots = matchingView.shotId ? model.shots.filter(shot => shot.id === matchingView.shotId) : model.shots;
+          return [model.width, model.height, model.fps, shots.map(shot => captureShotInputs(model, shot)),
+            model.partSourceEvidence, !matchingView.shotId && [model.editorialSequences, model.activeEditorialSequenceId]];
+        };
+        const reviewed = matchingView.snapshot.project;
+        if (!areJsonValuesEqual(signature(reviewed), signature(captured.project))) {
+          const token = await matchingView.token;
+          const approved = token && await askGraphic({ title: '审片后声画有变化', description: '保留刚才所看的版本，还是重新查看最新内容？',
+            confirmLabel: '导出所看版本', cancelLabel: '查看最新版本' });
+          if (!approved || captured !== editorProjectStore.getSnapshot()) {
+            await window.pandaStage.exportPreparation.discard({ selectionId: selection.selectionId });
+            setExportTaskState(previousTask);
+            setExportSurfaceOpen(false);
+            if (!token) setStatus('所看版本暂不可用，请重新审片。');
+            if (initialInstanceId === editorProjectStore.getProjectInstanceId()) openProductPreview();
+            return;
+          }
+          reviewPin = token;
+          cameraMode = matchingView.cameraMode;
+        }
+      }
+      const content = reviewPin && matchingView ? matchingView.snapshot.project : captured.project;
       const waitController = new AbortController();
       const silenceWait = {
         attemptId,
@@ -3635,10 +3675,10 @@ export function EditorShell(): React.JSX.Element {
       });
       let silenceAtCapture: DialogueSilence;
       try {
-        silenceAtCapture = await captureDialogueSilence({
-          project: scope?.kind === 'shot' || (!scope && pngSequence) ? { ...captured.project,
-            shots: captured.project.shots.filter(shot => shot.id === (scope?.kind === 'shot' ? scope.shotId : pngSequence?.shotId)) }
-            : captured.project,
+        silenceAtCapture = matchingView ? matchingView.silence : await captureDialogueSilence({
+          project: scope?.kind === 'shot' || (!scope && pngSequence) ? { ...content,
+            shots: content.shots.filter(shot => shot.id === (scope?.kind === 'shot' ? scope.shotId : pngSequence?.shotId)) }
+            : content,
           projectRoot: captured.projectRoot,
           openInstanceId: capturedInstanceId,
           signal: waitController.signal,
@@ -3750,6 +3790,7 @@ export function EditorShell(): React.JSX.Element {
         openInstanceId: capturedInstanceId,
         revision: captured.revision,
         dirty: captured.dirty,
+        ...(reviewPin && { reviewPin }),
         cameraMode,
         ...(!pngSequence && outputPreferences?.videoOutput
           ? { videoOutput: outputPreferences.videoOutput } : {}),
@@ -4056,6 +4097,7 @@ export function EditorShell(): React.JSX.Element {
   };
 
   const openNewExportSettings = (): void => {
+    screening.current = null;
     if (exportTaskIsActive(exportTaskRef.current)) return;
     setExportSurfaceOpen(false);
     setExportFromPreview('project');
@@ -5039,8 +5081,15 @@ export function EditorShell(): React.JSX.Element {
               onClose={closeProductPreview}
               onExport={productPreviewDraft ? undefined : range => {
                 if (!productPreviewOpenRef.current || productPreviewSessionRef.current !== productPreviewSessionId) return;
+                const shotId = range === 'shot' ? genesisPreviewShotRef.current ?? currentShotId : undefined;
+                const cameraMode = autoCameraEnabled ? 'speaker-focus' : 'static';
+                if (openInstanceId === null || (range === 'shot' && !shotId)) return;
                 closeProductPreview();
                 cancelProductPreviewFocusRestore();
+                screening.current = { silence: dialogueSilence ?? {}, snapshot: projectSnapshot, instance: openInstanceId, shotId: shotId ?? undefined, cameraMode,
+                  token: window.pandaStage.exportPreparation.pinReview?.({ projectRoot: projectSnapshot.projectRoot,
+                    projectId: projectSnapshot.project.id, openInstanceId, revision: projectSnapshot.revision,
+                    cameraMode, dialogueSilence, shotId: shotId ?? undefined }).catch(() => null) ?? Promise.resolve(null) };
                 setExportFromPreview(range);
                 setExportOptionsOpen(true);
               }}
@@ -5060,7 +5109,7 @@ export function EditorShell(): React.JSX.Element {
           {exportOptionsOpen ? <ExportOptionsDialog
             key={`${openInstanceId}:${currentShotId}`}
             project={projectSnapshot.project}
-            shot={projectSnapshot.project.shots.find(({ id }) => id === currentShotId)}
+            shot={projectSnapshot.project.shots.find(({ id }) => id === (screening.current?.shotId ?? currentShotId))}
             selectedLayerId={selectionStore.getSelectedLayerId()}
             editingCompositionId={editorProjectStore.getCompositionDefinition()?.id}
             initial={recentExportPreferences ?? projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}

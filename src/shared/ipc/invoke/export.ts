@@ -12,6 +12,7 @@ import {
   ExportStartResponseSchema,
 } from '../../export-types';
 import {
+  ReviewPinRequest, ReviewPinResponse,
   ExportWorkbenchProbeRequestSchema,
   ExportWorkbenchProbeResponseSchema,
   ExportPreparationCancelRequestSchema,
@@ -58,6 +59,7 @@ export const exportPreparationInvoke = {
   },
   seriesDelivery: { channel: IPC_CHANNELS.EXPORT_SERIES_DELIVERY, request: SeriesDeliveryActionSchema, response: SeriesDeliveryResponseSchema },
   queue: { channel: IPC_CHANNELS.EXPORT_QUEUE_CONTROL, request: QueueControlSchema, response: QueueResponseSchema },
+  pinReview: { channel: IPC_CHANNELS.EXPORT_REVIEW_PIN, request: ReviewPinRequest, response: ReviewPinResponse },
   probe: {
     channel: IPC_CHANNELS.EXPORT_PREPARATION_PROBE,
     request: ExportWorkbenchProbeRequestSchema,

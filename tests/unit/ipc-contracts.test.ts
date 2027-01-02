@@ -73,6 +73,7 @@ describe('IPC channel registry', () => {
       'export:resources',
       'export:series-delivery',
       'export:queue',
+      'export-preparation:pin-review',
       'export-preparation:probe',
       'export-preparation:select-output',
       'export-preparation:start',

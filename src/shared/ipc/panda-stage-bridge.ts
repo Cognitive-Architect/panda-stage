@@ -169,6 +169,7 @@ export interface PandaStageBridge {
     resources: ContractInvoke<typeof exportPreparationInvoke.resources>;
     queue: ContractInvoke<typeof exportPreparationInvoke.queue>;
     seriesDelivery: ContractInvoke<typeof exportPreparationInvoke.seriesDelivery>;
+    pinReview: ContractInvoke<typeof exportPreparationInvoke.pinReview>;
     probe: ContractInvoke<typeof exportPreparationInvoke.probe>;
     selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;
     /**
