@@ -5,7 +5,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { evaluateFlaGraphicVisual, isFlaGraphicDefinition } from '../../src/domain';
 import { stableRenderTargetId } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
@@ -456,7 +456,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
   });
 
   it('uses the scoped archive for real actor commits, keeping held frames and honoring the requested library binding across aliases', async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), 'panda-actor-'));
+    const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-actor-')));
     tempDirs.push(dir);
     const sourcePath = path.join(dir, 'source.fla'), faceLibraryPath = path.join(dir, 'face.fla');
     const zip = await JSZip.loadAsync(await buildSampleFlaBytes({ symbols: [{ name: 'pose', duration: 2 }, { name: 'turn' }] }));

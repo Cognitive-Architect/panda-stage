@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -9,7 +9,9 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_CIRCLE_PATH } from '../helpers/nativeGraphicProject';
 
 it('collects only witnessed retired structures after closing and settling a project', async () => {
-  const parent = await mkdtemp(path.join(os.tmpdir(), 'closed-structures-'));
+  // Win32 TEMP may use an 8.3 ancestor. Cleanup uses canonical paths;
+  // make the simulated metadata collision target that exact identity.
+  const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'closed-structures-')));
   const root = path.join(parent, 'graphic.pandastage');
   try {
     const service = new ProjectService({ structureFiles: true });
@@ -74,7 +76,10 @@ it('collects only witnessed retired structures after closing and settling a proj
     const unchanged = vi.spyOn(source, 'matchesSelectedSourceSync').mockImplementation((file, ...args) =>
       file === replacement || matches(file, ...args));
     try {
-      await expect(clean(async () => { await writeFile(replacement, changed); return true; })).rejects.toThrow();
+      const mutateInConfirmation = vi.fn(async () => { await writeFile(replacement, changed); return true; });
+      await expect(clean(mutateInConfirmation)).rejects.toThrow();
+      expect(mutateInConfirmation).toHaveBeenCalledOnce();
+      expect(unchanged.mock.calls.some(([file]) => file === replacement)).toBe(true);
       expect(await readFile(replacement)).toEqual(changed);
     } finally { unchanged.mockRestore(); }
   } finally { await rm(parent, { force: true, recursive: true }); }

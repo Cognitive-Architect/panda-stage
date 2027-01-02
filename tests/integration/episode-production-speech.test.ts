@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
@@ -36,8 +36,8 @@ function wave(ordinal: number) {
   return bytes;
 }
 
-async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
-  const directory = await mkdtemp(path.join(tmpdir(), 'panda-episode-speech-'));
+async function productionScenario(mode: 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged') {
+  const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-episode-speech-')));
   const sources = path.join(directory, 'sources'), output = path.join(directory, 'output');
   await mkdir(sources); await mkdir(output);
   const source = path.join(sources, 'actor.fla'), background = path.join(sources, 'background.png');
@@ -95,12 +95,15 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
     audioProbe: { probeAudioFile: async () => { throw Error('fixture PCM needs no external probe'); } } } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
   const start = async () => {
     const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const episodeProduction = service();
     const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, getWindow: () => null, userData: directory,
-      appVersion: 'test', cliFile: 'test', libraryShelf: shelf, episodeProduction: service() });
+      appVersion: 'test', cliFile: 'test', libraryShelf: shelf, episodeProduction });
     const descriptor = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
     const run = await desktopAutomationSocket(path.join(directory, descriptor));
     const { data: { sessionId } } = await run('session.info');
-    return { stop, run, sessionId };
+    // The status response may precede final background ownership cleanup.
+    // Settle that actual owner before closing/reopening its SQLite shelf.
+    return { async stop() { await episodeProduction.pendingExecution; stop(); }, run, sessionId };
   };
   let connection: Awaited<ReturnType<typeof start>> | undefined;
   try {
@@ -267,7 +270,7 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
     const retrySheet = { ...sheet, name: '分人续做', music: 'music', media: { ...sheet.media, music, onlyA },
       shots: [{ ...sheet.shots[1]!, id: '0', actors: [{ role: 'b', pose: 'stand', expression: '默认', x: 960, floor: 540, height: 100 }] },
         { ...sheet.shots[0]!, background: 'onlyA', actors: [{ role: 'a', pose: 'stand', expression: '默认', x: 960, floor: 540, height: 100 }] }] };
-    if (mode === 'partial') {
+    if (mode !== 'damaged') {
     const retry = (action: object) => connection!.run('episode.produce', {
       operationId: retryId, sessionId: connection!.sessionId, action,
     });
@@ -310,13 +313,16 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
     // The saved approved local copy remains part of the partial project.
     const movedOnlyA = path.join(sources, 'moved-onlyA.png');
     await rename(onlyA, movedOnlyA);
-    await shelf.setAgentAccess(sources, { level: 3 });
-    await submitRetry();
-    await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
-      status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4',
-    }));
-    expect(payloads.length).toBe(priorPayloadCount);
-    await shelf.setAgentAccess(sources, { level: 4 });
+    if (mode === 'partial') {
+      await shelf.setAgentAccess(sources, { level: 3 });
+      await submitRetry();
+      await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+        status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4',
+      }));
+      expect(payloads.length).toBe(priorPayloadCount);
+      await shelf.setAgentAccess(sources, { level: 4 });
+    }
+    if (mode === 'media-conflict') {
     await writeFile(music, wave(4));
     await submitRetry();
     await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
@@ -324,6 +330,8 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
     }), { timeout: 6000 });
     expect((await readdir(output)).includes(retrySheet.name + '.pandastage')).toBe(false);
     await writeFile(music, wave(3));
+    }
+    if (mode === 'animation-conflict') {
     const animation = edited.animations.find((row: { id: string }) => row.id === ready.project.animations[0]!.id);
     expect(animation).toBeDefined();
     const originalName = animation.name;
@@ -336,6 +344,7 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
     expect(JSON.parse(await readFile(partialFile, 'utf8')).animations[0].name).toBe('导演改动作');
     animation.name = originalName;
     await writeFile(partialFile, JSON.stringify(edited));
+    }
     const resumePayloadCount = payloads.length;
     await submitRetry();
     await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
@@ -385,12 +394,16 @@ async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
     expect((await damaged({ kind: 'status' })).data.message).toContain('分镜草稿动作结构或共享覆写有变化');
   } finally {
     await connection?.stop(); shelf.close(); cast.mockRestore(); locality.mockRestore(); speech.spawn.mockReset();
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 });
   }
 }
 it('uses exact local speech requests once and maps their native recordings to each shot on reopened delivery',
   () => productionScenario('baseline'));
 it('reuses only finished shots with duplicate labels, exact source versions and preserved director edits',
   () => productionScenario('partial'));
+it('rejects a changed shared source and resumes only after its exact version returns',
+  () => productionScenario('media-conflict'));
+it('rejects changed retained animation definitions and resumes after the director restores the original',
+  () => productionScenario('animation-conflict'));
 it('preserves a damaged prior actor and refuses to silently rebind its completed shot',
   () => productionScenario('damaged'));
