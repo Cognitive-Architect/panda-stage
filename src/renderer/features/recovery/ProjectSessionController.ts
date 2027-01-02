@@ -23,6 +23,7 @@ export interface ProjectSessionApi {
     projectRoot: string,
     expectedProjectId: string,
     mode?: 'read-only',
+    signal?: AbortSignal,
   ): Promise<RecentProjectsOpenResponse>;
   trackOpened?(request: OpenedTrackRequest): Promise<TrackResponse>;
   track(
@@ -33,6 +34,27 @@ export interface ProjectSessionApi {
   confirmSwitch(
     request: ProjectSwitchGuardRequest,
   ): Promise<ProjectSwitchGuardResponse>;
+}
+
+export interface RecentRead {
+  signal: AbortSignal;
+  finish: () => void;
+}
+
+async function readRecent<T>(read: RecentRead | undefined, start: () => Promise<T>): Promise<T> {
+  if (!read) return start();
+  const cancelled = new ProjectSessionSwitchError('SWITCH_CANCELLED', '已取消打开工程。');
+  if (read.signal.aborted) throw cancelled;
+  let abort!: () => void;
+  const cancellation = new Promise<never>((_, reject) => { abort = () => reject(cancelled); });
+  read.signal.addEventListener('abort', abort, { once: true });
+  try {
+    const result = await Promise.race([start(), cancellation]);
+    if (read.signal.aborted) throw cancelled;
+    return result;
+  } finally {
+    read.signal.removeEventListener('abort', abort);
+  }
 }
 
 export interface AutomationProjectSwitchGuard {
@@ -117,10 +139,13 @@ export class ProjectSessionController {
     rawProjectRoot: string,
     expectedProjectId: string,
     automation?: AutomationProjectSwitchGuard,
+    read?: RecentRead,
   ): Promise<ProjectSessionSnapshot> {
+    if (read?.signal.aborted) throw new ProjectSessionSwitchError('SWITCH_CANCELLED', '已取消打开工程。');
     return this.switchWith(rawProjectRoot, projectRoot => automation?.verifyOpened
       ? this.api.openRecent(projectRoot, expectedProjectId, 'read-only')
-      : this.api.openRecent(projectRoot, expectedProjectId), automation, expectedProjectId);
+      : read ? this.api.openRecent(projectRoot, expectedProjectId, undefined, read.signal)
+        : this.api.openRecent(projectRoot, expectedProjectId), automation, expectedProjectId, read);
 
   }
 
@@ -139,6 +164,7 @@ export class ProjectSessionController {
     >,
     automation?: AutomationProjectSwitchGuard,
     expectedProjectId?: string,
+    read?: RecentRead,
   ): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     automation?.check();
@@ -158,7 +184,8 @@ export class ProjectSessionController {
       currentEditor && !automation?.verifyOpened &&
       this.sameRoot(currentEditor.projectRoot, requestedRoot)
     ) {
-      const detected = await this.api.detect(currentEditor.projectRoot);
+      const detected = await readRecent(read, () => this.api.detect(currentEditor.projectRoot));
+      read?.finish();
       checkCurrent();
       if (!detected.ok) {
         throw new ProjectSessionSwitchError(
@@ -184,7 +211,8 @@ export class ProjectSessionController {
     let discardedCurrentSession = false;
     let ownsTransfer = false;
     try {
-      let opened = await open(requestedRoot);
+      let opened = await readRecent(read, () => open(requestedRoot));
+      read?.finish();
       checkCurrent();
       let recoveryOnly = false;
       if (!opened.ok && !automation && this.api.confirmDamaged && this.api.trackOpened) {

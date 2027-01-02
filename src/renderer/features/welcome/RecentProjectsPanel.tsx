@@ -1,3 +1,4 @@
+import type { RecentRead } from '../recovery/ProjectSessionController';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { Box, MoreHorizontal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -14,6 +15,7 @@ export interface RecentProjectsPanelProps {
   onOpenProject: (
     projectRoot: string,
     expectedProjectId: string,
+    read?: RecentRead,
   ) => Promise<RecentProjectOpenResult>;
 }
 
@@ -106,10 +108,24 @@ export function RecentProjectsPanel({
     };
   }, [known]);
 
+  const pendingRead = useRef<AbortController | null>(null);
+  const [reading, setReading] = useState(false);
+  useEffect(() => () => pendingRead.current?.abort(), []);
   const openProject = async (entry: RecentProjectEntry): Promise<void> => {
+    pendingRead.current?.abort();
+    const request = new AbortController();
+    pendingRead.current = request;
+    setReading(true);
     setBusyRoot(entry.projectRoot);
+    const finish = () => {
+      if (pendingRead.current === request) {
+        pendingRead.current = null;
+        setReading(false);
+      }
+    };
     try {
-      const result = await onOpenProject(entry.projectRoot, entry.projectId);
+      const result = await onOpenProject(entry.projectRoot, entry.projectId, { signal: request.signal, finish });
+      if (request.signal.aborted) return;
       if (result.status === 'opened') {
         setStatus(`已打开“${entry.projectName}”。`);
       } else if (result.status === 'blocked') {
@@ -118,9 +134,12 @@ export function RecentProjectsPanel({
         setStatus(`已取消打开“${entry.projectName}”。`);
       }
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '打开项目失败。');
+      if (!request.signal.aborted) setStatus(error instanceof Error ? error.message : '打开项目失败。');
     } finally {
-      setBusyRoot(null);
+      if (!request.signal.aborted) {
+        finish();
+        setBusyRoot(null);
+      }
     }
   };
 
@@ -299,11 +318,23 @@ export function RecentProjectsPanel({
                     <button
                       className="task4-hit-target recent-project-action-primary"
                       data-task4-core="recent-open"
-                      disabled={busyRoot !== null}
-                      onClick={() => void openProject(entry)}
+                      disabled={busyRoot !== null && !reading}
+                      onClick={() => {
+                        if (busyRoot === null) void openProject(entry);
+                        else if (pendingRead.current) {
+                          pendingRead.current.abort();
+                          pendingRead.current = null;
+                          if (entry.projectRoot !== busyRoot) void openProject(entry);
+                          else {
+                            setReading(false);
+                            setBusyRoot(null);
+                            setStatus(`已取消打开“${entry.projectName}”。`);
+                          }
+                        }
+                      }}
                       type="button"
                     >
-                      {entry.status === 'invalid' ? '查找恢复稿' : '打开'}
+                      {reading && busyRoot === entry.projectRoot ? '取消打开' : entry.status === 'invalid' ? '查找恢复稿' : '打开'}
                     </button>
                   ) : (
                     <button

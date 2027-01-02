@@ -53,8 +53,16 @@ export async function openForEditor(projectRoot: string) {
   return response;
 }
 
-export async function openRecentForEditor(projectRoot: string, expectedProjectId: string, mode?: 'read-only') {
-  const response = await window.pandaStage.recentProjects.open({ projectRoot, expectedProjectId, ...(mode && { mode }) });
+export async function openRecentForEditor(projectRoot: string, expectedProjectId: string, mode?: 'read-only', signal?: AbortSignal) {
+  const read = signal ? { id: crypto.randomUUID() } : undefined;
+  const cancel = () => {
+    if (read) void window.pandaStage.recentProjects.open({ projectRoot, expectedProjectId,
+      read: { ...read, cancel: true } }).catch(() => undefined);
+  };
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const response = await window.pandaStage.recentProjects.open({ projectRoot, expectedProjectId,
+    ...(mode && { mode }), ...(read && { read }) }).finally(() => signal?.removeEventListener('abort', cancel));
   if (!mode && response.ok && response.document.openToken) parsedOpens.set(response.document.project, response.document.projectRoot);
   return response;
 }

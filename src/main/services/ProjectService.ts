@@ -980,15 +980,17 @@ export class ProjectService {
     return { project: last.project, check };
   }
 
-  async open(rawProjectRoot: string): Promise<ProjectDocument> {
+  async open(rawProjectRoot: string, checkRead?: () => void): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     const version = await this.fileSystem.projectFileVersion(projectRoot);
     const journal = this.borrowTrackedProjectForSave ? await this.fileSystem.projectJournal(projectRoot) : undefined;
     let disk: SavedFile | undefined;
     const document = await this.openReadOnly(rawProjectRoot, undefined, false, serialized => { disk = { serialized, journal }; });
+    checkRead?.();
     this.onTrialOpen?.(document.projectRoot, document.upgradeSourceVersion);
     if (!document.upgradeSourceVersion || !this.onTrialOpen)
       await this.onProjectOpened?.(document.projectRoot, document.project);
+    checkRead?.();
     if (disk && version && this.fileSystem.matchesProjectVersion(document.projectRoot, version)) {
       this.lastTrackedWrite = { disk, root: document.projectRoot, version, project: document.project };
     }

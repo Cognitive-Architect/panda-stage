@@ -60,6 +60,7 @@ export function registerRecentProjectsIpcHandlers(
   dependencies: RecentProjectsIpcHandlerDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  let pendingRead: { id: string } | undefined;
 
   ipc.handle(
     recentProjectsInvoke.list,
@@ -93,14 +94,25 @@ export function registerRecentProjectsIpcHandlers(
         recentProjectsInvoke.open.channel,
       );
       const request = recentProjectsInvoke.open.request.parse(rawRequest);
+      const ticket = request.read;
+      const check = () => {
+        if (ticket && ticket !== pendingRead) throw new Error('已取消打开工程。');
+      };
       try {
+        if (ticket?.cancel) {
+          if (pendingRead?.id === ticket.id) pendingRead = undefined;
+          throw new Error('已取消打开工程。');
+        }
+        if (!request.mode) pendingRead = ticket;
         // A saved-scene lookup must not run recovery hooks or record a recent
         // open before its exact persisted model has been approved by the caller.
         const document = request.mode === 'verify-copy'
           ? await dependencies.projectService.openProtectedCopy(request.projectRoot, request.expectedProjectId)
           : request.mode === 'read-only'
             ? await dependencies.projectService.openReadOnly(request.projectRoot)
-            : await dependencies.projectService.open(request.projectRoot);
+            : ticket ? await dependencies.projectService.open(request.projectRoot, check)
+              : await dependencies.projectService.open(request.projectRoot);
+        check();
         if (document.project.id !== request.expectedProjectId) {
           throw new RecentProjectsServiceError(
             'RECENT_PROJECT_MISMATCH',
@@ -115,6 +127,7 @@ export function registerRecentProjectsIpcHandlers(
             await dependencies.recentProjectsService.record(document);
           }
         }
+        check();
         const offered = request.mode ? undefined : dependencies.projectService.offerOpened?.(document);
         if (offered && offered !== document && offered.openToken) return { ok: true, document: offered } satisfies RecentProjectsOpenResponse;
         return recentProjectsInvoke.open.response.parse({ ok: true, document } satisfies RecentProjectsOpenResponse);
@@ -123,6 +136,8 @@ export function registerRecentProjectsIpcHandlers(
           ok: false,
           error: errorResponse(error, request.projectRoot),
         } satisfies RecentProjectsOpenResponse);
+      } finally {
+        if (pendingRead === ticket) pendingRead = undefined;
       }
     },
   );

@@ -157,6 +157,23 @@ it('lets an invalid recent card request recovery with its remembered identity', 
   await mount(onOpen, async () => ({ ok: true, entries: [entry] }));
   expect(openButton()?.textContent).toBe('查找恢复稿');
   await act(async () => openButton().click());
-  expect(onOpen).toHaveBeenCalledWith(entry.projectRoot, entry.projectId);
+  expect(onOpen).toHaveBeenCalledWith(entry.projectRoot, entry.projectId, expect.objectContaining({ signal: expect.anything() }));
   expect(statusText()).toBe('已取消打开“Episode”。');
+});
+
+it('cancels a slow read and ignores its late result after retry', async () => {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const onOpen = vi.fn().mockImplementationOnce(async () => {
+    await waiting;
+    return { status: 'blocked', message: 'stale' };
+  }).mockResolvedValue({ status: 'opened' });
+  await mount(onOpen);
+  await act(async () => openButton().click());
+  expect(openButton().textContent).toBe('取消打开');
+  await act(async () => openButton().click());
+  expect(onOpen.mock.calls[0]![2].signal.aborted).toBe(true);
+  await act(async () => openButton().click());
+  await act(async () => release());
+  expect(statusText()).toBe('已打开“Episode”。');
 });

@@ -55,6 +55,7 @@ export const RecentProjectsOpenRequestSchema = z
     projectRoot: FileSystemPathSchema,
     expectedProjectId: z.uuid(),
     mode: z.enum(['read-only', 'verify-copy']).optional(),
+    read: z.strictObject({ id: z.uuid(), cancel: z.literal(true).optional() }).optional(),
   })
   .strict();
 

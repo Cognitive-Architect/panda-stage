@@ -292,3 +292,33 @@ describe('recent projects IPC handlers', () => {
     expect(selectProjectDirectory).not.toHaveBeenCalled();
   });
 });
+
+it('cannot replace the newer opened token when an abandoned volume answers late', async () => {
+  const dependencies = services();
+  const hook = vi.fn();
+  const service = new ProjectService({ onProjectOpened: hook });
+  const fs = Reflect.get(service, 'fileSystem');
+  vi.spyOn(fs, 'projectFileVersion').mockResolvedValue('version');
+  vi.spyOn(fs, 'matchesProjectVersion').mockReturnValue(true);
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  vi.spyOn(service, 'openReadOnly').mockImplementation(async (root, _bytes, _upgrade, capture) => {
+    if (root === oldRoot) await wait;
+    capture?.(JSON.stringify(project));
+    return { ...document, projectRoot: root };
+  });
+  const remove = registerRecentProjectsIpcHandlers({
+    ...dependencies, projectService: service, getMainWindow: () => mainWindow(), selectProjectDirectory: vi.fn(),
+  });
+  const open = electronMocks.handlers.get(IPC_CHANNELS.RECENT_PROJECTS_OPEN)!;
+  const first = open(event(), { projectRoot: oldRoot, expectedProjectId: project.id, read: { id: crypto.randomUUID() } });
+  const second = await open(event(), { projectRoot: movedRoot, expectedProjectId: project.id,
+    read: { id: crypto.randomUUID() } }) as { document: { openToken: string } };
+  release();
+  await expect(first).resolves.toMatchObject({ ok: false });
+  expect(hook).toHaveBeenCalledTimes(1);
+  expect(dependencies.recentProjectsService.record).toHaveBeenCalledTimes(1);
+  expect(service.claimOpened({ openToken: second.document.openToken, projectRoot: movedRoot,
+    projectId: project.id, openInstanceId: 1 }).project).toBe(project);
+  remove();
+});

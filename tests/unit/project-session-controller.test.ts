@@ -809,3 +809,23 @@ it('hands a parsed private browser response to the store once without trusting d
     vi.unstubAllGlobals();
   }
 });
+
+it('abandons a slow recent read before tracking and keeps the replacement owner', async () => {
+  const harness = createHarness();
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  harness.openRecent.mockImplementationOnce(async () => {
+    await waiting;
+    return { ok: true, document: { projectRoot: PROJECT_B_ROOT, project: PROJECT_B } };
+  });
+  const request = new AbortController();
+  const read = harness.controller.switchRecentProject(PROJECT_B_ROOT, PROJECT_B.id, undefined,
+    { signal: request.signal, finish: vi.fn() });
+  request.abort();
+  await expect(read).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+  await harness.controller.switchProject(PROJECT_A_ROOT);
+  finish();
+  await waiting;
+  expect(harness.controller.getSnapshot().trackedProjectRoot).toBe(PROJECT_A_ROOT);
+  expect(harness.store.getSnapshot()?.project.id).toBe(PROJECT_A.id);
+});

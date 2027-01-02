@@ -71,6 +71,7 @@ import {
   ProjectSessionSwitchError,
   TrialSwitchRequired,
   type AutomationProjectSwitchGuard,
+  type RecentRead,
   type ProjectSessionApi,
   type ProjectSessionSnapshot,
 } from '../features/recovery/ProjectSessionController';
@@ -357,6 +358,7 @@ interface SessionController {
     projectRoot: string,
     expectedProjectId: string,
     automation?: AutomationProjectSwitchGuard,
+    read?: RecentRead,
   ): Promise<ProjectSessionSnapshot>;
   closeProject(check?: () => void): Promise<ProjectSessionSnapshot>;
   redetectRecovery?(): Promise<RecoveryDetectResponse>;
@@ -608,12 +610,14 @@ export class EditorShellSession {
     projectRoot: string,
     expectedProjectId: string,
     automation?: AutomationProjectSwitchGuard,
+    read?: RecentRead,
   ): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
     const snapshot = await this.runControllerTransition(() =>
-      automation ? this.controller.switchRecentProject(projectRoot, expectedProjectId, automation)
+      read ? this.controller.switchRecentProject(projectRoot, expectedProjectId, automation, read)
+        : automation ? this.controller.switchRecentProject(projectRoot, expectedProjectId, automation)
         : this.controller.switchRecentProject(projectRoot, expectedProjectId),
     );
     const opened = this.store.getSnapshot();
@@ -2500,6 +2504,7 @@ export function EditorShell(): React.JSX.Element {
     projectRoot: string,
     expectedProjectId: string,
     readOnlyGuard?: AutomationProjectSwitchGuard,
+    read?: RecentRead,
   ): Promise<RecentProjectOpenResult> => {
     if (blockSessionChangeDuringExport()) {
       return {
@@ -2514,6 +2519,7 @@ export function EditorShell(): React.JSX.Element {
         projectRoot,
         expectedProjectId,
         readOnlyGuard,
+        read,
       );
       const openedInstanceId = editorProjectStore.getProjectInstanceId();
       const opened = editorProjectStore.getSnapshot();
@@ -4650,7 +4656,7 @@ export function EditorShell(): React.JSX.Element {
           currentProject={projectSnapshot}
           newProjectDialogOpen={newProjectDialogOpen}
           onOpenProjectFromChooser={openProjectFromChooser}
-          onOpenRecentProject={switchToRecentProject}
+          onOpenRecentProject={(root, id, read) => switchToRecentProject(root, id, undefined, read)}
           onRequestNewProject={() => requestNewProject(document.activeElement instanceof HTMLButtonElement ? document.activeElement : null)}
           onCreateFromTemplate={requestCreateFromTemplate}
           onRequestSaveTemplate={requestSaveTemplate}
