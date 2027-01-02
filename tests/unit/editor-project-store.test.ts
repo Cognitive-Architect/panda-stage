@@ -215,6 +215,26 @@ describe('EditorProjectStore', () => {
     ).toThrow('identity mismatch');
   });
 
+  it('checks a single new PNG locally and falls back for damaged or conflicting input', () => {
+    const store = new EditorProjectStore();
+    const project = migrateProject(exampleProject);
+    store.open('D:/project.pandastage', project);
+    const image = { id: crypto.randomUUID(), kind: 'image' as const, name: 'New', relativePath: 'assets/extra.png',
+      mimeType: 'image/png', width: 16, height: 12, sha256: 'd'.repeat(64), usage: 'uncategorized' as const, keywords: [] };
+    const saved = { ...project, assets: [...project.assets, image] };
+    expect(() => store.applyAssetImport({ ...saved, name: '' }, [image], 0, 1)).toThrow();
+    expect(() => store.applyAssetImport({ ...saved, assets: [...project.assets, { ...image, width: -1 }] },
+      [image], 0, 1)).toThrow();
+    const runs = vi.spyOn(ProjectSchema._zod, 'run');
+    try {
+      expect(store.applyAssetImport(structuredClone(saved), [image], 0, 1)).toBe('current');
+      expect(runs).not.toHaveBeenCalled();
+      const duplicate = { ...image, relativePath: 'assets/duplicate.png' };
+      expect(() => store.applyAssetImport({ ...saved, assets: [...saved.assets, duplicate] }, [duplicate], 1, 2)).toThrow();
+      expect(runs).toHaveBeenCalled();
+    } finally { runs.mockRestore(); }
+  });
+
   it('commits an asset import at the matching base revision', () => {
     const store = new EditorProjectStore();
     const project = migrateProject(exampleProject);

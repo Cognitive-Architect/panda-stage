@@ -5,6 +5,7 @@ import {
 } from 'electron';
 import {
   AssetImportDroppedRequestSchema,
+  AssetImportProjectRequestSchema,
   type AssetImportCandidate,
   type AssetImportResponse,
 } from '../../shared/asset-import-api';
@@ -28,6 +29,15 @@ export interface AssetImportIpcHandlerDependencies {
   selectAssetCandidates: (
     window: BrowserWindow,
   ) => Promise<AssetImportCandidate[] | null>;
+}
+
+const pickerHeader = AssetImportProjectRequestSchema.omit({ project: true });
+function parsePickerRequest(service: AssetImportService, raw: unknown) {
+  if (!raw || typeof raw !== 'object' || !('project' in raw)) return AssetImportProjectRequestSchema.parse(raw);
+  const { project, ...rest } = raw;
+  const header = pickerHeader.parse(rest);
+  const confirmed = service.confirmedImportBase?.(header.projectRoot, header.baseRevision, project);
+  return { ...header, project: confirmed ?? AssetImportProjectRequestSchema.shape.project.parse(project) };
 }
 
 const importedHeader = assetsInvoke.importDropped.response.options[0].omit({ project: true });
@@ -186,7 +196,7 @@ export function registerAssetImportIpcHandlers(
         assetsInvoke.choose.channel,
       );
       const projectRequest =
-        assetsInvoke.choose.request.parse(rawRequest);
+        parsePickerRequest(dependencies.assetImportService, rawRequest);
       const candidates = await dependencies.selectAssetCandidates(window);
       if (!candidates || candidates.length === 0) {
         return assetsInvoke.choose.response.parse({

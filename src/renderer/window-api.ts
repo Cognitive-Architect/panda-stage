@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { isCurrentEditorProject } from '../domain/editor-project-edit';
 import { sameSerializedValue } from '../shared/json-value-equality';
 import { ProjectDocumentSchema } from '../shared/project-api';
-import { ProjectSchema, type Project } from '../domain/models/project';
+import { ProjectSchema, tryParseImageAppend, type Project } from '../domain/models/project';
 import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {
@@ -52,15 +52,16 @@ import { bindWindowContracts } from './window-contracts';
 
 export function createWindowAPI(port: WindowPort): PandaStageBridge {
   const { invokeContract, subscribeStrict, subscribeValidated } = bindWindowContracts(port);
-  // A live immutable editor snapshot is the only local witness. A stale
-  // object, a different payload or a first open still runs the full schema.
-  // Do not share mutable project objects between separate open instances.
-  let lastOpen: WeakRef<Project> | undefined;
+  // Preserve only the last validated payload, never the editor's mutable graph
+  // or its authority. A fresh envelope (including its token) is always parsed.
+  let lastOpen: Project | undefined;
+  function rememberOpen(project: Project) {
+    lastOpen = structuredClone(project);
+  }
   const openedDocument = ProjectDocumentSchema.extend({
     project: z.union([z.custom<Project>(value => {
-      const prior = lastOpen?.deref();
-      return !!prior && isCurrentEditorProject(prior) && sameSerializedValue(prior, value);
-    }).transform(() => structuredClone(lastOpen!.deref()!)), ProjectSchema]),
+      return !!lastOpen && sameSerializedValue(lastOpen, value);
+    }).transform(() => structuredClone(lastOpen!)), ProjectSchema]),
   });
   const openProject = invokeContract({ ...projectInvoke.open, response: z.discriminatedUnion('ok', [
     projectInvoke.open.response.options[0].extend({ value: openedDocument }), projectInvoke.open.response.options[1],
@@ -135,7 +136,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       seriesProduction: invokeContract(projectInvoke.seriesProduction),
       open: async request => {
         const result = await openProject(request);
-        if (result.ok && result.value.openToken) lastOpen = new WeakRef(result.value.project);
+        if (result.ok && result.value.openToken) rememberOpen(result.value.project);
         return result;
       },
       save: invokeContract(projectInvoke.save),
@@ -157,7 +158,17 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
       compareGenesisScript: invokeContract(assetsInvoke.compareGenesisScript),
       commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),
-      choose: invokeContract({ ...assetsInvoke.choose, request: pickerRequest }),
+      choose: async (request: AssetImportProjectRequest) => {
+        const input = pickerRequest.parse(request);
+        const contract = assetsInvoke.choose;
+        const raw = await port.calls[contract.channel](input);
+        if (isCurrentEditorProject(input.project) && raw && typeof raw === 'object' && 'project' in raw) {
+          const { project, ...rest } = raw;
+          const appended = tryParseImageAppend(input.project, project);
+          if (appended) return { ...contract.response.options[0].omit({ project: true }).parse(rest), project: appended };
+        }
+        return contract.response.parse(raw);
+      },
       /**
        * The only method that accepts `File` objects: the trusted preload turns
        * them into paths, so a renderer can never submit an arbitrary local path
@@ -207,7 +218,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       list: (request = {}) => invokeContract(recentProjectsInvoke.list)(request),
       open: async request => {
         const result = await openRecent(request);
-        if (result.ok && result.document.openToken) lastOpen = new WeakRef(result.document.project);
+        if (result.ok && result.document.openToken) rememberOpen(result.document.project);
         return result;
       },
       remove: invokeContract(recentProjectsInvoke.remove),

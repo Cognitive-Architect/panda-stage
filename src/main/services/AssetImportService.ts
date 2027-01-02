@@ -223,6 +223,12 @@ export class AssetImportService {
         sameSerializedValue(current.project, result.project)) return current.project;
   }
 
+  confirmedImportBase(root: string, revision: number, raw: unknown): Project | undefined {
+    if (!this.trustedSnapshots) return;
+    const current = this.getCurrentProjectSnapshot(root);
+    if (current && current.revision === revision && sameSerializedValue(current.project, raw)) return current.project;
+  }
+
   async importCandidates(
     rawRequest: AssetImportDroppedRequest,
     completion?: AssetImportCompletion,

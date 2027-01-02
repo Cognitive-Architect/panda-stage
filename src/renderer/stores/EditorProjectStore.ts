@@ -1,3 +1,4 @@
+import { tryParseImageAppend } from '../../domain/models/project';
 import { consumeParsedOpen } from '../window-contracts';
 import { bindEditorSnapshot } from '../../domain/editor-project-edit';
 import { sameSerializedValue } from '../../shared/json-value-equality';
@@ -627,7 +628,7 @@ export class EditorProjectStore {
     savedRevision: number,
   ): SaveAcknowledgement {
     const current = this.requireSnapshot();
-    const savedProject = ProjectSchema.parse(rawSavedProject);
+    const savedProject = tryParseImageAppend(current.project, rawSavedProject) ?? ProjectSchema.parse(rawSavedProject);
     this.assertSameProject(current.project, savedProject);
     if (
       !Number.isInteger(baseRevision) ||

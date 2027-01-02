@@ -1,3 +1,4 @@
+import { tryParseImageAppend } from '../../domain/models/project';
 import { OwnedDirectoryChangedError, OwnedTreeLedger, pinOwnedDirectory } from './owned-directory';
 import { summarizeArsenalNoteTransfer } from '../../domain/services/ArsenalNotes';
 import { localTransitionReceipts } from '../../domain/models/editorialSequence';
@@ -1180,7 +1181,8 @@ export class ProjectService {
     if (!knownBase && this.lastTrackedWrite?.project === base.project) base.disk = this.lastTrackedWrite.disk;
     let project: Project;
     try {
-      project = ProjectSchema.parse(rawProject);
+      const previous = !enforceAuthoritativeSnapshot && knownBase?.owner?.project;
+      project = (previous && tryParseImageAppend(previous, rawProject)) || ProjectSchema.parse(rawProject);
     } catch (error) {
       throw this.mapError('save', projectRoot, error);
     }

@@ -1,3 +1,4 @@
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import { StoryboardExceptionSchema } from './shotStoryboard';
 import { shareValidatedShot } from '../validated-shot-sharing';
 import { GraphicWorkshopReceiptSchema, WorkshopBatchSchema } from './graphicWorkshop';
@@ -187,6 +188,26 @@ const ProjectShotEditReferences = z.custom<Project>().superRefine((project, cont
 });
 
 const projectFields = Object.keys(ProjectDataSchema.shape) as (keyof Project)[];
+
+/** A fresh standalone image cannot change an existing reference. Rebuild from
+ * the validated base, accepting only new image data and the save timestamp. */
+export function tryParseImageAppend(previous: Project, value: unknown): Project | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const proposed = value as Project;
+  if (!Array.isArray(proposed.assets) || proposed.assets.length !== previous.assets.length + 1 ||
+      Object.keys(proposed).some(key => !Object.hasOwn(ProjectDataSchema.shape, key)) ||
+      projectFields.some(key => key !== 'assets' && key !== 'updatedAt' &&
+        !sameSerializedValue(previous[key], proposed[key])) ||
+      !previous.assets.every((asset, i) => sameSerializedValue(asset, proposed.assets[i]))) return null;
+  const tail = AssetSchema.safeParse(proposed.assets.at(-1));
+  const time = ProjectDataSchema.shape.updatedAt.safeParse(proposed.updatedAt);
+  if (!tail.success || !time.success) return null;
+  const image = tail.data;
+  if (image.kind !== 'image' || image.mimeType !== 'image/png' || !image.sha256 ||
+      image.derivedSource || image.flaGraphicFrame || image.flaSnapshot || image.videoExtract ||
+      previous.assets.some(asset => asset.id === image.id || asset.relativePath === image.relativePath)) return null;
+  return { ...previous, assets: [...previous.assets, image], updatedAt: time.data };
+}
 
 /** A tail edit preserves the exact immutable prefix of its acknowledged base. */
 export function isSingleShotAppend(before: Project['shots'], after: Project['shots']): boolean {

@@ -339,11 +339,17 @@ it('rechecks a changed or malformed reply and carries a fresh token on an unchan
     const current = store.getSnapshot()!.project;
     const token = crypto.randomUUID();
     preloadMocks.invoke.mockResolvedValueOnce({ ok: true, document: { ...doc, project: structuredClone(current), openToken: token } });
+    store.clear();
+    const runs = vi.spyOn(ProjectSchema._zod, 'run');
     const second = await api.recentProjects.open({ projectRoot, expectedProjectId: current.id });
     if (!second.ok) throw Error();
+    expect(runs).not.toHaveBeenCalled();
+    runs.mockRestore();
     expect(second.document.openToken).toBe(token);
     expect(second.document.project).not.toBe(current);
     expect(second.document.project).toEqual(current);
+    current.name = 'mutated after close';
+    expect(second.document.project.name).not.toBe(current.name);
     preloadMocks.invoke.mockResolvedValueOnce({ ok: true, value: { ...doc, project: { ...current, shots: 'invalid' } } });
     await expect(api.project.open({ projectRoot })).rejects.toThrow();
     preloadMocks.invoke.mockResolvedValueOnce({ ok: true, value: { ...doc, project: current, openToken: 'invalid' } });
