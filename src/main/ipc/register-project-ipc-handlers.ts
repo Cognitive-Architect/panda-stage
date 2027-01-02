@@ -314,7 +314,9 @@ export function registerProjectIpcHandlers(
         );
         dependencies.onProjectContextChanged?.();
         await recordProjectAccess(dependencies, value);
-        return projectInvoke.open.response.parse({ ok: true, value: dependencies.projectService.offerOpened?.(value) ?? value });
+        const offered = dependencies.projectService.offerOpened?.(value);
+        if (offered && offered !== value && offered.openToken) return { ok: true, value: offered } satisfies ProjectOperationResponse;
+        return projectInvoke.open.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.projectRoot, 'OPEN_FAILED');
       }

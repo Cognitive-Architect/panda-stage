@@ -30,6 +30,7 @@ import {
   type PortableCreativeKnowledge,
   projectNameIssue,
   type ProjectCreateMetadata,
+  ProjectDocumentSchema,
   type ProjectDocument,
   type SavedPerformanceIssue,
   type ProjectErrorCode,
@@ -85,6 +86,8 @@ function portableCreativeKnowledge(sealed: Project, current: Project): PortableC
     secondPhysicalMachine: 'not-verified',
   };
 }
+
+const OpenedHeader = ProjectDocumentSchema.omit({ project: true });
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
@@ -896,7 +899,10 @@ export class ProjectService {
     const last = this.lastTrackedWrite;
     if (!last || last.project !== document.project || last.root !== document.projectRoot) return document;
     last.openToken = randomUUID();
-    return { ...document, openToken: last.openToken };
+    // The migrated project is exactly the one held for the one-shot handoff.
+    // Revalidate only the envelope assembled by Main (including recents).
+    const { project, ...header } = document;
+    return { ...OpenedHeader.parse({ ...header, openToken: last.openToken }), project };
   }
 
   claimOpened(request: import('../../shared/recovery-api').OpenedTrackRequest) {

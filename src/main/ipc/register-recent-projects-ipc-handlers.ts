@@ -113,10 +113,9 @@ export function registerRecentProjectsIpcHandlers(
             await dependencies.recentProjectsService.record(document);
           }
         }
-        return recentProjectsInvoke.open.response.parse({
-          ok: true,
-          document: request.mode === 'read-only' ? document : dependencies.projectService.offerOpened?.(document) ?? document,
-        } satisfies RecentProjectsOpenResponse);
+        const offered = request.mode === 'read-only' ? undefined : dependencies.projectService.offerOpened?.(document);
+        if (offered && offered !== document && offered.openToken) return { ok: true, document: offered } satisfies RecentProjectsOpenResponse;
+        return recentProjectsInvoke.open.response.parse({ ok: true, document } satisfies RecentProjectsOpenResponse);
       } catch (error) {
         return recentProjectsInvoke.open.response.parse({
           ok: false,

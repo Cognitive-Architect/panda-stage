@@ -476,7 +476,12 @@ it('opens, registers and detects recovery from one formal read and rejects a rep
     expect(opened.initialAck).toMatchObject({ openInstanceId: store.getProjectInstanceId() });
     expect(autosaveService.getProjectSnapshotIdentity(root)).toMatchObject({ revision: 0, openInstanceId: store.getProjectInstanceId() });
     await session.closeProject();
-    const before = projectService.offerOpened(await projectService.open(root));
+    const original = await projectService.open(root);
+    expect(() => projectService.offerOpened({ ...original, projectFilePath: '' })).toThrow();
+    const before = projectService.offerOpened(original);
+    expect(before.project).toBe(original.project);
+    const clone = { ...original, project: structuredClone(original.project) };
+    expect(projectService.offerOpened(clone).openToken).toBeUndefined();
     await writeFile(before.projectFilePath, JSON.stringify({ ...before.project, name: 'External edit' }));
     expect(await track(event(), { projectRoot: root, openInstanceId: 2, projectId: before.project.id, openToken: before.openToken })).toMatchObject({ ok: false });
     expect(autosaveService.getProjectSnapshotIdentity(root)).toBeNull();
