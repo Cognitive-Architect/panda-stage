@@ -481,8 +481,10 @@ export class RecoveryFileSystemService {
         state.birthtimeNs === synced.birthtimeNs && state.mode === synced.mode;
       if (synced) {
         const before = await lstat(temporaryPath, { bigint: true });
-        if (!matchesSynced(before) || before.nlink !== 1n || before.ctimeNs !== synced.ctimeNs)
+        if (!matchesSynced(before) || before.nlink !== 1n || before.ctimeNs !== synced.ctimeNs) {
+          temporaryFileExists = false; // The path no longer belongs to this transaction.
           throw new Error('Recovery temporary file changed before publication.');
+        }
       }
       if (exclusiveTarget) {
         // An incremental receipt must not replace a racing writer's artifact.

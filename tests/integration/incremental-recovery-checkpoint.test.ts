@@ -27,14 +27,17 @@ describe('incremental session recovery', () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'panda-sync-swap-'));
     roots.push(root);
     await writeFile(path.join(root, 'project.json'), '{}');
+    let replaced = '';
     const files = new RecoveryFileSystemService({ afterTemporarySync: async ({temporaryPath}) => {
       const swap = path.join(root, 'swap');
       await writeFile(swap, 'other');
       await rename(swap, temporaryPath);
+      replaced = temporaryPath;
     } });
     const digest = createHash('sha256').update('first').digest('hex');
     await expect(files.writeRecoveryAtomically(root, 'candidate.json', 'first', false,
       { checkpointSha256: digest })).rejects.toThrow('changed before publication');
+    expect(await readFile(replaced, 'utf8')).toBe('other');
   });
   it('publishes only a small Shot receipt, reopens independently, and never overwrites formal work', async () => {
     const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-recovery-checkpoint-'));
