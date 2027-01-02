@@ -27,7 +27,7 @@ import {
   buildStageRenderModel,
   type StageAssetUrlMap,
 } from '../shared/stage/render-model';
-import { canDirectPaintModel } from '../renderer/stage/direct-painter/canDirectPaint';
+import { canDirectPaintModel, resolveDirectMasks } from '../renderer/stage/direct-painter/canDirectPaint';
 import { DirectStagePainter } from '../renderer/stage/direct-painter/DirectStagePainter';
 import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
 
@@ -139,7 +139,7 @@ export class DirectFormalSession {
     if (!shot || position.transition) return null;
 
     const shotInfo = this.getShotCache(shot);
-    if (shotInfo.hasMaskTargets) return null;
+    if (shotInfo.hasMaskTargets && request.outputLayerId) return null;
 
     const sampleTimeMs = frame.shotLocalTimeMs ?? position.shotLocalTimeMs;
     const { evaluatedShot } = evaluateFormalExportFrame(
@@ -185,6 +185,7 @@ export class DirectFormalSession {
     );
 
     const directOutput = request.renderSettings && computeDirectViewport(model.width, model.height, request.renderSettings);
+    if (shotInfo.hasMaskTargets) resolveDirectMasks(model, camera, project.assets);
     const check = canDirectPaintModel(model, {
       hasTransition: Boolean(position.transition),
       hasCoverageMasks: shotInfo.hasMaskTargets,

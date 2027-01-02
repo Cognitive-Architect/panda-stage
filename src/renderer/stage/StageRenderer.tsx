@@ -1057,6 +1057,8 @@ export function StageRenderer({
     return undefined;
   }, [displayCaption, displayCaptionStyle, outputCaptions]);
   const { paint, failed } = useInteractivePaint(`${project.id}:${displayModel?.shotId}`);
+  const directModel = useMemo(() => displayModel && coverageMaskClips.clips.size
+    ? { ...displayModel, coverageClips: coverageMaskClips.clips } : displayModel, [displayModel, coverageMaskClips]);
   const useDirectCanvas = Boolean(
     preferDirectCanvas &&
       !degraded && !failed &&
@@ -1066,10 +1068,10 @@ export function StageRenderer({
       !dirtyRectScope &&
       !layerEffectPreview &&
       !displayOverlay?.length &&
-      displayModel &&
-      coverageMaskClips.clips.size === 0 &&
-      canDirectPaintModel(displayModel, {
-        hasCoverageMasks: false,
+      directModel &&
+      !coverageMaskClips.unresolvedMaskLayerIds.size &&
+      canDirectPaintModel(directModel, {
+        hasCoverageMasks: Boolean(coverageMaskClips.clips.size),
         hasOcclusionSplits,
         hasExplicitBackground: Boolean(directOutput?.fill),
       }).supported,
@@ -1087,7 +1089,7 @@ export function StageRenderer({
       return;
     }
     const canvas = directCanvasRef.current;
-    if (!canvas || !displayModel || (!displayReady && !committedFrame)) return;
+    if (!canvas || !displayModel || !directModel || (!displayReady && !committedFrame)) return;
     const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter(true));
     const borrowed = borrowedImagesRef.current;
     const scopeKey = `${project.id}:${displayModel.shotId}`;
@@ -1127,7 +1129,7 @@ export function StageRenderer({
         ? Math.min(baseRatio, Math.max(0.25, displayScale * deviceRatio))
         : baseRatio;
     const paintStartedAt = previewDiagnosticNow();
-    paint(painter, canvas, displayModel, {
+    paint(painter, canvas, directModel, {
       camera: displayCamera ?? null,
       solidClear,
       directOutput: directOutput ?? null,
@@ -1145,6 +1147,7 @@ export function StageRenderer({
     assetUrls,
     captionArea,
     directCaptions,
+    directModel,
     directOutput,
     displayCamera,
     displayModel,

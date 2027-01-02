@@ -102,6 +102,8 @@ export interface StageRenderLayer extends EvaluatedLayer {
 }
 
 export interface StageRenderModel {
+  /** Resolved in camera space for this exact frame; mask layers themselves are not painted. */
+  coverageClips?: import('../../domain/selectors/coverageMaskGeometry').CoverageMaskClipMap['clips'];
   width: number;
   height: number;
   shotId: string;

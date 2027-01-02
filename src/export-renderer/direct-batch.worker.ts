@@ -37,7 +37,7 @@ import {
   type StageAssetUrlMap,
   type StageRenderModel,
 } from '../shared/stage/render-model';
-import { canDirectPaintModel } from '../renderer/stage/direct-painter/canDirectPaint';
+import { canDirectPaintModel, resolveDirectMasks } from '../renderer/stage/direct-painter/canDirectPaint';
 import { DirectStagePainter } from '../renderer/stage/direct-painter/DirectStagePainter';
 import { buildDirectFrameSignature } from '../renderer/stage/direct-painter/frameSignature';
 import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
@@ -687,6 +687,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         occlusionSplit &&
         (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
       );
+      if (derived.hasMaskTargets) resolveDirectMasks(model, camera, project.assets);
       const check = canDirectPaintModel(model, {
         hasCoverageMasks: derived.hasMaskTargets,
         hasOcclusionSplits,
@@ -899,6 +900,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         occlusionSplit &&
         (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
       );
+      if (derived.hasMaskTargets) resolveDirectMasks(model, camera, project.assets);
       const check = canDirectPaintModel(model, {
         hasCoverageMasks: derived.hasMaskTargets,
         hasOcclusionSplits,

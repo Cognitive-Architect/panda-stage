@@ -4,6 +4,7 @@ import {
   buildLocalEffectsCacheKey,
   type DirectPaintModelCheck,
 } from '../../src/renderer/stage/direct-painter/canDirectPaint';
+import { buildDirectFrameSignature } from '../../src/renderer/stage/direct-painter/frameSignature';
 import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
@@ -53,6 +54,32 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
       settings: { kind: 'shadow', x: 4, y: 4, radius: 6, color: '#000000', opacity: 0.5 },
     } as never];
     expect(canDirectPaintModel(withStack).supported).toBe(false);
+  });
+
+  it('clips the target before applying its transform and invalidates a moving mask', () => {
+    const { model } = buildSampleModel();
+    const layer = model.layers[1]!;
+    const painter = new DirectStagePainter();
+    const clip = vi.fn();
+    const noop = () => {};
+    const ctx = { save: noop, restore: noop, clearRect: noop, drawImage: noop, setTransform: noop,
+      rotate: noop, translate: noop, transform: noop, scale: noop, clip };
+    vi.stubGlobal('Path2D', class { constructor(public path: string) {} });
+    try {
+      const target = { getContext: () => ctx } as unknown as HTMLCanvasElement;
+      const frame = (d: string) => ({ ...model, layers: [layer], coverageClips: new Map([[layer.id,
+        { maskLayerId: 'mask', fillRule: 'evenodd' as const, paths: [{ d }], empty: !d, issues: [] }]]) });
+      const visible = frame('M0 0L10 0L0 10Z');
+      const hidden = frame('');
+      expect(canDirectPaintModel(visible, { hasCoverageMasks: true }).supported).toBe(true);
+      expect(buildDirectFrameSignature(visible, null, [])).not.toBe(buildDirectFrameSignature(hidden, null, []));
+      painter.paintFrame(target, visible);
+      painter.paintFrame(target, hidden);
+      expect(clip.mock.calls).toEqual([[{ path: 'M0 0L10 0L0 10Z' }, 'evenodd'], [{ path: '' }, 'evenodd']]);
+    } finally {
+      painter.dispose();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('decouples local visual-effect cache keys from outer transform, opacity, and camera motion', () => {

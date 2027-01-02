@@ -1,8 +1,23 @@
-import type { EvaluatedPinWarpMesh } from '../../../domain';
+import { buildCoverageMaskClips } from '../../../domain/selectors/coverageMaskGeometry';
+import type { CameraView, EvaluatedPinWarpMesh } from '../../../domain';
 import { buildFlaGraphicSignature } from '../../../shared/stage/fla-graphic-signature';
 import type { StageRenderLayer, StageRenderModel } from '../../../shared/stage/render-model';
 
 export { buildFlaGraphicSignature };
+
+/** Use the very same evaluated coverage and image dimensions as StageRenderer. */
+export function resolveDirectMasks(model: StageRenderModel, camera: CameraView | undefined,
+  assets: readonly { id: string; kind: string; width?: number; height?: number }[]) {
+  const sizes = new Map<string, { width: number; height: number }>();
+  for (const asset of assets) if (asset.kind === 'image' && asset.width && asset.height) {
+    sizes.set(asset.id, { width: asset.width, height: asset.height });
+  }
+  const result = buildCoverageMaskClips({
+    width: model.width, height: model.height,
+    layers: model.layers.map(layer => ({ evaluated: layer, visual: layer.visual, render: layer.render })),
+  }, camera, sizes);
+  if (!result.unresolvedMaskLayerIds.size && result.clips.size) model.coverageClips = result.clips;
+}
 
 export interface DirectPaintModelOptions {
   readonly hasTransition?: boolean;
@@ -30,7 +45,11 @@ export function canDirectPaintModel(
   options: DirectPaintModelOptions = {},
 ): DirectPaintModelCheck {
   if (options.hasTransition) return { supported: false, reason: 'editorial-transition' };
-  if (options.hasCoverageMasks) return { supported: false, reason: 'coverage-masks' };
+  if ((options.hasCoverageMasks || model.coverageClips?.size ||
+       model.layers.some(layer => layer.coverageMask?.role === 'masked-target')) &&
+      (typeof Path2D === 'undefined' || !model.coverageClips?.size ||
+        model.layers.some(layer => layer.coverageMask?.role === 'masked-target' &&
+          model.coverageClips?.get(layer.id)?.maskLayerId !== layer.coverageMask.maskLayerId))) return { supported: false, reason: 'coverage-masks' };
 
   for (const layer of model.layers) {
     if (!layer.render.visible) continue;

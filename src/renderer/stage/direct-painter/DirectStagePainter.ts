@@ -454,7 +454,7 @@ export class DirectStagePainter {
 
   private dialogueFrame(ctx: DirectCanvas2D, model: StageRenderModel, options: DirectPaintFrameOptions,
     pixelRatio: number): DialogueFrame | undefined {
-    if (!this.retainPixels || !ctx.getTransform || options.motionScene ||
+    if (!this.retainPixels || model.coverageClips?.size || !ctx.getTransform || options.motionScene ||
         options.occlusionSplit?.frontOverlaysAfterPropId.size || options.occlusionSplit?.hiddenPartIdsByCharacterId.size ||
         ctx.isContextLost?.() || !model.layers.some(l => l.parts.some(p => p.characterPartId) ||
           l.visual?.kind === 'composite-character')) return;
@@ -635,7 +635,7 @@ export class DirectStagePainter {
     budget: number,
   ): MotionScene | undefined {
     const first = runs[0]?.model;
-    if (!first || runs.length < 2 || !(budget > 0) || runs.some(({ occlusionSplit: split }) =>
+    if (!first || runs.some(run => run.model.coverageClips?.size) || runs.length < 2 || !(budget > 0) || runs.some(({ occlusionSplit: split }) =>
       split?.frontOverlaysAfterPropId.size || split?.hiddenPartIdsByCharacterId.size)) return;
     const stable = first.layers.map((layer, index) => {
       const tile = worldBitmap(layer);
@@ -721,7 +721,7 @@ export class DirectStagePainter {
   ): boolean {
     const view = options.directOutput;
     const split = options.occlusionSplit;
-    if (!view || view.x || view.y || view.fill || options.showStageLabel || options.pixelRatio ||
+    if (model.coverageClips?.size || !view || view.x || view.y || view.fill || options.showStageLabel || options.pixelRatio ||
         split?.frontOverlaysAfterPropId.size || split?.hiddenPartIdsByCharacterId.size ||
         Math.abs(view.scale * model.width - view.width) > 1e-6 ||
         Math.abs(view.scale * model.height - view.height) > 1e-6) return false;
@@ -999,6 +999,8 @@ export class DirectStagePainter {
     const pinWarp = pinWarpPlan.kind === 'pin-warp' ? pinWarpPlan.mesh : null;
 
     ctx.save();
+    const coverage = model.coverageClips?.get(layer.id);
+    if (coverage) ctx.clip(new Path2D(coverage.paths.map(path => path.d).join(' ')), coverage.fillRule);
     applyLayerTransform(ctx, projection, layer);
 
     if ((render.isBackground && layer.visual?.kind !== 'fla-graphic') || !layer.visual) {

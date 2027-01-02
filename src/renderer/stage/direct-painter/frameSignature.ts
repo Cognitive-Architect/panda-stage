@@ -62,7 +62,7 @@ export function buildDirectFrameSignature(
         ]),
       ]
     : null;
-  const signature = JSON.stringify([model.width, model.height, camera, layers,
+  const signature = JSON.stringify([model.width, model.height, camera, layers, model.coverageClips && [...model.coverageClips],
     captions.map(caption => [caption.text, caption.anchorY, caption.style]), occlusionKey], (_key, value: unknown) => {
     if (typeof value === 'number' && !Number.isFinite(value)) finite = false;
     return value;
