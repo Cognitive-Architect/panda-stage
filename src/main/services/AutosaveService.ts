@@ -142,7 +142,7 @@ export class AutosaveService {
   private readonly sessions = new Map<string, AutosaveSession>();
   // A guarded close/switch may roll back after teardown. The temporary
   // target has no editor instance and must not displace this owner.
-  private stoppedEditor?: Pick<AutosaveSession, 'projectRoot' | 'openInstanceId' | 'saved'>;
+  private stoppedEditor?: Pick<AutosaveSession, 'projectRoot' | 'openInstanceId' | 'saved' | 'openToken' | 'revision'>;
   private readonly coordinator: ProjectOperationCoordinator;
   private readonly onSnapshotChange?: AutosaveServiceOptions['onSnapshotChange'];
 
@@ -168,6 +168,22 @@ export class AutosaveService {
     if (recoveryOnly) session.saved.recoveryOnly = true;
     this.onSnapshotChange?.(session.projectRoot, project.id, openInstanceId, 0);
     return session.updateToken;
+  }
+
+  /** A damaged formal file cannot authorize registration. Resume only its
+   * existing, pinned recovery owner after an interrupted close or switch. */
+  resumeDamaged(request: import('../../shared/recovery-api').OpenedTrackRequest): void {
+    const { projectRoot, projectId, openToken, openInstanceId, resume } = request;
+    const root = path.resolve(projectRoot);
+    const owner = this.sessions.get(root) ?? this.stoppedEditor;
+    if (!resume || request.cancel || !owner?.saved.recoveryOnly || !owner.saved.directory ||
+        owner.projectRoot !== root || owner.openInstanceId !== openInstanceId || owner.openToken !== openToken ||
+        owner.saved.project.id !== projectId || resume.project.id !== projectId ||
+        resume.project.createdAt !== owner.saved.project.createdAt || resume.revision < owner.revision ||
+        resume.revision < owner.saved.revision) throw Error('恢复会话已变化，无法继续自动保存。');
+    owner.saved.directory.check();
+    this.trackValidated({ ...resume, projectRoot, openInstanceId });
+    this.sessions.get(root)!.openToken = openToken;
   }
 
   /** A lost opening reply can only retract that untouched provisional registration. */
@@ -572,7 +588,9 @@ export class AutosaveService {
     const { projectRoot, openInstanceId, saved } = session;
     if (this.sessions.get(projectRoot) !== session) return;
     saved.writeEpoch = (saved.writeEpoch ?? 0) + 1;
-    if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
+    if (allowRollback && openInstanceId !== null) this.stoppedEditor = {
+      projectRoot, openInstanceId, saved, openToken: session.openToken, revision: session.revision,
+    };
     session.releaseDirtyLease?.();
     session.releaseLease?.();
     session.releaseRecovery?.();

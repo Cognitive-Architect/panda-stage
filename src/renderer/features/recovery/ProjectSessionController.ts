@@ -87,6 +87,7 @@ export class ProjectSessionController {
     trackedProjectRoot: null,
     recoveryCandidate: null,
   };
+  private damagedOwner?: OpenedTrackRequest;
   private generation = 0;
   private transferring = false;
   private readonly ignoredRecoveryFiles = new Set<string>();
@@ -186,7 +187,7 @@ export class ProjectSessionController {
       let opened = await open(requestedRoot);
       checkCurrent();
       let recoveryOnly = false;
-      if (!opened.ok && !automation && !currentEditor && this.api.confirmDamaged && this.api.trackOpened) {
+      if (!opened.ok && !automation && this.api.confirmDamaged && this.api.trackOpened) {
         const response = await this.api.detect(requestedRoot).catch(() => null);
         checkCurrent();
         const candidate = response?.ok && response.candidate;
@@ -337,6 +338,7 @@ export class ProjectSessionController {
       if (published && currentEditor) this.store.open(temporaryProjectRoot, preparedProject, currentEditor);
       else if (recoveryOnly) this.store.open(temporaryProjectRoot, preparedProject, undefined, true);
       else this.store.open(temporaryProjectRoot, preparedProject);
+      this.damagedOwner = recoveryOnly ? registration : undefined;
       this.snapshot = {
         trackedProjectRoot: temporaryProjectRoot,
         ...(recoveryOnly && { recoveryOnly }),
@@ -358,7 +360,7 @@ export class ProjectSessionController {
         try {
           const rollbackInstanceId = this.store.getProjectInstanceId();
           const latest = this.store.getSnapshot();
-          const restored = await this.api.track({
+          const restored = await this.reattach({
             ...(latest?.projectRoot === currentForRollback.projectRoot ? latest : currentForRollback),
             ...(rollbackInstanceId === null
               ? {}
@@ -431,6 +433,17 @@ export class ProjectSessionController {
     }
   }
 
+  private reattach(snapshot: AutosaveTrackRequest): Promise<RecoveryAcknowledgeResponse> {
+    const owner = this.damagedOwner;
+    if (!owner) return this.api.track(snapshot);
+    if (!snapshot.dirty || snapshot.projectRoot !== owner.projectRoot ||
+        snapshot.openInstanceId !== owner.openInstanceId || snapshot.project.id !== owner.projectId)
+      throw new ProjectSessionSwitchError('ROLLBACK_FAILED', '恢复会话已变化。');
+    return this.api.trackOpened!({ ...owner, resume: {
+      project: snapshot.project, dirty: true, revision: snapshot.revision,
+    } });
+  }
+
   private async closeTracked(check?: () => void): Promise<ProjectSessionSnapshot> {
     const before = this.store.getSnapshot();
     const trackedProjectRoot = this.snapshot.trackedProjectRoot;
@@ -451,13 +464,14 @@ export class ProjectSessionController {
           const snapshot = this.store.getSnapshot();
           const openInstanceId = this.store.getProjectInstanceId();
           if (snapshot && snapshot.projectRoot === trackedProjectRoot && openInstanceId !== null) {
-            const restored = await this.api.track({ ...snapshot, openInstanceId });
+            const restored = await this.reattach({ ...snapshot, openInstanceId });
             if (!restored.ok) throw new ProjectSessionSwitchError('ROLLBACK_FAILED', restored.error.message, { cause: error });
           }
           throw error;
         }
       }
     }
+    this.damagedOwner = undefined;
     this.store.clear();
     this.snapshot = {
       trackedProjectRoot: null,

@@ -544,10 +544,20 @@ it('skips bad snapshots and only opens a confirmed recent recovery as unsaved wh
   const store = new EditorProjectStore();
   const confirmDamaged = vi.fn(async () => true);
   const session = new ProjectSessionController({
-    open: async folder => ({ ok: false, error: { code: 'INVALID_JSON', message: 'invalid', projectRoot: folder } }),
-    trackOpened: async request => TrackResponseSchema.parse(await track(event(), request)),
+    open: async folder => folder === root
+      ? { ok: false, error: { code: 'INVALID_JSON', message: 'invalid', projectRoot: folder } }
+      : { ok: true, value: projectService.offerOpened(await projectService.open(folder)) },
+    trackOpened: async request => {
+      if (request.resume) {
+        expect(await track(event(), { ...request, openToken: crypto.randomUUID() })).toMatchObject({ ok: false });
+        expect(autosaveService.getProjectSnapshotIdentity(root)).toBeNull();
+      }
+      return TrackResponseSchema.parse(await track(event(), request));
+    },
     stop: async folder => { await autosaveService.stop(folder); return { ok: true }; },
-    track: vi.fn(), confirmSwitch: vi.fn(), openRecent: vi.fn(), confirmDamaged,
+    track: async request => TrackResponseSchema.parse(await track(event(), request)),
+    confirmSwitch: async () => ({ outcome: 'cancelled' }), confirmDamaged,
+    openRecent: async folder => ({ ok: false, error: { code: 'RECENT_PROJECT_CONFIG_INVALID', message: 'invalid', projectRoot: folder } }),
     detect: async folder => (await import('../../src/shared/recovery-api')).RecoveryDetectResponseSchema.parse(await detect(event(), { projectRoot: folder })),
   }, store);
   try {
@@ -583,18 +593,41 @@ it('skips bad snapshots and only opens a confirmed recent recovery as unsaved wh
     confirmDamaged.mockResolvedValueOnce(false);
     await expect(session.switchProject(root)).rejects.toThrow('已保留');
     expect(store.getSnapshot()).toBeNull();
-    expect((await session.switchProject(root)).recoveryOnly).toBe(true);
+    const other = await projectService.create(path.join(parent, 'Other.pandastage'), { name: 'Other' });
+    await session.switchProject(other.projectRoot);
+    store.editProject(before => ({ ...before, name: 'Other edits' }));
+    autosaveService.update({ ...store.getSnapshot()!, openInstanceId: store.getProjectInstanceId()! });
+    const original = store.getSnapshot();
+    confirmDamaged.mockResolvedValueOnce(false);
+    await expect(session.switchRecentProject(root, other.project.id)).rejects.toThrow('invalid');
+    await expect(session.switchRecentProject(root, draft.id)).rejects.toThrow('已保留');
+    await expect(session.switchRecentProject(root, draft.id)).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+    expect(store.getSnapshot()).toBe(original);
+    expect(autosaveService.getProjectSnapshot(other.projectRoot)).toMatchObject({ dirty: true, project: { name: 'Other edits' } });
+    expect(autosaveService.getProjectSnapshotIdentity(root)).toBeNull();
+    await session.closeProject();
+    expect((await session.switchRecentProject(root, draft.id)).recoveryOnly).toBe(true);
     expect(store.getSnapshot()).toMatchObject({ dirty: true, project: draft });
     expect(store.getSavedProjectSnapshot()).toBeNull();
     expect(autosaveService.getSavedProjectForRoot(root)).toBeNull();
     const { readFile } = await import('node:fs/promises');
-    autosaveService.update({ projectRoot: root, project: { ...draft, name: 'Edited draft' }, dirty: true,
-      revision: 1, openInstanceId: store.getProjectInstanceId()! });
+    const owner = store.getProjectInstanceId();
+    await expect(session.closeProject(() => {
+      if (!autosaveService.getProjectSnapshotIdentity(root)) {
+        store.editProject(before => ({ ...before, name: 'Edited draft' }));
+      }
+    })).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+    expect(autosaveService.getProjectSnapshot(root)).toMatchObject({
+      openInstanceId: owner, project: { name: 'Edited draft' }, dirty: true,
+    });
+    expect(autosaveService.getSavedProjectForRoot(root)).toBeNull();
     await autosaveService.tick(root);
     const [written] = autosaveService.getSessionWrittenRecoveryFileNames(root);
     const envelope = JSON.parse(await readFile(path.join(root, 'recovery', written!), 'utf8'));
     expect(envelope.project.name).toBe('Edited draft');
     expect(envelope).not.toHaveProperty('baseFormalSha256');
+    await session.closeProject();
+    expect(await new RecoveryService().detectDamaged(root, draft.id)).toMatchObject({ project: { name: 'Edited draft' } });
     expect(await readFile(broken, 'utf8')).toBe('{');
     expect(await readFile(initial.projectFilePath, 'utf8')).toBe('{broken');
   } finally {

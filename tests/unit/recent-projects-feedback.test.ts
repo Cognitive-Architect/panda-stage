@@ -150,3 +150,13 @@ it('opens shared confirmation and applies only the original cleanup plan on acce
   expect(cleanup).toHaveBeenLastCalledWith({ approval, projectRoot: entries[0]!.projectRoot, expectedProjectId: entries[0]!.projectId });
   expect(statusText()).toContain('已整理 1 个');
 });
+
+it('lets an invalid recent card request recovery with its remembered identity', async () => {
+  const onOpen = vi.fn(async () => ({ status: 'cancelled' }));
+  const entry = { ...entries[0]!, status: 'invalid' };
+  await mount(onOpen, async () => ({ ok: true, entries: [entry] }));
+  expect(openButton()?.textContent).toBe('查找恢复稿');
+  await act(async () => openButton().click());
+  expect(onOpen).toHaveBeenCalledWith(entry.projectRoot, entry.projectId);
+  expect(statusText()).toBe('已取消打开“Episode”。');
+});

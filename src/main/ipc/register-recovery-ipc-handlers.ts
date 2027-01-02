@@ -97,6 +97,11 @@ export function registerRecoveryIpcHandlers(
       try {
         if ('openToken' in request) {
           return await runExclusive(request.projectRoot, async () => {
+            if (request.resume) {
+              dependencies.autosaveService.resumeDamaged(request);
+              dependencies.onProjectContextChanged?.();
+              return recoveryInvoke.autosaveTrack.response.parse({ ok: true });
+            }
             if (request.cancel) {
               dependencies.autosaveService.cancelOpened(request);
               return recoveryInvoke.autosaveTrack.response.parse({ ok: true });

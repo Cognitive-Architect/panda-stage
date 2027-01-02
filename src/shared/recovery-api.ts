@@ -117,6 +117,7 @@ export const AutosaveTrackRequestSchema = z
 export const OpenedTrackRequestSchema = z.strictObject({
   projectRoot: FileSystemPathSchema, projectId: z.uuid(), openToken: z.uuid(),
   openInstanceId: z.int().positive(), cancel: z.literal(true).optional(),
+  resume: z.strictObject({ project: ProjectSchema, revision: RevisionSchema, dirty: z.literal(true) }).optional(),
 });
 export type OpenedTrackRequest = z.infer<typeof OpenedTrackRequestSchema>;
 export const TrackRequestSchema = z.union([OpenedTrackRequestSchema, AutosaveTrackRequestSchema]);

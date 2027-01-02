@@ -295,7 +295,7 @@ export function RecentProjectsPanel({
                   className="recent-projects-actions recent-project-actions"
                   data-testid="recent-projects-actions"
                 >
-                  {(entry.status === 'available' || entry.status === 'checking') ? (
+                  {(entry.status === 'available' || entry.status === 'checking' || entry.status === 'invalid') ? (
                     <button
                       className="task4-hit-target recent-project-action-primary"
                       data-task4-core="recent-open"
@@ -303,9 +303,9 @@ export function RecentProjectsPanel({
                       onClick={() => void openProject(entry)}
                       type="button"
                     >
-                      打开
+                      {entry.status === 'invalid' ? '查找恢复稿' : '打开'}
                     </button>
-                  ) : entry.status !== 'invalid' ? (
+                  ) : (
                     <button
                       className="task4-hit-target recent-project-action-primary"
                       data-task4-core="recent-relocate"
@@ -315,7 +315,7 @@ export function RecentProjectsPanel({
                     >
                       重新定位
                     </button>
-                  ) : null}
+                  )}
                   <DropdownMenu.Root modal={false}>
                     <DropdownMenu.Trigger asChild>
                       <button
