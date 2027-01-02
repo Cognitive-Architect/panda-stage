@@ -234,6 +234,16 @@ export class AssetImportService {
       );
     }
 
+    return this.importParsedCandidates(request, completion, expectedOpenInstanceId);
+  }
+
+  /** Main-only continuation. The IPC handler has already parsed the complete
+   * request; other callers enter through importCandidates above. */
+  async importParsedCandidates(
+    request: AssetImportDroppedRequest,
+    completion?: AssetImportCompletion,
+    expectedOpenInstanceId?: number,
+  ): Promise<AssetImportOperation> {
     try {
       return await this.projectService.transact(
         request.projectRoot,

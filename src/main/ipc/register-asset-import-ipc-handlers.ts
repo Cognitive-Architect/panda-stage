@@ -36,7 +36,7 @@ async function executeImport(
 ): Promise<AssetImportResponse> {
   try {
     const operation =
-      await dependencies.assetImportService.importCandidates(request);
+      await dependencies.assetImportService.importParsedCandidates(request);
     // `choose` and `dropped` answer with the same response schema; this helper
     // is shared by both handlers, so it names no single channel contract.
     return assetsInvoke.importDropped.response.parse({
@@ -188,10 +188,12 @@ export function registerAssetImportIpcHandlers(
       }
       return executeImport(
         dependencies,
-        AssetImportDroppedRequestSchema.parse({
+        {
           ...projectRequest,
-          candidates: candidates.map(candidate => ({ ...candidate, referenceRange: projectRequest.referenceRange })),
-        }),
+          candidates: AssetImportDroppedRequestSchema.shape.candidates.parse(
+            candidates.map(candidate => ({ ...candidate, referenceRange: projectRequest.referenceRange })),
+          ),
+        },
       );
     },
   );

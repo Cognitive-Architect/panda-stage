@@ -67,7 +67,7 @@ function event(senderId = 42): IpcMainInvokeEvent {
 function dependencies() {
   return {
     assetImportService: {
-      importCandidates: vi.fn().mockResolvedValue(operation),
+      importParsedCandidates: vi.fn().mockResolvedValue(operation),
     } as unknown as AssetImportService,
     selectAssetCandidates: vi.fn().mockResolvedValue([
       {
@@ -116,7 +116,7 @@ describe('asset import IPC handlers', () => {
       status: 'completed',
       ...operation,
     });
-    expect(services.assetImportService.importCandidates).toHaveBeenCalledWith({
+    expect(services.assetImportService.importParsedCandidates).toHaveBeenCalledWith({
       ...request,
       candidates: [
         {
@@ -125,6 +125,17 @@ describe('asset import IPC handlers', () => {
         },
       ],
     });
+  });
+
+  it('validates both the incoming project and the native selection before the parsed continuation', async () => {
+    const services = dependencies();
+    registerAssetImportIpcHandlers({ getMainWindow: () => mainWindow(), ...services });
+    const choose = electronMocks.handlers.get(IPC_CHANNELS.ASSET_IMPORT_CHOOSE)!;
+    await expect(choose(event(), { ...request, project: { id: project.id } })).rejects.toThrow();
+    expect(services.selectAssetCandidates).not.toHaveBeenCalled();
+    services.selectAssetCandidates.mockResolvedValueOnce([{ sourcePath: '', declaredMimeType: 'image/png' }]);
+    await expect(choose(event(), request)).rejects.toThrow();
+    expect(services.assetImportService.importParsedCandidates).not.toHaveBeenCalled();
   });
 
   it('returns cancelled without touching the project when selection is cancelled', async () => {
@@ -142,7 +153,7 @@ describe('asset import IPC handlers', () => {
       ),
     ).resolves.toEqual({ ok: true, status: 'cancelled' });
     expect(
-      services.assetImportService.importCandidates,
+      services.assetImportService.importParsedCandidates,
     ).not.toHaveBeenCalled();
   });
 
@@ -168,13 +179,13 @@ describe('asset import IPC handlers', () => {
       ),
     ).rejects.toThrow('untrusted sender');
     expect(
-      services.assetImportService.importCandidates,
+      services.assetImportService.importParsedCandidates,
     ).not.toHaveBeenCalled();
   });
 
   it('returns the authoritative snapshot for a stale revision', async () => {
     const services = dependencies();
-    services.assetImportService.importCandidates = vi
+    services.assetImportService.importParsedCandidates = vi
       .fn()
       .mockRejectedValue(
         new AssetImportServiceError(
@@ -218,7 +229,7 @@ describe('asset import IPC handlers', () => {
   it('returns residual paths when rollback cannot restore the directory', async () => {
     const services = dependencies();
     const residualPath = 'D:\\project.pandastage\\assets\\orphan.png';
-    services.assetImportService.importCandidates = vi
+    services.assetImportService.importParsedCandidates = vi
       .fn()
       .mockRejectedValue(
         new AssetImportServiceError(
