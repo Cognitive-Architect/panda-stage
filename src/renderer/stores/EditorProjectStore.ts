@@ -490,9 +490,9 @@ export class EditorProjectStore {
     this.emit();
   }
 
-  undo(): boolean {
+  undo(protectRedo = false): boolean {
     this.assertNoProjectOperation();
-    return this.history.undo();
+    return this.history.undo(protectRedo);
   }
 
   redo(): boolean {

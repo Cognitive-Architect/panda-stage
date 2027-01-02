@@ -33,7 +33,7 @@ export function useHistoryCommands(disabled = false) {
     const label = isUndo ? nextUndoLabel : nextRedoLabel;
     const verb = isUndo ? '撤销' : '重做';
     try {
-      const applied = isUndo ? editorProjectStore.undo() : editorProjectStore.redo();
+      const applied = isUndo ? editorProjectStore.undo(true) : editorProjectStore.redo();
       setError(null);
       setStatus(applied ? `已${verb}：${label ?? '编辑操作'}` : `没有可${verb}的操作。`);
     } catch (reason) {

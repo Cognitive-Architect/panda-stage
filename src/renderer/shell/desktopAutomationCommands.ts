@@ -387,13 +387,13 @@ function captureOccurrenceSelection(shotId: string) {
   };
 }
 
-type SerialOperation = PureEdit | { name: 'undo' };
+type SerialOperation = PureEdit | { name: 'undo'; correctionOf?: string };
 function commitOne(operation: SerialOperation, faceBounds?: FaceImageBounds): DesktopAutomationResult {
   const current = editorProjectStore.getSnapshot()!;
   try {
     if (operation.name === 'undo') {
       const label = editorProjectStore.history.getSnapshot().nextUndoLabel;
-      const undone = editorProjectStore.undo();
+      const undone = editorProjectStore.undo(!!operation.correctionOf);
       return outcome(current.revision, { command: 'undo', undone: undone ? label : null });
     }
     const { value: target } = editorProjectStore.editProjectWithResult((project) => {
@@ -620,7 +620,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   }
   const history = editorProjectStore.history;
   const finishAutomation = !request.workbenchTurn && history.beginAutomation(request.requestId, (before, after) => {
-    if (history.getSnapshot().redoCount) {
+    if (history.protectsRedo()) {
       throw Error('导演正在比较历史版本，请重做到头或在工作台明确采纳后重新核对。');
     }
     // Use the same nested assets, cast and shared scene dependency closure

@@ -44,6 +44,11 @@ export class HistoryStore {
 
   private automation?: { id: string; approved?: Project; check: (before: Project, after: Project) => void };
   private correctable?: HistoryEntry;
+  private comparing = false;
+
+  /** Only a director history turn or a correction opens a protected comparison.
+   * Ordinary script Undo is an explicit editing operation, not UI browsing. */
+  protectsRedo(): boolean { return this.comparing && this.redoStack.length > 0; }
 
   // Synchronous dispatch only. No origin flag survives into a later UI turn.
   beginAutomation(id: string, check: (before: Project, after: Project) => void): () => void {
@@ -227,6 +232,8 @@ export class HistoryStore {
       const undo = decode(parsed.undo, true), redo = decode(parsed.redo, false);
       this.undoStack.push(...undo);
       this.redoStack.push(...redo);
+      // Restored histories do not have a trustworthy live turn origin.
+      this.comparing = redo.length > 0;
       this.emit();
     } catch { /* Invalid history must not prevent recovery of the validated trial. */ }
   }
@@ -279,17 +286,19 @@ export class HistoryStore {
       }
     }
     this.redoStack.length = 0;
+    this.comparing = false;
     this.correctable = this.automation ? this.undoStack.at(-1) : undefined;
     this.transition = 'edit';
     this.emit();
   }
 
-  undo(): boolean {
+  undo(protectRedo = false): boolean {
     const entry = this.undoStack.at(-1);
     if (!entry) return false;
     entry.command.undo();
     this.undoStack.pop();
     this.redoStack.push(entry);
+    this.comparing ||= protectRedo;
     this.correctable = undefined;
     this.transition = 'undo';
     this.emit();
@@ -301,6 +310,7 @@ export class HistoryStore {
     if (!entry) return false;
     entry.command.redo();
     this.redoStack.pop();
+    if (!this.redoStack.length) this.comparing = false;
     this.undoStack.push(entry);
     this.transition = 'redo';
     this.emit();
@@ -313,6 +323,7 @@ export class HistoryStore {
     }
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.comparing = false;
     this.correctable = undefined;
     this.transition = undefined;
     this.emit();

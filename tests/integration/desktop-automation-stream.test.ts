@@ -5574,7 +5574,16 @@ it('protects a live gesture, keeps redo across pending rehearsal and limits corr
     expect(confirm()).toMatchObject({ ok: true, data: { changed: true } });
     expect(editorProjectStore.getSnapshot()!.project.shots.find(shot => shot.id === sibling.id)?.name).toBe('独立编辑');
     expect(history.getSnapshot()).toMatchObject({ undoCount: 3, redoCount: 0 });
+    expect(editorProjectStore.undo(true)).toBe(true);
+    expect(await send({ ...rename('导演比较中'), expectedRevision: revision() })).toMatchObject({
+      ok: false, message: expect.stringContaining('比较历史'),
+    });
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(await send({ name: 'undo' })).toMatchObject({ ok: true, data: { changed: true } });
+    expect(history.getSnapshot().redoCount).toBe(1);
     const next = await send({ ...rename('二次编辑'), expectedRevision: revision() });
+    expect(next).toMatchObject({ ok: true, data: { changed: true } });
+    expect(history.getSnapshot().redoCount).toBe(0);
     editorProjectStore.editProject(current => ({ ...current, name: '导演精修' }), '改名');
     expect(await send({ name: 'undo', correctionOf: next.data.correctionId })).toMatchObject({ ok: false });
     expect(editorProjectStore.getSnapshot()!.project.name).toBe('导演精修');
