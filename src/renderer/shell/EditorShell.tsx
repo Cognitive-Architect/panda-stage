@@ -585,6 +585,8 @@ export class EditorShellSession {
     );
     this.pendingAdoptedRecovery = null;
     this.lastQueuedAutosaveSnapshot = null;
+    this.lastAutosaveSnapshot = null;
+    this.lastAutosaveBaseline = null;
     await this.registerCurrentOpenInstance();
     return snapshot;
   }
@@ -608,6 +610,8 @@ export class EditorShellSession {
     }
     this.pendingAdoptedRecovery = null;
     this.lastQueuedAutosaveSnapshot = null;
+    this.lastAutosaveSnapshot = null;
+    this.lastAutosaveBaseline = null;
     await this.registerCurrentOpenInstance();
     if (automation?.verifyOpened && (opened !== this.store.getSnapshot() ||
       openedInstanceId !== this.store.getProjectInstanceId())) {
@@ -626,6 +630,8 @@ export class EditorShellSession {
     this.store.assertProjectOperationIdle();
     this.pendingAdoptedRecovery = null;
     this.lastQueuedAutosaveSnapshot = null;
+    this.lastAutosaveSnapshot = null;
+    this.lastAutosaveBaseline = null;
     return this.runControllerTransition(() =>
       check ? this.controller.closeProject(check) : this.controller.closeProject(),
     );
@@ -841,7 +847,74 @@ export class EditorShellSession {
     }
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
-    return saveCurrentProject(this.projectSaveApi, this.store, this.lastAutosaveBaseline);
+    const sentSnapshot = this.store.getSnapshot();
+    const openInstanceId = this.store.getProjectInstanceId();
+    const baseline = this.lastAutosaveBaseline;
+    const result = await saveCurrentProject(this.projectSaveApi, this.store, baseline);
+    if (
+      result.ok &&
+      openInstanceId !== null &&
+      sentSnapshot &&
+      this.store.getProjectInstanceId() === openInstanceId
+    ) {
+      const current = this.store.getSnapshot();
+      if (
+        result.acknowledgement === 'current' &&
+        result.nextUpdateToken &&
+        current &&
+        !current.dirty &&
+        current.revision === result.savedRevision &&
+        current.projectRoot === sentSnapshot.projectRoot &&
+        current.project.id === sentSnapshot.project.id &&
+        this.lastAutosaveSnapshot === sentSnapshot &&
+        this.lastQueuedAutosaveSnapshot === null &&
+        this.pendingAdoptedRecovery === null &&
+        baseline?.snapshot === sentSnapshot &&
+        baseline.instanceId === openInstanceId
+      ) {
+        this.lastAutosaveSnapshot = current;
+        this.lastAutosaveBaseline = {
+          snapshot: current,
+          instanceId: openInstanceId,
+          token: result.nextUpdateToken,
+        };
+      } else if (result.acknowledgement === 'stale') {
+        const previousSynced = this.lastAutosaveSnapshot;
+        if (
+          current &&
+          previousSynced &&
+          previousSynced !== sentSnapshot &&
+          current.project === previousSynced.project &&
+          current.revision === previousSynced.revision &&
+          current.dirty === previousSynced.dirty &&
+          current.projectRoot === previousSynced.projectRoot
+        ) {
+          this.lastAutosaveSnapshot = current;
+          if (
+            this.lastAutosaveBaseline?.snapshot === previousSynced &&
+            this.lastAutosaveBaseline.instanceId === openInstanceId
+          ) {
+            this.lastAutosaveBaseline = {
+              ...this.lastAutosaveBaseline,
+              snapshot: current,
+            };
+          }
+        } else if (
+          result.nextUpdateToken &&
+          baseline &&
+          this.lastAutosaveBaseline === baseline &&
+          baseline.snapshot === sentSnapshot &&
+          baseline.instanceId === openInstanceId
+        ) {
+          this.lastAutosaveBaseline = {
+            snapshot: sentSnapshot,
+            instanceId: openInstanceId,
+            token: result.nextUpdateToken,
+          };
+        }
+      }
+    }
+    return result;
   }
 
   assertNoControllerTransition(): void {

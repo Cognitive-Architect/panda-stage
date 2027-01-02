@@ -126,8 +126,24 @@ describe('project IPC handlers', () => {
     await expect(handler(event(), proof)).resolves.toEqual({ ok: true, value: document });
     expect(service.saveTracked).toHaveBeenCalledWith(proof);
     const compact = { ...proof, receiptOnly: true };
+    const rotatedToken = '60000000-0000-4000-8000-000000000002';
+    vi.mocked(service.saveTracked).mockResolvedValueOnce({
+      ...document,
+      fileVersion: '1/2/3/4/5',
+      nextUpdateToken: rotatedToken,
+    } as typeof document);
     const response = await handler(event(), compact);
-    expect(response).toMatchObject({ ok: true, receipt: { projectRoot }, proof: compact });
+    expect(response).toEqual({
+      ok: true,
+      receipt: {
+        projectRoot,
+        projectFilePath: `${projectRoot}/project.json`,
+        migrated: false,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
+        fileVersion: '1/2/3/4/5',
+      },
+      proof: { ...compact, nextUpdateToken: rotatedToken },
+    });
     expect(response).not.toHaveProperty('receipt.project');
     expect(response).not.toHaveProperty('value');
     expect(service.save).not.toHaveBeenCalled();

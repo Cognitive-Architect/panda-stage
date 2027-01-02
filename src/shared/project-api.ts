@@ -302,13 +302,25 @@ export const ProjectOperationResponseSchema = z.discriminatedUnion('ok', [  z
     .strict(),
 ]);
 
+export const ProjectSaveReceiptSchema = ProjectDocumentSchema.omit({
+  project: true,
+})
+  .extend({
+    fileVersion: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+export const ProjectSaveReceiptProofSchema = ProjectTrackedSaveRequestSchema.extend({
+  nextUpdateToken: z.uuid().optional(),
+}).strict();
+
 // A tracked write already has the exact immutable payload on both sides.
 // Older callers and ordinary saves still exchange a complete document.
 export const ProjectSaveInvokeResponseSchema = z.union([
   z.strictObject({
     ok: z.literal(true),
-    receipt: ProjectDocumentSchema.omit({ project: true }),
-    proof: ProjectTrackedSaveRequestSchema,
+    receipt: ProjectSaveReceiptSchema,
+    proof: ProjectSaveReceiptProofSchema,
   }),
   ProjectOperationResponseSchema,
 ]);

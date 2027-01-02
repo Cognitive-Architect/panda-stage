@@ -110,6 +110,9 @@ export interface ProjectServiceOptions {
     projectRoot: string,
   ) => ProjectRevisionSnapshot | null;
   borrowTrackedProjectForSave?: (request: ProjectTrackedSaveRequest) => Project | null;
+  getTrackedUpdateToken?: (
+    request: Pick<ProjectTrackedSaveRequest, 'projectRoot' | 'projectId' | 'openInstanceId' | 'revision'>,
+  ) => string | undefined;
   borrowSaveOwner?: (projectRoot: string) => EditorSaveOwner | null;
   canRestorePortableDependency?: () => boolean;
 }
@@ -121,6 +124,11 @@ export interface ProjectRevisionSnapshot {
   revision: number;
   openInstanceId?: number | null;
 }
+
+export type ProjectTrackedSaveDocument = ProjectDocument & {
+  fileVersion?: string;
+  nextUpdateToken?: string;
+};
 
 export interface ProjectTransaction {
   projectRoot: string;
@@ -169,10 +177,11 @@ export class ProjectService {
     | null;
 
   private readonly borrowTrackedProjectForSave: ProjectServiceOptions['borrowTrackedProjectForSave'];
+  private readonly getTrackedUpdateToken: ProjectServiceOptions['getTrackedUpdateToken'];
   private readonly borrowSaveOwner: ProjectServiceOptions['borrowSaveOwner'];
   private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
-  private lastTrackedWrite?: { root: string; version: string; project: WeakRef<Project> };
+  private lastTrackedWrite?: { root: string; version: string; project: Project };
 
   constructor(options: ProjectServiceOptions = {}) {
     this.fileSystem = options.fileSystem ?? new ProjectFileSystemService();
@@ -188,6 +197,7 @@ export class ProjectService {
     this.getCurrentProjectSnapshot =
       options.getCurrentProjectSnapshot ?? null;
     this.borrowTrackedProjectForSave = options.borrowTrackedProjectForSave;
+    this.getTrackedUpdateToken = options.getTrackedUpdateToken;
     this.borrowSaveOwner = options.borrowSaveOwner;
     this.canRestorePortableDependency = options.canRestorePortableDependency;
   }
@@ -712,8 +722,13 @@ export class ProjectService {
   }
 
   async open(rawProjectRoot: string): Promise<ProjectDocument> {
+    const projectRoot = this.resolveProjectRoot(rawProjectRoot);
+    const version = await this.fileSystem.projectFileVersion(projectRoot);
     const document = await this.openReadOnly(rawProjectRoot);
     await this.onProjectOpened?.(document.projectRoot, document.project);
+    if (version && this.fileSystem.matchesProjectVersion(document.projectRoot, version)) {
+      this.lastTrackedWrite = { root: document.projectRoot, version, project: document.project };
+    }
     return document;
   }
 
@@ -769,7 +784,7 @@ export class ProjectService {
   }
 
   /** Use the existing formal save writer with the exact acknowledged Main-owned Project. */
-  async saveTracked(request: ProjectTrackedSaveRequest): Promise<ProjectDocument> {
+  async saveTracked(request: ProjectTrackedSaveRequest): Promise<ProjectTrackedSaveDocument> {
     const projectRoot = this.resolveProjectRoot(request.projectRoot);
     return this.coordinator.runExclusive(projectRoot, async () => {
       const proof = { ...request, projectRoot };
@@ -786,9 +801,9 @@ export class ProjectService {
       const owner = this.borrowSaveOwner?.(projectRoot);
       const version = await this.fileSystem.projectFileVersion(projectRoot);
       const last = this.lastTrackedWrite;
-      const previous = last?.root === projectRoot ? last.project.deref() : undefined;
+      const previous = last && this.pathService.same(last.root, projectRoot) ? last.project : undefined;
       let existingDocument: ProjectDocument;
-      if (previous && last && last.version === version) {
+      if (previous && last && version && last.version === version) {
         existingDocument = this.document(projectRoot, previous);
         await this.onProjectOpened?.(projectRoot, previous);
       } else {
@@ -801,6 +816,8 @@ export class ProjectService {
           if (this.borrowTrackedProjectForSave?.(proof) !== project) throw stale();
         },
         true,
+        undefined,
+        request.receiptOnly ? proof : undefined,
       );
     });
   }
@@ -917,7 +934,8 @@ export class ProjectService {
     commitGuard?: () => void,
     tracked = false,
     editorRoot?: string,
-  ): Promise<ProjectDocument> {
+    receiptProof?: ProjectTrackedSaveRequest,
+  ): Promise<ProjectTrackedSaveDocument> {
     try {
       this.assertNoCompositionProjection(projectRoot, project);
       const { project: previous, version, owner } = base;
@@ -939,6 +957,7 @@ export class ProjectService {
           throw new ProjectServiceError('PROJECT_SAVE_STALE_REVISION', projectRoot, '其他窗口正在保存这个工程。请稍后重试。');
         throw error;
       });
+      let installedVersion: string | undefined;
       try {
         await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, () => {
           commitGuard?.();
@@ -948,9 +967,10 @@ export class ProjectService {
             throw this.diskChanged(projectRoot);
         }, installed => {
           // A transaction may restore its original document after a downstream failure.
+          installedVersion = installed;
           base.version = installed;
           base.project = project;
-          if (tracked) this.lastTrackedWrite = { root: projectRoot, version: installed, project: new WeakRef(project) };
+          if (tracked) this.lastTrackedWrite = { root: projectRoot, version: installed, project };
         });
       } finally {
         await release();
@@ -962,6 +982,20 @@ export class ProjectService {
         });
       } catch (error) {
         this.onPostSaveError(error);
+      }
+      if (tracked && receiptProof) {
+        const nextUpdateToken = this.getTrackedUpdateToken?.({
+          projectRoot,
+          projectId: project.id,
+          openInstanceId: receiptProof.openInstanceId,
+          revision: receiptProof.revision,
+        });
+        return {
+          ...this.document(projectRoot, project),
+          ...(savedPerformanceIssues?.length && { savedPerformanceIssues }),
+          ...(installedVersion ? { fileVersion: installedVersion } : {}),
+          ...(nextUpdateToken ? { nextUpdateToken } : {}),
+        };
       }
       // Return a detached result to callers, not the borrowed Main snapshot.
       return { ...this.document(projectRoot, tracked ? structuredClone(project) : project),

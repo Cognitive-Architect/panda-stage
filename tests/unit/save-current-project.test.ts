@@ -35,12 +35,23 @@ describe('saveCurrentProject', () => {
       ok: true, receipt, proof: { ...proof, revision: proof.revision + 1 },
     }) }, store, acknowledged)).rejects.toThrow('保存回执');
     expect(store.getSnapshot()?.dirty).toBe(true);
+    const rotatedToken = crypto.randomUUID();
     const result = await saveCurrentProject({ save, saveTracked: async proof => {
       expect(proof.receiptOnly).toBe(true);
       store.updateProject({ ...project, name: 'Second' });
-      return { ok: true, receipt, proof };
+      return {
+        ok: true,
+        receipt: { ...receipt, fileVersion: '1/9/512/100/100' },
+        proof: { ...proof, nextUpdateToken: rotatedToken },
+      };
     } }, store, acknowledged);
-    expect(result).toMatchObject({ ok: true, value: { project: { name: 'First' } }, acknowledgement: 'stale' });
+    expect(result).toMatchObject({
+      ok: true,
+      value: { project: { name: 'First' } },
+      acknowledgement: 'stale',
+      fileVersion: '1/9/512/100/100',
+      nextUpdateToken: rotatedToken,
+    });
     expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'Second' } });
   });
 

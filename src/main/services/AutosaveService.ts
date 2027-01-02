@@ -700,6 +700,25 @@ export class AutosaveService {
     return session.project;
   }
 
+  /** Return the actually rotated token only while the session still matches
+   * the exact clean revision that formal save just settled. */
+  getSavedUpdateToken(
+    request: Pick<ProjectTrackedSaveRequest, 'projectRoot' | 'projectId' | 'openInstanceId' | 'revision'>,
+  ): string | undefined {
+    const session = this.sessions.get(path.resolve(request.projectRoot));
+    if (
+      !session ||
+      session.discarding ||
+      session.dirty ||
+      session.project.id !== request.projectId ||
+      session.openInstanceId !== request.openInstanceId ||
+      session.revision !== request.revision
+    ) {
+      return undefined;
+    }
+    return session.updateToken;
+  }
+
   /** The last authoritative disk baseline, never the unsaved edit buffer. */
   getSavedProjectForRoot(rawProjectRoot: string): Project | null {
     const saved = this.borrowSaveOwner(rawProjectRoot)?.project;
