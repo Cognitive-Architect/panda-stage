@@ -2,7 +2,26 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { resolveMediaToolPaths } from '../../src/main/services/production-resources';
 
+import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
+
 describe('production media resources', () => {
+  it('keeps bundled paths at runtime but checks only required capabilities', async () => {
+    const options = { isPackaged: true, resourcesPath: '/工程/resources', platform: 'win32' as const,
+      environment: { PANDA_STAGE_FFMPEG_PATH: 'other' },
+      assertReadable: (file: string) => { if (!file.endsWith('ffmpeg.exe')) throw Error('missing'); } };
+    const paths = resolveMediaToolPaths({ ...options, required: 'on-demand',
+      assertReadable: () => { throw Error('absent'); } });
+    expect(paths.ffmpegPath).toBe(path.join(options.resourcesPath, 'media', 'ffmpeg.exe'));
+    expect(resolveMediaToolPaths({ ...options, required: 'ffmpeg' })).toEqual(paths);
+    expect(() => resolveMediaToolPaths({ ...options, required: 'all' })).toThrow('FFprobe');
+    const runner = { run: vi.fn().mockRejectedValueOnce(Object.assign(Error(), { code: 'ENOENT' }))
+      .mockResolvedValueOnce({ code: 0, stdout: 'ffmpeg version test', stderr: '' }) };
+    const adapter = new FFmpegAdapter({ ...paths, packaged: true, runner });
+    await expect(adapter.getVersion()).rejects.toThrow('完整安装包');
+    await expect(adapter.getVersion()).resolves.toContain('ffmpeg version test');
+    expect(runner.run.mock.calls.map(call => call[0])).toEqual([paths.ffmpegPath, paths.ffmpegPath]);
+  });
+
   it('finds the development probe when launched outside the checkout', () => {
     const expected = path.resolve('public/probe/preview-tone.wav');
     const cwd = vi.spyOn(process, 'cwd').mockReturnValue(path.dirname(expected));

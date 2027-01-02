@@ -430,6 +430,7 @@ async function initialize(): Promise<void> {
       ? `${process.resourcesPath}-missing-gate-fixture`
       : process.resourcesPath;
   const mediaTools = resolveMediaToolPaths({
+    required: process.env.PANDA_STAGE_GATE_A === '1' ? 'all' : 'on-demand',
     isPackaged: app.isPackaged,
     resourcesPath,
   });
@@ -446,6 +447,7 @@ async function initialize(): Promise<void> {
     return;
   }
   const ffmpegAdapter = new FFmpegAdapter({
+    packaged: app.isPackaged,
     ffmpegPath: mediaTools.ffmpegPath,
     ffprobePath: mediaTools.ffprobePath,
   });

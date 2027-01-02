@@ -240,6 +240,7 @@ export interface MuxAudioMixResult {
 }
 
 export interface FFmpegAdapterOptions {
+  packaged?: boolean;
   ffmpegPath?: string;
   ffprobePath?: string;
   runner?: ProcessRunner;
@@ -516,7 +517,10 @@ export class FFmpegAdapter {
     hasAac: boolean;
   };
 
+  private readonly packaged: boolean;
+
   constructor(options: FFmpegAdapterOptions = {}) {
+    this.packaged = Boolean(options.packaged);
     this.ffmpegPath = executableFromEnvironment(
       options.ffmpegPath,
       'PANDA_STAGE_FFMPEG_PATH',
@@ -4042,6 +4046,13 @@ export class FFmpegAdapter {
       return await this.runner.run(executable, args, options);
     } catch (error) {
       const nodeError = error as NodeJS.ErrnoException;
+      if (this.packaged) {
+        throw new FFmpegAdapterError(
+          nodeError.code === 'ENOENT' ? 'EXECUTABLE_NOT_FOUND' : 'PROCESS_FAILED',
+          `无法启动随包工具 ${path.basename(executable)}，请使用完整安装包修复 Panda Stage 后重试。`,
+          { executable, args, cause: error },
+        );
+      }
       if (nodeError.code === 'ENOENT') {
         throw new FFmpegAdapterError(
           'EXECUTABLE_NOT_FOUND',

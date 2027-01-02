@@ -14,6 +14,8 @@ export interface ResolveMediaToolPathsOptions {
   resourcesPath: string;
   environment?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  /** Default is the complete distribution check. Runtime consumers only need their own tools. */
+  required?: 'all' | 'on-demand' | 'ffmpeg';
   assertReadable?: (filePath: string) => void;
   resolvePackageJson?: (packageName: string) => string;
 }
@@ -137,9 +139,11 @@ export function resolveMediaToolPaths(
       'probe',
       'preview-tone.wav',
     );
-    assertResource('FFmpeg', ffmpegPath, assertReadable);
-    assertResource('FFprobe', ffprobePath, assertReadable);
-    assertResource('probe audio', audioProbePath, assertReadable);
+    if (options.required !== 'on-demand') assertResource('FFmpeg', ffmpegPath, assertReadable);
+    if (!options.required || options.required === 'all') {
+      assertResource('FFprobe', ffprobePath, assertReadable);
+      assertResource('probe audio', audioProbePath, assertReadable);
+    }
     return {
       ffmpegPath,
       ffprobePath,
