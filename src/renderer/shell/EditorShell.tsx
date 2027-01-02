@@ -497,7 +497,7 @@ export class EditorShellSession {
       // History settles immediately after an edit emits its first store notification.
       if (editingContext && trial &&
           this.store.getSnapshot() === snapshot) {
-        editingContext.trialHistory = this.store.history.trialHistory(snapshot.project);
+        editingContext.trialHistory = this.store.history.trialHistory(snapshot.project, this.store.getSavedProjectSnapshot()?.project);
       }
       // Resolve the baseline after queued acknowledgements, not when the
       // edit is enqueued. Recovery adoption keeps its verified full request.

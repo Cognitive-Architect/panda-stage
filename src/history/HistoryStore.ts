@@ -48,7 +48,7 @@ export class HistoryStore {
   }
 
   /** Only for pre-upgrade drafts. Capture data, never command callbacks or another project file. */
-  trialHistory(project: Project): string | undefined {
+  trialHistory(project: Project, saved?: Project): string | undefined {
     const collect = (stack: HistoryEntry[], undo: boolean) => {
       const steps: string[] = [];
       let current = project;
@@ -70,7 +70,17 @@ export class HistoryStore {
             sameSerializedValue(from[from.length - last - 1], to[to.length - last - 1])) last++;
           return [key, first, from.length - first - last, to.slice(first, to.length - last)];
         });
-        const step = JSON.stringify({ label: command.label, values });
+        let step = JSON.stringify({ label: command.label, values });
+        // A first change to a large animation can exceed the whole history
+        // budget. Trial recovery is already pinned to the exact source version:
+        // refer to unchanged baseline fields rather than copying their bytes.
+        if (step.length + 1 > budget && saved && saved.id === project.id && saved.createdAt === project.createdAt) {
+          const compact = values.map((value, i) => {
+            const key = changed[i] as keyof Project;
+            return sameSerializedValue(next[key], saved[key]) ? [key, 'saved', true] : value;
+          });
+          step = JSON.stringify({ label: command.label, values: compact });
+        }
         budget -= step.length + 1;
         if (budget < 0) break;
         steps.push(step);
@@ -91,7 +101,7 @@ export class HistoryStore {
     return undo.length || redo.length ? '{"undo":[' + undo.join(',') + '],"redo":[' + redo.join(',') + ']}' : undefined;
   }
 
-  restoreTrial(project: Project, encoded: string, apply: (next: Project) => void): void {
+  restoreTrial(project: Project, encoded: string, apply: (next: Project) => void, saved?: Project): void {
     if (this.undoStack.length || this.redoStack.length || encoded.length > 8 * 1024 * 1024) return;
     try {
       const parsed = JSON.parse(encoded);
@@ -103,10 +113,16 @@ export class HistoryStore {
               typeof step.label !== 'string' || !Array.isArray(step.values)) throw Error();
           const draft = { ...current };
           for (const value of step.values) {
-            if (!Array.isArray(value) || ![1, 2, 4].includes(value.length) || typeof value[0] !== 'string' ||
+            if (!Array.isArray(value) || ![1, 2, 3, 4].includes(value.length) || typeof value[0] !== 'string' ||
                 !Object.hasOwn(ProjectSchema.shape, value[0])) throw Error();
             if (value.length === 1) delete draft[value[0] as keyof Project];
-            else if (value.length === 4) {
+            else if (value.length === 3) {
+              if (value[1] !== 'saved' || value[2] !== true || !saved ||
+                  saved.id !== project.id || saved.createdAt !== project.createdAt) throw Error();
+              const key = value[0] as keyof Project;
+              if (saved[key] === undefined) delete draft[key];
+              else Object.assign(draft, { [key]: saved[key] });
+            } else if (value.length === 4) {
               const array = draft[value[0] as keyof Project];
               const [, start, count, replacement] = value;
               if (!Array.isArray(array) || !Number.isInteger(start) || start < 0 || start > array.length ||

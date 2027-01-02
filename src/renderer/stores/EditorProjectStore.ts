@@ -484,7 +484,7 @@ export class EditorProjectStore {
     const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
     this.assertAssetDeleteCompatible(current.project, project);
     this.history.clear();
-    if (trialHistory) this.history.restoreTrial(project, trialHistory, next => this.applyHistoryProject(next));
+    if (trialHistory) this.history.restoreTrial(project, trialHistory, next => this.applyHistoryProject(next), this.savedProject ?? undefined);
     this.snapshot = {
       ...current,
       project,
