@@ -1,0 +1,60 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { it, expect } from 'vitest';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { SeriesProductionService } from '../../src/main/services/SeriesProductionService';
+import { SeriesBatchActionSchema, SeriesBatchReceiptSchema } from '../../src/shared/series-production-api';
+
+it('publishes only explicitly selected episodes; resumable failures and reuse survive a restart', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'series-upgrade-'));
+  try {
+    let full = false;
+    const projects = new ProjectService({ fileSystem: new ProjectFileSystemService({
+      beforeAtomicReplace: ({ targetPath }) => {
+        if (full && targetPath.includes('分集2-新版')) throw Object.assign(Error('空间不足'), { code: 'ENOSPC' });
+      },
+    }) });
+    const pilot = await projects.createAt(root, '样片', { name: '样片' });
+    const template = await projects.saveAsTemplate({ projectRoot: pilot.projectRoot, project: pilot.project, revision: 0,
+      parentDirectory: root, templateName: '模板', series: {
+        seriesId: randomUUID(), templateId: randomUUID(), versionId: randomUUID(), version: 1,
+        retain: { actors: true, sets: true, recipes: true, director: true, subtitles: true, delivery: true }, slots: [],
+      } });
+    const directory = path.join(root, 'journal');
+    const batchId = randomUUID();
+    const episodes = [1, 2, 3, 4].map(index => ({ name: '分集' + index, episode: { episodeId: randomUUID(),
+      operationId: randomUUID(), productionOrder: index, storyStart: index, storyEnd: index + 1, resourceMode: 'frozen' as const },
+      input: { script: '镜头：门口\n时长：3s\n出场：张三\n对白：\n张三：开门。', allowPartial: true } }));
+    const worker = new SeriesProductionService(directory, projects);
+    await worker.command({ kind: 'submit', value: { batchId, parentDirectory: root, templateRoot: template.projectRoot, episodes } });
+    await worker.settled(batchId);
+    const originals = (await worker.command({ kind: 'status', batchId })).episodes;
+    expect(originals.map(row => row.state)).toEqual(Array(4).fill('completed'));
+    const files = originals.map(row => path.join(row.projectRoot!, 'project.json'));
+    const bytes = await Promise.all(files.map(file => readFile(file)));
+    const action = SeriesBatchActionSchema.parse({ batchId, kind: 'upgrade-projects', episodeIds: originals.slice(0, 3).map(row => row.episodeId) });
+    full = true;
+    await writeFile(files[2]!, '{');
+    const first = SeriesBatchReceiptSchema.parse(await worker.command(action));
+    expect(first.episodes.map(row => row.projectUpgrade?.state)).toEqual(['published', 'blocked', 'blocked', undefined]);
+    full = false;
+    await writeFile(files[2]!, bytes[2]!);
+    const conflict = new SeriesProductionService(directory, projects, source => source === originals[2]!.projectRoot);
+    const retry = await conflict.command(action);
+    expect(retry.episodes.map(row => row.projectUpgrade?.state)).toEqual(['reused', 'published', 'blocked', undefined]);
+    expect(retry.episodes[2]!.projectUpgrade).toMatchObject({ state: 'blocked', message: expect.stringContaining('关闭') });
+    const restarted = new SeriesProductionService(directory, projects);
+    const result = await restarted.command(action);
+    expect(result.episodes.map(row => row.projectUpgrade?.state)).toEqual(['reused', 'reused', 'published', undefined]);
+    expect((await restarted.command({ kind: 'status', batchId })).episodes).toEqual(result.episodes);
+    expect((await readdir(root)).filter(name => name.endsWith('-新版.pandastage'))).toHaveLength(3);
+    expect(await Promise.all(files.map(file => readFile(file)))).toEqual(bytes);
+    const target = result.episodes[0]!.projectUpgrade!.destination!;
+    expect((await projects.openReadOnly(target)).project.id).toBe(originals[0]!.projectId);
+    await writeFile(files[0]!, Buffer.concat([bytes[0]!, Buffer.from(' ')]));
+    expect((await restarted.command(action)).episodes[0]!.projectUpgrade).toMatchObject({ state: 'blocked', destination: target });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

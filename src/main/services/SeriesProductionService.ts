@@ -38,7 +38,7 @@ import { selectedSourceVersion } from './selected-source-version';
 import type { Asset } from '../../domain/models/asset';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema, PortableEpisodeCheckPacketSchema,
-  SceneComparisonSchema, TemplateSceneTargetSchema, type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
+  EpisodeUpgradeResultSchema, SceneComparisonSchema, TemplateSceneTargetSchema, type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
 import { AssetImportSaveUncertain, AssetImportService, type AssetImportRevisionSnapshot, type AssetImportServiceOptions } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -64,6 +64,7 @@ const Work = z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), in
   changedRecordings: z.array(z.uuid()).optional() });
 const TemplatePin = z.strictObject({ templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), templateVersion: z.number().int().positive().optional() });
 const Receipt = z.strictObject({
+  projectUpgrade: EpisodeUpgradeResultSchema.optional(),
   ...SeriesEpisodeProductionInputSchema.shape, templatePin: TemplatePin.optional(),
   state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   attempt: Work,
@@ -123,7 +124,8 @@ const publicReceipt = (journal: Journal) => {
     ...(journal.sceneComparisons?.length ? { sceneComparisons: journal.sceneComparisons.map(proof => SceneComparisonSchema.strip().parse(proof)) } : {}),
     ...(journal.sceneImports?.length ? { pendingTemplateSceneImports: journal.sceneImports.map(({ operationId, episodeId, destination, kind }) => ({ operationId, episodeId, destination, kind })) } : {}),
     ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodeOrder(journal).map(row => ({
-      ...episodeReceiptIdentity(row), templateVersionId: templatePin(journal, row).templateVersionId, operationId: row.attempt.operationId, state: row.state,
+      ...episodeReceiptIdentity(row), ...(row.projectUpgrade && { projectUpgrade: row.projectUpgrade }),
+      templateVersionId: templatePin(journal, row).templateVersionId, operationId: row.attempt.operationId, state: row.state,
       ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
       projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds,
       notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
@@ -655,6 +657,8 @@ export class SeriesProductionService {
       // never starts/retries work by itself.
       return this.lockBatch(action.batchId, async () => this.setUrgentEpisode(await this.require(action.batchId), action.episodeId));
     }
+    if (action.kind === 'upgrade-projects') return this.lockBatch(action.batchId, async () =>
+      this.upgradeProjects(await this.require(action.batchId), action.episodeIds));
     if (action.kind === 'preview-template-upgrade')
       return this.previewTemplateUpgrade(await this.require(action.batchId), action);
     if (action.kind === 'check-template-scene-import') return this.lockBatch(action.batchId, async () => {
@@ -1518,6 +1522,49 @@ export class SeriesProductionService {
     return publicReceipt(journal);
   }
 
+  /** Retain the original production owner. Upgrade is an explicit, separate decision per episode. */
+  private async upgradeProjects(journal: Journal, episodeIds: string[]): Promise<SeriesBatchReceipt> {
+    const selected = new Set(episodeIds);
+    const rows = journal.episodes.filter(row => selected.has(row.episode.episodeId));
+    if (!selected.size || rows.length !== selected.size || new Set(rows.map(row => row.episode.episodeId)).size !== rows.length)
+      throw new Error('只可选择当前批次的分集。');
+    for (const row of rows) {
+      const root = row.projectRoot;
+      const prior = row.projectUpgrade;
+      try {
+        if (!root || !row.projectId || !row.savedManifest || !row.canonicalRootSignature ||
+            !['completed', 'partial'].includes(row.state) || journal.sceneImports?.some(intent => intent.episodeId === row.episode.episodeId))
+          throw new Error('请先核对本集正式保存结果。');
+        const canonical = await productionRoot(root);
+        const check = () => {
+          if (canonicalPathKeySync(root) !== canonical || digest(canonical) !== row.canonicalRootSignature)
+            throw new Error('分集原稿位置已变化，请核对。');
+          if (this.editorOwns(root) || this.editorOwns(canonical)) throw new Error('请先保存并关闭此分集。');
+        };
+        check();
+        const source = await this.projects.openReadOnly(root, undefined, true);
+        const template = source.project.seriesTemplate;
+        if (source.project.id !== row.projectId || template?.kind !== 'episode' ||
+            template.episode?.episodeId !== row.episode.episodeId || template.episode.operationId !== row.episode.operationId ||
+            template.spec.versionId !== templatePin(journal, row).templateVersionId ||
+            row.savedManifest !== digest(source.project) || !source.upgradeSourceVersion ||
+            prior?.sourceVersion && source.upgradeSourceVersion !== prior.sourceVersion)
+          throw new Error('原稿版本或身份已变化，或已是新格式，请重新核对。');
+        const result = await this.projects.upgradeProject({ projectRoot: root, project: source.project,
+          upgradeSourceVersion: source.upgradeSourceVersion }, check);
+        check();
+        row.projectUpgrade = { state: result.reused ? 'reused' : 'published', destination: result.document.projectRoot,
+          sourceVersion: source.upgradeSourceVersion };
+      } catch (error) {
+        row.projectUpgrade = { state: 'blocked', message: message(error),
+          destination: prior?.destination, sourceVersion: prior?.sourceVersion };
+      }
+      // Persist each result independently. Lost acknowledgements reconcile through the exact upgrade witness.
+      await this.write(journal);
+    }
+    return publicReceipt(journal);
+  }
+
   /** Sender-side authorization remains exactly the local H08 owner check. */
   private async withOriginalEpisode<T>(journal: Journal,
     action: Extract<SeriesBatchAction, { kind: 'takeover' | 'prepare-portable-episode-check' }>,
@@ -1918,6 +1965,7 @@ export class SeriesProductionService {
         await this.write(journal);
         return;
       }
+      row.projectUpgrade = undefined;
       row.projectRoot = root;
       row.projectId = project.id;
       row.projectUpdatedAt = project.updatedAt;
