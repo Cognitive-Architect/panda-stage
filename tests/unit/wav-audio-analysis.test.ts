@@ -446,6 +446,14 @@ describe('#2746 native-sample-rate WAV dialogue energy analysis', () => {
         expect(capped?.durationMs).toBe(durationMs);
         expect(capped?.levels).toHaveLength(durationMs / 40);
       }
+      for (const [playbackRate, durationMs] of [[1.4, 120], [0.81, 40]] as const) {
+        const adjusted = await mixCache.analyzeDialogueVoice(wav22.path, wav22.sha256, () => {}, {
+          sourceDurationMs: 200,
+          playbackRate,
+          durationMs,
+        });
+        expect(adjusted?.levels).toHaveLength(durationMs / 40);
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

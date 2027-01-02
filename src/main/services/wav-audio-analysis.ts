@@ -361,17 +361,14 @@ export async function analyzeWavDialogueEnergy(
   const sourceOffsetMs = Math.max(0, options.sourceOffsetMs ?? 0);
   const totalSourceMs = info.durationSeconds * 1000;
   const availableSourceMs = Math.max(0, totalSourceMs - sourceOffsetMs);
-  let effectiveSourceMs = options.sourceDurationMs !== undefined
+  const trimmedSourceMs = options.sourceDurationMs !== undefined
     ? Math.min(availableSourceMs, Math.max(0, options.sourceDurationMs))
     : availableSourceMs;
-  if (
-    options.durationMs !== undefined &&
-    Number.isFinite(options.durationMs) &&
-    options.durationMs > 0
-  ) {
-    effectiveSourceMs = Math.min(effectiveSourceMs, options.durationMs * rate);
-  }
-  const analyzedDurationMs = effectiveSourceMs / rate;
+  const capMs = options.durationMs !== undefined && Number.isFinite(options.durationMs) && options.durationMs > 0
+    ? options.durationMs : Infinity;
+  const effectiveSourceMs = Math.min(trimmedSourceMs, capMs * rate);
+  // Avoid rounding the cap up through a multiply/divide round trip at non-integer rates.
+  const analyzedDurationMs = Math.min(capMs, trimmedSourceMs / rate);
   if (frameCount <= 0 || analyzedDurationMs <= 0) {
     return {
       sampleRate,
