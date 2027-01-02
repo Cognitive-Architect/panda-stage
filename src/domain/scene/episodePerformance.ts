@@ -21,6 +21,7 @@ import { lastValidFrameTime } from '../timeline/frame-grid';
 import type { ScriptPerformancePlan } from './scriptPerformancePlanner';
 import { stableReceiptJson } from './stable-receipt-json';
 
+export type AcousticSegments = Readonly<Record<number, MouthPoseAnalysisResponse>>;
 export type SpeechLevels = Readonly<Record<number, readonly { timeMs: number; level: number }[]>>;
 type Direction = NonNullable<EpisodeCompileMixedSheet['shots'][number]['performance']>;
 
@@ -69,7 +70,7 @@ function lineRequiresExplicitMouth(
 /** Only newly created shots, before Genesis captures its editable baseline. */
 export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: EpisodeCompileMixedSheet,
   levels: SpeechLevels | undefined, problems: { shotKey?: string; message: string }[],
-  pendingMouthAnalysis?: PendingMouthAnalysisEntry[]): ScriptPerformancePlan {
+  pendingMouthAnalysis?: PendingMouthAnalysisEntry[], acoustic?: AcousticSegments): ScriptPerformancePlan {
   const project = plan.candidateProject;
   if (!project || sheet.operation !== 'create') return plan;
   const rows = new Map(plan.blocks.map((block, i) => [block.scene.createdShotId, i]));
@@ -124,26 +125,29 @@ export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: Epis
         return declared && line.audioClipId && line.voiceProfileId !== thought.voiceProfileId
           ? { ...thought, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, thought) } : thought;
       }
-      if (resolveStoryMouthException(shot, line, speaker?.id).exempt) return line;
-      if (continuous || !ordinarySpeech(line)) return line;
-      if (!line.audioClipId) return { ...line, speechSteps: { kind: 'temporary' } };
+      if (resolveStoryMouthException(line).exempt) return line;
+      if (!ordinarySpeech(line)) return line;
+      if (!line.audioClipId) return continuous ? line : { ...line, speechSteps: { kind: 'temporary' } };
       const voice = resolveDialogueVoice(shot, line, id => project.assets.find(a => a.id === id));
       const ordinal = ordinals.get(line.id);
       const samples = ordinal !== undefined ? levels?.[ordinal] : undefined;
       if (!voice?.asset.sha256 || !voice.asset.durationMs) return line;
-      const unified = samples?.length
+      const segments = mouthMode === 'acoustic' && ordinal !== undefined ? acoustic?.[ordinal] : undefined;
+      const unified = segments?.length || samples?.length
         ? buildUnifiedRecordingSpeechSteps({
           sha256: voice.asset.sha256,
           durationMs: voice.asset.durationMs,
           energyLevels: samples,
+          ...(segments?.length && { segments }),
           mode: mouthMode,
         })
         : undefined;
-      if (unified) return { ...line, speechSteps: unified };
+      if (unified) return continuous ? line : { ...line, speechSteps: unified };
       // When analysis ran for this batch (levels map was provided) but this
       // playable recording could not be reliably analyzed: keep audio, play
       // temporary mouth animation, and record it in the pending list.
-      if (levels !== undefined) {
+      const requiresMouth = lineRequiresExplicitMouth(row, line.id, ordinal, speaker?.id);
+      if (levels !== undefined && (!continuous || requiresMouth)) {
         pendingMouthAnalysis?.push({
           shotKey: row.key,
           shotId: shot.id,
@@ -152,8 +156,9 @@ export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: Epis
           audioAssetId: voice.asset.id,
           sha256: voice.asset.sha256,
           reason: 'analysis-unavailable',
-          requiresMouth: lineRequiresExplicitMouth(row, line.id, ordinal, speaker?.id),
+          requiresMouth,
         });
+        if (continuous) return line;
         return {
           ...line,
           speechSteps: { kind: 'temporary', reason: 'analysis-unavailable', sha256: voice.asset.sha256 },

@@ -101,7 +101,7 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
         throw new MouthAnalysisUnavailableError('新录音口型分析不可用，保留旧录音和手修。', analyzed.attemptedModes);
       }
     } else {
-      if (analyzed.fellBack) mouthAnalysisStatus = 'fallback';
+      if (analyzed.fellBack && mouthAnalysisStatus !== 'unavailable') mouthAnalysisStatus = 'fallback';
       const segments = analyzed.segments.map(row => ({ category: row.category, startMs: source.audio.startMs + row.startMs,
         endMs: source.audio.startMs + row.endMs })).filter(row => row.endMs > row.startMs);
       candidate = applyMouthPoseDraft(candidate, selection, segments, () => crypto.randomUUID());

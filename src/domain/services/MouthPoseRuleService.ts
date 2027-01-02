@@ -247,34 +247,8 @@ export interface StoryMouthExceptionResult {
   readonly reason?: StoryMouthExceptionReason;
 }
 
-/** True when a director review mark registers intentional mouth occlusion covering the layer/time window. */
-export function isMouthOccludedByReviewMark(
-  shot: Shot,
-  layerId: string,
-  startMs: number,
-  endMs: number = startMs + 1,
-): boolean {
-  for (const mark of shot.reviewMarks ?? []) {
-    if (!mark.intentionalOcclusion?.length) continue;
-    const markStart = mark.range?.startMs ?? mark.timeMs;
-    const markEnd = mark.range?.endMs ?? mark.timeMs + 1;
-    if (markEnd <= startMs || markStart >= endMs) continue;
-    for (const registration of mark.intentionalOcclusion) {
-      const picture = registration.retainedPicture;
-      const targetLayer = picture?.subjectLayerId ?? registration.authoring.target.layerId;
-      if (targetLayer !== layerId) continue;
-      if (picture?.regionKind === 'mouth') return true;
-    }
-  }
-  return false;
-}
-
-/** Identify director/story mouth exceptions: narration, inner thought, back-facing, occluded mouth, offscreen. */
-export function resolveStoryMouthException(
-  shot: Shot,
-  line: Dialogue,
-  speakerLayerId?: string | null,
-): StoryMouthExceptionResult {
+/** Review annotations are advisory. Only the saved performance controls speech. */
+export function resolveStoryMouthException(line: Dialogue): StoryMouthExceptionResult {
   if (isNarratorDialogue(line)) return { exempt: true, reason: 'narration' };
   if (line.voiceContext === 'thought' || line.speechPerformance === 'thought') {
     return { exempt: true, reason: 'thought' };
@@ -283,14 +257,6 @@ export function resolveStoryMouthException(
   if (line.speechPerformance === 'occluded-mouth') return { exempt: true, reason: 'occluded-mouth' };
   if (line.speechPerformance === 'offscreen') return { exempt: true, reason: 'offscreen' };
   if (line.autoSpeechDisabled) return { exempt: true, reason: 'manual-disabled' };
-  const resolvedLayerId = speakerLayerId ?? resolveDialogueSpeakerLayer(shot, line)?.id ?? null;
-  if (
-    resolvedLayerId &&
-    line.endMs > line.startMs &&
-    isMouthOccludedByReviewMark(shot, resolvedLayerId, line.startMs, line.endMs)
-  ) {
-    return { exempt: true, reason: 'occluded-mouth' };
-  }
   return { exempt: false };
 }
 
@@ -325,7 +291,7 @@ export function applySingleLineMouthFill(
   assertShotEditable(project, shot.id);
   const line = shot.dialogues.find((row) => row.id === input.dialogueId);
   if (!line) throw new Error('找不到待补口型的对白。');
-  if (isAutomaticSpeechDisabled(line) || resolveStoryMouthException(shot, line).exempt) {
+  if (isAutomaticSpeechDisabled(line) || resolveStoryMouthException(line).exempt) {
     throw new Error('该对白属于剧情例外或已关闭自动开口，不补自动口型。');
   }
   const speaker = resolveDialogueSpeakerLayer(shot, line);

@@ -351,6 +351,11 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
     // When mouth is explicitly required, the pending line MUST stay incomplete
     const requiredPlan = planMixedEpisodeSheet(project, makeSheet(true), { 1: audioId }, {});
     expect(requiredPlan.receipt.complete).toBe(false);
+    const directed = makeSheet(true);
+    const guarded = planMixedEpisodeSheet(project, { ...directed, shots: directed.shots.map(row =>
+      ({ ...row, performance: { mode: 'continuous' as const } })) }, { 1: audioId }, {});
+    expect(guarded.receipt.pendingMouthAnalysis?.[0]?.requiresMouth).toBe(true);
+    expect(guarded.receipt.complete).toBe(false);
     expect(requiredPlan.receipt.strictReady).toBe(false);
     expect(requiredPlan.receipt.pendingMouthAnalysis).toEqual([
       expect.objectContaining({ shotKey: 's1', ordinal: 1, requiresMouth: true }),
@@ -386,7 +391,7 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
       assetId: retakeAudioId,
     };
     const fakeApi = {
-      readAudio: async ({ assetId: id }: { assetId: string }) => ({ ok: true as const, assetId: id, mimeType: 'audio/wav' as const, bytes: new Uint8Array([1, 2, 3]) }),
+      readAudio: async ({ assetId: id }: { assetId: string }) => ({ ok: true as const, status: 'ready' as const, byteLength: 3, assetId: id, mimeType: 'audio/wav' as const, bytes: new Uint8Array([1, 2, 3]) }),
       analyzeMouthPoses: async () => null, // Both primary and compatible fallback fail
       cancelMouthPoseAnalysis: async () => undefined,
       analyzeDialogueSilence: async () => null,
@@ -480,7 +485,7 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
       speechPerformance: 'back-facing',
     });
     const backFacingShot = backFacingProject.shots[1]!;
-    expect(resolveStoryMouthException(backFacingShot, backFacingShot.dialogues[0]!)).toEqual({
+    expect(resolveStoryMouthException(backFacingShot.dialogues[0]!)).toEqual({
       exempt: true,
       reason: 'back-facing',
     });
@@ -497,7 +502,7 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
       speechPerformance: 'occluded-mouth',
     });
     const occludedShot = occludedProject.shots[1]!;
-    expect(resolveStoryMouthException(occludedShot, occludedShot.dialogues[0]!)).toEqual({
+    expect(resolveStoryMouthException(occludedShot.dialogues[0]!)).toEqual({
       exempt: true,
       reason: 'occluded-mouth',
     });
@@ -561,10 +566,9 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
         }],
       }],
     };
-    expect(resolveStoryMouthException(markShot, line2, line2.speakerLayerId!)).toEqual({
-      exempt: true,
-      reason: 'occluded-mouth',
-    });
+    const sampleTime = line2.startMs + 240;
+    expect(evaluateShotAtTime(markShot, sampleTime, created).layers)
+      .toEqual(evaluateShotAtTime(shot2, sampleTime, created).layers);
 
     // Single-line fill for ONLY shot 0 leaves shots 1, 2, 3 bit-for-bit identical, with clean single Undo + save/reopen
     const filledSteps = buildUnifiedRecordingSpeechSteps({

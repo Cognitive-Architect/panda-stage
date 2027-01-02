@@ -36,6 +36,15 @@ export function dialogueAnalysisCacheKey(params: DialogueAnalysisCacheKeyParams)
 /** Same time grid and rest threshold as mouth analysis. Measure per-channel
  * power (L^2 + R^2), not L+R, so opposite-polarity channels never erase speech.
  * Window boundaries are computed from exact audio position to prevent drift. */
+/** Only full MP3s accepted by the batch decoder have verified encoder padding. */
+export function completeVerifiedMp3Levels(samples: readonly DialogueEnergySample[], decodedMs: number, durationMs: number) {
+  const frames = Math.ceil(durationMs / FRAME_MS);
+  const result = [...samples];
+  if (!samples.length || durationMs > 120_000 || samples.length !== Math.ceil(decodedMs / FRAME_MS)) return result;
+  while (result.length < frames) result.push({ timeMs: result.length * FRAME_MS, level: 0 });
+  return result;
+}
+
 export function dialogueEnergy(
   clip: { readonly sampleRate: number; readonly frameCount: number; readonly stereo: Float32Array; readonly channels?: number },
   durationMs: number,

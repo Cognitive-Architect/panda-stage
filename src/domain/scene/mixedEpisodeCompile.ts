@@ -18,7 +18,7 @@ import { readImageSourceEvidence } from '../services/PartSourceEvidenceService';
 import { isNarratorDialogue } from '../models/dialogue';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { assertShotEditable } from '../models/shotFinal';
-import { applyEpisodePerformance, type SpeechLevels } from './episodePerformance';
+import { applyEpisodePerformance, type AcousticSegments, type SpeechLevels } from './episodePerformance';
 import type { PendingMouthAnalysisEntry } from '../services/MouthPoseRuleService';
 import { planScriptPerformance, resolveStagedSpeakers } from './scriptPerformancePlanner';
 import { parseScriptSceneInput } from './scriptPerformanceInput';
@@ -329,7 +329,7 @@ function sceneOverrides(sheet: EpisodeCompileMixedSheet) {
  * Planned new identities are provisional: do not report random scratch IDs as formal IDs. */
 export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet,
   creationAudio?: Readonly<Record<number, string | null>>, speechLevels?: SpeechLevels,
-  streamed?: ReturnType<typeof stageEpisodeVoices>, preparedMedia?: ReadonlyMap<string, string>) {
+  streamed?: ReturnType<typeof stageEpisodeVoices>, preparedMedia?: ReadonlyMap<string, string>, acoustic?: AcousticSegments) {
   const problems: { shotKey?: string; message: string }[] = [];
   const rows = sheet.shots.map(row => {
     const parsed = parseScriptSceneInput(row.script);
@@ -389,7 +389,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   // A performance instruction can fail locally without invalidating the script.
   const performanceProblems: typeof problems = [];
   const pendingMouthAnalysis: PendingMouthAnalysisEntry[] = [];
-  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, performanceProblems, pendingMouthAnalysis);
+  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, performanceProblems, pendingMouthAnalysis, acoustic);
   if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
   let updatePlan: EpisodeUpdatePlan | undefined;
   const planUpdate = (selected = update?.selected) => {

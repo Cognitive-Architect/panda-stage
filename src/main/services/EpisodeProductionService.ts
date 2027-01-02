@@ -1,6 +1,7 @@
 import { renderLocalSpeech, speak } from './episode-local-voice';
 import { probeWavBytes } from './audio-inprocess-mixer';
-import { dialogueAnalysisCacheKey, dialogueEnergy, type DialogueEnergySliceOptions } from './analyze-mouth-pose-pcm';
+import { tmpdir } from 'node:os';
+import { completeVerifiedMp3Levels, analyzeMouthPosePcm, dialogueAnalysisCacheKey, dialogueEnergy, type DialogueEnergySliceOptions } from './analyze-mouth-pose-pcm';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import { IncrementalTtsService } from './IncrementalTtsService';
 import { cacheOwner } from './export-cache-budget';
@@ -8,7 +9,7 @@ import type { ProductionCacheManager } from './ProductionCacheManager';
 import { lstatSync, mkdtempSync, realpathSync } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, OwnedTreeLedger } from './owned-directory';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, link, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { readFile, copyFile, link, open, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { EpisodeRequirementGapSchema, EpisodeShotGapSchema } from '../../shared/episode-compile-sheet';
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
@@ -32,7 +33,7 @@ import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor, type MissingEpisodeExpression } from './episode-timeline';
 
 type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & {
-  audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio' | 'prepareDialogueAudioBatch'>>;
+  audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio' | 'prepareDialogueAudioBatch' | 'decodeMouthPosePcm'>>;
   productionCache?: ProductionCacheManager;
 };
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
@@ -1007,7 +1008,8 @@ export class EpisodeProductionService {
             verifiedVersions.get(item.file)!.assertCurrentSync();
             const entry = batchResult.results.get(String(item.ordinal));
             if (!entry?.levels.length) pendingMouthAnalysis.push(item.ordinal);
-            const samples = entry?.levels ?? [];
+            const samples = entry && path.extname(item.file).toLowerCase() === '.mp3'
+              ? completeVerifiedMp3Levels(entry.levels, entry.durationMs, item.durationMs) : entry?.levels ?? [];
             if (!analyzed.has(item.analysisKey)) {
               analyzed.set(item.analysisKey, Promise.resolve(samples));
             }
@@ -1033,7 +1035,35 @@ export class EpisodeProductionService {
         }
       }
       progress.phase = '排镜';
-      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media);
+      // Reserve the extra phonetic pass for explicitly requested multi-pose shots.
+      const acoustic: Record<number, Awaited<ReturnType<typeof analyzeMouthPosePcm>>> = {};
+      if (probe.decodeMouthPosePcm) for (const [index, block] of parsed.blocks.entries()) {
+        if (bound.shots[index]?.performance?.mouthMode !== 'acoustic') continue;
+        for (const { ordinal } of block.dialogues) {
+          const asset = prepared.project.assets.find(item => item.id === audio[ordinal]);
+          if (asset?.kind !== 'audio' || !asset.sha256 || !asset.durationMs || asset.durationMs > 120_000 || !levels[ordinal]?.length) continue;
+          const file = path.join(prepared.projectRoot, asset.relativePath);
+          const version = await verifyScopedSelectedSourceDigest(file, () => { assertAccess(); stageLedger.assertFile(file); }, asset.sha256);
+          if (!version.matches) throw new SelectedSourceChangedError();
+          const signal = AbortSignal.any([cancellation, AbortSignal.timeout(20_000)]);
+          const dir = await mkdtemp(path.join(tmpdir(), 'panda-mouth-'));
+          const out = path.join(dir, 'voice.s16le');
+          try {
+            await probe.decodeMouthPosePcm(file, out, 0, asset.durationMs, signal);
+            const pcm = await readFile(out, { signal });
+            if (pcm.length) acoustic[ordinal] = await analyzeMouthPosePcm(pcm, asset.durationMs, signal, 'acoustic');
+          } catch (error) {
+            if (cancelled()) throw new EpisodeCancelled();
+            if (isControlError(error)) throw error;
+            // The verified energy pass remains available.
+          } finally {
+            await rm(out, { force: true });
+            await rm(dir, { recursive: true, force: true });
+          }
+          version.assertCurrentSync();
+        }
+      }
+      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media, acoustic);
       const creation = plan.creation;
       if (!creation?.project || !creation.project.shots.length) throw new EpisodeCompileRejected('制作单无法生成合法镜头。');
       if (plan.receipt.shots.some(row => row.materialAuthorization.some(item => item.authorization === 'restricted'))) throw new EpisodeCompileRejected('制作单包含受限素材。');

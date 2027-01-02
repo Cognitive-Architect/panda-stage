@@ -1,3 +1,5 @@
+import { completeVerifiedMp3Levels } from '../../src/main/services/analyze-mouth-pose-pcm';
+import { buildUnifiedRecordingSpeechSteps } from '../../src/domain/services/MouthPoseRuleService';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -118,6 +120,11 @@ describe('#2747 batched MP3 decode with binary-split corrupt line isolation', ()
           );
           const batched = cleanResult.results.get(`line-${idx + 1}`)!;
           expect(batched.levels).toEqual(single!.levels);
+          const durationMs = mp3Durations[idx]!;
+          const energyLevels = completeVerifiedMp3Levels(batched.levels, batched.durationMs, durationMs);
+          const steps = buildUnifiedRecordingSpeechSteps({ sha256: mp3Hashes[idx]!, durationMs, energyLevels });
+          expect(steps?.steps).toHaveLength(Math.ceil(durationMs / 40));
+          expect(energyLevels.slice(batched.levels.length).every(frame => frame.level === 0)).toBe(true);
           expect(batched.durationMs).toBe(single!.durationMs);
         }
 
