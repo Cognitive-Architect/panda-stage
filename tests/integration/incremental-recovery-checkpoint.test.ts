@@ -26,6 +26,7 @@ describe('incremental session recovery', () => {
   it('rejects a same-length replacement between syncing and installing a checkpoint', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'panda-sync-swap-'));
     roots.push(root);
+    await writeFile(path.join(root, 'project.json'), '{}');
     const files = new RecoveryFileSystemService({ afterTemporarySync: async ({temporaryPath}) => {
       const swap = path.join(root, 'swap');
       await writeFile(swap, 'other');
@@ -172,10 +173,12 @@ describe('incremental session recovery', () => {
     const repaired = (await fresh.detectLatest(root, formal))!;
     expect(repaired.project).toEqual(main.getProjectSnapshot(root)!.project);
     expect(JSON.parse(await readFile(repaired.recoveryFilePath, 'utf8')).schemaVersion).toBe(1);
-    expect(await readdir(path.join(root, 'recovery'))).toEqual([path.basename(repaired.recoveryFilePath)]);
+    // A suspect checkpoint is no longer eligible for automatic cleanup.
+    const suspect = [path.basename(second.recoveryFilePath), path.basename(recoveryCheckpointPath(second.recoveryFilePath, secondDelta.checkpointNonce))];
+    expect((await readdir(path.join(root, 'recovery'))).sort()).toEqual([...suspect, path.basename(repaired.recoveryFilePath)].sort());
     expect(await fresh.discardCandidate(root, repaired.recoveryFilePath, formal.id)).toBe(repaired.artifactBytes);
     await main.discard(root, formal.id);
-    expect(await readdir(path.join(root, 'recovery'))).toEqual([]);
+    expect((await readdir(path.join(root, 'recovery'))).sort()).toEqual(suspect.sort());
     expect(await readFile(path.join(root, 'project.json'), 'utf8')).toBe(originalFormal);
   });
 });
