@@ -133,6 +133,22 @@ export type ProjectTrackedSaveDocument = ProjectDocument & {
   nextUpdateToken?: string;
 };
 
+interface AcceptedSave {
+  proof: ProjectTrackedSaveRequest;
+  project: Project;
+  owner?: EditorSaveOwner | null;
+  epoch?: number;
+}
+
+interface SaveLane {
+  active: AcceptedSave;
+  pending?: {
+    save: AcceptedSave;
+    resolve: (document: ProjectTrackedSaveDocument) => void;
+    reject: (error: unknown) => void;
+  };
+}
+
 export interface ProjectTransaction {
   projectRoot: string;
   existingDocument: ProjectDocument;
@@ -817,23 +833,76 @@ export class ProjectService {
     );
   }
 
-  /** Use the existing formal save writer with the exact acknowledged Main-owned Project. */
+  private readonly saving = new WeakMap<EditorSaveOwner, SaveLane>();
+
+  private staleSave(proof: ProjectTrackedSaveRequest) {
+    const current = this.getCurrentProjectSnapshot?.(proof.projectRoot);
+    return new ProjectServiceError(
+      'PROJECT_SAVE_STALE_REVISION', proof.projectRoot,
+      '该次保存请求已经过期，当前修改仍然保留。',
+      { currentProject: current?.project, currentRevision: current?.revision },
+    );
+  }
+
+  /** Freeze at admission, not after waiting for an earlier atomic replace. */
   async saveTracked(request: ProjectTrackedSaveRequest): Promise<ProjectTrackedSaveDocument> {
     const projectRoot = this.resolveProjectRoot(request.projectRoot);
+    const proof = { ...request, projectRoot };
+    const project = this.borrowTrackedProjectForSave?.(proof);
+    if (!project) throw this.staleSave(proof);
+    const owner = this.borrowSaveOwner?.(projectRoot);
+    const save: AcceptedSave = { project, proof, owner, epoch: owner?.writeEpoch };
+    if (!owner || !proof.receiptOnly) return this.writeAccepted(save);
+    const lane = this.saving.get(owner);
+    if (lane) {
+      if (lane.active.epoch !== owner.writeEpoch || proof.revision <= lane.active.proof.revision ||
+          (lane.pending && proof.revision <= lane.pending.save.proof.revision)) throw this.staleSave(proof);
+      return new Promise((resolve, reject) => {
+        if (lane.pending) lane.pending.reject(this.staleSave(lane.pending.save.proof));
+        lane.pending = { save, resolve, reject };
+      });
+    }
+    const created: SaveLane = { active: save };
+    this.saving.set(owner, created);
+    return this.advanceSave(owner, created);
+  }
+
+  private async advanceSave(owner: EditorSaveOwner, lane: SaveLane, previousVersion?: string): Promise<ProjectTrackedSaveDocument> {
+    try {
+      const result = await this.writeAccepted(lane.active, previousVersion);
+      const next = lane.pending;
+      if (!next) this.saving.delete(owner);
+      else if (!result.fileVersion || owner.revision !== lane.active.proof.revision) {
+        this.saving.delete(owner);
+        next.reject(this.diskChanged(next.save.proof.projectRoot));
+      } else {
+        lane.active = next.save;
+        lane.pending = undefined;
+        void this.advanceSave(owner, lane, result.fileVersion).then(next.resolve, next.reject);
+      }
+      return result;
+    } catch (error) {
+      this.saving.delete(owner);
+      lane.pending?.reject(error);
+      throw error;
+    }
+  }
+
+  private writeAccepted({ project, proof, owner, epoch }: AcceptedSave, previousVersion?: string) {
+    const { projectRoot } = proof;
+    const check = () => {
+      if (owner && (this.borrowSaveOwner?.(projectRoot) !== owner || owner.writeEpoch !== epoch)) throw this.staleSave(proof);
+      if (this.borrowTrackedProjectForSave?.(proof) === project) return;
+      const current = this.getCurrentProjectSnapshot?.(projectRoot);
+      if (!owner || !proof.receiptOnly || !current || current.openInstanceId !== proof.openInstanceId ||
+          current.project.id !== proof.projectId || current.revision <= proof.revision || owner.revision >= proof.revision) {
+        throw this.staleSave(proof);
+      }
+    };
     return this.coordinator.runExclusive(projectRoot, async () => {
-      const proof = { ...request, projectRoot };
-      const project = this.borrowTrackedProjectForSave?.(proof);
-      const stale = () => {
-        const current = this.getCurrentProjectSnapshot?.(projectRoot);
-        return new ProjectServiceError(
-          'PROJECT_SAVE_STALE_REVISION', projectRoot,
-          `Cannot save revision ${request.revision} at ${projectRoot}: the acknowledged open Project changed. Refresh and retry without discarding newer changes.`,
-          { currentProject: current?.project, currentRevision: current?.revision },
-        );
-      };
-      if (!project) throw stale();
-      const owner = this.borrowSaveOwner?.(projectRoot);
+      check();
       const version = await this.fileSystem.projectFileVersion(projectRoot);
+      if (previousVersion && previousVersion !== version) throw this.diskChanged(projectRoot);
       const last = this.lastTrackedWrite;
       const previous = last && this.pathService.same(last.root, projectRoot) ? last.project : undefined;
       let existingDocument: ProjectDocument;
@@ -845,13 +914,11 @@ export class ProjectService {
       }
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
-        projectRoot, project, request.revision, 'explicit-save', { project: existingDocument.project, version, owner },
-        () => {
-          if (this.borrowTrackedProjectForSave?.(proof) !== project) throw stale();
-        },
+        projectRoot, project, proof.revision, 'explicit-save', { project: existingDocument.project, version, owner },
+        check,
         true,
         undefined,
-        request.receiptOnly ? proof : undefined,
+        proof.receiptOnly ? proof : undefined,
       );
     });
   }

@@ -673,6 +673,7 @@ async function initialize(): Promise<void> {
         const settled = autosaveService?.getSettledRecoveryFileNames(
           editorRoot,
           source,
+          revision,
         );
         if (settled) {
           if (settled.size > 0) {

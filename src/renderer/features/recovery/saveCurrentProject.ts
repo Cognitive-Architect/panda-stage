@@ -63,8 +63,8 @@ export async function saveCurrentProject(
   api: ProjectSaveApi,
   store: EditorProjectStore,
   acknowledged?: AutosaveAcknowledgedBaseline | null,
+  snapshot = store.getSnapshot(),
 ): Promise<EditorProjectSaveResult> {
-  const snapshot = store.getSnapshot();
   if (!snapshot) throw new Error('No project is open.');
   if (!snapshot.dirty) throw new Error('The current project is clean.');
   const savedRevision = snapshot.revision;

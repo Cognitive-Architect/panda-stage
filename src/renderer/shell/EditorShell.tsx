@@ -842,16 +842,26 @@ export class EditorShellSession {
 
   async saveCurrentProject(): Promise<EditorProjectSaveResult> {
     this.store.assertProjectOperationIdle();
-    const snapshot = this.store.getSnapshot();
-    if (this.pendingAdoptedRecovery || (snapshot?.dirty && this.projectSaveApi.saveTracked)) {
-      await this.syncAutosave(snapshot);
-    }
-    await this.flushAutosave();
-    this.store.assertProjectOperationIdle();
+    this.store.flushPresentation();
     const sentSnapshot = this.store.getSnapshot();
     const openInstanceId = this.store.getProjectInstanceId();
+    if (this.pendingAdoptedRecovery || (sentSnapshot?.dirty && this.projectSaveApi.saveTracked)) {
+      // Wait only through this click's acknowledgement, not a later edit's.
+      void this.syncAutosave(sentSnapshot).catch(() => undefined);
+    }
+    await this.autosaveUpdateQueue;
+    if (this.autosaveUpdateFailure) {
+      const error = this.autosaveUpdateFailure;
+      this.autosaveUpdateFailure = null;
+      throw error;
+    }
+    this.store.assertProjectOperationIdle();
     const baseline = this.lastAutosaveBaseline;
-    const result = await saveCurrentProject(this.projectSaveApi, this.store, baseline);
+    if (this.store.getProjectInstanceId() !== openInstanceId ||
+        (sentSnapshot !== this.store.getSnapshot() && baseline?.snapshot !== sentSnapshot)) {
+      throw Error('工程已变化，本次保存未受理。');
+    }
+    const result = await saveCurrentProject(this.projectSaveApi, this.store, baseline, sentSnapshot);
     if (
       result.ok &&
       openInstanceId !== null &&
@@ -1414,6 +1424,9 @@ export function EditorShell(): React.JSX.Element {
     },
     [],
   );
+  const latestSave = useRef(0);
+  const [conflictInstance, setConflictInstance] = useState<number | null>(null);
+  const [protectedCopy, setProtectedCopy] = useState<EditorProjectSnapshot | null>(null);
   const [saveActivity, setSaveActivity] = useState<{
     phase: 'idle' | 'saving' | 'failed';
     revision: number | null;
@@ -2818,6 +2831,7 @@ export function EditorShell(): React.JSX.Element {
         setNewProjectName('');
         setNewProjectParentDirectoryTouched(false);
         setNewProjectNameTouched(false);
+        if (conflictInstance === openInstanceId) setProtectedCopy(current);
         setStatus(`已保存工程副本“${response.value.project.name}”。`);
         return;
       }
@@ -4257,18 +4271,23 @@ export function EditorShell(): React.JSX.Element {
     const snapshot = editorProjectStore.getSnapshot();
     const instance = editorProjectStore.getProjectInstanceId();
     if (!snapshot?.dirty) return session.saveCurrentProject();
+    const sequence = ++latestSave.current;
     const saveRevision = snapshot.revision;
     setSaveFailureFeedbackDismissed(false);
     setSaveActivity({ phase: 'saving', revision: saveRevision });
     try {
       const result = await session.saveCurrentProject();
-      if (editorProjectStore.getProjectInstanceId() === instance) {
+      if (latestSave.current === sequence && editorProjectStore.getProjectInstanceId() === instance) {
         setSaveActivity(result.ok ? { phase: 'idle', revision: null } : { phase: 'failed', revision: result.savedRevision });
-        if (result.ok) setStatus(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()));
+        if (result.ok) {
+          setConflictInstance(null);
+          setProtectedCopy(null);
+          setStatus(formatProjectSaveFeedback(result, editorProjectStore.getSnapshot()));
+        } else if (result.error.code === 'PROJECT_SAVE_STALE_REVISION') setConflictInstance(instance);
       }
       return result;
     } catch (error) {
-      if (editorProjectStore.getProjectInstanceId() === instance) {
+      if (latestSave.current === sequence && editorProjectStore.getProjectInstanceId() === instance) {
         setSaveActivity({ phase: 'failed', revision: saveRevision });
       }
       throw error;
@@ -4277,14 +4296,17 @@ export function EditorShell(): React.JSX.Element {
 
   const saveProject = async (): Promise<void> => {
     if (!projectSnapshot?.dirty) return;
-    setBusy(true);
+    const instance = editorProjectStore.getProjectInstanceId();
+    const sequence = latestSave.current + 1;
     try {
       const result = await saveWithActivity();
+      if (sequence !== latestSave.current || instance !== editorProjectStore.getProjectInstanceId()) return;
       if (!result.ok) {
         setStatus(result.error.message);
       } else {
         if (session.getSnapshot().recoveryCandidate) {
           await session.redetectRecovery();
+          if (sequence !== latestSave.current || instance !== editorProjectStore.getProjectInstanceId()) return;
           setSessionSnapshot(session.getSnapshot());
         }
         setRecoveryError(null);
@@ -4293,7 +4315,32 @@ export function EditorShell(): React.JSX.Element {
         setConfirmingDiscardRecovery(null);
       }
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '保存项目失败。');
+      if (sequence === latestSave.current && instance === editorProjectStore.getProjectInstanceId())
+        setStatus(error instanceof Error ? error.message : '保存项目失败。');
+    }
+  };
+
+  const reopenProtectedDisk = async () => {
+    const captured = editorProjectStore.getSnapshot();
+    if (!captured || captured !== protectedCopy || conflictInstance !== editorProjectStore.getProjectInstanceId()) return;
+    if (!await askGraphic({ title: '重新打开磁盘稿？', description: '当前修改已另存为工程副本。重开后显示磁盘上的版本，不会合并或覆盖任一稿。',
+      confirmLabel: '重开磁盘稿', cancelLabel: '继续编辑' })) return;
+    const check = () => {
+      if (captured !== editorProjectStore.getSnapshot() || conflictInstance !== editorProjectStore.getProjectInstanceId())
+        throw Error('当前修改已变化，请重新另存副本。');
+    };
+    setBusy(true);
+    try {
+      check();
+      const read = await window.pandaStage.recentProjects.open({
+        projectRoot: captured.projectRoot, expectedProjectId: captured.project.id, mode: 'read-only',
+      });
+      if (!read.ok) throw Error(read.error.message);
+      check();
+      if (await finishCloseProject('close-without-saving', true, check))
+        await switchToRecentProject(captured.projectRoot, captured.project.id);
+    } catch (error) {
+      setStatus(projectOpenErrorMessage(error));
     } finally {
       setBusy(false);
     }
@@ -4536,6 +4583,9 @@ export function EditorShell(): React.JSX.Element {
                     fileMenuTrigger={fileMenuTrigger}
                     onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
+                    savingRevision={saveActivity.revision}
+                    saveConflict={conflictInstance !== null && conflictInstance === openInstanceId}
+                    onReopenDisk={protectedCopy === projectSnapshot ? () => void reopenProtectedDisk() : undefined}
                     onSaveCopy={requestSaveCopy}
                     onProjectHandoff={requestProjectHandoff}
                     onClose={requestCloseProject} onFolder={() => void openProjectFolder()}

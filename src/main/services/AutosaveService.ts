@@ -52,6 +52,8 @@ export interface AutosaveClock {
 }
 
 interface SavedVersion {
+  // Accepted writes survive ordinary newer edits, not an ownership discontinuity.
+  writeEpoch?: number;
   project: Project;
   revision: number;
   directory?: { root: string; check: () => void };
@@ -286,9 +288,12 @@ export class AutosaveService {
   getSettledRecoveryFileNames(
     rawProjectRoot: string,
     source: ProjectSaveSource,
+    committedRevision?: number,
   ): ReadonlySet<string> | null {
     const session = this.sessions.get(path.resolve(rawProjectRoot));
     if (!session) return null;
+    // A newer recovery can already exist before the waiting save acquires the lock.
+    if (committedRevision !== undefined && committedRevision < session.revision) return new Set();
     if (source === 'transaction') {
       return new Set(session.sessionWrittenFileNames);
     }
@@ -548,6 +553,7 @@ export class AutosaveService {
   private releaseEditor(session: AutosaveSession, allowRollback = true): void {
     const { projectRoot, openInstanceId, saved } = session;
     if (this.sessions.get(projectRoot) !== session) return;
+    saved.writeEpoch = (saved.writeEpoch ?? 0) + 1;
     if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
     session.releaseDirtyLease?.();
     session.releaseLease?.();
@@ -575,6 +581,7 @@ export class AutosaveService {
     const approvedInstance = session.openInstanceId;
     await this.flushImportantCheckpoints(projectRoot, session);
     if (session.revision !== approvedRevision || session.openInstanceId !== approvedInstance) throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, 'Project changed while awaiting important checkpoint.');
+    session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
     session.discarding = true;
     this.clock.clearInterval(session.timer);
     try {
@@ -800,6 +807,8 @@ export class AutosaveService {
       (revision === session.revision &&
         !projectsEqual(session.project, project))
     ) {
+      // An Undo during the write may have returned to the former clean baseline.
+      syncEditorLeases(session, true);
       session.lastSavedRevision = Math.max(
         session.lastSavedRevision,
         revision,
@@ -826,6 +835,7 @@ export class AutosaveService {
         !projectsEqual(session.project, failedProject)) {
       throw new Error('The Project changed after the failed save; its autosave snapshot cannot be restored.');
     }
+    session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
     session.updateToken = randomUUID();
     session.project = request.project;
     session.revision = request.revision;
@@ -892,6 +902,9 @@ export class AutosaveService {
     }
     const wasDirty = session.dirty;
     const sameContent = request.revision === session.revision && projectsEqual(session.project, request.project);
+    if (!sameContent && request.revision === session.revision) {
+      session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
+    }
     if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
     if (!sameContent) session.project = request.project;
     syncEditorLeases(session, request.dirty);

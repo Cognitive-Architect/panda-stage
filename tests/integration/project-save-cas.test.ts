@@ -1129,3 +1129,98 @@ describe('formal tracked Project save', () => {
     await autosave.stopAll();
   });
 });
+
+it.each(['latest', 'external A', 'external B', 'unknown', 'reopen'])(
+  'freezes explicitly queued saves while continuing to edit (%s)', async mode => {
+    const root = await createRoot();
+    const bootstrap = new ProjectService();
+    const { project } = await bootstrap.create(root, { name: 'Initial' });
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), coordinator, clock: quietClock() });
+    const entered = deferred(), resume = deferred();
+    const installed: number[] = [];
+    let writing = 0;
+    const fileSystem = new ProjectFileSystemService({
+      async beforeAtomicReplace({ targetPath }) {
+        if (++writing === 1) {
+          entered.resolve();
+          await resume.promise;
+        }
+        if ((writing === 1 && mode === 'external A') || (writing === 2 && mode === 'external B')) {
+          await writeFile(targetPath, JSON.stringify({ ...project, name: 'External' }));
+        }
+      },
+    });
+    if (mode === 'unknown') {
+      const version = fileSystem.projectFileVersion.bind(fileSystem);
+      vi.spyOn(fileSystem, 'projectFileVersion').mockImplementation((folder, inode) =>
+        inode === undefined ? version(folder) : Promise.resolve(undefined));
+    }
+    const service = new ProjectService({
+      coordinator, fileSystem,
+      getCurrentProjectSnapshot: folder => autosave.borrowValidatedSnapshot(folder),
+      borrowSaveOwner: folder => autosave.borrowSaveOwner(folder),
+      borrowTrackedProjectForSave: proof => autosave.borrowTrackedProjectForSave(proof),
+      onProjectSaved(folder, value, rev, context) {
+        installed.push(rev!);
+        autosave.markFormalSaved(folder, value, rev!, context?.owner);
+      },
+    });
+    const store = new EditorProjectStore();
+    store.open(root, (await service.open(root)).project);
+    const openInstanceId = store.getProjectInstanceId()!;
+    autosave.track({ ...store.getSnapshot()!, openInstanceId });
+    const sent = [deferred(), deferred(), deferred()];
+    const shell = new EditorShellSession({
+      store,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: { update: async request => ({ ok: true, updateToken: autosave.update(request) }), onError: vi.fn() },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() },
+      projectSaveApi: { save: vi.fn(), saveTracked: async proof => {
+        const pending = service.saveTracked(proof);
+        sent[proof.revision - 1]!.resolve();
+        const { project: saved, nextUpdateToken, ...receipt } = await pending;
+        return { ok: true, receipt, proof: { ...proof, projectId: saved.id, nextUpdateToken } };
+      } },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(), clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+    try {
+      const edit = (name: string) => store.editProject(value => ({ ...value, name }));
+      edit('A');
+      const first = shell.saveCurrentProject().catch(error => error);
+      await entered.promise;
+      edit('Superseded');
+      const skipped = shell.saveCurrentProject().catch(error => error);
+      await sent[1]!.promise;
+      edit('B');
+      const last = shell.saveCurrentProject().catch(error => error);
+      edit('C');
+      await shell.syncAutosave(store.getSnapshot());
+      await sent[2]!.promise;
+      await expect(service.saveTracked({ projectId: project.id, projectRoot: root, revision: 3, openInstanceId,
+        updateToken: crypto.randomUUID(), receiptOnly: true })).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+      if (mode === 'reopen') {
+        await autosave.stop(root);
+        autosave.track({ projectRoot: root, project, revision: 0, openInstanceId: openInstanceId + 1, dirty: false });
+      }
+      resume.resolve();
+      const [a, replaced, b] = await Promise.all([first, skipped, last]);
+      expect(replaced).toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+      expect(a).toMatchObject(mode === 'external A' || mode === 'reopen'
+        ? { code: 'PROJECT_SAVE_STALE_REVISION' } : { savedRevision: 1, acknowledgement: 'stale' });
+      expect(b).toMatchObject(mode === 'latest' ? { savedRevision: 3, acknowledgement: 'stale' }
+        : { code: 'PROJECT_SAVE_STALE_REVISION' });
+      expect(installed).toEqual(mode === 'latest' ? [1, 3] : mode === 'external B' || mode === 'unknown' ? [1] : []);
+      expect((await bootstrap.openReadOnly(root)).project.name).toBe(mode === 'latest' ? 'B'
+        : mode === 'reopen' ? 'Initial' : mode === 'unknown' ? 'A' : 'External');
+      expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'C' } });
+      edit('Still editable');
+    } finally {
+      resume.resolve();
+      await autosave.stopAll();
+    }
+  },
+);
