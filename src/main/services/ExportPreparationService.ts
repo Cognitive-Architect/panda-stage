@@ -180,7 +180,8 @@ export interface FrozenExportInput {
 /** Both a current export and a previously accepted queue item must recheck
  * their actual frozen media and the exact original output selection. */
 export async function readVerifiedExportMedia(candidate: ExportPreparationCandidate,
-  store: Pick<ExportPreparationFileStore, 'readAsset' | 'getOwnedPath'>, invalidate?: () => void): Promise<FrozenExportMedia[]> {
+  store: Pick<ExportPreparationFileStore, 'readAsset' | 'getOwnedPath'>, invalidate?: () => void,
+  reader?: ExportPreparationMediaReader): Promise<FrozenExportMedia[]> {
   const { snapshotId } = candidate;
   if (!store.readAsset && candidate.mediaManifest.length > 0) {
     throw new Error('FROZEN_MEDIA_UNAVAILABLE');
@@ -198,7 +199,9 @@ export async function readVerifiedExportMedia(candidate: ExportPreparationCandid
         try {
           const bytes = await store.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
           if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-          if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
+          const verified = reader instanceof MainProjectAssetReader && reader.read === MainProjectAssetReader.prototype.read &&
+            reader.matchesFrozenImage(candidate.projectRoot, candidate.project, entry, bytes);
+          if (bytes.byteLength !== entry.byteLength || (!verified && createHash('sha256').update(bytes).digest('hex') !== entry.sha256)) {
             throw new Error('FROZEN_MEDIA_CHANGED');
           }
           return bytes;
@@ -290,6 +293,15 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
   private readonly frozen = new Map<string, MainReadResult>();
   private readonly frozenPaths = new Set<string>();
   hasFrozenImage(relativePath: string) { return this.frozenPaths.has(relativePath); }
+  matchesFrozenImage(root: string, project: Project, entry: ExportPreparationMediaManifestEntry, bytes: Uint8Array) {
+    if (!this.scope || this.scope.projectId !== project.id || entry.kind !== 'image') return false;
+    const asset = project.assets.find(item => item.id === entry.assetId);
+    if (!asset || asset.sha256 !== entry.sha256 || asset.relativePath !== entry.sourceRelativePath ||
+      asset.mimeType !== entry.mimeType) return false;
+    const key = this.taskKey(root, asset);
+    const frozen = key && this.frozen.get(key);
+    return !!frozen && Buffer.from(frozen.bytes.buffer, frozen.bytes.byteOffset, frozen.bytes.byteLength).equals(bytes);
+  }
   private diskReads = 0;
   private hits = 0;
 
@@ -1237,7 +1249,7 @@ export class ExportPreparationService {
     this.activeExportSnapshots.add(snapshotId);
     try {
       await this.assertOutputTargetUnchanged(snapshotId);
-      const media = await readVerifiedExportMedia(candidate, this.fileStore, () => { stored.invalid = true; });
+      const media = await readVerifiedExportMedia(candidate, this.fileStore, () => { stored.invalid = true; }, this.mediaReader);
       if (startedAt !== null) console.info('PANDA_STAGE_O1_ACQUIRE ' + JSON.stringify({
         snapshotId, imageBytes: media.reduce((n, item) => n + (item.kind === 'image' ? item.bytes.byteLength : 0), 0),
         elapsedMs: Math.round(performance.now() - startedAt),
