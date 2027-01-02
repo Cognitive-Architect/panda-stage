@@ -199,3 +199,26 @@ it('does not block another action of the same character, or a selected range out
     expect(check(missing.shots[0]!, 300, 400)).toBe(true);
   } finally { await rm(parent, { force: true, recursive: true }); }
 });
+
+it('reuses immutable drawing identities across shot edits but rechecks disk and recreates a lost file', async () => {
+  const { ProjectSnapshotEncoder } = await import('../../src/main/services/project-snapshot-encoder');
+  const { encodeProjectFile, hydrateProjectFile } = await import('../../src/main/services/project-structure-files');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'structure-reuse-'));
+  try {
+    const encoder = new ProjectSnapshotEncoder();
+    const { project } = buildSourceGraphicFixture();
+    const first = JSON.parse(await encodeProjectFile(root, project, undefined, encoder));
+    const file = path.join(root, 'structures', first.structureFiles.dependencies[0].sha256 + '.json');
+    const original = await readFile(file);
+    const next = { ...project, shots: project.shots.map(shot => ({ ...shot, name: '改名' })) };
+    const save = () => encodeProjectFile(root, next, undefined, encoder);
+    const second = JSON.parse(await save());
+    expect(second.structureFiles).toEqual(first.structureFiles);
+    expect(await hydrateProjectFile(root, second)).toEqual(next);
+    await writeFile(file, Buffer.alloc(original.length));
+    await expect(save()).rejects.toThrow();
+    await rm(file);
+    expect(JSON.parse(await save())).toEqual(second);
+    expect(await readFile(file)).toEqual(original);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

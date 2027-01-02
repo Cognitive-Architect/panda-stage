@@ -138,9 +138,16 @@ export async function hydrateProjectFile(root: string, input: unknown, strict = 
   return hydrated;
 }
 
-export function separateProject(project: Project) {
+// The tracked save owner lends immutable, already validated values. Retain
+// only small identities, never a second set of serialized drawing buffers.
+// Copies, imports and untrusted files do not share these process-local proofs.
+const drawingIdentities = new WeakMap<ProjectSnapshotEncoder, WeakMap<object, Dependency>>();
+
+export function separateProject(project: Project, owner?: ProjectSnapshotEncoder) {
+  const known = owner && drawingIdentities.get(owner);
+  const current = new WeakMap<object, Dependency>();
   const dependencies: Dependency[] = [];
-  const files = new Map<string, { index: number; bytes: Buffer }>();
+  const files = new Map<string, { index: number; materialize: () => Buffer }>();
   let total = 0;
   const missing = new Map<string, number>();
   const animations = project.animations.map(definition => {
@@ -157,24 +164,37 @@ export function separateProject(project: Project) {
   const body = mapFields(missing.size ? { ...project, animations } : project, (type, value) => {
     if (value instanceof MissingFile) return { structureFile: missing.get(value.dep.sha256) };
 
-    const bytes = Buffer.from(JSON.stringify({ type, version: 1, value }));
-    const sha256 = hash(bytes);
+    if (!value || typeof value !== 'object') throw fail();
+    const prior = current.get(value) ?? known?.get(value);
+    const serialize = () => Buffer.from(JSON.stringify({ type, version: 1, value }));
+    const encoded = prior?.type === type ? undefined : serialize();
+    const dep = encoded ? Dependency.parse({ type, version: 1, length: encoded.length, sha256: hash(encoded) }) : prior!;
+    current.set(value, dep);
+    const { sha256 } = dep;
     if (missing.has(sha256)) throw fail();
     if (!files.has(sha256)) {
-      total += bytes.length;
+      total += dep.length;
       if (total > 512 * 1024 * 1024) throw fail();
-      files.set(sha256, { index: dependencies.length, bytes });
-      dependencies.push(Dependency.parse({ type, version: 1, length: bytes.length, sha256 }));
+      files.set(sha256, { index: dependencies.length, materialize: () => {
+        if (encoded) return encoded;
+        // A missing sidecar must be recreated from the verified value, not
+        // silently accepted on the strength of a previous disk check.
+        const bytes = serialize();
+        if (bytes.length !== dep.length || hash(bytes) !== sha256) throw fail();
+        return bytes;
+      } });
+      dependencies.push(dep);
     }
     return { structureFile: files.get(sha256)!.index };
   }) as Project;
   const manifest = { ...body, structureFiles: Index.parse({ version: 1, dependencies }) };
+  if (owner) drawingIdentities.set(owner, current);
   return { manifest, files };
 }
 
 export async function encodeProjectFile(root: string, project: Project, guard?: () => void,
   encoder?: ProjectSnapshotEncoder, ledger?: OwnedTreeLedger, beforeCommit?: ((check: () => void) => void)) {
-  const { manifest, files } = separateProject(project);
+  const { manifest, files } = separateProject(project, encoder);
   const serialized = encoder ? encoder.encode(manifest) : JSON.stringify(manifest) + '\n';
   if (!files.size) return serialized;
   const physical = await realpath(root);
@@ -209,7 +229,7 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
     };
     try {
       check(); owned();
-      await output.writeFile(files.get(dep.sha256)!.bytes);
+      await output.writeFile(files.get(dep.sha256)!.materialize());
       await output.sync();
       check(); owned();
       linkSync(scratch, file);
