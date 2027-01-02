@@ -688,7 +688,7 @@ describe('verified checkpoint proof reuse (#2749)', () => {
     const withTake = editShotTake(base, base.shots[0]!.id, { kind: 'fork', name: 'Take A' });
     const withFinal = {
       ...withTake,
-      shotFinals: [{ shotId: withTake.shots[0]!.id, ...captureShotInputs(withTake, withTake.shots[0]!) }],
+      shotFinals: [captureShotInputs(withTake, withTake.shots[0]!)],
     };
 
     const stringifySpy = vi.spyOn(JSON, 'stringify');
