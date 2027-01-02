@@ -470,6 +470,8 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
     allowCrossEpisodeReuse: false, recomputeCostMs: plan.count * (plan.priority ? 50 : 15),
     isPreview: Boolean(input.candidate.scope && input.candidate.scope.kind !== 'project'),
   });
+  const receipt = shared && task ? input.segmentReceipt : undefined;
+  const completed = await receipt?.load().catch(() => undefined);
   const segmentLimit = shared ? Math.max(1, shared.budgetBytes) : SEGMENT_CACHE_BYTES;
   let sharedWriteBytes = cachePlan ? Math.max(0, cachePlan.writes * SEGMENT_CACHE_BYTES) : segmentLimit;
   // Prediction accounting uses a different namespace from legacy numbered slots.
@@ -506,6 +508,12 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
       continue;
     }
     seenKeys.set(plan.cacheKey, plan.segmentIndex);
+    if (completed && shared && task && !shared.indexed(descriptor(plan).key, cacheOwner!)) {
+      signal.throwIfAborted();
+      const record = descriptor(plan);
+      const digest = completed[hash(record)];
+      if (digest) await task.recover(record, digest).catch(() => false);
+    }
     if (shared?.indexed(descriptor(plan).key, cacheOwner!)) {
       slotAssignments.push({ plan, hit: true, slot: sharedSlot(plan.cacheKey), sharedHit: true });
       continue;
@@ -778,6 +786,10 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
       enqueueSaveTask(bufferedBytes, async () => {
         // These independent MP4s already passed inspection. Cancellation
         // stops staging the movie but must not discard completed segments.
+        // Record expected bytes before rename; missing or partial writes
+        // cannot pass recovery and the normal MP4 checks still run on hits.
+        if (receipt) await receipt.append(Object.fromEntries(group.map(item =>
+          [hash(item.descriptor), createHash('sha256').update(item.payload).digest('hex')]))).catch(() => undefined);
         const written = await task!.putMany(group).catch(() => []);
         for (const [i, item] of group.entries()) pendingReceipts.push({ plan: item.plan, digest: written[i]?.contentSha256 });
         for (const item of group) {

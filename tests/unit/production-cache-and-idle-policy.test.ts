@@ -237,6 +237,30 @@ describe('#2710 machine-wide 5GB production cache, reopen/cross-episode reuse, a
     expect(empty.getMetrics().entryCount).toBe(0);
   });
 
+  it('recovers only complete job-witnessed segments before an interrupted index checkpoint', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-index-recovery-'));
+    tempDirs.push(dir);
+    const options = { rootDir: dir, allowTempDirForTests: true };
+    const task = new ProductionCacheManager(options).beginSegmentTask();
+    const descriptor = { key: 'valid', category: 'video-segment' as const, projectId: 'episode',
+      authorizationScope: 'episode', allowCrossEpisodeReuse: false, deliverySpecHash: 'mp4', dependencyHash: 'one', pipelineVersion: '1' };
+    const [a, b] = await task.putMany(['valid', 'damaged'].map(key =>
+      ({ descriptor: { ...descriptor, key }, payload: Buffer.from('segment') })));
+    await writeFile(path.join(dir, b!.relativePath), 'truncated');
+    const reopened = new ProductionCacheManager(options);
+    const next = reopened.beginSegmentTask();
+    expect(await next.recover({ ...descriptor, key: 'absent' }, a!.contentSha256)).toBe(false);
+    expect(await next.recover({ ...descriptor, projectId: 'other' }, a!.contentSha256)).toBe(false);
+    expect(await next.recover(b!, b!.contentSha256)).toBe(false);
+    expect(await next.recover(descriptor, '0'.repeat(64))).toBe(false);
+    expect(await next.recover(descriptor, a!.contentSha256)).toBe(true);
+    expect((await next.get(descriptor)).hit).toBe(true);
+    await next.finish();
+    const third = new ProductionCacheManager(options);
+    expect((await third.get(descriptor)).hit).toBe(true);
+    expect(await third.beginSegmentTask().recover(descriptor, a!.contentSha256)).toBe(false);
+  });
+
   it('retries a failed task index publication without rewriting the video payload', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-index-retry-'));
     tempDirs.push(dir);

@@ -506,6 +506,10 @@ it('keeps submitted bytes for a closed project and refuses a changed destination
     const frozen = await reopened.acquire(snapshot.snapshotId, jobId);
     expect(frozen.candidate.project.name).toBe(active.project.name);
     expect(frozen.candidate.revision).toBe(7);
+    const receipt = { ['a'.repeat(64)]: 'b'.repeat(64) };
+    await frozen.segmentReceipt!.append(receipt);
+    expect(await (await storage().acquire(snapshot.snapshotId, jobId)).segmentReceipt!.load()).toEqual(receipt);
+    await expect(frozen.segmentReceipt!.append({ bad: 'foreign' })).rejects.toThrow();
     const transfer = new ExportQueueStore(path.join(location, 'editor-handoff'), {
       encryptStringAsync: async content => Buffer.from(content),
       decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),

@@ -165,6 +165,11 @@ export async function readFrozenMediaBytes(media: { bytes?: Uint8Array; readByte
 export interface FrozenExportInput {
   /** Main-only, after a private warm-up or sealed queue ticket passes frozen input checks. */
   allowFrozenDraftReuse?: true;
+  /** Main-only journal in the existing protected queue snapshot. No paths from disk. */
+  segmentReceipt?: {
+    load(): Promise<Record<string, string>>;
+    append(group: Record<string, string>): Promise<void>;
+  };
   /** Private automatic-follow PNG capture. Does not change the full output rectangle. */
   followObservation?: true;
   /** Private to live observation. No paths, rights or pixels cross the public export API. */

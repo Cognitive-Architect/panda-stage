@@ -391,6 +391,28 @@ export class ProductionCacheManager {
       dirty = false;
     };
     return {
+      // Only a sealed job receipt may nominate an exact object lost between
+      // rename and the batched index checkpoint. Never enumerate orphan files.
+      recover: (descriptor: ProductionCacheDescriptor, expected: string) => this.serializeMutation(async () => {
+        await this.open();
+        if (this.entries.has(descriptor.key) || descriptor.category !== 'video-segment' ||
+            descriptor.projectId !== descriptor.authorizationScope || descriptor.allowCrossEpisodeReuse !== false ||
+            !/^[0-9a-f]{64}$/.test(expected)) return false;
+        const relativePath = objectPath(descriptor);
+        if (!relativePath) return false;
+        const file = this.resolveSafeObjectPath(relativePath);
+        if (!file || !await cacheDirectory(this.rootDir, path.dirname(file))) return false;
+        const info = await lstat(file).catch(() => undefined);
+        if (!info?.isFile() || info.nlink !== 1 || !info.size || info.size > 128 * 1024 ** 2 ||
+            this.getMetrics().totalBytes + info.size > this.maxBytes) return false;
+        const bytes = await readFile(file);
+        if (bytes.length !== info.size || sha256Hex(bytes) !== expected) return false;
+        keys.add(descriptor.key);
+        this.entries.set(descriptor.key, { ...descriptor, relativePath, contentSha256: expected, sizeBytes: info.size,
+          createdAtMs: info.mtimeMs, lastAccessedAtMs: Date.now(), hitCount: 0 });
+        changed();
+        return true;
+      }),
       get: async (query: Parameters<ProductionCacheManager['get']>[0]) => {
         await this.serializeMutation(async () => { keys.add(query.key); });
         return this.get(query, changed);
