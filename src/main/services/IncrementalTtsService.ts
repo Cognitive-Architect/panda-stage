@@ -91,6 +91,8 @@ export type IncrementalTtsLineResult =
       readonly status: 'reused' | 'synthesized' | 'deduplicated' | 'reconciled';
       readonly cacheKey: string;
       readonly entry: CachedVoiceEntry;
+      readonly analysisStatus?: 'failed' | 'analyzed';
+      readonly analysis?: unknown;
     }
   | {
       readonly lineId: string;
@@ -104,6 +106,7 @@ export type IncrementalTtsLineResult =
       readonly status: 'failed';
       readonly cacheKey: string;
       readonly code:
+        | 'UNAUTHORIZED_SCOPE'
         | 'UNAUTHORIZED_PROVIDER'
         | 'PROVIDER_UNAVAILABLE'
         | 'SYNTHESIS_FAILED'
@@ -112,6 +115,8 @@ export type IncrementalTtsLineResult =
     };
 
 export interface IncrementalTtsBatchReport {
+  readonly analysisFailedCount: number;
+  readonly timing: { synthesisWaitMs: number; analysisMs: number; auditionReadyMs: number };
   readonly results: readonly IncrementalTtsLineResult[];
   readonly totalLines: number;
   readonly reusedCount: number;
@@ -188,6 +193,9 @@ function isPositiveFinite(n: unknown): n is number {
  * - Never fires duplicate external synthesis when a prior task's outcome is unknown.
  * - Runs bounded concurrent synthesis & in-process MP3 probing with per-line failure isolation.
  */
+const isDevelopmentProvider = (name: string) =>
+  /(?:^|[\\/])edge-tts-single-line(?:\.cjs)?$/iu.test(name.trim());
+
 export class IncrementalTtsService {
   /** Keep the batch-only local adapter in a single process; cache only its scoped WAV results. */
   static async renderWindowsBatch(sheet: Pick<EpisodeSheet, 'name' | 'voice'> & {
@@ -293,6 +301,7 @@ export class IncrementalTtsService {
   }
 
   registerProvider(adapter: TtsProviderAdapter): void {
+    if (isDevelopmentProvider(adapter.providerId)) throw new Error('Dev-only script cannot be a packaged speech provider.');
     this.providers.set(adapter.providerId.trim().toLowerCase(), adapter);
   }
 
@@ -479,11 +488,15 @@ export class IncrementalTtsService {
     requests: readonly TtsSynthesisRequest[],
     options: {
       readonly authorizedProviders: readonly string[];
+      readonly authorizedScopes?: readonly string[];
+      readonly analyzeEntry?: (entry: CachedVoiceEntry, request: TtsSynthesisRequest) => Promise<unknown>;
       readonly concurrency?: number;
       readonly signal?: AbortSignal;
     },
   ): Promise<IncrementalTtsBatchReport> {
     const startMs = performance.now();
+    const scopes = options.authorizedScopes && new Set(options.authorizedScopes.map(scope => scope.trim()));
+    let synthesisWaitMs = 0;
     const authorized = new Set(
       options.authorizedProviders.map((id) => id.trim().toLowerCase()),
     );
@@ -590,7 +603,13 @@ export class IncrementalTtsService {
         }
 
         // Strict authorization check BEFORE any cache lookup or in-flight join!
-        if (!authorized.has(normalizedProvider)) {
+        if (scopes && !scopes.has(req.authorizationScope.trim())) {
+          failedCount++;
+          results[index] = { lineId: req.lineId, status: 'failed', cacheKey, code: 'UNAUTHORIZED_SCOPE',
+            message: '该录音未获当前用途授权。' };
+          continue;
+        }
+        if (!authorized.has(normalizedProvider) || isDevelopmentProvider(normalizedProvider)) {
           failedCount += 1;
           results[index] = {
             lineId: req.lineId,
@@ -707,6 +726,7 @@ export class IncrementalTtsService {
           const format = (req.format ?? 'mp3').trim().toLowerCase();
           externalCallCount += 1;
           try {
+            const started = performance.now();
             const synthResult = await gate.adapter.synthesize(
               {
                 spokenText,
@@ -720,7 +740,7 @@ export class IncrementalTtsService {
                 ...(req.voiceContext !== undefined ? { voiceContext: req.voiceContext } : {}),
               },
               options.signal,
-            );
+            ).finally(() => { synthesisWaitMs += performance.now() - started; });
             if (synthResult.externalTaskId) {
               await this.recordUnknownTask(cacheKey, normalizedProvider, synthResult.externalTaskId);
             }
@@ -796,7 +816,25 @@ export class IncrementalTtsService {
     const workerCount = Math.min(concurrency, Math.max(1, requests.length));
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
+    const ready = performance.now();
+    let analysisFailedCount = 0;
+    if (options.analyzeEntry) {
+      for (const [index, row] of results.entries()) {
+        options.signal?.throwIfAborted();
+        if (!('entry' in row)) continue;
+        try {
+          const analysis = await options.analyzeEntry(row.entry, requests[index]!);
+          results[index] = { ...row, analysis, analysisStatus: 'analyzed' };
+        } catch (error) {
+          if (options.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;
+          analysisFailedCount++;
+          results[index] = { ...row, analysisStatus: 'failed' };
+        }
+      }
+    }
     return {
+      analysisFailedCount,
+      timing: { synthesisWaitMs, analysisMs: performance.now() - ready, auditionReadyMs: ready - startMs },
       results,
       totalLines: requests.length,
       reusedCount,

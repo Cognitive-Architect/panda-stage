@@ -380,3 +380,161 @@ describe('#2709 incremental TTS, fast MP3 probe, and <=5% pitch-preserving speed
     expect(totalProviderCalls).toBe(unknownCallsBefore);
   });
 });
+
+describe('#2750 incremental TTS scope guard, separated timings, analysis-only retry, and dev-tool exclusion', () => {
+  it('blocks unauthorized authorizationScope even when a valid cached recording exists for that scope', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-w03e-scope-'));
+    tempDirs.push(dir);
+    const mp3Bytes = buildSyntheticMpeg2Mp3(50);
+    let synthCalls = 0;
+    const service = new IncrementalTtsService({
+      cacheDir: dir,
+      providers: [{
+        providerId: 'edge-tts',
+        version: '1',
+        isAvailable: () => true,
+        async synthesize() {
+          synthCalls += 1;
+          return { audioBytes: mp3Bytes, format: 'mp3' };
+        },
+      }],
+    });
+    const req: TtsSynthesisRequest = {
+      lineId: 'S1',
+      roleKey: 'hero',
+      spokenText: '商用授权检查',
+      voiceId: 'zh-CN-YunxiNeural',
+      provider: 'edge-tts',
+      authorizationScope: 'personal-draft',
+    };
+    // Seed cache under 'personal-draft'
+    const seeded = await service.synthesizeBatch([req], {
+      authorizedProviders: ['edge-tts'],
+      authorizedScopes: ['personal-draft'],
+    });
+    expect(seeded.synthesizedCount).toBe(1);
+    expect(synthCalls).toBe(1);
+
+    // Now current run only authorizes 'commercial-release' -> MUST NOT reuse cached 'personal-draft' entry!
+    const denied = await service.synthesizeBatch([req], {
+      authorizedProviders: ['edge-tts'],
+      authorizedScopes: ['commercial-release'],
+    });
+    expect(denied.reusedCount).toBe(0);
+    expect(denied.failedCount).toBe(1);
+    expect(denied.externalCallCount).toBe(0);
+    expect(denied.results[0]).toMatchObject({ status: 'failed', code: 'UNAUTHORIZED_SCOPE' });
+    expect(synthCalls).toBe(1);
+  });
+
+  it('keeps playable audio when analysis fails and retries analysis alone with zero extra synthesis or provider switch', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-w03e-analysis-retry-'));
+    tempDirs.push(dir);
+    const mp3Bytes = buildSyntheticMpeg2Mp3(60);
+    let synthCalls = 0;
+    let analyzeCalls = 0;
+    let failLine2Analysis = true;
+
+    const service = new IncrementalTtsService({
+      cacheDir: dir,
+      providers: [{
+        providerId: 'edge-tts',
+        version: '1',
+        isAvailable: () => true,
+        async synthesize() {
+          synthCalls += 1;
+          return { audioBytes: mp3Bytes, format: 'mp3' };
+        },
+      }],
+    });
+
+    const batch: TtsSynthesisRequest[] = [
+      { lineId: 'L1', roleKey: 'hero', spokenText: '第一句', voiceId: 'v1', rate: 1, provider: 'edge-tts', authorizationScope: 'local' },
+      { lineId: 'L2', roleKey: 'hero', spokenText: '第二句', voiceId: 'v1', rate: 1, provider: 'edge-tts', authorizationScope: 'local' },
+      { lineId: 'L3', roleKey: 'hero', spokenText: '第三句', voiceId: 'v1', rate: 1, provider: 'edge-tts', authorizationScope: 'local' },
+    ];
+
+    const run1 = await service.synthesizeBatch(batch, {
+      authorizedProviders: ['edge-tts'],
+      analyzeEntry: async (entry, req) => {
+        analyzeCalls += 1;
+        if (failLine2Analysis && req.lineId === 'L2') {
+          throw new Error('simulated mouth analysis failure');
+        }
+        return { windows: Math.ceil(entry.durationMs / 40) };
+      },
+    });
+    expect(run1.synthesizedCount).toBe(3);
+    expect(run1.externalCallCount).toBe(3);
+    expect(run1.analysisFailedCount).toBe(1);
+    expect(run1.timing.synthesisWaitMs).toBeGreaterThanOrEqual(0);
+    expect(run1.timing.analysisMs).toBeGreaterThanOrEqual(0);
+    expect(run1.timing.auditionReadyMs).toBeGreaterThanOrEqual(0);
+    // Line 2 STILL retains its playable audio entry even though analysis failed!
+    expect(run1.results[1]).toMatchObject({
+      lineId: 'L2',
+      status: 'synthesized',
+      analysisStatus: 'failed',
+    });
+
+    // Retry after fixing analysis: ZERO synthesis calls, all 3 reuse cached playable audio, analysis runs cleanly!
+    failLine2Analysis = false;
+    analyzeCalls = 0;
+    const run2 = await service.synthesizeBatch(batch, {
+      authorizedProviders: ['edge-tts'],
+      analyzeEntry: async (entry) => {
+        analyzeCalls += 1;
+        return { windows: Math.ceil(entry.durationMs / 40) };
+      },
+    });
+    expect(synthCalls).toBe(3); // Zero additional synthesis calls!
+    expect(run2.externalCallCount).toBe(0);
+    expect(run2.reusedCount).toBe(3);
+    expect(run2.analysisFailedCount).toBe(0);
+    expect(analyzeCalls).toBe(3);
+    expect(run2.results[1]).toMatchObject({
+      lineId: 'L2',
+      status: 'reused',
+      analysisStatus: 'analyzed',
+    });
+
+    // Changing ONLY one voice parameter (pitch) on L2 re-synthesizes ONLY L2!
+    const pitchEdited = batch.map((r) => (r.lineId === 'L2' ? { ...r, pitch: '+5Hz' } : r));
+    const run3 = await service.synthesizeBatch(pitchEdited, { authorizedProviders: ['edge-tts'] });
+    expect(run3.synthesizedCount).toBe(1);
+    expect(run3.reusedCount).toBe(2);
+    expect(run3.externalCallCount).toBe(1);
+  });
+
+  it('never treats dev-only edge-tts-single-line.cjs as a packaged synthesis provider', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-w03e-devtool-'));
+    tempDirs.push(dir);
+    const service = new IncrementalTtsService({ cacheDir: dir });
+
+    expect(() =>
+      service.registerProvider({
+        providerId: 'edge-tts-single-line.cjs',
+        version: 'dev',
+        isAvailable: () => true,
+        async synthesize() {
+          return { audioBytes: buildSyntheticMpeg2Mp3(10), format: 'mp3' };
+        },
+      }),
+    ).toThrow(/dev-only|packaged/i);
+
+    const res = await service.synthesizeBatch(
+      [{
+        lineId: 'D1',
+        roleKey: 'hero',
+        spokenText: '开发脚本禁入发行版',
+        voiceId: 'v1',
+        provider: 'edge-tts-single-line',
+        authorizationScope: 'local',
+      }],
+      { authorizedProviders: ['edge-tts-single-line'] },
+    );
+    expect(res.failedCount).toBe(1);
+    expect(res.externalCallCount).toBe(0);
+    expect(res.results[0]).toMatchObject({ status: 'failed', code: 'UNAUTHORIZED_PROVIDER' });
+  });
+});
