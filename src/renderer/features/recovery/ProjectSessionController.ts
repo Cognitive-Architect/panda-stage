@@ -17,6 +17,7 @@ import {
 } from '../../stores/EditorProjectStore';
 
 export interface ProjectSessionApi {
+  confirmDamaged?(candidate: RecoveryCandidate): Promise<boolean>;
   open(projectRoot: string): Promise<ProjectOperationResponse>;
   openRecent(
     projectRoot: string,
@@ -47,6 +48,7 @@ export interface ProjectSessionSnapshot {
   upgradeSourceVersion?: string;
   upgradeDestination?: string;
   recoveryCandidate: RecoveryCandidate | null;
+  recoveryOnly?: boolean;
   initialAck?: { openInstanceId: number; updateToken: string };
 }
 
@@ -116,7 +118,7 @@ export class ProjectSessionController {
   ): Promise<ProjectSessionSnapshot> {
     return this.switchWith(rawProjectRoot, projectRoot => automation?.verifyOpened
       ? this.api.openRecent(projectRoot, expectedProjectId, 'read-only')
-      : this.api.openRecent(projectRoot, expectedProjectId), automation);
+      : this.api.openRecent(projectRoot, expectedProjectId), automation, expectedProjectId);
 
   }
 
@@ -134,6 +136,7 @@ export class ProjectSessionController {
       | { ok: false; error: { message: string } }
     >,
     automation?: AutomationProjectSwitchGuard,
+    expectedProjectId?: string,
   ): Promise<ProjectSessionSnapshot> {
     this.store.assertProjectOperationIdle();
     automation?.check();
@@ -178,7 +181,21 @@ export class ProjectSessionController {
     let discardedCurrentSession = false;
     let ownsTransfer = false;
     try {
-      const opened = await open(requestedRoot);
+      let opened = await open(requestedRoot);
+      checkCurrent();
+      let recoveryOnly = false;
+      if (!opened.ok && !automation && !currentEditor && this.api.confirmDamaged && this.api.trackOpened) {
+        const response = await this.api.detect(requestedRoot).catch(() => null);
+        checkCurrent();
+        const candidate = response?.ok && response.candidate;
+        if (candidate && candidate.damagedOpenToken && candidate.projectRoot === requestedRoot &&
+            (!expectedProjectId || expectedProjectId === candidate.projectId)) {
+          if (!await this.api.confirmDamaged(candidate))
+            throw new ProjectSessionSwitchError('SWITCH_CANCELLED', '已保留恢复稿。');
+          recoveryOnly = true;
+          opened = { ok: true, document: { projectRoot: requestedRoot, project: candidate.project, openToken: candidate.damagedOpenToken } };
+        }
+      }
       checkCurrent();
       if (!opened.ok) {
         throw new ProjectSessionSwitchError(
@@ -312,9 +329,11 @@ export class ProjectSessionController {
 
       checkCurrent();
       if (published && currentEditor) this.store.open(temporaryProjectRoot, preparedProject, currentEditor);
+      else if (recoveryOnly) this.store.open(temporaryProjectRoot, preparedProject, undefined, true);
       else this.store.open(temporaryProjectRoot, preparedProject);
       this.snapshot = {
         trackedProjectRoot: temporaryProjectRoot,
+        ...(recoveryOnly && { recoveryOnly }),
         ...(opened.document.upgradeDestination && { upgradeDestination: opened.document.upgradeDestination }),
         ...(opened.document.upgradeSourceVersion && { upgradeSourceVersion: opened.document.upgradeSourceVersion }),
         recoveryCandidate: this.visibleRecoveryCandidate(candidate),

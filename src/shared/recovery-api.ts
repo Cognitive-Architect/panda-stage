@@ -83,6 +83,8 @@ export const RecoveryCandidateHeaderSchema = z
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
     staleAgainstFormal: z.boolean().optional(),
+    skippedUnreadable: z.int().positive().optional(),
+    damagedOpenToken: z.uuid().optional(),
     artifactBytes: z.number().int().nonnegative().optional(),
     protectedVersion: z.boolean().optional(),
     snapshotSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),

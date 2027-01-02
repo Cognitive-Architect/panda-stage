@@ -320,7 +320,7 @@ export class EditorProjectStore {
     this.nextProjectInstanceId = Math.max(this.nextProjectInstanceId, id);
   }
 
-  open(projectRoot: string, rawProject: Project, upgradedFrom?: EditorProjectSnapshot): void {
+  open(projectRoot: string, rawProject: Project, upgradedFrom?: EditorProjectSnapshot, recoveryOnly = false): void {
     this.assertNoProjectOperation();
     if (upgradedFrom && (this.snapshot !== upgradedFrom || !sameSerializedValue(upgradedFrom.project, rawProject)))
       throw new Error('升级前的编辑已变化，请先核对新版。');
@@ -330,12 +330,12 @@ export class EditorProjectStore {
     const project = consumeParsedOpen(projectRoot, rawProject) ? rawProject : ProjectSchema.parse(rawProject);
     this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
-    this.savedProject = project;
+    this.savedProject = recoveryOnly ? null : project;
     this.lastSavedRevision = 0;
     this.snapshot = {
       projectRoot,
       project,
-      dirty: false,
+      dirty: recoveryOnly,
       revision: 0,
     };
     this.emit();

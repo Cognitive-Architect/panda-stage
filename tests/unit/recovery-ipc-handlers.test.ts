@@ -530,3 +530,57 @@ it.each([false, true])('keeps trial A private after read-only redetection of rep
     await rm(parent, { recursive: true, force: true });
   }
 });
+
+it('skips bad snapshots and only opens a confirmed recent recovery as unsaved when the formal JSON is broken', async () => {
+  const parent = await (await import('node:fs/promises')).realpath(await mkdtemp(path.join(os.tmpdir(), 'open-damaged-')));
+  const root = path.join(parent, 'Trial.pandastage');
+  const projectService = new ProjectService({ structureFiles: true });
+  const recoveryService = new RecoveryService({ nowMs: () => Date.now() + 5000 });
+  const autosaveService = new AutosaveService({ recoveryService });
+  const knownProjectId = vi.fn(async () => '');
+  const remove = registerRecoveryIpcHandlers({ getMainWindow: () => mainWindow(), projectService, recoveryService, autosaveService, knownProjectId });
+  const detect = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_DETECT)!;
+  const track = electronMocks.handlers.get(IPC_CHANNELS.AUTOSAVE_TRACK)!;
+  const store = new EditorProjectStore();
+  const confirmDamaged = vi.fn(async () => true);
+  const session = new ProjectSessionController({
+    open: async folder => ({ ok: false, error: { code: 'INVALID_JSON', message: 'invalid', projectRoot: folder } }),
+    trackOpened: async request => TrackResponseSchema.parse(await track(event(), request)),
+    stop: async folder => { await autosaveService.stop(folder); return { ok: true }; },
+    track: vi.fn(), confirmSwitch: vi.fn(), openRecent: vi.fn(), confirmDamaged,
+    detect: async folder => (await import('../../src/shared/recovery-api')).RecoveryDetectResponseSchema.parse(await detect(event(), { projectRoot: folder })),
+  }, store);
+  try {
+    const initial = await projectService.create(root, { name: 'A' });
+    const draft = { ...initial.project, name: 'Draft' };
+    const candidate = await recoveryService.writeRecovery(root, draft);
+    const broken = path.join(root, 'recovery', draft.id + '.' + (candidate.savedAtMs + 1) + '.recovery.json');
+    await writeFile(broken, '{');
+    expect(await detect(event(), { projectRoot: root })).toMatchObject({ ok: true, candidate: { skippedUnreadable: 1, project: draft } });
+    await writeFile(initial.projectFilePath, '{broken');
+    await expect(session.switchProject(root)).rejects.toThrow('invalid');
+    expect(confirmDamaged).not.toHaveBeenCalled();
+    knownProjectId.mockResolvedValue(draft.id);
+    confirmDamaged.mockResolvedValueOnce(false);
+    await expect(session.switchProject(root)).rejects.toThrow('已保留');
+    expect(store.getSnapshot()).toBeNull();
+    expect((await session.switchProject(root)).recoveryOnly).toBe(true);
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, project: draft });
+    expect(store.getSavedProjectSnapshot()).toBeNull();
+    expect(autosaveService.getSavedProjectForRoot(root)).toBeNull();
+    const { readFile } = await import('node:fs/promises');
+    autosaveService.update({ projectRoot: root, project: { ...draft, name: 'Edited draft' }, dirty: true,
+      revision: 1, openInstanceId: store.getProjectInstanceId()! });
+    await autosaveService.tick(root);
+    const [written] = autosaveService.getSessionWrittenRecoveryFileNames(root);
+    const envelope = JSON.parse(await readFile(path.join(root, 'recovery', written!), 'utf8'));
+    expect(envelope.project.name).toBe('Edited draft');
+    expect(envelope).not.toHaveProperty('baseFormalSha256');
+    expect(await readFile(broken, 'utf8')).toBe('{');
+    expect(await readFile(initial.projectFilePath, 'utf8')).toBe('{broken');
+  } finally {
+    remove();
+    await autosaveService.stop(root);
+    await rm(parent, { recursive: true, force: true });
+  }
+});

@@ -1023,10 +1023,11 @@ export class EditorShellSession {
   }
 }
 
-function createBrowserSession(): EditorShellSession {
+function createBrowserSession(confirmDamaged: NonNullable<ProjectSessionApi['confirmDamaged']>): EditorShellSession {
   return new EditorShellSession({
     store: editorProjectStore,
     sessionApi: {
+      confirmDamaged,
       open: openForEditor,
       openRecent: openRecentForEditor,
       trackOpened: (request) => window.pandaStage.autosave.track(request),
@@ -1142,7 +1143,13 @@ export function EditorShell(): React.JSX.Element {
     const off = timelineUiStore.subscribe(focus);
     return () => { off(); window.clearTimeout(timer); };
   }, [currentShotId, openInstanceId]);
-  const [session] = useState(createBrowserSession);
+  const { requestConfirm: askRecovery, confirmDialog: recoveryDialog } = useConfirmDialog();
+  const [session] = useState(() => createBrowserSession(candidate => askRecovery({
+    title: '正式稿损坏，打开恢复稿？',
+    description: '找到“' + candidate.project.name + '”的恢复稿（' + new Date(candidate.savedAtMs).toLocaleString() +
+      '）。' + (candidate.skippedUnreadable ? '已跳过无法读取的快照。' : '') + '原件保留。打开后仍未保存，请另存副本。',
+    confirmLabel: '打开恢复稿', cancelLabel: '取消',
+  })));
   useEffect(() => bindBrowserWorkbenchReturnAddresses(), []);
   const [genesisCreate] = useState(() => new GenesisActorCreationController());
   const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
@@ -2420,7 +2427,7 @@ export function EditorShell(): React.JSX.Element {
     setSaveFailureFeedbackDismissed(false);
     lastTransactionRedetectKeyRef.current = null;
     setRecentRefreshToken((current) => current + 1);
-    setStatus(nextSession.recoveryCandidate ? '' : cleanStatus);
+    setStatus(nextSession.recoveryOnly ? '正式稿损坏，恢复稿尚未保存，请另存副本。' : nextSession.recoveryCandidate ? '' : cleanStatus);
   };
 
   const requestUpgrade = (resumeImport?: 'files' | 'fla' | 'project', closeAfter = false, switchAfter?: TrialSwitchRequired) => {
@@ -4604,6 +4611,7 @@ export function EditorShell(): React.JSX.Element {
       data-character-assembly-kind={assemblyKind}
       data-character-float-mode={characterFloatMode ?? undefined}
     >
+      {recoveryDialog}
       {page === 'project-center' ? (
         <ProjectCenterScreen
           onExportQueue={() => setExportQueueOpen(true)}

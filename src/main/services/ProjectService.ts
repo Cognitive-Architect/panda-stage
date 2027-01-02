@@ -1215,6 +1215,7 @@ export class ProjectService {
       if (this.trialSources.has(previous))
         throw new ProjectServiceError('SAVE_FAILED', projectRoot, '请先在编辑器中保存为新版，原稿保持不变。');
       const liveRoot = editorRoot ?? projectRoot;
+      if (owner?.recoveryOnly) throw this.diskChanged(projectRoot);
       if (owner && !areJsonValuesEqual(previous, owner.project)) throw this.diskChanged(projectRoot);
       const separated = this.separated.has(previous);
       // Pin I/O to the physical directory. All local instances and aliases share

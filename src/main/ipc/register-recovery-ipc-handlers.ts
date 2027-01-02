@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { pinOwnedDirectory } from '../services/owned-directory';
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import path from 'node:path';
 import { type BrowserWindow } from 'electron';
 import {
@@ -17,6 +20,7 @@ import { createIpcRegistrar } from './registration';
 
 interface RecoveryIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
+  knownProjectId?: (root: string) => Promise<string | undefined>;
   projectService: ProjectService;
   recoveryService: RecoveryService;
   autosaveService: AutosaveService;
@@ -63,6 +67,16 @@ export function registerRecoveryIpcHandlers(
     dependencies.recoveryService.assertTrialOwner?.(root, document.upgradeSourceVersion);
     return document;
   };
+  let damaged: { token: string; candidate: NonNullable<Awaited<ReturnType<RecoveryService['detectDamaged']>>>; check: () => void } | undefined;
+  const readDamaged = async (root: string, error: unknown) => {
+    if (!(error instanceof ProjectServiceError) || error.code !== 'INVALID_JSON' ||
+        dependencies.autosaveService.getProjectSnapshotIdentity?.(root)) throw error;
+    const id = await dependencies.knownProjectId?.(root);
+    if (!id) throw error;
+    const candidate = await dependencies.recoveryService.detectDamaged(root, id).catch(() => null);
+    if (!candidate) throw error;
+    return candidate;
+  };
   const runExclusive = <T>(
     projectRoot: string,
     operation: () => Promise<T>,
@@ -86,6 +100,22 @@ export function registerRecoveryIpcHandlers(
             if (request.cancel) {
               dependencies.autosaveService.cancelOpened(request);
               return recoveryInvoke.autosaveTrack.response.parse({ ok: true });
+            }
+            if (damaged && request.openToken === damaged.token) {
+              const { candidate, check } = damaged;
+              damaged = undefined;
+              check();
+              const root = request.projectRoot;
+              if (candidate.projectRoot !== root || candidate.projectId !== request.projectId)
+                throw Error('恢复目标不匹配。');
+              const fresh = await readFormal(root).then(() => null, error => readDamaged(root, error));
+              check();
+              if (!fresh || !sameSerializedValue(candidate, fresh)) throw Error('恢复文件已变化，请重新检测。');
+              const updateToken = dependencies.autosaveService.trackOpened(root, candidate.project, request.openInstanceId, request.openToken, true);
+              dependencies.onProjectContextChanged?.();
+              return recoveryInvoke.autosaveTrack.response.parse({ ok: true, opened: {
+                candidate: null, updateToken, openInstanceId: request.openInstanceId,
+              } });
             }
             const { project, check } = dependencies.projectService.claimOpened(request);
             const candidate = await dependencies.recoveryService.detectOpened(request.projectRoot, project);
@@ -246,9 +276,17 @@ export function registerRecoveryIpcHandlers(
       );
       const request = recoveryInvoke.detect.request.parse(rawRequest);
       try {
-        const document = await readFormal(
-          request.projectRoot,
-        );
+        const document = await readFormal(request.projectRoot).catch(async error => {
+          if (!(error instanceof ProjectServiceError) || error.code !== 'INVALID_JSON') throw error;
+          const check = pinOwnedDirectory(request.projectRoot);
+          const candidate = await readDamaged(request.projectRoot, error);
+          check();
+          const token = randomUUID();
+          damaged = { token, candidate, check };
+          return { recovery: { ...candidate, damagedOpenToken: token } };
+        });
+        if ('recovery' in document)
+          return recoveryInvoke.detect.response.parse({ ok: true, candidate: document.recovery });
         const candidate = await runExclusive(request.projectRoot, async () => {
           const sessionWritten =
             dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(

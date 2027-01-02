@@ -83,6 +83,7 @@ export function RecoveryCandidateBanner({
         </span>
         <div className="recovery-prompt-summary">
           <strong>发现可恢复内容</strong>
+          {candidate.skippedUnreadable && <span>另有 {candidate.skippedUnreadable} 份快照无法读取，已保留，可重新检测。</span>}
           <span>{formatRecoveryTime(candidate.savedAtMs)}</span>
           {stale ? (
             <span
@@ -112,7 +113,7 @@ export function RecoveryCandidateBanner({
         >
           恢复
         </Button>
-        {(error || stale) && onRedetect ? (
+        {(error || stale || candidate.skippedUnreadable) && onRedetect ? (
           <Button
             data-testid="recovery-redetect"
             disabled={secondaryDisabled}

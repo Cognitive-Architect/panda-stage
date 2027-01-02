@@ -964,6 +964,7 @@ async function initialize(): Promise<void> {
       },
     });
   removeRecoveryIpcHandlers = registerRecoveryIpcHandlers({
+    knownProjectId: async root => (await recentProjectsService.list('known')).find(row => row.projectRoot === root)?.projectId,
     getMainWindow: () => mainWindow,
     projectService,
     recoveryService,

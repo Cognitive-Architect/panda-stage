@@ -1,3 +1,8 @@
+import { constants as bufferLimits } from 'node:buffer';
+import { lstatSync } from 'node:fs';
+import { selectedSourceVersion } from './selected-source-version';
+import { readPortableFile } from './portable-project-seal';
+import { pinOwnedDirectory } from './owned-directory';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { ZodError } from 'zod';
@@ -31,6 +36,17 @@ import {
   type RecoveryCheckpoint, type RecoveryHeader,
 } from './recovery-shot-delta';
 import { RecoverySnapshotEncoder } from './recovery-snapshot-encoder';
+
+// A delta's checkpoint may legitimately be linked to an earlier snapshot.
+// Pin even that link count until the complete candidate has been decoded.
+function recoveryWitness(file: string, checkpoint = false) {
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile() || (!checkpoint && stat.nlink !== 1n)) throw new Error('Unsafe recovery entry');
+  return () => {
+    const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    return !!current?.isFile() && stat.nlink === current.nlink && selectedSourceVersion(stat) === selectedSourceVersion(current);
+  };
+}
 
 const RECOVERY_FILE_PATTERN =
   /^(?<projectId>[0-9a-f-]{36})\.(?<savedAtMs>\d+)\.recovery\.json$/iu;
@@ -361,6 +377,32 @@ export class RecoveryService {
     };
   }
 
+  /** Only a locally remembered project ID at this exact path may seed an
+   * editor when project.json is unreadable. Never synthesize a saved baseline. */
+  async detectDamaged(root: string, id: string): Promise<RecoveryCandidate | null> {
+    this.assertTrialOwner(root);
+    const directory = this.recoveryDirectory(root);
+    const check = pinOwnedDirectory(directory);
+    const names = (await this.fileSystem.listRecoveryFiles(root))
+      .filter(name => RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === id)
+      .sort((a, b) => Number(b.split('.')[1]) - Number(a.split('.')[1]));
+    let skippedUnreadable = 0;
+    for (const name of names) {
+      check();
+      const file = path.join(directory, name);
+      const witnesses: (() => boolean)[] = [];
+      const parsed = await this.readCandidate(root, file, id, witnesses).catch(() => null);
+      check();
+      if (parsed && parsed.candidate.projectId === id && witnesses.every(matches => matches()) &&
+          name === this.fileName(id, parsed.candidate.savedAtMs) &&
+          !parsed.candidate.project.shots.some(shot => shot.projectedCompositionId)) {
+        return { ...parsed.candidate, ...(skippedUnreadable && { skippedUnreadable }) };
+      }
+      skippedUnreadable++;
+    }
+    return null;
+  }
+
   async detectLatest(
     rawProjectRoot: string,
     rawFormalProject: Project,
@@ -382,6 +424,7 @@ export class RecoveryService {
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
       const names = await this.fileSystem.listRecoveryFiles(projectRoot);
+      let skippedUnreadable = 0;
       let latestFresh: RecoveryCandidate | null = null;
       let latestStale: RecoveryCandidate | null = null;
       const protectedVersions: NonNullable<RecoveryCandidate['protectedVersions']> = [];
@@ -399,7 +442,7 @@ export class RecoveryService {
           filePath,
           formalProject.id,
         );
-        if (!parsed) continue;
+        if (!parsed) { skippedUnreadable++; continue; }
         const { candidate, baseFormalModifiedAtMs } = parsed;
         // Content identity, not a process-local pending set or a wall clock,
         // determines whether this version is the only retained important work.
@@ -438,7 +481,7 @@ export class RecoveryService {
       const latest = latestFresh ?? latestStale;
       if (!latest) return null;
       const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, latest.recoveryFilePath);
-      return { ...latest, ...(latest.project.arsenalNotes?.length ? { snapshotSha256: recoveryCheckpointDigest(JSON.stringify(latest.project)) } : {}), ...(artifactBytes === undefined ? {} : { artifactBytes }),
+      return { ...latest, ...(skippedUnreadable && { skippedUnreadable }), ...(latest.project.arsenalNotes?.length ? { snapshotSha256: recoveryCheckpointDigest(JSON.stringify(latest.project)) } : {}), ...(artifactBytes === undefined ? {} : { artifactBytes }),
         ...(protectedVersions.some(row => row.recoveryFilePath === latest.recoveryFilePath) ? { protectedVersion: true } : {}),
         ...(protectedVersions.length ? { protectedVersions: protectedVersions.sort((a, b) => b.savedAtMs - a.savedAtMs || a.recoveryFilePath.localeCompare(b.recoveryFilePath)) } : {}) };
     } catch (error) {
@@ -770,10 +813,14 @@ export class RecoveryService {
     projectRoot: string,
     recoveryFilePath: string,
     expectedProjectId?: string,
+    witnesses?: (() => boolean)[],
   ): Promise<ParsedRecoveryCandidate> {
     let serialized: string;
     try {
-      serialized = await this.fileSystem.readText(recoveryFilePath);
+      if (witnesses) {
+        witnesses.push(recoveryWitness(recoveryFilePath));
+        serialized = (await readPortableFile(path.dirname(recoveryFilePath), [path.basename(recoveryFilePath)], bufferLimits.MAX_STRING_LENGTH)).toString('utf8');
+      } else serialized = await this.fileSystem.readText(recoveryFilePath);
     } catch (error) {
       const nodeCode = (error as NodeJS.ErrnoException | null)?.code;
       if (nodeCode === 'ENOENT' || nodeCode === 'ENOTDIR') {
@@ -827,7 +874,7 @@ export class RecoveryService {
 
     const record = raw as Record<string, unknown>;
     if (record.schemaVersion === RECOVERY_SHOT_DELTA_VERSION || record.schemaVersion === RECOVERY_METADATA_DELTA_VERSION) {
-      return this.readShotDelta(projectRoot, recoveryFilePath, record, expectedProjectId);
+      return this.readShotDelta(projectRoot, recoveryFilePath, record, expectedProjectId, witnesses);
     }
     if (
       'schemaVersion' in record &&
@@ -966,6 +1013,7 @@ export class RecoveryService {
 
   private async readShotDelta(
     projectRoot: string, recoveryFilePath: string, record: Record<string, unknown>, expectedProjectId?: string,
+    witnesses?: (() => boolean)[],
   ): Promise<ParsedRecoveryCandidate> {
     if (expectedProjectId && typeof record.projectId === 'string' && record.projectId !== expectedProjectId) {
       throw new RecoveryServiceError('RECOVERY_PROJECT_MISMATCH', projectRoot, 'Recovery delta belongs to another Project.');
@@ -975,6 +1023,7 @@ export class RecoveryService {
       if (path.basename(recoveryFilePath) !== this.fileName(delta.projectId, delta.savedAtMs)) {
         throw new Error('Recovery delta filename does not match its identity.');
       }
+      witnesses?.push(recoveryWitness(recoveryCheckpointPath(recoveryFilePath, delta.checkpointNonce), true));
       const checkpointJson = await this.fileSystem.readRecoveryCheckpoint(
         projectRoot, recoveryFilePath, delta.checkpointNonce, delta.checkpointSha256,
       );

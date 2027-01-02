@@ -52,6 +52,7 @@ export interface AutosaveClock {
 
 interface SavedVersion {
   // Accepted writes survive ordinary newer edits, not an ownership discontinuity.
+  recoveryOnly?: boolean;
   writeEpoch?: number;
   pinRecovery?: () => () => void;
   project: Project;
@@ -159,11 +160,12 @@ export class AutosaveService {
   }
 
   /** One-shot Main handoff; never accepts a renderer-supplied project. */
-  trackOpened(projectRoot: string, project: Project, openInstanceId: number, openToken: string): string {
+  trackOpened(projectRoot: string, project: Project, openInstanceId: number, openToken: string, recoveryOnly = false): string {
     if (this.sessions.has(path.resolve(projectRoot))) throw Error('工程已在编辑，请重新核对。');
     this.trackValidated({ projectRoot, project, openInstanceId, revision: 0, dirty: false });
     const session = this.sessions.get(path.resolve(projectRoot))!;
     session.openToken = openToken;
+    if (recoveryOnly) session.saved.recoveryOnly = true;
     this.onSnapshotChange?.(session.projectRoot, project.id, openInstanceId, 0);
     return session.updateToken;
   }
@@ -465,7 +467,7 @@ export class AutosaveService {
             previousSessionFiles,
             current.recoveryCheckpoint,
             editingContext,
-            current.saved.project,
+            current.saved.recoveryOnly ? undefined : current.saved.project,
           );
           const latest = this.sessions.get(projectRoot);
           if (!latest) return;
@@ -769,8 +771,8 @@ export class AutosaveService {
 
   /** The last authoritative disk baseline, never the unsaved edit buffer. */
   getSavedProjectForRoot(rawProjectRoot: string): Project | null {
-    const saved = this.borrowSaveOwner(rawProjectRoot)?.project;
-    return saved ? structuredClone(saved) : null;
+    const saved = this.borrowSaveOwner(rawProjectRoot);
+    return saved && !saved.recoveryOnly ? structuredClone(saved.project) : null;
   }
 
   /** Main-only. Recovery writes do not advance the formal baseline. */
