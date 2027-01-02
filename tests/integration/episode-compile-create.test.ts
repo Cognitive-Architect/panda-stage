@@ -1788,6 +1788,7 @@ it('isolates single-line WAV analysis failure without affecting valid lines or r
       await submit(id, request);
       const result = await settle(id);
       expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
+      expect(result.gaps?.pendingMouthAnalysis).toEqual([2]);
       // Synthesis ran only once — never retried because of line 2's analysis failure!
       expect(render).toHaveBeenCalledOnce();
       const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));

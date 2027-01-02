@@ -961,6 +961,7 @@ export class EpisodeProductionService {
         if (already) {
           const samples = await already;
           if (samples.length) levels[ordinal] = samples;
+          else pendingMouthAnalysis.push(ordinal);
         } else {
           pendingBatch.push({
             ordinal,
@@ -1028,6 +1029,7 @@ export class EpisodeProductionService {
         for (const item of pendingBatch) {
           const samples = await analyze(item.file, item.sha256, item.durationMs);
           if (samples.length) levels[item.ordinal] = samples;
+          else pendingMouthAnalysis.push(item.ordinal);
         }
       }
       progress.phase = '排镜';

@@ -279,6 +279,7 @@ export class IncrementalTtsService {
     return { requestOrdinals, requestCount: missing.length, completed, recordings: requestOrdinals.map(i => files[i]!) };
   }
 
+  private readonly analyses = new Map<string, unknown>();
   private readonly cacheDir: string;
   private readonly providers = new Map<string, TtsProviderAdapter>();
   private readonly inFlight = new Map<string, Promise<KeyExecutionOutcome>>();
@@ -489,6 +490,7 @@ export class IncrementalTtsService {
     options: {
       readonly authorizedProviders: readonly string[];
       readonly authorizedScopes?: readonly string[];
+      readonly analysisVersion?: string;
       readonly analyzeEntry?: (entry: CachedVoiceEntry, request: TtsSynthesisRequest) => Promise<unknown>;
       readonly concurrency?: number;
       readonly signal?: AbortSignal;
@@ -496,7 +498,7 @@ export class IncrementalTtsService {
   ): Promise<IncrementalTtsBatchReport> {
     const startMs = performance.now();
     const scopes = options.authorizedScopes && new Set(options.authorizedScopes.map(scope => scope.trim()));
-    let synthesisWaitMs = 0;
+    let synthesisWaitMs = 0, activeSynthesis = 0, firstStart = 0;
     const authorized = new Set(
       options.authorizedProviders.map((id) => id.trim().toLowerCase()),
     );
@@ -726,8 +728,8 @@ export class IncrementalTtsService {
           const format = (req.format ?? 'mp3').trim().toLowerCase();
           externalCallCount += 1;
           try {
-            const started = performance.now();
-            const synthResult = await gate.adapter.synthesize(
+            if (activeSynthesis++ === 0) firstStart = performance.now();
+            const synthResult = await Promise.resolve().then(() => gate.adapter.synthesize(
               {
                 spokenText,
                 voiceId: req.voiceId,
@@ -740,7 +742,7 @@ export class IncrementalTtsService {
                 ...(req.voiceContext !== undefined ? { voiceContext: req.voiceContext } : {}),
               },
               options.signal,
-            ).finally(() => { synthesisWaitMs += performance.now() - started; });
+            )).finally(() => { if (--activeSynthesis === 0) synthesisWaitMs += performance.now() - firstStart; });
             if (synthResult.externalTaskId) {
               await this.recordUnknownTask(cacheKey, normalizedProvider, synthResult.externalTaskId);
             }
@@ -823,7 +825,13 @@ export class IncrementalTtsService {
         options.signal?.throwIfAborted();
         if (!('entry' in row)) continue;
         try {
-          const analysis = await options.analyzeEntry(row.entry, requests[index]!);
+          const key = options.analysisVersion && JSON.stringify([options.analysisVersion, row.cacheKey, row.entry.sha256, row.lineId]);
+          const analysis = key && this.analyses.has(key) ? this.analyses.get(key)
+            : await options.analyzeEntry(row.entry, requests[index]!);
+          if (key && analysis !== undefined && analysis !== null) {
+            this.analyses.set(key, analysis);
+            if (this.analyses.size > 512) this.analyses.delete(this.analyses.keys().next().value!);
+          }
           results[index] = { ...row, analysis, analysisStatus: 'analyzed' };
         } catch (error) {
           if (options.signal?.aborted || (error as Error)?.name === 'AbortError') throw error;

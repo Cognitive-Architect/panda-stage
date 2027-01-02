@@ -456,6 +456,7 @@ describe('#2750 incremental TTS scope guard, separated timings, analysis-only re
 
     const run1 = await service.synthesizeBatch(batch, {
       authorizedProviders: ['edge-tts'],
+      analysisVersion: 'mouth-1',
       analyzeEntry: async (entry, req) => {
         analyzeCalls += 1;
         if (failLine2Analysis && req.lineId === 'L2') {
@@ -482,6 +483,7 @@ describe('#2750 incremental TTS scope guard, separated timings, analysis-only re
     analyzeCalls = 0;
     const run2 = await service.synthesizeBatch(batch, {
       authorizedProviders: ['edge-tts'],
+      analysisVersion: 'mouth-1',
       analyzeEntry: async (entry) => {
         analyzeCalls += 1;
         return { windows: Math.ceil(entry.durationMs / 40) };
@@ -491,7 +493,7 @@ describe('#2750 incremental TTS scope guard, separated timings, analysis-only re
     expect(run2.externalCallCount).toBe(0);
     expect(run2.reusedCount).toBe(3);
     expect(run2.analysisFailedCount).toBe(0);
-    expect(analyzeCalls).toBe(3);
+    expect(analyzeCalls).toBe(1);
     expect(run2.results[1]).toMatchObject({
       lineId: 'L2',
       status: 'reused',
