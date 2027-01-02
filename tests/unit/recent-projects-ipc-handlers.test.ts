@@ -22,7 +22,7 @@ vi.mock('electron', () => ({
 
 import { PROJECT_SCHEMA_VERSION, migrateProject } from '../../src/domain';
 import { registerRecentProjectsIpcHandlers } from '../../src/main/ipc/register-recent-projects-ipc-handlers';
-import type { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectService } from '../../src/main/services/ProjectService';
 import type { RecentProjectsService } from '../../src/main/services/RecentProjectsService';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import exampleProject from '../../demo-project/project-v1.example.json';
@@ -153,6 +153,37 @@ describe('recent projects IPC handlers', () => {
       error: { code: 'RECENT_PROJECT_MISMATCH' },
     });
     expect(dependencies.recentProjectsService.record).not.toHaveBeenCalled();
+  });
+
+  it('checks the actual backup media without registering a recent open', async () => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { createHash, randomUUID } = await import('node:crypto');
+    const root = await mkdtemp(join(tmpdir(), 'protected-copy-'));
+    try {
+      const projectService = new ProjectService();
+      const { projectRoot, project } = await projectService.create(join(root, 'Copy.pandastage'), { name: 'Copy' });
+      const relativePath = 'assets/one.png';
+      const sha256 = createHash('sha256').update('original').digest('hex');
+      const asset = { id: randomUUID(), kind: 'image' as const, name: 'one', mimeType: 'image/png' as const,
+        width: 1, height: 1, relativePath, sha256, usage: 'uncategorized' as const, keywords: [] };
+      const file = join(projectRoot, relativePath);
+      await writeFile(file, 'original');
+      await projectService.save(projectRoot, { ...project, assets: [asset] }, 1);
+      const dependencies = services();
+      registerRecentProjectsIpcHandlers({ ...dependencies, projectService,
+        getMainWindow: () => mainWindow(), selectProjectDirectory: vi.fn() });
+      const verify = () => electronMocks.handlers.get(IPC_CHANNELS.RECENT_PROJECTS_OPEN)!(event(), {
+        projectRoot, expectedProjectId: project.id, mode: 'verify-copy',
+      });
+      await expect(verify()).resolves.toMatchObject({ ok: true });
+      await writeFile(file, 'replaced');
+      await expect(verify()).resolves.toMatchObject({ ok: false });
+      await rm(file);
+      await expect(verify()).resolves.toMatchObject({ ok: false });
+      expect(dependencies.recentProjectsService.record).not.toHaveBeenCalled();
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
   it('opens a matching recent project and updates last-opened metadata', async () => {

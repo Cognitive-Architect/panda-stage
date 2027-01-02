@@ -96,7 +96,7 @@ export function registerRecentProjectsIpcHandlers(
       try {
         // A saved-scene lookup must not run recovery hooks or record a recent
         // open before its exact persisted model has been approved by the caller.
-        const document = request.mode === 'read-only'
+        const document = request.mode
           ? await dependencies.projectService.openReadOnly(request.projectRoot)
           : await dependencies.projectService.open(request.projectRoot);
         if (document.project.id !== request.expectedProjectId) {
@@ -106,14 +106,17 @@ export function registerRecentProjectsIpcHandlers(
             'The project at this path no longer matches the recent-project record.',
           );
         }
-        if (request.mode !== 'read-only') {
+        if (request.mode === 'verify-copy') {
+          await dependencies.projectService.verifyProtectedAssets(document.projectRoot, document.project);
+        }
+        if (!request.mode) {
           if (typeof dependencies.recentProjectsService.recordEntry === 'function') {
             await dependencies.recentProjectsService.recordEntry(document);
           } else {
             await dependencies.recentProjectsService.record(document);
           }
         }
-        const offered = request.mode === 'read-only' ? undefined : dependencies.projectService.offerOpened?.(document);
+        const offered = request.mode ? undefined : dependencies.projectService.offerOpened?.(document);
         if (offered && offered !== document && offered.openToken) return { ok: true, document: offered } satisfies RecentProjectsOpenResponse;
         return recentProjectsInvoke.open.response.parse({ ok: true, document } satisfies RecentProjectsOpenResponse);
       } catch (error) {

@@ -54,7 +54,7 @@ export const RecentProjectsOpenRequestSchema = z
   .object({
     projectRoot: FileSystemPathSchema,
     expectedProjectId: z.uuid(),
-    mode: z.literal('read-only').optional(),
+    mode: z.enum(['read-only', 'verify-copy']).optional(),
   })
   .strict();
 

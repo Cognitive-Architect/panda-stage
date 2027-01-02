@@ -667,6 +667,22 @@ export class ProjectService {
     });
   }
 
+  async verifyProtectedAssets(root: string, project: Project) {
+    const hasher = new HashService();
+    const canonical = await realpath(root);
+    for (const asset of project.assets) {
+      if (!asset.sha256) throw new HistoricalAssetError('unverified', asset.relativePath);
+      const file = asset.relativePath.includes(':') ? null : await resolveProjectAssetPath(root, asset.relativePath);
+      const relation = file && path.relative(canonical, file);
+      if (!file || !relation || path.isAbsolute(relation) || !relation.startsWith('assets' + path.sep)) {
+        throw new HistoricalAssetError('missing', asset.relativePath);
+      }
+      if ((await hasher.hashFile(file)).hex !== asset.sha256) {
+        throw new HistoricalAssetError('changed', asset.relativePath);
+      }
+    }
+  }
+
   /** Explicit frozen recovery authority, never the live editor save-copy or restore path. */
   async copyProtectedRecovery(request: RecoveryProtectedCopyRequest,
     loadHistorical: (formal: Project) => Promise<Project>): Promise<ProjectDocument> {
@@ -674,21 +690,6 @@ export class ProjectService {
     const destination = this.resolveNewProjectRoot(parent, request.projectName);
     const digest = (value: unknown) => createHash('sha256').update(stableReceiptJson(value)).digest('hex');
     const requestSha256 = digest({ ...request, action: undefined, destination });
-    const verifyAssets = async (root: string, project: Project) => {
-      const hasher = new HashService();
-      const canonical = await realpath(root);
-      for (const asset of project.assets) {
-        if (!asset.sha256) throw new HistoricalAssetError('unverified', asset.relativePath);
-        const file = asset.relativePath.includes(':') ? null : await resolveProjectAssetPath(root, asset.relativePath);
-        const relation = file && path.relative(canonical, file);
-        if (!file || !relation || path.isAbsolute(relation) || !relation.startsWith('assets' + path.sep)) {
-          throw new HistoricalAssetError('missing', asset.relativePath);
-        }
-        if ((await hasher.hashFile(file)).hex !== asset.sha256) {
-          throw new HistoricalAssetError('changed', asset.relativePath);
-        }
-      }
-    };
     if (request.action === 'inspect') {
       // Read-only inspection of a previously authorized exact destination.
       // The source may now have been settled, deleted or closed; no source
@@ -698,7 +699,7 @@ export class ProjectService {
         const { historicalRecoveryCopyReceipt: receipt, ...project } = document.project;
         if (document.project.id !== request.operationId || receipt?.requestSha256 !== requestSha256 ||
             receipt.projectSha256 !== digest(project)) throw new Error('Original copy result is unknown or changed.');
-        await verifyAssets(destination, document.project);
+        await this.verifyProtectedAssets(destination, document.project);
         return document;
       });
     }
@@ -720,14 +721,14 @@ export class ProjectService {
       const historical = await readHistorical();
       const detached = { ...historical };
       delete detached.seriesTemplate;
-      await verifyAssets(source, historical);
+      await this.verifyProtectedAssets(source, historical);
       try {
         return await this.writeNewProject(destination, () => {
           const project = this.createCopySnapshot(detached, request.projectName, { id: request.operationId, timestamp: this.now().toISOString() });
           return ProjectSchema.parse({ ...project, historicalRecoveryCopyReceipt: { requestSha256, projectSha256: digest(project) } });
         }, realSource,
         { requireAllAssets: true, commitGuard: () => undefined, verifyCopy: async snapshot => {
-          await verifyAssets(destination, snapshot);
+          await this.verifyProtectedAssets(destination, snapshot);
           if (stableReceiptJson(await readHistorical()) !== stableReceiptJson(historical)) throw new Error('Historical source changed before publication.');
         } });
       } catch (error) {

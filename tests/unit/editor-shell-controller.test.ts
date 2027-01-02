@@ -127,7 +127,7 @@ describe('EditorShell ProjectSessionController ownership', () => {
       .mockResolvedValueOnce({ ok: true, document: { projectRoot, project: { ...value.project, name: '外改' } } })
       .mockResolvedValueOnce({ ok: true, document: structuredClone(value) });
     await expect(session.verifyProtectedCopy(saved, read)).resolves.toBe(false);
-    expect(read).toHaveBeenCalledWith({ projectRoot, expectedProjectId: value.project.id, mode: 'read-only' });
+    expect(read).toHaveBeenCalledWith({ projectRoot, expectedProjectId: value.project.id, mode: 'verify-copy' });
     await expect(session.verifyProtectedCopy(saved, read)).resolves.toBe(false);
     expect(store.getSnapshot()).toBe(captured);
     await expect(session.verifyProtectedCopy(saved, read)).resolves.toBe(true);

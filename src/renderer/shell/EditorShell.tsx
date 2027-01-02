@@ -875,7 +875,7 @@ export class EditorShellSession {
   }
 
   async verifyProtectedCopy(copy: ProjectDocument, read: typeof window.pandaStage.recentProjects.open): Promise<boolean> {
-    const result = await read({ projectRoot: copy.projectRoot, expectedProjectId: copy.project.id, mode: 'read-only' });
+    const result = await read({ projectRoot: copy.projectRoot, expectedProjectId: copy.project.id, mode: 'verify-copy' });
     return result.ok && result.document.projectRoot === copy.projectRoot &&
       areJsonValuesEqual(result.document.project, copy.project);
   }
