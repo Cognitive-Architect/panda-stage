@@ -1,4 +1,5 @@
 // @ts-nocheck -- sandbox XFL inspection & bitmap-hydration parser; Main's display-list adapter owns vector/shape/tween rendering (C01-C #1622).
+import { writeFlaArgb, writeFlaIndexed } from '../../../shared/fla-bitmap-pixels';
 import JSZip from 'jszip';
 import pako from 'pako';
 import type {
@@ -1174,50 +1175,7 @@ export class FLAParser {
       const imageData = ctx.createImageData(width, height);
       const rgba = imageData.data;
 
-      // Copy pixel data - ABGR format (Adobe FLA native format per JPEXS decompiler)
-      // Reference: https://github.com/jindrapetrik/jpexs-decompiler
-      // File: libsrc/ffdec_lib/src/com/jpexs/decompiler/flash/xfl/LosslessImageBinDataReader.java
-      // ABGR → RGBA conversion for Canvas ImageData
-      // Also handles alpha premultiplication (colors are stored premultiplied)
-      const pixelCount = width * height;
-      for (let i = 0; i < pixelCount; i++) {
-        const srcIdx = i * 4;
-        const dstIdx = i * 4;
-        if (srcIdx + 3 < actualPixelData.length) {
-          // Channel order per JPEXS LosslessImageBinDataReader: the stored int
-          // is byte0=A, byte1=R, byte2=G, byte3=B (it reads a,b,g,r then emits
-          // r|(g<<8)|(b<<16)|(a<<24) into an ARGB BufferedImage, i.e. byte1→R,
-          // byte3→B). Reading it as ABGR swaps red and blue (issue #10).
-          const a = actualPixelData[srcIdx];     // Alpha (byte 0)
-          let r = actualPixelData[srcIdx + 1];   // Red   (byte 1)
-          let g = actualPixelData[srcIdx + 2];   // Green (byte 2)
-          let b = actualPixelData[srcIdx + 3];   // Blue  (byte 3)
-
-          // Unmultiply alpha (colors are stored premultiplied).
-          // Per JPEXS LosslessImageBinDataReader, the reader does `a = a - 1`
-          // first (pairing with the writer ImageBinDataGenerator's `a + 1`),
-          // then unmultiplies with: color = floor(color * 256 / (a - 1)).
-          // Without the -1 the recovered colors are slightly too dark and the
-          // emitted alpha is 1 too high on semi-transparent pixels. Opaque
-          // (a=255) and fully transparent (a=0) pixels are stored literally.
-          let outA = a;
-          if (a > 0 && a < 255) {
-            const a1 = a - 1;
-            if (a1 > 0) {
-              r = Math.min(255, Math.floor(r * 256 / a1));
-              g = Math.min(255, Math.floor(g * 256 / a1));
-              b = Math.min(255, Math.floor(b * 256 / a1));
-            }
-            outA = a1;
-          }
-
-          rgba[dstIdx] = r;         // R ← byte 1 (unmultiplied)
-          rgba[dstIdx + 1] = g;     // G ← byte 2 (unmultiplied)
-          rgba[dstIdx + 2] = b;     // B ← byte 3 (unmultiplied)
-          rgba[dstIdx + 3] = outA;  // A ← byte 0 (a-1 for semi-transparent)
-        }
-      }
-
+      writeFlaArgb(actualPixelData, rgba);
       ctx.putImageData(imageData, 0, 0);
 
       // Convert canvas to image
@@ -1330,18 +1288,6 @@ export class FLAParser {
         console.log(`8-bit bitmap: ${width}x${height}, rowSize=${rowSize}, palette=${paletteCount} entries, hasAlpha=${hasAlpha}`);
       }
 
-      // Read palette in R,G,B,A order (red first, alpha last).
-      const palette: { r: number; g: number; b: number; a: number }[] = [];
-      let pos = paletteStart;
-      for (let i = 0; i < paletteCount && pos + bytesPerEntry <= bytes.length; i++) {
-        const r = bytes[pos];
-        const g = bytes[pos + 1];
-        const b = bytes[pos + 2];
-        const a = hasAlpha ? bytes[pos + 3] : 255;
-        palette.push({ r, g, b, a });
-        pos += bytesPerEntry;
-      }
-
       // The pixel indices follow the palette as a chunk-framed deflate stream.
       const indexStart = paletteStart + paletteCount * bytesPerEntry;
       const compData = FLAParser.dechunkFlaDeflateStream(bytes, indexStart);
@@ -1370,22 +1316,7 @@ export class FLAParser {
       const imageData = ctx.createImageData(width, height);
       const rgba = imageData.data;
 
-      // Convert indexed pixels to RGBA, honouring the row stride.
-      for (let y = 0; y < height; y++) {
-        const rowBase = y * stride;
-        for (let x = 0; x < width; x++) {
-          const srcIdx = rowBase + x;
-          if (srcIdx >= indices.length) break;
-          const index = indices[srcIdx];
-          const color = palette[index] || { r: 0, g: 0, b: 0, a: 255 };
-          const dstIdx = (y * width + x) * 4;
-          rgba[dstIdx] = color.r;
-          rgba[dstIdx + 1] = color.g;
-          rgba[dstIdx + 2] = color.b;
-          rgba[dstIdx + 3] = color.a;
-        }
-      }
-
+      writeFlaIndexed(bytes, indices, stride, width, height, rgba);
       ctx.putImageData(imageData, 0, 0);
 
       // Convert canvas to image

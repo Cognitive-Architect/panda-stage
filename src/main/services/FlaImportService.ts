@@ -63,6 +63,7 @@ type InspectionSession = Extract<FlaInspectionResponse, { ok: true }> & {
   hydratedBytes: number;
   hydratedPixels: number;
   activeOperationId?: string;
+  bitmapWorker?: AbortController;
 };
 
 function bitmapSourceKey(media: FlaInspectionIR['media'][number]): string {
@@ -421,7 +422,27 @@ export class FlaImportService {
         other.id !== mediaId && other.sourceReference.split('/').at(-1) === leaf,
       );
       result = this.runSessionParser(session, async (operationId) => {
-        const media = await this.parserWindowManager.hydrate({
+        let decoded: FlaBitmapMedia | undefined;
+        const ref = bitmap.bitmapDataReference;
+        if (session.actorSource && ref && [ref, bitmap.sourceReference, bitmap.name].every(value =>
+          !value.includes('\0') && !value.startsWith('/') && !/^[a-z]:/iu.test(value) &&
+          !value.includes('\\') && !value.split('/').some(segment => segment === '..' || segment === '.'))) {
+          const member = session.archiveEntries.find(item => item.name === 'bin/' + ref);
+          if (member && member.compressedSize <= FLA_IMPORT_LIMITS.maxSingleEntryBytes) {
+            const bytes = Uint8Array.from(session.workerSource.bytes.subarray(member.dataOffset, member.dataOffset + member.compressedSize));
+            session.bitmapWorker = new AbortController();
+            try {
+              decoded = await runAutoRigTask('fla-bitmap', [bytes, { ...member, dataOffset: 0 }, bitmap], {
+                transferList: [bytes.buffer],
+                signal: AbortSignal.any([session.bitmapWorker.signal, AbortSignal.timeout(FLA_IMPORT_LIMITS.parserWallTimeMs)]),
+              });
+            } finally {
+              delete session.bitmapWorker;
+            }
+            this.assertSessionCurrent(session);
+          }
+        }
+        const media = decoded ? FlaBitmapMediaIRSchema.parse(decoded) : await this.parserWindowManager.hydrate({
           sessionId: operationId,
           mode: 'hydrate-raster',
           source: session.workerSource,
@@ -518,6 +539,7 @@ export class FlaImportService {
     const session = this.sessions.get(sessionId);
     if (!session || !this.sessions.delete(sessionId)) return;
     this.parserWindowManager.cancel(session.activeOperationId ?? sessionId);
+    session.bitmapWorker?.abort();
     session.hydratedMedia.clear();
     delete session.mediaLoad;
     for (const listener of [...this.sessionReleasedListeners]) {
