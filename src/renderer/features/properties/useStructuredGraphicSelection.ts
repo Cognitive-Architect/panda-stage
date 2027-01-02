@@ -23,8 +23,8 @@ export function useStructuredGraphicSelection() {
   const parentScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const partId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterPartId);
   const scope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getStructuredEditScope);
-  const shotTimeMs = useSyncExternalStore(timelineUiStore.subscribeTime,
-    () => scope?.partOccurrence ? timelineUiStore.getSnapshot().currentTimeMs : undefined);
+  const shotTimeMs = useSyncExternalStore(timelineUiStore.subscribeCommittedTime,
+    () => scope?.partOccurrence ? timelineUiStore.getCommittedTime() : undefined);
   const path = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedStructuredNodePath);
   const regionRef = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedStructuredRegionRef);
   const vertexEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isFlaShapeVertexEditActive);

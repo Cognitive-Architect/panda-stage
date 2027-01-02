@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CharacterService,
+  ShotService,
   LayerService,
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
@@ -21,7 +22,7 @@ import {
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
-import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
+import { collectExportPreparationMedia, evaluateExportPreparationSupport, missingGraphicOverrides } from '../../src/domain/export-preparation';
 import { FlaGraphicInstanceCommitService } from '../../src/main/services/FlaGraphicInstanceCommitService';
 import type { FlaImportService } from '../../src/main/services/FlaImportService';
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
@@ -252,7 +253,7 @@ async function createSavedProjectWithStructuredGraphic(): Promise<{
   );
   temporaryParents.push(parent);
   const projectRoot = path.join(parent, 'Adaptive FLA Lifecycle.pandastage');
-  const projectService = new ProjectService();
+  const projectService = new ProjectService({ structureFiles: true });
   const created = await projectService.create(projectRoot, {
     name: 'Adaptive FLA Lifecycle',
   });
@@ -490,6 +491,35 @@ describe('Adaptive Parts with structured FLA Graphic lifecycle (Issue #1100)', (
     expect(stageLayer1.resources?.map((r) => r.asset.id)).toEqual(
       expect.arrayContaining([GRAPHIC_BITMAP_ASSET_ID, GRAPHIC_OPAQUE_ASSET_ID]),
     );
+    // Both actors use one definition. Only the second head owns this edit.
+    const dep = rawOnDisk.structureFiles.dependencies.find((d: { type: string }) => d.type === 'instanceTransformOverrides');
+    const file = path.join(projectRoot, 'structures', dep.sha256 + '.json');
+    await rename(file, file + '.away');
+    const partial = (await projectService.open(projectRoot)).project;
+    const issues = missingGraphicOverrides(partial);
+    expect(issues).toEqual([{ sha256: dep.sha256, location: expect.stringContaining('Second Isolated Instance') }]);
+    expect(issues[0]!.location).toContain(reopenedShot.name);
+    expect(evaluateExportPreparationSupport(partial, 'static').some(row => row.nextStep.includes(dep.sha256))).toBe(true);
+    const damaged = partial.shots.find(row => row.id === IDS.shot)!;
+    const draw = (snapshot: Project, id: string) => {
+      const shot = snapshot.shots.find(row => row.id === IDS.shot)!;
+      return resolveLayerVisualParts(snapshot, shot, evaluateShotAtTime(shot, 0, snapshot).layers.find(entry => entry.id === id)!);
+    };
+    expect(draw(partial, layer2Eval.id).parts[5]?.flaGraphic?.layers).toEqual([]);
+    expect(draw(partial, layer1Eval.id).parts[5]?.flaGraphic?.layers?.[0]?.nodes[0]?.worldTransform.tx).toBe(14);
+    const edited = new ShotService().create(partial, { name: '其他镜头', durationMs: damaged.durationMs });
+    const shotId = edited.shots.find(row => row.name === '其他镜头')!.id;
+    const next = new LayerService().createFromAdaptiveCharacter(edited, shotId, createdChar.id, { x: 500, y: 340 }).project;
+    const clean = next.shots.find(row => row.id === shotId)!;
+    expect(buildStageRenderModel(next, evaluateShotAtTime(clean, 0, next), assetUrls).layers[0]!.parts[5]?.flaGraphic).toBeDefined();
+    expect(evaluateExportPreparationSupport({ ...next, shots: [clean] }, 'static', { imagesOnly: true })).toEqual([]);
+    await projectService.save(projectRoot, next, 3);
+    expect(missingGraphicOverrides((await projectService.open(projectRoot)).project)).toEqual(issues);
+    await rename(file + '.away', file);
+    const restored = (await projectService.open(projectRoot)).project;
+    expect(restored.shots.some(row => row.id === shotId)).toBe(true);
+    expect(draw(restored, layer2Eval.id).parts[5]?.flaGraphic?.layers?.[0]?.nodes[0]?.worldTransform.tx).toBe(88);
+
   });
 
   it.skipIf(!existsSync(REAL_FLA_PATH))(

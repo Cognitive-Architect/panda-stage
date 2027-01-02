@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { missingGraphicUses } from '../../../domain/export-preparation';
 import { createPortal } from 'react-dom';
 import { Pause, Play, RotateCcw, X } from 'lucide-react';
 import {
@@ -668,6 +669,10 @@ export function AnimationLibraryCard({
         </span>
         <span className="asset-card-copy">
           <strong className="asset-card-name" title={animation.name}>{animation.name}</strong>
+          {'missingStructureFile' in animation && animation.missingStructureFile && (
+            <span className="asset-card-context" title={'从副本补回 structures/' + animation.missingStructureFile.sha256 +
+              '.json 后重开。' + missingGraphicUses(project, animation.id).join('、')}>结构缺件 · 从副本补回</span>
+          )}
           <span className="asset-card-context">{animation.frames.length} 帧 · {formatDuration(animation.durationMs)}</span>
         </span>
         {nativeDefinition ? (

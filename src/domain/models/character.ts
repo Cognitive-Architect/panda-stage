@@ -30,7 +30,7 @@ import {
   cloneFlaEditableShapeRegion,
   FlaEditableShapeRegionSchema,
 } from '../fla-shape-vector';
-import { FlaGraphicInstanceTransformOverridesV22Schema, type FlaGraphicInstanceTransformOverrides } from './flaGraphicInstanceOverrides';
+import { missingOverrides, FlaGraphicInstanceTransformOverridesV22Schema, type FlaGraphicInstanceTransformOverrides } from './flaGraphicInstanceOverrides';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from './flaGraphicStructure';
 import { ResourceImportProvenanceSchema } from './importProvenance';
 import { GaitRhythmSchema, MAX_BORROWED_GAIT_RHYTHMS } from './gaitRhythm';
@@ -280,10 +280,13 @@ const CharacterPartFlaGraphicVisualSourceCurrentSchema = z
     poseFrameOrdinal: z.number().int().nonnegative().optional(),
     regionRef: z.string().trim().min(1).max(128).optional(),
     regionVector: FlaEditableShapeRegionSchema.optional(),
+    missingOverrideFiles: missingOverrides('instanceTransformOverrides'),
     instanceTransformOverrides:
       FlaGraphicInstanceTransformOverridesV22Schema.optional(),
   })
-  .strict();
+  .strict()
+  .refine(source => !source.missingOverrideFiles || !source.instanceTransformOverrides,
+    { message: '请先补回缺失的角色部件手调。', path: ['missingOverrideFiles'] });
 
 export const CharacterPartVisualSourceCurrentSchema = z.discriminatedUnion('kind', [
   CharacterPartImageVisualSourceV22Schema,
@@ -735,6 +738,7 @@ export const BakedCharacterActionSchema = z.object({
   animationId: IdSchema,
   placement: CharacterActionPlacementSchema,
   borrowedAction: BorrowedCharacterActionSchema.optional(),
+  preserveOriginalFace: z.literal(true).optional(),
   nativeFaceFrameOffsets: z.array(NativeFaceFrameOffsetSchema).max(256)
     .refine(rows => new Set(rows.map(row => JSON.stringify([row.frameOrdinal, row.targetPartId, row.targetPath]))).size === rows.length,
       'Native face calibration must use distinct exposure and binding identities.').optional(),
@@ -1667,6 +1671,9 @@ export function cloneCharacterPartVisualSource(
     ...(visualSource.regionRef ? { regionRef: visualSource.regionRef } : {}),
     ...(visualSource.regionVector
       ? { regionVector: cloneFlaEditableShapeRegion(visualSource.regionVector) }
+      : {}),
+    ...(visualSource.missingOverrideFiles
+      ? { missingOverrideFiles: visualSource.missingOverrideFiles.map(dep => ({ ...dep })) }
       : {}),
     ...(visualSource.instanceTransformOverrides
       ? {

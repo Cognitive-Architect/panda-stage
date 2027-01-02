@@ -1,3 +1,4 @@
+import { missingOverrides } from './flaGraphicInstanceOverrides';
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
 import { AssetKeywordsSchema, ImageAssetUsageSchema } from './asset';
@@ -251,12 +252,13 @@ const FlaGraphicSourceSchema = z
 /**
  * One FLA Graphic Definition frame. Media framing is optional at the shape
  * level so a native Definition can honestly have no baked frame asset; the
- * latest-definition refinement requires it for every external Definition.
+ * latest-definition refinement requires it unless a structure owns the frame.
  */
 const FlaGraphicFrameSchema = z
   .object({
     ordinal: z.number().int().nonnegative(),
     sourceFrameIndex: z.number().int().nonnegative(),
+    drawMode: z.enum(['structure', 'local-fallback', 'cropped']).optional(),
     assetId: IdSchema.optional(),
     sha256: Sha256Schema.optional(),
     sourceViewport: z
@@ -287,6 +289,11 @@ const FlaGraphicDefinitionNativeBaseObject = z.object({
   frames: z.array(FlaGraphicFrameSchema).min(1).max(FLA_GRAPHIC_MAX_FRAMES),
   /** Optional so older SVG-only Definitions keep loading unchanged. */
   structure: FlaGraphicStructureV1Schema.optional(),
+  // A missing dependency is not an empty drawable frame. The reference
+  // remains immutable until the file can be verified on a subsequent open.
+  missingStructureFile: z.strictObject({
+    version: z.literal(1), type: z.literal('structure'), length: z.int().positive().max(128 * 1024 * 1024), sha256: Sha256Schema,
+  }).optional(),
 });
 
 function validateLatestFlaGraphicDefinition(
@@ -297,6 +304,8 @@ function validateLatestFlaGraphicDefinition(
   context: z.RefinementCtx,
 ): void {
   validateFlaGraphicDefinition(definition, context);
+  if (definition.structure && definition.missingStructureFile)
+    context.addIssue({ code: 'custom', path: ['structure'], message: 'Conflicting Graphic structure sources.' });
   const native = definition.source.origin === 'native';
   if (!native) {
     if (!definition.source.basename) {
@@ -321,7 +330,12 @@ function validateLatestFlaGraphicDefinition(
       });
     }
     definition.frames.forEach((frame, index) => {
-      if (!frame.assetId || !frame.sha256) {
+      if (frame.drawMode === 'structure' || (frame.drawMode === 'local-fallback' && !frame.assetId)) {
+        if (frame.assetId !== undefined || !definition.missingStructureFile && !definition.structure?.frames.some(row => row.ordinal === frame.ordinal)) {
+          context.addIssue({ code: 'custom', path: ['frames', index, 'drawMode'],
+            message: 'A direct Graphic frame requires its structure ordinal and must omit the media pair.' });
+        }
+      } else if (!frame.assetId || !frame.sha256) {
         context.addIssue({
           code: 'custom',
           path: ['frames', index, 'assetId'],
@@ -345,7 +359,7 @@ function validateLatestFlaGraphicDefinition(
       message: 'A native FLA Graphic Definition must not claim an external FLA source.',
     });
   }
-  if (!definition.structure) {
+  if (!definition.structure && !definition.missingStructureFile) {
     context.addIssue({
       code: 'custom',
       path: ['structure'],
@@ -354,14 +368,14 @@ function validateLatestFlaGraphicDefinition(
     return;
   }
   definition.frames.forEach((frame, index) => {
-    if (frame.assetId !== undefined || frame.sha256 !== undefined) {
+    if (frame.assetId !== undefined || frame.sha256 !== undefined || (frame.drawMode && frame.drawMode !== 'structure')) {
       context.addIssue({
         code: 'custom',
         path: ['frames', index, 'assetId'],
         message: 'A native FLA Graphic frame must not reference fabricated frame media.',
       });
     }
-    if (!definition.structure!.frames.some((candidate) => candidate.ordinal === frame.ordinal)) {
+    if (!definition.missingStructureFile && !definition.structure!.frames.some((candidate) => candidate.ordinal === frame.ordinal)) {
       context.addIssue({
         code: 'custom',
         path: ['frames', index, 'ordinal'],
@@ -386,6 +400,7 @@ export const AnimationDefinitionSchema = z
 /** Latest readable FLA Graphic Definition: native provenance plus optional persistent author usage & keywords. */
 export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .extend({
+    missingOverrideFiles: missingOverrides('flaGraphicSharedShapeOverrides'),
     flaGraphicSharedShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
     importProvenance: ResourceImportProvenanceSchema.optional(),
     sourceLayerEvidence: FlaGraphicSourceLayerEvidenceSchema.optional(),
@@ -399,6 +414,8 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .strict()
   .superRefine((definition, context) => {
     validateLatestFlaGraphicDefinition(definition, context);
+    if (definition.missingOverrideFiles && definition.flaGraphicSharedShapeOverrides)
+      context.addIssue({ code: 'custom', path: ['missingOverrideFiles'], message: '请先补回缺失的元件覆写。' });
     if (definition.sourceLayerEvidence && (definition.source.origin === 'native' ||
         definition.sourceLayerEvidence.rows.some(row => row.startFrame < definition.source.startFrameIndex ||
           row.endFrameExclusive > definition.source.endFrameIndex + 1))) {

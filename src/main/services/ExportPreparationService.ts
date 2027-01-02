@@ -128,6 +128,7 @@ interface ActivePreparation {
 interface StoredCandidate {
   candidate: ExportPreparationCandidate;
   sourceSignature?: string;
+  admittedAgainst?: { revision: number; dirty: boolean };
   invalid?: boolean;
   retryExpiresAt: number;
   expiryTimer?: ReturnType<typeof setTimeout>;
@@ -165,6 +166,11 @@ export async function readFrozenMediaBytes(media: { bytes?: Uint8Array; readByte
 export interface FrozenExportInput {
   /** Main-only, after a private warm-up or sealed queue ticket passes frozen input checks. */
   allowFrozenDraftReuse?: true;
+  /** Main-only journal in the existing protected queue snapshot. No paths from disk. */
+  segmentReceipt?: {
+    load(): Promise<Record<string, string>>;
+    append(group: Record<string, string>): Promise<void>;
+  };
   /** Private automatic-follow PNG capture. Does not change the full output rectangle. */
   followObservation?: true;
   /** Private to live observation. No paths, rights or pixels cross the public export API. */
@@ -180,7 +186,8 @@ export interface FrozenExportInput {
 /** Both a current export and a previously accepted queue item must recheck
  * their actual frozen media and the exact original output selection. */
 export async function readVerifiedExportMedia(candidate: ExportPreparationCandidate,
-  store: Pick<ExportPreparationFileStore, 'readAsset' | 'getOwnedPath'>, invalidate?: () => void): Promise<FrozenExportMedia[]> {
+  store: Pick<ExportPreparationFileStore, 'readAsset' | 'getOwnedPath'>, invalidate?: () => void,
+  reader?: ExportPreparationMediaReader): Promise<FrozenExportMedia[]> {
   const { snapshotId } = candidate;
   if (!store.readAsset && candidate.mediaManifest.length > 0) {
     throw new Error('FROZEN_MEDIA_UNAVAILABLE');
@@ -198,7 +205,9 @@ export async function readVerifiedExportMedia(candidate: ExportPreparationCandid
         try {
           const bytes = await store.readAsset?.(snapshotId, entry.contentHandleId, entry.mimeType);
           if (!bytes) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
-          if (bytes.byteLength !== entry.byteLength || createHash('sha256').update(bytes).digest('hex') !== entry.sha256) {
+          const verified = reader instanceof MainProjectAssetReader && reader.read === MainProjectAssetReader.prototype.read &&
+            reader.matchesFrozenImage(candidate.projectRoot, candidate.project, entry, bytes);
+          if (bytes.byteLength !== entry.byteLength || (!verified && createHash('sha256').update(bytes).digest('hex') !== entry.sha256)) {
             throw new Error('FROZEN_MEDIA_CHANGED');
           }
           return bytes;
@@ -286,6 +295,37 @@ function mainReadResult(bytes: Uint8Array, mimeType: string, digest: string | un
 }
 
 export class MainProjectAssetReader implements ExportPreparationMediaReader {
+  private scope?: { projectRoot: string; projectId: string; budget: number };
+  private readonly frozen = new Map<string, MainReadResult>();
+  private readonly frozenPaths = new Set<string>();
+  hasFrozenImage(relativePath: string) { return this.frozenPaths.has(relativePath); }
+  matchesFrozenImage(root: string, project: Project, entry: ExportPreparationMediaManifestEntry, bytes: Uint8Array) {
+    if (!this.scope || this.scope.projectId !== project.id || entry.kind !== 'image') return false;
+    const asset = project.assets.find(item => item.id === entry.assetId);
+    if (!asset || asset.sha256 !== entry.sha256 || asset.relativePath !== entry.sourceRelativePath ||
+      asset.mimeType !== entry.mimeType) return false;
+    const key = this.taskKey(root, asset);
+    const frozen = key && this.frozen.get(key);
+    return !!frozen && Buffer.from(frozen.bytes.buffer, frozen.bytes.byteOffset, frozen.bytes.byteLength).equals(bytes);
+  }
+  private diskReads = 0;
+  private hits = 0;
+
+  static createTaskScoped(scope: {projectRoot: string; projectId: string}, budget = 32 * 1024 ** 2) {
+    const reader = new MainProjectAssetReader();
+    reader.scope = { ...scope, budget };
+    return reader;
+  }
+
+  stats() { return { diskReads: this.diskReads, hits: this.hits, verifiedEntries: this.frozen.size }; }
+  dispose() { this.scope = undefined; this.frozen.clear(); this.frozenPaths.clear(); }
+
+  private taskKey(root: string, asset: Asset) {
+    return this.scope && this.scope.projectRoot === root && asset.sha256 && asset.kind === 'image'
+      ? JSON.stringify([asset.id, asset.relativePath, asset.sha256, asset.mimeType, asset.width, asset.height])
+      : undefined;
+  }
+
   // This reader is only called after Main has validated the exact preparation
   // snapshot. Preserve file/metadata/hash checks without re-parsing the entire
   // Project once for every image and every bound recording.
@@ -293,6 +333,9 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
   private readonly audio = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => null });
 
   async getByteLength(projectRoot: string, asset: Asset): Promise<number> {
+    const key = this.taskKey(projectRoot, asset);
+    const prior = key && this.frozen.get(key);
+    if (prior) return prior.bytes.byteLength;
     const sourcePath = await resolveProjectAssetPath(
       projectRoot,
       asset.relativePath,
@@ -315,12 +358,24 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
     asset: Asset,
   ): Promise<{ bytes: Uint8Array; mimeType: string }> {
     if (asset.kind === 'image') {
+      const key = this.scope?.projectId === project.id ? this.taskKey(projectRoot, asset) : undefined;
+      const prior = key && this.frozen.get(key);
+      if (prior) {
+        this.hits++;
+        return mainReadResult(Uint8Array.from(prior.bytes), prior.mimeType, asset.sha256);
+      }
+      this.diskReads++;
       const result = await this.images.readFromValidatedProject(project, {
         projectRoot,
         assetId: asset.id,
         sha256: asset.sha256,
       });
       if (!result.ok) throw new Error(result.error.message);
+      if (key && this.scope && result.mimeType === asset.mimeType && result.bytes.byteLength <= this.scope.budget) {
+        this.frozen.set(key, { bytes: Uint8Array.from(result.bytes), mimeType: result.mimeType });
+        this.frozenPaths.add(asset.relativePath);
+        this.scope.budget -= result.bytes.byteLength;
+      }
       return mainReadResult(result.bytes, result.mimeType, asset.sha256);
     }
 
@@ -349,7 +404,22 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
   }
 }
 
+type ReviewRequest = import('zod').infer<typeof import('../../shared/export-preparation-types').ReviewPinRequest>;
+
 export class ExportPreparationService {
+  // One recent screening, not an export grant. Main owns all bytes and rechecks
+  // the live instance, current permissions and exact media on normal preparation.
+  private screening?: { token: string; basis: ReviewRequest; project: Project; dirty: boolean; expires: number };
+
+  pinReview(basis: ReviewRequest) {
+    const live = this.currentProject(basis.projectRoot, 'owned');
+    if (!live || live.openInstanceId !== basis.openInstanceId || live.revision !== basis.revision ||
+      live.project.id !== basis.projectId || (basis.shotId && !live.project.shots.some(s => s.id === basis.shotId))) return null;
+    const token = randomUUID();
+    this.screening = { token, basis, project: live.project, dirty: live.dirty, expires: this.now().getTime() + EXPORT_RETRY_RETENTION_MS };
+    return token;
+  }
+
   private readonly fileStore: ExportPreparationFileStore;
   private readonly mediaReader: ExportPreparationMediaReader;
   private readonly now: () => Date;
@@ -373,9 +443,9 @@ export class ExportPreparationService {
 
   /** Only Main may turn an approved, unused native file choice into a
    * directory/prefix for independent actor jobs. Capture the live revision. */
-  async consumeActorBatchSelection(selectionId: string, revision: number) {
+  async consumeActorBatchSelection(selectionId: string, revision: number, format: 'webm' | 'gif' = 'webm') {
     const selection = this.selection;
-    if (!selection || selection.selectionId !== selectionId || selection.videoFormat !== 'webm' || selection.pngSequence ||
+    if (!selection || selection.selectionId !== selectionId || selection.videoFormat !== format || selection.pngSequence ||
         selection.targetIdentity || selection.overwriteApproved || this.activePreparation || this.activeExportSnapshots.size) throw new Error('OUTPUT_TARGET_CHANGED');
     const snapshot = this.currentProject(selection.projectRoot, 'owned');
     if (!snapshot || snapshot.openInstanceId !== selection.openInstanceId || snapshot.project.id !== selection.projectId ||
@@ -696,7 +766,19 @@ export class ExportPreparationService {
         projectResult.error.message,
       );
     }
-    const sourceProject = projectResult.data;
+    const liveProject = projectResult.data;
+    const pin = request.reviewPin ? this.screening : undefined;
+    if (request.reviewPin && (!pin || pin.token !== request.reviewPin || pin.expires <= this.now().getTime() ||
+      pin.basis.projectRoot !== request.projectRoot || pin.basis.openInstanceId !== request.openInstanceId ||
+      pin.basis.projectId !== request.projectId || pin.basis.cameraMode !== request.cameraMode ||
+      request.actorDelivery || request.composition || selection.pngSequence || selection.videoFormat !== 'mp4' ||
+      JSON.stringify(request.dialogueSilence ?? {}) !== JSON.stringify(pin.basis.dialogueSilence ?? {}) ||
+      (pin.basis.shotId ? request.scope?.kind !== 'shot' || pin.basis.shotId !== request.scope.shotId
+        : request.scope?.kind !== 'project') ||
+      JSON.stringify(pin.project.partSourceEvidence) !== JSON.stringify(liveProject.partSourceEvidence))) {
+      return this.block(request.attemptId, [this.projectChangedIssue()], 'Screening changed or expired; review again.');
+    }
+    const sourceProject = pin?.project ?? liveProject;
     if (sourceProject.id !== request.projectId) {
       return this.block(
         request.attemptId,
@@ -714,7 +796,7 @@ export class ExportPreparationService {
     if (
       tracked.revision !== request.revision ||
       tracked.dirty !== request.dirty ||
-      !projectsEqual(tracked.project, sourceProject)
+      !projectsEqual(tracked.project, liveProject)
     ) {
       return this.block(
         request.attemptId,
@@ -772,7 +854,8 @@ export class ExportPreparationService {
 
     try {
       const actor = request.actorDelivery ? projectActorDelivery(sourceProject, request.actorDelivery) : undefined;
-      if (actor && (request.composition || selection.pngSequence || selection.videoFormat !== 'webm')) throw new Error('角色透明交付仅支持 WebM。');
+      if (actor && (request.composition || selection.pngSequence || (selection.videoFormat !== 'webm' && selection.videoFormat !== 'gif'))) throw new Error('角色透明交付仅支持 WebM 或 GIF。');
+      if (actor && selection.videoFormat === 'gif' && actor.selection.audio) throw new Error('角色 GIF 不支持音轨。');
       const projection = request.composition ? projectCompositionExport(sourceProject, request.composition) : undefined;
       const wanted = actor?.scope ?? projection?.scope ?? request.scope;
       const presentation = wanted?.kind === 'sequence' && wanted.profileId
@@ -819,11 +902,26 @@ export class ExportPreparationService {
       const visualProject = { ...project, shots: selectedShots };
       const outputProject = sequence?.selectedLayer ? { ...project, shots: [sequence.outputShot] } : visualProject;
       const issues = evaluateExportPreparationSupport(outputProject, cameraMode,
-        { imagesOnly, workbench: output !== undefined, audioGroups, audioOnly });
+        { imagesOnly, workbench: output !== undefined, audioGroups, audioOnly, scope,
+          outputLayerId: actor?.selection.layerId ?? sequence?.selectedLayer?.id });
       const advisory = new Map<string, ExportMediaAdvisory>();
       const media = collectExportPreparationMedia(audioOnly ? { ...visualProject, shots: [] } : visualProject,
         actor?.selection.layerId ?? sequence?.selectedLayer?.id, request.checkProduction && !audioOnly
         ? notice => { advisory.set([notice.kind, notice.shotId, notice.location].join('/'), notice); } : undefined, audioGroups);
+      if (pin && media.some(({ asset }) => !asset.sha256 || !liveProject.assets.some(item =>
+        item.id === asset.id && item.relativePath === asset.relativePath && item.sha256 === asset.sha256))) {
+        return this.block(request.attemptId, [this.projectChangedIssue()], 'Reviewed media unavailable; review again.');
+      }
+      if (actor?.propIds.size) {
+        const known = new Set(media.map(entry => entry.asset.id));
+        for (const id of actor.propIds) {
+          for (const entry of collectExportPreparationMedia(visualProject, id, undefined, [])) {
+            if (known.has(entry.asset.id)) continue;
+            known.add(entry.asset.id);
+            media.push(entry);
+          }
+        }
+      }
       const editorialSupportForScope = () => {
         if (!scope) return undefined;
         const startFrame = exportFrameIndexAtOrAfter(scope.startMs, renderSettings.fps);
@@ -853,7 +951,7 @@ export class ExportPreparationService {
         issues.push(this.outputChangedIssue());
         return this.block(request.attemptId, issues, 'target changed before preflight');
       }
-      if (await outputConflictsWithProject(selection, sourceProject)) {
+      if (await outputConflictsWithProject(selection, sourceProject) || (pin && await outputConflictsWithProject(selection, liveProject))) {
         issues.push({
           code: 'OUTPUT_TARGET_CHANGED',
           location: '输出位置',
@@ -1033,7 +1131,7 @@ export class ExportPreparationService {
       } else if (
         currentAtEnd.revision !== request.revision ||
         currentAtEnd.dirty !== request.dirty ||
-        !projectsEqual(currentAtEnd.project, sourceProject)
+        !projectsEqual(currentAtEnd.project, liveProject)
       ) {
         issues.push(this.projectChangedIssue());
       }
@@ -1057,8 +1155,8 @@ export class ExportPreparationService {
         projectName: project.name,
         projectRoot: path.resolve(request.projectRoot),
         openInstanceId: request.openInstanceId,
-        revision: request.revision,
-        dirtyAtCapture: request.dirty,
+        revision: pin?.basis.revision ?? request.revision,
+        dirtyAtCapture: pin?.dirty ?? request.dirty,
         ...(pngSequence ? { pngSequence: pngSequence } : {}),
         capturedAt: this.now().toISOString(),
         preparationTiming: { submittedAt, preflightMs: Math.round(freezeStartedAt - startedAt),
@@ -1094,7 +1192,8 @@ export class ExportPreparationService {
       }
       this.candidates.set(snapshotId, {
         candidate: structuredClone(candidate),
-        ...(project !== sourceProject ? { sourceSignature: projectSignature(sourceProject) } : {}),
+        ...(pin && { admittedAgainst: { revision: request.revision, dirty: request.dirty } }),
+        ...(project !== liveProject ? { sourceSignature: projectSignature(liveProject) } : {}),
         retryExpiresAt: this.now().getTime() + EXPORT_RETRY_RETENTION_MS,
       });
       this.scheduleCandidateExpiry(snapshotId);
@@ -1189,8 +1288,8 @@ export class ExportPreparationService {
     }
     if (
       !allowStaleRevision &&
-      (current.revision !== candidate.revision ||
-        current.dirty !== candidate.dirtyAtCapture ||
+      (current.revision !== (stored.admittedAgainst?.revision ?? candidate.revision) ||
+        current.dirty !== (stored.admittedAgainst?.dirty ?? candidate.dirtyAtCapture) ||
         (stored.sourceSignature ? projectSignature(current.project) !== stored.sourceSignature
           : !projectsEqual(current.project, candidate.project)))
     ) {
@@ -1200,7 +1299,7 @@ export class ExportPreparationService {
     this.activeExportSnapshots.add(snapshotId);
     try {
       await this.assertOutputTargetUnchanged(snapshotId);
-      const media = await readVerifiedExportMedia(candidate, this.fileStore, () => { stored.invalid = true; });
+      const media = await readVerifiedExportMedia(candidate, this.fileStore, () => { stored.invalid = true; }, this.mediaReader);
       if (startedAt !== null) console.info('PANDA_STAGE_O1_ACQUIRE ' + JSON.stringify({
         snapshotId, imageBytes: media.reduce((n, item) => n + (item.kind === 'image' ? item.bytes.byteLength : 0), 0),
         elapsedMs: Math.round(performance.now() - startedAt),

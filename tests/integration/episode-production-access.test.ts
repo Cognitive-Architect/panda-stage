@@ -185,7 +185,7 @@ it('applies existing local shelf grants to the real whole-episode command and ch
       await writeFile(path.join(payload.directory, '0.wav'), wave);
       allowedChild.emit('close', 0);
       await vi.waitFor(async () => expect(await run('episode.produce', { operationId: allowedId, sessionId, action: { kind: 'status' } }))
-        .toMatchObject({ data: { status: 'failed', message: '测试仅验收素材接线。' } }));
+        .toMatchObject({ data: { status: 'failed', message: '演员装配未完成：a。未发布整集。', failedActors: ['a'] } }));
       const retained = imported.find(row => row.name === 'selected.png');
       expect(retained).toMatchObject({ digest: createHash('sha256').update(png).digest('hex') });
       expect(retained?.source).not.toBe(original);
@@ -255,6 +255,11 @@ it('preserves the selected filename of retained bytes and rejects a revoked fina
       .rejects.toMatchObject({ name: AtomicWriteCommitRejectedError.name, cause: denial });
     expect(await readdir(directory)).not.toContain('final.pandastage');
     expect(await readdir(directory)).toContain('staging.pandastage');
+    revoked = false;
+    await expect(guarded.publishEpisode(directory, project, staging.projectRoot, '{}', () => {},
+      undefined, undefined, () => { if (revoked) throw denial; }))
+      .rejects.toMatchObject({ name: AtomicWriteCommitRejectedError.name, cause: denial });
+    expect(await readdir(directory)).not.toContain('final.pandastage');
   } finally {
     locality.mockRestore();
     await rm(directory, { recursive: true, force: true });
@@ -435,7 +440,7 @@ it('stops each subsequent new-project write when permission is revoked during cr
   for (const asset of project.assets) asset.relativePath = 'assets/' + path.basename(asset.relativePath);
   for (const asset of project.assets) await writeFile(path.join(staging, asset.relativePath), asset.name);
   const denial = Error('AGENT_ACCESS_REQUIRED_L5');
-  const copy = vi.mocked(fileSystem.copyFile);
+  const copy = vi.mocked(fileSystem.open);
   const actualCopy = copy.getMockImplementation()!;
   const write = vi.mocked(fileSystem.writeFile);
   let revoked = false;
@@ -456,10 +461,14 @@ it('stops each subsequent new-project write when permission is revoked during cr
 
     revoked = false;
     copy.mockClear(); write.mockClear();
-    copy.mockImplementation(async (...args) => { await actualCopy(...args); revoked = true; });
+    copy.mockImplementation(async (...args) => {
+      const handle = await actualCopy(...args);
+      if (args[1] === 'wx') revoked = true;
+      return handle;
+    });
     await expect(new ProjectService().publishEpisode(directory,
-      { ...project, name: 'first-copy' }, staging, '{}', () => { if (revoked) throw denial; })).rejects.toBe(denial);
-    expect(copy).toHaveBeenCalledTimes(1);
+      { ...project, name: 'first-copy' }, staging, '{}', () => { if (revoked) throw denial; })).rejects.toMatchObject({ cause: denial });
+    expect(copy.mock.calls.filter(args => args[1] === 'wx')).toHaveLength(1);
     expect(write.mock.calls.some(args => path.basename(String(args[0])) === 'episode-receipt.json')).toBe(false);
     expect(await readdir(directory)).not.toContain('first-copy.pandastage');
     expect(await readdir(path.join(staging, 'assets'))).toHaveLength(project.assets.length);
@@ -468,4 +477,68 @@ it('stops each subsequent new-project write when permission is revoked during cr
     copy.mockClear(); write.mockClear();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+it.each(['演员草稿', '可拍分镜草稿'])('only rolls back owned publication files in %s', async name => {
+  const directory = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'panda-episode-owned-')));
+  try {
+    const { ProjectService } = await import('../../src/main/services/ProjectService');
+    const { ProjectFileSystemService } = await import('../../src/main/services/ProjectFileSystemService');
+    const staging = await new ProjectService().createAt(directory, 'private', { name: 'private' });
+    const root = path.join(directory, name + '.pandastage');
+    const fileSystem = new ProjectFileSystemService({ beforeAtomicReplace: async () => {
+      await writeFile(path.join(root, 'local-note.txt'), '外来文件');
+      await writeFile(path.join(root, 'episode-receipt.json'), '导演另改');
+      throw Error('interrupted');
+    } });
+    await expect(new ProjectService({ fileSystem }).publishEpisode(directory, { ...staging.project, name },
+      staging.projectRoot, name === '演员草稿' ? () => '{}' : '{}')).rejects.toThrow(name + '.pandastage');
+    expect(await flaFiles.readFile(path.join(root, 'local-note.txt'), 'utf8')).toBe('外来文件');
+    expect(await flaFiles.readFile(path.join(root, 'episode-receipt.json'), 'utf8')).toBe('导演另改');
+    expect(await readdir(root)).not.toContain('project.json');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+it.each([true, false])('cancels before sidecar finalization, keeping only externally rewritten bytes (edit=%s)', async edit => {
+  const { existsSync, readdirSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { buildSourceGraphicFixture } = await import('../helpers/nativeGraphicProject');
+  const { isFlaGraphicDefinition } = await import('../../src/domain');
+  const { ProjectService } = await import('../../src/main/services/ProjectService');
+  const parent = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'cancel-sidecar-')));
+  try {
+    const { project } = await new ProjectService().createAt(parent, 'private', { name: '交付' });
+    project.name = '交付';
+    project.animations = buildSourceGraphicFixture().project.animations;
+    const graphic = project.animations[0]!;
+    if (!isFlaGraphicDefinition(graphic)) throw Error();
+    const frame = graphic.frames[0]!;
+    delete frame.assetId;
+    delete frame.sha256;
+    frame.drawMode = 'structure';
+    const nodes = graphic.structure!.frames[0]!.layers[0]!.nodes;
+    nodes.splice(2);
+    for (const node of nodes) if (node.type === 'opaque') {
+      node.authored = 'native';
+      delete node.fallbackAssetId;
+    }
+    const root = path.join(parent, '交付.pandastage');
+    const directory = path.join(root, 'structures');
+    let leaf = '';
+    let changed: Buffer | undefined;
+    const publish = new ProjectService({ structureFiles: true }).publishEpisode(parent, project, parent, '{}', () => {
+      if (!existsSync(directory)) return;
+      leaf = readdirSync(directory).find(name => name.endsWith('.json')) ?? '';
+      if (!leaf) return;
+      const file = path.join(directory, leaf);
+      changed = Buffer.alloc(readFileSync(file).length, 32);
+      if (edit) writeFileSync(file, changed);
+      throw Error('取消');
+    });
+    await expect(publish).rejects.toThrow(edit ? '交付.pandastage' : '取消');
+    expect(leaf).toMatch(/\.json$/u);
+    if (edit) {
+      expect(await flaFiles.readFile(path.join(directory, leaf))).toEqual(changed);
+      await expect(publish).rejects.toThrow('structures/' + leaf);
+    } else expect(existsSync(root)).toBe(false);
+  } finally { await rm(parent, { recursive: true, force: true }); }
 });

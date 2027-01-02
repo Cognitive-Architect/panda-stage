@@ -51,6 +51,8 @@ import {
   projectAffinePoint,
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
+import { composeStaticText } from '../../shared/fla-static-text-composition';
+import type { StaticTextTile } from '../../shared/fla-static-text-canvas';
 import { FLA_DEFINITION_UNIT_ID, type FlaGraphicGroupEditPreview } from '../../shared/fla-graphic-instance-api';
 import {
   FLA_STATIC_TEXT_LIMITS,
@@ -1172,6 +1174,7 @@ function canImportGraphicInstanceAtScene(unit: FlaPartPreviewUnit, sceneIndex: n
 }
 
 export interface FlaPartPreviewServiceOptions {
+  readonly paintActorText?: (items: readonly FlaStaticTextRenderItem[]) => Promise<StaticTextTile[] | undefined>;
   readonly flaImportService: FlaImportService;
   readonly renderSession: FlaStaticSnapshotRenderSession;
   readonly rasterizer: FlaStaticSnapshotRasterizer;
@@ -1703,6 +1706,7 @@ interface HeldPartPreviewResult {
 export class FlaPartPreviewService {
   private readonly flaImportService: FlaImportService;
   private readonly renderSession: FlaStaticSnapshotRenderSession;
+  private readonly paintActorText: FlaPartPreviewServiceOptions['paintActorText'];
   private readonly rasterizer: FlaStaticSnapshotRasterizer;
   private readonly now: () => Date;
   private readonly wallTimeMs: number;
@@ -1717,6 +1721,7 @@ export class FlaPartPreviewService {
     this.flaImportService = options.flaImportService;
     this.renderSession = options.renderSession;
     this.rasterizer = options.rasterizer;
+    this.paintActorText = options.paintActorText;
     this.now = options.now ?? (() => new Date());
     this.wallTimeMs = options.wallTimeMs ?? FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs;
   }
@@ -2160,6 +2165,11 @@ export class FlaPartPreviewService {
     let failedIsolationFrameIndex: number | undefined;
     let anyFrameHasPartialFidelityFeatures = false;
     let lastDrawn: (typeof frames)[number] | undefined;
+    // First use of each layout still measures in Chromium. Recompose only
+    // exact measured runs inside this batch, never the previous artwork.
+    const measured = new Map<string, { root: string; images: string[];
+      width: number; height: number; sourceViewport?: FlaStaticTextBounds }>();
+    let measuredBytes = 0;
     for (let ordinal = 0; ordinal < frameCount; ordinal += 1) {
       if (!execution.shouldContinue()) return interrupted();
       // A held shape does not need SVG composition again. Nested playheads and
@@ -2208,18 +2218,49 @@ export class FlaPartPreviewService {
         anyFrameHasPartialFidelityFeatures = true;
       }
       if (rendered.staticTexts?.length) {
-        let resolvedRaster: FlaStaticSnapshotRasterizeOutput;
+        const texts = rendered.staticTexts;
+        const framing = rendered.graphicFraming;
+        const root = rendered.svg.match(/<svg\b[^>]*>/u)?.[0];
+        const ids = new Map(texts.map((item, i) => [item.placeholderId, i]));
+        const key = actorPass && root && ids.size === texts.length &&
+          !rendered.hasInstanceFilters && !rendered.hasPerChannelColorTransform &&
+          !rendered.svg.includes('<filter') && texts.every(item => /^fla-text-[a-f0-9]{24}$/u.test(item.placeholderId)) &&
+          framing?.textTransforms.every(item => ids.has(item.placeholderId))
+          ? JSON.stringify([root, texts.map(item => [item.descriptor, item.scaleHint]), framing.nonTextBounds,
+            framing.textTransforms.map(item => [ids.get(item.placeholderId), item.worldTransform]),
+            framing.filterExpansion, framing.padding]) : undefined;
+        const prior = key && measured.get(key);
+        const tags = /<image id="(fla-text-[a-f0-9]{24})"([^>]*)>/gu;
+        let resolvedRaster: Pick<FlaStaticSnapshotRasterizeOutput, 'resolvedSvg' | 'width' | 'height' | 'sourceViewport'>;
         try {
-          resolvedRaster = await this.rasterizer.rasterize({
-            requestId: crypto.randomUUID(),
-            svg: rendered.svg,
-            width: rendered.width,
-            height: rendered.height,
-            pixelCount: rendered.pixelCount,
-            staticTexts: rendered.staticTexts,
-            ...(rendered.graphicFraming ? { graphicFraming: rendered.graphicFraming } : {}),
-            returnResolvedSvg: true,
-          });
+          if (prior && root) {
+            const { images, root: replacement, width, height, sourceViewport } = prior;
+            resolvedRaster = { width, height, sourceViewport, resolvedSvg: rendered.svg
+              .replace(root, () => replacement)
+              .replace(tags, (tag, id: string) => {
+                const index = ids.get(id);
+                return index === undefined ? tag : '<image id="' + id + '"' + images[index];
+              }) };
+          } else {
+            // The same Chromium canvas metrics as snapshot rendering, without sending
+            // or decoding a full frame. Explicit font faces and special runs stay on fallback.
+            const ordinary = key && texts.every(item => item.descriptor.runs.every(run =>
+              !run.face && !run.rotation && (!run.characterPosition || run.characterPosition === 'normal')));
+            const tiles = ordinary ? await this.paintActorText?.(texts).catch(() => undefined) : undefined;
+            const local = tiles && composeStaticText(rendered.svg, texts, tiles, framing);
+            resolvedRaster = local ? { resolvedSvg: local.svg, width: local.width ?? rendered.width,
+              height: local.height ?? rendered.height, sourceViewport: local.sourceViewport }
+              : await this.rasterizer.rasterize({
+                requestId: crypto.randomUUID(),
+                svg: rendered.svg,
+                width: rendered.width,
+                height: rendered.height,
+                pixelCount: rendered.pixelCount,
+                staticTexts: rendered.staticTexts,
+                ...(rendered.graphicFraming ? { graphicFraming: rendered.graphicFraming } : {}),
+                returnResolvedSvg: true,
+              });
+          }
         } catch (error) {
           return {
             ok: false,
@@ -2233,6 +2274,20 @@ export class FlaPartPreviewService {
             code: 'RENDER_FAILED',
             message: `Graphic frame ${ordinal} static text could not be resolved into a finalized asset. Use PNG snapshot or frame-sequence import instead.`,
           };
+        }
+        if (key && !prior && measured.size < 4) {
+          const updatedRoot = resolvedRaster.resolvedSvg.match(/<svg\b[^>]*>/u)?.[0];
+          const images: string[] = [];
+          for (const [, id, image] of resolvedRaster.resolvedSvg.matchAll(tags)) {
+            const index = ids.get(id!);
+            if (index !== undefined) images[index] = image! + '>';
+          }
+          const bytes = Buffer.byteLength(key) + images.reduce((sum, image) => sum + Buffer.byteLength(image), 0);
+          if (updatedRoot && texts.every((_, i) => images[i]) && measuredBytes + bytes <= FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes) {
+            measuredBytes += bytes;
+            measured.set(key, { root: updatedRoot, images, width: resolvedRaster.width,
+              height: resolvedRaster.height, sourceViewport: resolvedRaster.sourceViewport });
+          }
         }
         finalSvg = resolvedRaster.resolvedSvg;
         finalWidth = resolvedRaster.width;
@@ -2474,6 +2529,9 @@ export class FlaPartPreviewService {
         }
 
         const isolatedSubtreeByNode = new Map<FlaResolvedDisplayNode, IsolatedSubtreeCaptureResult>();
+        // Reuse only an identical, already measured local text drawing inside
+        // this one batch. Keep placement, masks and text edits per occurrence.
+        const measuredText = new Map<string, IsolatedSubtreeCaptureResult>();
         const staticTextByNode = new Map<FlaResolvedDisplayNode, FlaStaticTextDescriptor>();
         const isolatedLayerByRef = new Map<FlaResolvedDisplayLayer, IsolatedFilteredLayerCaptureResult>();
         const shapeBlocksByNode = new Map<FlaResolvedDisplayNode, ReadonlyMap<string, string>>();
@@ -2506,6 +2564,12 @@ export class FlaPartPreviewService {
           let finalWidth = renderedSubtree.width;
           let finalHeight = renderedSubtree.height;
           let viewBox = renderedSubtree.composition.framing.viewBox;
+          const textKey = opaqueKind === 'text' && renderedSubtree.staticTexts?.length
+            ? crypto.createHash('sha256').update(finalSvg).update('\0').update(JSON.stringify([
+              renderedSubtree.staticTexts, renderedSubtree.graphicFraming, viewBox, finalWidth, finalHeight,
+            ])).digest('hex') : undefined;
+          const priorText = textKey && measuredText.get(textKey);
+          if (priorText) return priorText;
           if (renderedSubtree.staticTexts?.length) {
             let resolvedRaster: FlaStaticSnapshotRasterizeOutput;
             try {
@@ -2567,12 +2631,16 @@ export class FlaPartPreviewService {
               height: finalHeight,
             });
           }
-          return {
+          const result: IsolatedSubtreeCaptureResult = {
             scope: 'subtree',
             viewBox: { ...viewBox },
             sourceRef,
             reason,
           };
+          if (textKey && measuredText.size < FLA_STATIC_TEXT_LIMITS.maxTextNodesPerComposition) {
+            measuredText.set(textKey, result);
+          }
+          return result;
         };
 
         const isolateSubtreesInNodes = async (
@@ -2851,6 +2919,7 @@ export class FlaPartPreviewService {
                       worldTransform: FLA_DISPLAY_LIST_IDENTITY_MATRIX, clipPaths: undefined,
                     }] }],
                   },
+                  captureLocalShape: actorPass,
                   renderTargetId: targetIdFor(`isolated-shape\u0000${node.shapeId}`),
                   stageWidth: prepared.source.stageWidth, stageHeight: prepared.source.stageHeight,
                   shapeBlocks: nodeShapeBlocks, resolveBitmapMedia: mediaLookup,
@@ -2862,7 +2931,7 @@ export class FlaPartPreviewService {
                      totalBytes + bytes.byteLength > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes)) return undefined;
                 if (!isolatedFallbacks.has(node.shapeId)) {
                   totalBytes += bytes.byteLength;
-                  const vector = actorPass ? compileFlaShapeIrFromSvg(rendered.svg) : undefined;
+                  const vector = actorPass ? rendered.localShape ?? compileFlaShapeIrFromSvg(rendered.svg) : undefined;
                   isolatedFallbacks.set(node.shapeId, { sourceRef: node.shapeId, svg: rendered.svg, vector,
                     sha256: crypto.createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.byteLength,
                     width: rendered.width, height: rendered.height,
@@ -2901,9 +2970,9 @@ export class FlaPartPreviewService {
             },
           );
           structure = capture(capturedFrames.length);
-          // A long cycle may exhaust the aggregate structure budget. Keep
-          // the original editable first pose instead of losing it too.
-          if (!structure && capturedFrames.length > 1 && !anyFrameHasPartialFidelityFeatures && !hasFilteredLayer) {
+          // A fresh actor must keep the entire action editable or return a
+          // preview candidate. Only legacy imports retain a first-pose fallback.
+          if (!actorPass && !structure && capturedFrames.length > 1 && !anyFrameHasPartialFidelityFeatures && !hasFilteredLayer) {
             if (!needsCoverage) shapeCoverage.clear();
             structure = capture(1);
           }

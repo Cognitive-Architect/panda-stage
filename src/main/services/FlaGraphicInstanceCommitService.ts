@@ -68,6 +68,17 @@ import { resolveFlaGraphicFirstFrame, resolveFlaGraphicPlaybackMode } from './fl
 import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
 import { AtomicWriteCommitRejectedError } from './ProjectFileSystemService';
 
+/** Re-open via the normal, permission-checked FLA inspection catalog. The
+ * target is bound to the source bytes, not to the expiring draft session. */
+export class ActorPosePreviewRequired extends Error {
+  constructor(readonly preview: {
+    kind: 'fla.inspect.preview'; sourceSha256: string; symbol: string; candidateId: string;
+    frameIndex: number; frameCount: number;
+  }) {
+    super('姿势结构不完整，请核对原件后预览候选，未自动压平。');
+  }
+}
+
 export interface FlaGraphicInstanceProjectSnapshot {
   readonly project: Project;
   readonly revision: number;
@@ -90,20 +101,70 @@ export interface FlaGraphicInstanceCommitServiceOptions {
   readonly onRecoveryRequired?: (sessionId: string) => void;
 }
 
+type StagedPose = { staged: true; project: Project; animationId: string; frameSvgBytes: number;
+  writtenFallbacks: Record<string, number>; frameFallbacks: FrameFallbacks };
+
 interface PendingFrameFile {
   readonly temporaryFileName: string;
   readonly targetFileName: string;
   targetCreated: boolean;
 }
 
+// Only a fresh actor draft may drop redundant frame media. A missing mask,
+// missing artwork, or frame-space crop keeps its existing compatibility path.
+type ActorDrawMode = 'structure' | 'local-fallback' | 'missing-mask' | 'missing-bitmap' |
+  'non-isolated' | 'unresolved-symbol' | 'missing-structure';
+export type FrameFallbacks = Record<string, { frames: number; bytes: number }>;
+function actorDrawModes(structure: FlaGraphicStructure, vectors: ReadonlySet<string>,
+  isolated: ReadonlyMap<string, string>, bitmaps: ReadonlyMap<string, string>) {
+  const resolved = new Map<string, ActorDrawMode>();
+  const classify = (nodes: readonly FlaGraphicStructureNode[]): ActorDrawMode => {
+    let mode: ActorDrawMode = 'structure';
+    for (const node of nodes) {
+      if (node.clipPaths?.some(clip => !clip.shapes.length || clip.shapes.some(shape => !shape.pathData?.length))) return 'missing-mask';
+      if (node.type === 'opaque') {
+        if (node.fallbackScope !== 'subtree' || !node.fallbackViewBox ||
+            node.fallbackViewBox.width <= 0 || node.fallbackViewBox.height <= 0 ||
+            !node.sourceRef || !isolated.has(node.sourceRef)) return 'non-isolated';
+        if (!vectors.has(node.sourceRef)) mode = 'local-fallback';
+      } else if (node.type === 'bitmap') {
+        if (!bitmaps.has(node.bitmapRef)) return 'missing-bitmap';
+      } else {
+        const key = node.type === 'symbol' && node.nestedDefinitionId;
+        let child = key ? resolved.get(key) : undefined;
+        if (!child) {
+          if (key) resolved.set(key, 'unresolved-symbol');
+          const children = key ? structure.symbolDefinitions?.[key]?.children : node.children;
+          child = children ? classify(children) : 'unresolved-symbol';
+          if (key) resolved.set(key, child);
+        }
+        if (child !== 'structure' && child !== 'local-fallback') return child;
+        if (child === 'local-fallback') mode = child;
+      }
+    }
+    return mode;
+  };
+  const modes = new Map<number, ActorDrawMode>();
+  for (const frame of structure.frames) {
+    if (frame.holdFromOrdinal !== undefined) continue;
+    modes.set(frame.ordinal, classify(frame.layers.flatMap(layer => layer.nodes)));
+  }
+  // Shared definitions bind frame-space crops to the original first frame.
+  const shared = [...resolved.values()].find(mode => mode !== 'structure' && mode !== 'local-fallback');
+  if (shared && (modes.get(0) === 'structure' || modes.get(0) === 'local-fallback')) modes.set(0, shared);
+  for (const frame of structure.frames) if (frame.holdFromOrdinal !== undefined)
+    modes.set(frame.ordinal, modes.get(frame.holdFromOrdinal) ?? 'missing-structure');
+  return modes;
+}
+
 function bindFallbackAssetToStructure(
   structure: FlaGraphicStructure,
-  frameAssetIds: readonly string[],
+  frameAssetIds: readonly (string | undefined)[],
   isolatedAssets: ReadonlyMap<string, string> = new Map(),
 ): FlaGraphicStructure {
   const fallbackAssetId = frameAssetIds[0];
-  if (!fallbackAssetId) return structure;
-  const visitNodes = (nodes: readonly FlaGraphicStructureNode[], frameFallback: string): FlaGraphicStructureNode[] =>
+  if (!fallbackAssetId && !isolatedAssets.size && !frameAssetIds.some(Boolean)) return structure;
+  const visitNodes = (nodes: readonly FlaGraphicStructureNode[], frameFallback: string | undefined): FlaGraphicStructureNode[] =>
     nodes.map((node) => {
       if (node.type === 'opaque') {
         // Only bind fallbackAssetId if the node has verified fallbackViewBox and fallbackScope!
@@ -149,7 +210,7 @@ function bindFallbackAssetToStructure(
     ...structure,
     ...(symbolDefinitions ? { symbolDefinitions } : {}),
     frames: structure.frames.map((frame, index) => {
-      const frameFallback = frameAssetIds[index] ?? fallbackAssetId;
+      const frameFallback = frameAssetIds[frame.ordinal] ?? frameAssetIds[index];
       return {
         ...frame,
         layers: frame.layers.map((layer) => ({
@@ -217,11 +278,12 @@ function bindBitmapAssetsToStructure(
 
 function buildGraphicDefinition(
   batch: FlaGraphicDefinitionFrameBatch,
-  assetIds: readonly string[],
+  assetIds: readonly (string | undefined)[],
   id: string,
   name: string,
   bitmapAssetMap?: ReadonlyMap<string, string>,
   isolatedAssetMap?: ReadonlyMap<string, string>,
+  modes?: ReadonlyMap<number, ActorDrawMode>,
 ): FlaGraphicDefinition {
   const viewports = batch.frames.map((frame) => frame.sourceViewport);
   const anchor = {
@@ -266,8 +328,9 @@ function buildGraphicDefinition(
     frames: batch.frames.map((frame, index) => ({
       ordinal: index,
       sourceFrameIndex: frame.sourceFrameIndex,
-      assetId: assetIds[index]!,
-      sha256: frame.sha256,
+      ...(assetIds[index] && { assetId: assetIds[index], sha256: frame.sha256 }),
+      ...(modes && { drawMode: modes.get(frame.ordinal) === 'structure' ? 'structure' :
+        modes.get(frame.ordinal) === 'local-fallback' ? 'local-fallback' : 'cropped' }),
       sourceViewport: frame.sourceViewport,
       offset: {
         x: frame.sourceViewport.x - anchor.x,
@@ -620,12 +683,45 @@ export class FlaGraphicInstanceCommitService {
     );
   }
 
+  /** Main-only fresh actor draft: import a Definition, never an editor occurrence.
+   * Reuse the normal renderer, asset checks and rollback. The caller owns the
+   * private staging tree and saves the assembled actor once, not once per pose. */
+  async stageActorPose(transaction: ProjectTransaction, project: Project,
+    plan: FlaGraphicInstanceCommitRequest['plan'], options: ActorDrawingOptions): Promise<StagedPose> {
+    const request = FlaGraphicInstanceCommitRequestSchema.parse({
+      format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot: transaction.projectRoot,
+      projectId: project.id, baseRevision: 0, openInstanceId: 1, startTimeMs: 0, plan,
+    });
+    const rendered = await this.partPreviewService.buildGraphicDefinitionFrameBatch(request.plan, options);
+    if (!rendered.ok) throw Error(rendered.message);
+    // Never silently flatten a long tail just because the structure budget was exhausted.
+    this.assertCurrentPlan(request);
+    const { structure, source, target, frames, failedIsolationFrameIndex, requiresFullFrame } = rendered.batch;
+    const missing = frames.find(frame => structure?.frames[frame.ordinal]?.ordinal !== frame.ordinal);
+    if (missing || requiresFullFrame) {
+      throw new ActorPosePreviewRequired({
+        kind: 'fla.inspect.preview', sourceSha256: source.rawSha256, symbol: target.sourceLibraryItemName ?? target.name,
+        candidateId: target.renderTargetId, frameCount: target.frameCount,
+        frameIndex: failedIsolationFrameIndex ?? missing?.sourceFrameIndex ?? 0,
+      });
+    }
+    const result = await this.commitInTransaction(transaction, request, rendered.batch, project);
+    if ('staged' in result) return result;
+    throw Error(result.ok ? '姿势未进入装配草稿' : result.error.message);
+  }
+
+  private commitInTransaction(transaction: ProjectTransaction, request: FlaGraphicInstanceCommitRequest,
+    batch: FlaGraphicDefinitionFrameBatch): Promise<FlaGraphicInstanceCommitResponse>;
+  private commitInTransaction(transaction: ProjectTransaction, request: FlaGraphicInstanceCommitRequest,
+    batch: FlaGraphicDefinitionFrameBatch, draft: Project): Promise<FlaGraphicInstanceCommitResponse | StagedPose>;
   private async commitInTransaction(
     transaction: ProjectTransaction,
     request: FlaGraphicInstanceCommitRequest,
     batch: FlaGraphicDefinitionFrameBatch,
-  ): Promise<FlaGraphicInstanceCommitResponse> {
-    const current = this.assertCurrentSnapshot(request);
+    draft?: Project,
+  ): Promise<FlaGraphicInstanceCommitResponse | StagedPose> {
+    const current: FlaGraphicInstanceProjectSnapshot | null = draft
+      ? { project: draft, revision: 0, openInstanceId: 1 } : this.assertCurrentSnapshot(request);
     if (!current) {
       return this.failure('PROJECT_NOT_TRACKED', transaction.projectRoot, 'The project is no longer open in the Main Process.', request);
     }
@@ -751,6 +847,9 @@ export class FlaGraphicInstanceCommitService {
       const bitmapAssetMap = new Map<string, string>();
       const isolatedAssetMap = new Map<string, string>();
       const newBitmapAssets: ImageAsset[] = [];
+      const writtenFallbacks: Record<string, number> = {};
+      const frameFallbacks: FrameFallbacks = {};
+      let frameSvgBytes = 0;
       const occupiedNames = collectFlaAssetFileNameIndex(current.project);
       const sourceStem = stripFlaExtension(path.basename(batch.source.basename), 'fla-graphic');
 
@@ -826,14 +925,22 @@ export class FlaGraphicInstanceCommitService {
             usage: 'uncategorized',
             keywords: [],
           });
+          if (item.extension === '.svg') writtenFallbacks[item.label] = (writtenFallbacks[item.label] ?? 0) + 1;
           newBitmapAssets.push(asset);
           item.map.set(item.key, asset.id);
         }
       }
       assets.push(...newBitmapAssets);
 
+      const frameIds: (string | undefined)[] = [];
+      const modes = draft && batch.structure && !reused
+        ? actorDrawModes(batch.structure, new Set(batch.fallbacks?.filter(item => item.vector).map(item => item.sourceRef)),
+            isolatedAssetMap, bitmapAssetMap) : undefined;
       if (!reused) {
         for (const frame of batch.frames) {
+          const mode = modes?.get(frame.ordinal) ?? 'missing-structure';
+          if (mode === 'structure' || mode === 'local-fallback') continue;
+          frameSvgBytes += frame.byteLength;
           const preferred = sanitizeAssetFileName(
             `${sourceStem}-${batch.target.renderTargetId.slice(-12)}-frame${String(frame.ordinal).padStart(4, '0')}`.slice(0, 120),
             '.svg',
@@ -873,11 +980,17 @@ export class FlaGraphicInstanceCommitService {
             flaGraphicFrame: { definitionId, ordinal: frame.ordinal },
           });
           assets.push(asset);
+          frameIds[frame.ordinal] = asset.id;
+          if (draft) {
+            const entry = frameFallbacks[mode] ??= { frames: 0, bytes: 0 };
+            entry.frames++;
+            entry.bytes += bytes.byteLength;
+          }
         }
       }
       let definition = reused ?? buildGraphicDefinition(
         batch,
-        assets.filter((asset) => asset.flaGraphicFrame?.definitionId === definitionId).map((asset) => asset.id),
+        frameIds,
         definitionId,
         allocateUniqueAnimationName(
           current.project,
@@ -886,11 +999,10 @@ export class FlaGraphicInstanceCommitService {
         ),
         bitmapAssetMap,
         isolatedAssetMap,
+        modes,
       );
       if (reused && upgradeStructure && batch.structure) {
-        const frameAssetIds = reused.frames.flatMap((frame) =>
-          frame.assetId ? [frame.assetId] : [],
-        );
+        const frameAssetIds = reused.frames.map(frame => frame.assetId);
         let boundStructure = bindFallbackAssetToStructure(reused.structure ?? batch.structure, frameAssetIds, isolatedAssetMap);
         if (bitmapAssetMap.size > 0) {
           boundStructure = bindBitmapAssetsToStructure(boundStructure, bitmapAssetMap, batch.source.basename);
@@ -936,7 +1048,7 @@ export class FlaGraphicInstanceCommitService {
               return changed ? { ...shot, layers } : shot;
           })
         : current.project.shots;
-      const baseProject = ProjectSchema.parse({
+      const updated: Project = {
         ...current.project,
         assets: [...current.project.assets, ...assets],
         animations: reused
@@ -946,7 +1058,12 @@ export class FlaGraphicInstanceCommitService {
           : [...current.project.animations, definition],
         shots,
         updatedAt: this.now().toISOString(),
-      });
+      };
+      if (draft) {
+        this.assertCurrentPlan(request);
+        return { staged: true, project: updated, animationId: definition.id, frameSvgBytes, writtenFallbacks, frameFallbacks };
+      }
+      const baseProject = ProjectSchema.parse(updated);
       const playback = instancePlayback(batch);
       const transform = placementTransform(batch, definition, existingLayer ? undefined : request.placement);
       if (request.shotId && !request.partReplacement && (!playback || !transform)) {

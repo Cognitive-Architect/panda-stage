@@ -1,4 +1,10 @@
-import { execFile } from 'node:child_process';
+import { createEpisodeEditorCommands } from '../../src/main/ipc/desktop-automation-worker';
+import { AutosaveService } from '../../src/main/services/AutosaveService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
+import type { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import { migrateProject } from '../../src/domain';
+import example from '../../demo-project/project-v1.example.json';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
@@ -12,7 +18,7 @@ import { ProjectService } from '../../src/main/services/ProjectService';
 import { saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
 import { ProjectSessionController } from '../../src/renderer/features/recovery/ProjectSessionController';
 import { executeDesktopProjectLifecycle, type DesktopProjectLifecycle } from '../../src/renderer/shell/desktopAutomationLifecycle';
-import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { DesktopAutomationRendererRequestSchema, type DesktopAutomationRendererRequest } from '../../src/shared/desktop-automation-api';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
@@ -207,6 +213,88 @@ it('saves a guarded checkpoint without closing and treats a repeat on a clean Pr
   } finally {
     await controller.dispose();
     store.clear();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('edits, replays, saves and reopens a dialogue without an editor, then hands off one dirty Main session', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'panda-worker-dialogue-'));
+  const recovery = new RecoveryService();
+  const autosave = new AutosaveService({ recoveryService: recovery });
+  const projects = new ProjectService({
+    borrowTrackedProjectForSave: request => autosave.borrowTrackedProjectForSave(request),
+    borrowSaveOwner: root => autosave.borrowSaveOwner(root),
+    getTrackedUpdateToken: proof => autosave.getSavedUpdateToken(proof),
+    getCurrentProjectSnapshot: root => autosave.borrowValidatedSnapshot(root),
+    onProjectSaved: (root, project, revision, context) => {
+      if (revision !== undefined) autosave.markFormalSaved(root, project, revision, context?.owner);
+    },
+  });
+  const created = await projects.createAt(directory, '后台', { name: '后台' });
+  const root = created.projectRoot;
+  const project = { ...migrateProject(example), id: created.project.id, createdAt: created.project.createdAt };
+  await projects.save(root, project);
+  const cli = path.resolve('scripts/panda-live.cjs');
+  const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+  const ensureEpisodeSession = vi.fn();
+  const takeover = new EditorProjectStore();
+  const openEpisodeEditor = vi.fn(async () => {
+    const draft = autosave.reconnectEditor()!;
+    takeover.reconnect(draft);
+    autosave.reconnectEditor(draft.updateToken);
+  });
+  const stop = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory, cliFile: cli,
+    appVersion: 'test', getWindow: () => null, ensureEpisodeSession, openEpisodeEditor,
+    episodeEditor: createEpisodeEditorCommands({ projects, autosave, recovery, available: () => true }),
+    episodeProduction: {} as EpisodeProductionService });
+  try {
+    const descriptor = (await readdir(directory)).find(name => name.startsWith('desktop-automation-'))!;
+    const sessionId = descriptor.slice('desktop-automation-'.length, -'.json'.length);
+    const run = async (name: string, params: object) => JSON.parse((await exec(process.execPath,
+      [cli, '--session-file', path.join(directory, descriptor), name, JSON.stringify(params)])).stdout);
+    const open = () => run('project.open', { sessionId, expected: null, projectRoot: root, background: true });
+    const first = (await open()).data.project;
+    const session = { projectId: first.id, instanceId: first.instanceId, sessionId };
+    const shot = project.shots[0]!;
+    const edit = { shotId: shot.id, dialogueId: shot.dialogues[0]!.id, text: '后台初稿', session, expectedRevision: 0 };
+    expect(await run('dialogue.update', edit)).toMatchObject({ data: { changed: true, revision: 1, dirty: true } });
+    expect(await run('undo', { session, expectedRevision: 1 })).toMatchObject({ data: { revision: 2, dirty: false } });
+    expect(await run('redo', { session, expectedRevision: 2 })).toMatchObject({ data: { revision: 3, dirty: true } });
+    const expected = { projectId: first.id, instanceId: first.instanceId, revision: 3 };
+    expect(await run('project.save', { sessionId, expected })).toMatchObject({ data: { savedRevision: 3, editorSynced: true } });
+    await run('project.close', { sessionId, expected });
+    const second = (await open()).data.project;
+    expect(second.instanceId).not.toBe(first.instanceId);
+    await expect(run('dialogue.update', edit)).rejects.toMatchObject({ stdout: expect.stringContaining('STALE_SESSION') });
+    expect(autosave.borrowValidatedSnapshot(root)?.project.shots[0]!.dialogues[0]!.text).toBe('后台初稿');
+    const child = spawn(process.execPath, [cli, '--session-file', path.join(directory, descriptor), 'mcp']);
+    let output = '';
+    child.stdout.on('data', data => { output += data; });
+    const done = new Promise<void>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', code => code === 0 ? resolve() : reject(Error('MCP worker failed')));
+    });
+    child.stdin.end([
+      { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
+      { method: 'notifications/initialized' },
+      { id: 2, method: 'tools/call', params: { name: 'dialogue.update', arguments: {
+        ...edit, session: { ...session, instanceId: second.instanceId }, text: '接手稿',
+      } } },
+    ].map(row => JSON.stringify({ jsonrpc: '2.0', ...row })).join('\n') + '\n');
+    await done;
+    expect(JSON.parse(output.trim().split('\n').at(-1)!)).toMatchObject({ id: 2, result: { isError: false } });
+    expect(await run('query', { target: { kind: 'project' } })).toMatchObject({ data: { revision: 1, dirty: true } });
+    expect(ensureEpisodeSession).not.toHaveBeenCalled();
+    expect(openEpisodeEditor).not.toHaveBeenCalled();
+    await run('episode.produce', { sessionId, operationId: randomUUID(), action: { kind: 'openEditor' } });
+    expect(openEpisodeEditor).toHaveBeenCalledOnce();
+    expect(takeover.getSnapshot()?.project.shots[0]!.dialogues[0]!.text).toBe('接手稿');
+    expect(takeover.undo()).toBe(true);
+    expect(takeover.getSnapshot()?.project.shots[0]!.dialogues[0]!.text).toBe('后台初稿');
+  } finally {
+    stop();
+    takeover.clear();
+    await autosave.stop(root);
     await rm(directory, { recursive: true, force: true });
   }
 });

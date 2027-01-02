@@ -1,7 +1,11 @@
 import { AssetCanvasImageReadResponseSchema } from '../shared/asset-canvas-image-api';
 import { AssetPreviewAudioReadResponseSchema } from '../shared/asset-preview-audio-api';
 import { RetainedRehearsalImageRequestSchema } from '../shared/desktop-automation-rehearsal-api';
-import { ProjectSchema } from '../domain/models/project';
+import { z } from 'zod';
+import { isCurrentEditorProject } from '../domain/editor-project-edit';
+import { sameSerializedValue } from '../shared/json-value-equality';
+import { ProjectDocumentSchema } from '../shared/project-api';
+import { ProjectSchema, tryParseImageAppend, type Project } from '../domain/models/project';
 import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {
@@ -48,6 +52,26 @@ import { bindWindowContracts } from './window-contracts';
 
 export function createWindowAPI(port: WindowPort): PandaStageBridge {
   const { invokeContract, subscribeStrict, subscribeValidated } = bindWindowContracts(port);
+  // Preserve only the last validated payload, never the editor's mutable graph
+  // or its authority. A fresh envelope (including its token) is always parsed.
+  let lastOpen: Project | undefined;
+  function rememberOpen(project: Project) {
+    lastOpen = structuredClone(project);
+  }
+  const openedDocument = ProjectDocumentSchema.extend({
+    project: z.union([z.custom<Project>(value => {
+      return !!lastOpen && sameSerializedValue(lastOpen, value);
+    }).transform(() => structuredClone(lastOpen!)), ProjectSchema]),
+  });
+  const openProject = invokeContract({ ...projectInvoke.open, response: z.discriminatedUnion('ok', [
+    projectInvoke.open.response.options[0].extend({ value: openedDocument }), projectInvoke.open.response.options[1],
+  ]) });
+  const openRecent = invokeContract({ ...recentProjectsInvoke.open, response: z.discriminatedUnion('ok', [
+    recentProjectsInvoke.open.response.options[0].extend({ document: openedDocument }), recentProjectsInvoke.open.response.options[1],
+  ]) });
+  const pickerRequest = AssetImportProjectRequestSchema.extend({
+    project: z.union([z.custom<Project>(value => isCurrentEditorProject(value as Project)), ProjectSchema]),
+  });
   /**
    * The preparation envelope keeps `project` opaque, so the nested `ProjectSchema`
    * check runs once, right after the envelope has been validated, and its parsed
@@ -110,11 +134,16 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       createAt: invokeContract(projectInvoke.createAt),
       seriesPerformance: invokeContract(projectInvoke.seriesPerformance),
       seriesProduction: invokeContract(projectInvoke.seriesProduction),
-      open: invokeContract(projectInvoke.open),
+      open: async request => {
+        const result = await openProject(request);
+        if (result.ok && result.value.openToken) rememberOpen(result.value.project);
+        return result;
+      },
       save: invokeContract(projectInvoke.save),
       saveTracked: invokeContract(projectInvoke.save),
       saveTemplate: invokeContract(projectInvoke.saveTemplate),
       saveCopy: invokeContract(projectInvoke.saveCopy),
+      cancelUpgrade: invokeContract(projectInvoke.cancelUpgrade),
       inspectTemplate: invokeContract(projectInvoke.inspectTemplate),
     },
     assets: {
@@ -129,7 +158,17 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
       compareGenesisScript: invokeContract(assetsInvoke.compareGenesisScript),
       commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),
-      choose: invokeContract(assetsInvoke.choose),
+      choose: async (request: AssetImportProjectRequest) => {
+        const input = pickerRequest.parse(request);
+        const contract = assetsInvoke.choose;
+        const raw = await port.calls[contract.channel](input);
+        if (isCurrentEditorProject(input.project) && raw && typeof raw === 'object' && 'project' in raw) {
+          const { project, ...rest } = raw;
+          const appended = tryParseImageAppend(input.project, project);
+          if (appended) return { ...contract.response.options[0].omit({ project: true }).parse(rest), project: appended };
+        }
+        return contract.response.parse(raw);
+      },
       /**
        * The only method that accepts `File` objects: the trusted preload turns
        * them into paths, so a renderer can never submit an arbitrary local path
@@ -157,6 +196,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
         await cancelMouthPoseAnalysis({ requestId });
       },
       analyzeDialogueSilence: invokeContract(assetsInvoke.analyzeDialogueSilence),
+      prepareRetakeAudio: invokeContract(assetsInvoke.prepareRetakeAudio),
       getAudioInfo: invokeContract(assetsInvoke.getAudioInfo),
     },
     projectResourceImport: {
@@ -175,10 +215,15 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       applyAppearance: invokeContract(projectResourceImportInvoke.applyAppearance),
     },
     recentProjects: {
-      list: () => invokeContract(recentProjectsInvoke.list)({}),
-      open: invokeContract(recentProjectsInvoke.open),
+      list: (request = {}) => invokeContract(recentProjectsInvoke.list)(request),
+      open: async request => {
+        const result = await openRecent(request);
+        if (result.ok && result.document.openToken) rememberOpen(result.document.project);
+        return result;
+      },
       remove: invokeContract(recentProjectsInvoke.remove),
       relocate: invokeContract(recentProjectsInvoke.relocate),
+      cleanup: invokeContract(recentProjectsInvoke.cleanup),
     },
     autosave: {
       track: invokeContract(recoveryInvoke.autosaveTrack),
@@ -220,6 +265,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       resources: invokeContract(exportPreparationInvoke.resources),
       queue: invokeContract(exportPreparationInvoke.queue),
       seriesDelivery: invokeContract(exportPreparationInvoke.seriesDelivery),
+      pinReview: invokeContract(exportPreparationInvoke.pinReview),
       probe: invokeContract(exportPreparationInvoke.probe),
       selectOutput: invokeContract(exportPreparationInvoke.selectOutput),
       prepare: async (rawRequest: Parameters<typeof prepareExport>[0]) => {

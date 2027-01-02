@@ -1,3 +1,7 @@
+import { depthPreviewStore } from '../stores/depthPreviewStore';
+import { opacityPreviewStore } from '../stores/opacityPreviewStore';
+import { positionAuthoringSessionStore } from '../stores/positionAuthoringSessionStore';
+import { captureShotInputs } from '../../domain/services/ShotFinalService';
 import { sameSerializedValue } from '../../shared/json-value-equality';
 import {
   approveEditorialCutContinuity,
@@ -37,7 +41,7 @@ import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnSe
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import type { RecordingSteps } from '../../domain/services/DialogueService';
-import { retakeEpisode } from './desktopAutomationRetake';
+import { inspectRetakeEpisode, previewRetakeLine, retakeEpisode } from './desktopAutomationRetake';
 import { mixedEpisodeUpdateOperationId, planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
 import { compileEpisodeScene } from './desktopAutomationEpisode';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
@@ -383,13 +387,13 @@ function captureOccurrenceSelection(shotId: string) {
   };
 }
 
-type SerialOperation = PureEdit | { name: 'undo' };
+type SerialOperation = PureEdit | { name: 'undo'; correctionOf?: string };
 function commitOne(operation: SerialOperation, faceBounds?: FaceImageBounds): DesktopAutomationResult {
   const current = editorProjectStore.getSnapshot()!;
   try {
     if (operation.name === 'undo') {
       const label = editorProjectStore.history.getSnapshot().nextUndoLabel;
-      const undone = editorProjectStore.undo();
+      const undone = editorProjectStore.undo(!!operation.correctionOf);
       return outcome(current.revision, { command: 'undo', undone: undone ? label : null });
     }
     const { value: target } = editorProjectStore.editProjectWithResult((project) => {
@@ -614,14 +618,55 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
       command.expectedRevision !== current.revision) {
     return fail('REVISION_CONFLICT', 'Project changed. Read its revision again.');
   }
+  const history = editorProjectStore.history;
+  const finishAutomation = !request.workbenchTurn && history.beginAutomation(request.requestId, (before, after) => {
+    if (history.protectsRedo()) {
+      throw Error('导演正在比较历史版本，请重做到头或在工作台明确采纳后重新核对。');
+    }
+    // Use the same nested assets, cast and shared scene dependency closure
+    // as final-shot review. Never replace a live gesture with a stale draft.
+    for (const draft of [depthPreviewStore.getSnapshot(), opacityPreviewStore.getSnapshot(), positionAuthoringSessionStore.getSnapshot()]) {
+      if (!draft) continue;
+      const target = before.shots.find(shot => shot.id === draft.shotId);
+      const next = after.shots.find(shot => shot.id === draft.shotId);
+      if (!target || !next || before.width !== after.width || before.height !== after.height || before.fps !== after.fps ||
+          !sameSerializedValue(captureShotInputs(before, target), captureShotInputs(after, next))) {
+        throw Error('导演仍在试调此镜头，请在应用或取消后重新核对。');
+      }
+    }
+  });
   try {
+    if (command.name === 'undo' && command.correctionOf && (command.correctionOf !== request.correctionTarget ||
+        !history.canCorrect(command.correctionOf))) {
+      return fail('REVISION_CONFLICT', '仅可纠正当前连接刚刚生效、仍在栈顶的编辑。');
+    }
     editorProjectStore.assertProjectOperationIdle();
     if (command.name === 'episode.retake') {
+      if (command.auditionDialogueId && command.mode !== 'plan') return fail('INVALID_REQUEST', '试听只支持预演模式。');
+      if (command.mode === 'plan' && (command.lines.length > 1 || command.inspectBatch || command.auditionDialogueId)) {
+        const inspected = inspectRetakeEpisode(
+          current.project,
+          command,
+          id => editorProjectStore.assertAssetNotDeleting(id),
+          request.episodeAudioMs,
+          request.recordingSteps,
+        );
+        if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换录已超时，未写入工程。');
+        return outcome(current.revision, {
+          status: inspected.canApplyWholeBatch ? 'planned' : 'conflicts',
+          canApplyWholeBatch: inspected.canApplyWholeBatch,
+          conflicts: inspected.conflicts,
+          ...(command.auditionDialogueId && { audition: previewRetakeLine(current, command, inspected, previewDraft) }),
+          auditionableDialogueIds: inspected.auditionableDialogueIds,
+          lineReports: inspected.lineReports,
+          ...(inspected.wholeBatchResult ? inspected.wholeBatchResult.receipt : {}),
+        });
+      }
       const result = retakeEpisode(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs, request.recordingSteps);
       if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换录已超时，未写入工程。');
       const preview = command.mode === 'plan';
       if (!preview && result.project !== current.project)
-        editorProjectStore.editProject(() => result.project, '整组换录');
+        editorProjectStore.editProject(() => result.project, command.selectedDialogueIds ? '采纳换录子集' : '整组换录');
       return outcome(current.revision, { status: preview ? 'planned' : result.project === current.project ? 'reused' : 'applied',
         ...result.receipt });
     }
@@ -2991,5 +3036,7 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   } catch (error) {
     if (error instanceof DirectorUnitBudgetError) return fail('BUDGET_EXHAUSTED', error.message);
     return fail('COMMAND_FAILED', error instanceof Error ? error.message : 'The requested operation failed.');
+  } finally {
+    if (finishAutomation) finishAutomation();
   }
 }

@@ -336,6 +336,7 @@ export function createDesktopExportJobs(
       return () => { listeners.delete(listener); unsubscribe?.(); };
     },
     has: (jobId: string) => jobs.has(jobId),
+    hasOutstandingExport: () => busy() || [...jobs.values()].some(job => job.phase === 'copying' || job.phase === 'prepared'),
     async cache(action: ExportCacheAction, root: string, projectId: string): Promise<DesktopAutomationResult> {
       if (action.kind !== 'inspect' && busy()) return { ok: false, code: 'UNAVAILABLE', message: 'Another formal export is active.' };
       try {
@@ -497,7 +498,7 @@ export function createDesktopExportJobs(
       captureProductionExport = false, canSealPackage?: () => boolean,
       captureProgress?: () => Promise<PortableProductionProgress>, ticket?: Job['ticket']): DesktopAutomationResult {
       const existing = jobs.get(command.jobId);
-      if (command.name === 'project.save-as' && ((command.sourceOperationId && (!command.sealPackage || !captureProgress)) || ((command.splitManifest || command.handoffNoteIds !== undefined) && !command.sealPackage)))
+      if (command.name === 'project.save-as' && ((command.recoveryCopy && !command.splitManifest) || (command.sourceOperationId && (!command.sealPackage || !captureProgress)) || ((command.splitManifest || command.handoffNoteIds !== undefined) && !command.sealPackage)))
         return { ok: false, code: 'INVALID_REQUEST', message: 'Select a stopped source operation, split manifest or specific handoff notes only when sealing a saved copy.' };
       if (command.name === 'export.start' || command.name === 'export.mode') {
         if (!existing || existing.sessionId !== command.session.sessionId || existing.projectId !== command.session.projectId ||
@@ -569,7 +570,7 @@ export function createDesktopExportJobs(
             const progress = command.sourceOperationId ? await captureProgress!() : undefined;
             if (progress && (progress.operationId !== command.sourceOperationId || progress.originProjectId !== job.projectId ||
                 progress.sourceRevision !== job.revision)) throw Error('PRODUCTION_CHECKPOINT_CHANGED');
-            const seal = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision, progress, command.splitManifest);
+            const seal = await sealPortableProject(root, project, projectRoot, snapshot.project, job.revision, progress, command.splitManifest, command.recoveryCopy);
             const file = await publishPortableProjectSeal(root, seal);
             job.package = { sha256: seal.sha256, totalBytes: seal.bytes.length, file };
           } : undefined).then((copy) => {

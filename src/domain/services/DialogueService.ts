@@ -1,3 +1,4 @@
+import { applySingleLineMouthFill } from './MouthPoseRuleService';
 import { isValidatedBatchSnapshot, markValidatedBatchSnapshot } from '../editor-project-edit';
 import { assertShotEditable } from '../models/shotFinal';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
@@ -309,6 +310,8 @@ export interface BindDialogueAudioInput {
   preserveClipSettings?: boolean;
   /** Explicit compare/adopt choice for a replacement. Omit for ordinary binding. */
   durationPolicy?: 'keep' | 'adjust';
+  /** Pitch-preserving fit selected by the shot rehearsal. */
+  fitPlaybackRate?: number;
 }
 
 export interface EditBoundDialogueAudioInput {
@@ -998,10 +1001,15 @@ export class DialogueService {
       ? this.prepareSource(project, input) : undefined;
     if (!sameAsset) assertRecordingEditable(shot, dialogue);
     if (existingClip && sameAsset) {
-      return crop ? this.editBoundAudio(project, {
+      const bound = crop ? this.editBoundAudio(project, {
         shotId: shot.id, dialogueId: dialogue.id, startMs: input.recordingStartMs ?? existingClip.startMs,
         sourceStartMs: crop.sourceStartMs, sourceEndMs: crop.sourceEndMs,
       }) : project;
+      if (input.recordingSteps && dialogue.speechSteps?.kind === 'temporary' &&
+          dialogue.speechSteps.reason === 'analysis-unavailable') {
+        return applySingleLineMouthFill(bound, { shotId: shot.id, dialogueId: dialogue.id, steps: input.recordingSteps });
+      }
+      return bound;
     }
 
     const steps = input.recordingSteps;
@@ -1011,7 +1019,10 @@ export class DialogueService {
       throw Error('阶梯对白请通过单句配音绑定或整句换录核对新录音口型。');
     const offsetMs = crop?.sourceStartMs ?? 0;
     const assetEnd = crop?.sourceEndMs ?? asset.durationMs!;
-    const sourceLength = assetEnd - offsetMs;
+    const rate = input.fitPlaybackRate ?? 1;
+    if (!Number.isFinite(rate) || rate < 1 || rate > 1.05 || (rate !== 1 && input.durationPolicy !== 'adjust'))
+      throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '整镜保调加速不能超过 5%。');
+    const sourceLength = Math.round((assetEnd - offsetMs) / rate);
     const previousSettings = input.preserveClipSettings ? existingClip : null;
     const volume = previousSettings?.volume ?? 1;
     const name = previousSettings?.name ?? asset.name;
@@ -1049,6 +1060,8 @@ export class DialogueService {
       endMs: timing.endMs,
       offsetMs,
       volume,
+      ...(previousSettings?.autoSpeedupDisabled !== undefined && { autoSpeedupDisabled: previousSettings.autoSpeedupDisabled }),
+      ...(rate !== 1 && { playbackRate: rate, preservePitch: true }),
     };
     const nextAudioClips = existingClip
       ? existingReferences === 1

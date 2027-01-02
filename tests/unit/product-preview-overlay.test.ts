@@ -773,7 +773,7 @@ describe('product preview overlay contract', () => {
     expect(overlay).toContain('clockGeneration: playbackClockGenerationRef.current');
     expect(stageRenderer).toContain('data-layer-visual-state-json={');
     expect(stageRenderer).toMatch(
-      /data-layer-visual-state-json=\{\s*showStageLabel\s*\?\s*JSON\.stringify/u,
+      /data-layer-visual-state-json=\{\s*showStageLabel\s*&&\s*emitStageDebug\s*\?\s*JSON\.stringify/u,
     );
     expect(stageRenderer).toContain('activeFace: visual?.activeFace');
     expect(overlay).toMatch(

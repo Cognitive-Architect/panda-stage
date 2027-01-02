@@ -1,3 +1,4 @@
+import { libraryItemKey, makeSymbolAliasIndex, resolveSymbolAlias } from '../../shared/fla-xfl-symbol-aliases';
 import { createHash } from 'node:crypto';
 import { SaxesParser, type SaxesTagPlain } from 'saxes';
 import { setImmediate as yieldToWorker } from 'node:timers/promises';
@@ -328,7 +329,9 @@ export async function parseFlaStructureSinglePass(
   if (!domEntry) {
     throw new Error('DOMDocument.xml not found in preflighted archive');
   }
-  const domXml = await readFlaArchiveEntryTextAsync(preflight.bytes, domEntry);
+  const readXml = (entry: FlaArchiveEntry) => preflight.actorXml?.text.get(entry.name) ??
+    readFlaArchiveEntryTextAsync(preflight.bytes, entry);
+  const domXml = await readXml(domEntry);
   signal?.throwIfAborted();
 
   let width = 550;
@@ -479,8 +482,21 @@ export async function parseFlaStructureSinglePass(
     queued.add(entry);
     pending.push({ entry, href });
   };
+  // Resolve against the *entire* validated library before narrowing. Otherwise a
+  // second definition outside the selected poses could make an alias look unique.
+  const aliases = options.roots?.length && preflight.actorXml && makeSymbolAliasIndex(
+    preflight.entries.filter(entry => entry.isXml && /^LIBRARY\//iu.test(entry.name)).map(entry => ({
+      sourceLibraryItemName: libraryItemKey(entry.name),
+      userLabel: preflight.actorXml?.labels.get(entry.name) ?? libraryItemKey(entry.name),
+    })),
+  );
+  const enqueueSymbol = (reference: string) => {
+    const name = aliases ? resolveSymbolAlias(aliases, reference) : reference;
+    if (!name) throw new Error('Ambiguous or unresolved FLA symbol: ' + reference);
+    enqueue(name + '.xml');
+  };
   if (options.roots?.length) {
-    for (const root of options.roots) enqueue(root + '.xml');
+    for (const root of options.roots) enqueueSymbol(root);
   } else if (symbolHrefs.length) {
     for (const href of symbolHrefs) enqueue(href);
   } else {
@@ -491,13 +507,13 @@ export async function parseFlaStructureSinglePass(
   }
   for (const { entry, href } of pending) {
     signal?.throwIfAborted();
-    const xml = await readFlaArchiveEntryTextAsync(preflight.bytes, entry);
+    const xml = await readXml(entry);
     options.xml?.set(entry.name, xml);
     const defaultSymName = href.replace(/\.xml$/iu, '');
     const symParsed = await parseTimelinesFromXml(xml, `${preflight.sha256}:sym:${defaultSymName}`, bitmapIdByName, soundIdByName, options, signal);
     if (options.roots?.length) {
       for (const timeline of symParsed.timelines) for (const layer of timeline.layers) {
-        for (const frame of layer.frames) for (const instance of frame.symbolInstances) enqueue(instance.libraryItemName + '.xml');
+        for (const frame of layer.frames) for (const instance of frame.symbolInstances) enqueueSymbol(instance.libraryItemName);
       }
     }
     const symName = symParsed.symbolName ?? defaultSymName;

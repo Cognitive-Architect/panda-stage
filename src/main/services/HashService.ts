@@ -11,7 +11,7 @@ export interface FileHash {
 
 export class HashService {
   hashBytes(bytes: Uint8Array): FileHash {
-    const buffer = Buffer.from(bytes);
+    const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
     return {
       algorithm: 'sha256',
       hex: createHash('sha256').update(buffer).digest('hex'),
@@ -30,11 +30,20 @@ export class HashService {
     const expected = expectedSourceVersion ? splitSelectedSourceVersion(expectedSourceVersion) : undefined;
     const selected = expectedSourceVersion ? await open(filePath, 'r') : null;
     try {
-      if (selected && selectedSourceVersion(await selected.stat({ bigint: true })) !== expected?.metadata) {
-        throw new SelectedSourceChangedError();
+      const before = await selected?.stat({ bigint: true });
+      if (before && selectedSourceVersion(before) !== expected?.metadata) throw new SelectedSourceChangedError();
+      // A small selected PNG fits in one read. Use a positional read so a
+      // short read can fall back to the stream without losing its prefix.
+      let result: FileHash | undefined;
+      if (selected && before && before.size > 0n && before.size <= 512n * 1024n && /\.png$/iu.test(filePath)) {
+        signal?.throwIfAborted();
+        const buffer = Buffer.allocUnsafe(Number(before.size) + 1);
+        const { bytesRead } = await selected.read(buffer, 0, buffer.length, 0);
+        signal?.throwIfAborted();
+        if (bytesRead === buffer.length) throw new SelectedSourceChangedError();
+        if (bytesRead === buffer.length - 1) result = this.hashBytes(buffer.subarray(0, bytesRead));
       }
-      const stream = selected ? selected.createReadStream({ autoClose: false, signal }) : createReadStream(filePath, { signal });
-      const result = await hashStream(stream);
+      result ??= await hashStream(selected ? selected.createReadStream({ autoClose: false, signal }) : createReadStream(filePath, { signal }));
       if (selected && expectedSourceVersion &&
           (selectedSourceVersion(await selected.stat({ bigint: true })) !== expected?.metadata ||
             !(await matchesSelectedSource(filePath, expectedSourceVersion)))) {

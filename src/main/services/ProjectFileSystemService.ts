@@ -1,3 +1,4 @@
+import { localImageJournalVersion } from './windows-volume';
 import { constants, lstatSync, mkdirSync, type BigIntStats } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, type OwnedFileIdentity, type OwnedTreeLedger } from './owned-directory';
 import { copyScopedSelectedSource, selectedSourceVersion, verifyScopedSelectedSourceDigest } from './selected-source-version';
@@ -138,6 +139,11 @@ export class ProjectFileSystemService {
     } catch { return undefined; } // Fall through to the normal read and its error handling.
   }
 
+  /** Fixed local NTFS only. Unsupported media and unavailable helpers need byte comparison. */
+  projectJournal(projectRoot: string, file = this.projectFilePath(projectRoot)): Promise<string | undefined> {
+    return localImageJournalVersion(file).catch(() => undefined);
+  }
+
   /** Synchronous, like the other guards immediately before atomic replacement. */
   matchesProjectVersion(projectRoot: string, version: string): boolean {
     try { return projectVersion(lstatSync(this.projectFilePath(projectRoot), { bigint: true })) === version; }
@@ -164,7 +170,7 @@ export class ProjectFileSystemService {
 
   async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false,
     allowMissingAsset?: (relativePath: string) => boolean, writeGuard?: () => void,
-    publication?: { ledger: OwnedTreeLedger; sourceLedger: OwnedTreeLedger; expected: ReadonlyMap<string, string> }): Promise<void> {
+    publication?: { beforeAsset?: () => void; ledger: OwnedTreeLedger; sourceLedger?: OwnedTreeLedger; expected: ReadonlyMap<string, string> }): Promise<void> {
     const copied = new Set<string>();
     const ownedDirectories = new Map<string, () => void>();
     if (writeGuard) {
@@ -214,11 +220,21 @@ export class ProjectFileSystemService {
       if (writeGuard) {
         const assertTargetParent = prepareTargetDirectory(path.dirname(target));
         writeGuard(); assertTargetParent();
+        publication?.beforeAsset?.();
         try {
-          if (publication) {
+          if (publication && !publication.sourceLedger) {
+            // Upgrade always copies; a source may still be edited by the original software.
+            const version = await copyScopedSelectedSource(source, target, writeGuard,
+              () => { writeGuard(); assertTargetParent(); }, {
+                expectedSha256: publication.expected.get(relativePath),
+                onOwnedFile: (file, identity) => publication.ledger.trackFile(file, identity),
+                onUnverifiedFile: file => publication.ledger.forgetFile(file),
+              });
+            publication.ledger.finalizeFile(target, version);
+          } else if (publication?.sourceLedger) {
             const expectedSha256 = publication.expected.get(relativePath);
             if (!expectedSha256) throw new Error('Imported asset has no exact source digest.');
-            const assertSource = (file: string) => { writeGuard(); publication.sourceLedger.assertFile(file); };
+            const assertSource = (file: string) => { writeGuard(); publication.sourceLedger!.assertFile(file); };
             assertSource(source);
             const guard = () => { writeGuard(); assertTargetParent(); };
             const sourceProof = await verifyScopedSelectedSourceDigest(source, assertSource, expectedSha256);
@@ -239,7 +255,7 @@ export class ProjectFileSystemService {
               });
               publication.ledger.finalizeFile(target, version);
             }
-          } else await copyFile(source, target, constants.COPYFILE_EXCL);
+          } else await copyFile(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
         }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EEXIST')
@@ -249,7 +265,9 @@ export class ProjectFileSystemService {
         assertTargetParent();
       } else {
         await mkdir(path.dirname(target), { recursive: true });
-        await copyFile(source, target);
+        // FICLONE (not FORCE) falls back to a normal independent copy on
+        // unsupported volumes. Never hard-link editable episodes or packages.
+        await copyFile(source, target, constants.COPYFILE_FICLONE);
       }
       copied.add(target);
     }
@@ -258,11 +276,12 @@ export class ProjectFileSystemService {
   async writeProjectFileAtomically(
     projectRoot: string,
     serializedProject: string,
-    commitGuard?: () => void,
-    onInstalledVersion?: (version: string) => void,
+    commitGuard?: (journal?: string) => void,
+    onInstalledVersion?: (version: string, journal?: string) => void,
     writeGuard?: () => void,
     cleanupGuard?: () => void,
     ledger?: OwnedTreeLedger,
+    useJournal = false,
   ): Promise<void> {
     await this.assertProjectRoot(projectRoot);
     const targetPath = this.projectFilePath(projectRoot);
@@ -292,10 +311,13 @@ export class ProjectFileSystemService {
       await handle.close();
       handle = null;
       finalizeDocument(temporaryPath);
+      // Seal the private synced inode before it becomes visible as project.json.
+      const writtenJournal = useJournal && written ? await this.projectJournal(projectRoot, temporaryPath) : undefined;
       await this.faults.afterTemporarySync?.(context);
       await this.faults.beforeAtomicReplace?.(context);
       try {
-        this.privateScope?.write(); commitGuard?.();
+        const journal = useJournal ? await this.projectJournal(projectRoot) : undefined;
+        this.privateScope?.write(); commitGuard?.(journal);
       } catch (error) {
         throw new AtomicWriteCommitRejectedError({ cause: error });
       }
@@ -323,8 +345,15 @@ export class ProjectFileSystemService {
         finalizeDocument(targetPath);
       }
       if (written && onInstalledVersion) {
+        const journal = useJournal ? await this.projectJournal(projectRoot) : undefined;
         const version = await this.projectFileVersion(projectRoot, written.ino);
-        if (version) onInstalledVersion(version);
+        if (version) {
+          // A writer can win between rename and the first journal query even
+          // when it restores timestamps. Only an unchanged journal from our
+          // private synced inode can identify the installed bytes. Rename may
+          // itself advance USN; then the next save uses its exact byte witness.
+          onInstalledVersion(version, journal && journal === writtenJournal ? journal : undefined);
+        }
       }
     } finally {
       await handle?.close().catch(() => undefined);

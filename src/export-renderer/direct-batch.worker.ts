@@ -37,7 +37,7 @@ import {
   type StageAssetUrlMap,
   type StageRenderModel,
 } from '../shared/stage/render-model';
-import { canDirectPaintModel } from '../renderer/stage/direct-painter/canDirectPaint';
+import { canDirectPaintModel, resolveDirectMasks } from '../renderer/stage/direct-painter/canDirectPaint';
 import { DirectStagePainter } from '../renderer/stage/direct-painter/DirectStagePainter';
 import { buildDirectFrameSignature } from '../renderer/stage/direct-painter/frameSignature';
 import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
@@ -127,12 +127,14 @@ export type DirectBatchWorkerOutMessage =
       readonly totalFrames: number;
       readonly uniqueFrames: number;
       readonly paintedFrames: number;
+      readonly carried?: true;
       readonly discardedPass?: ExportEncodedVideoBatchSegment['discardedPass'];
       readonly paintMs: number;
       readonly encodeMs: number;
       readonly conversionMs: number;
       readonly backpressureMs: number;
       readonly flushMs: number;
+      readonly encoderStarts: number;
       readonly pskipSupported?: boolean;
       readonly chunks: Uint8Array<ArrayBuffer>;
       readonly chunkSizes: number[];
@@ -176,6 +178,7 @@ interface ShotDerivedCache {
 
 interface EvaluatedUniqueRun {
   readonly signature?: string;
+  readonly occurrence: string;
   readonly model: StageRenderModel;
   readonly camera: CameraView | null;
   readonly captions: readonly ActiveSubtitleCaption[];
@@ -196,7 +199,7 @@ let currentViewport: DirectExportViewport | null = null;
 const pskipCapabilityCache = new Map<string, boolean>();
 const shotCache = new Map<string, ShotDerivedCache>();
 const loadedFontKeys = new Set<string>();
-const painter = new DirectStagePainter();
+const painter = new DirectStagePainter(true);
 let surface: OffscreenCanvas | null = null;
 let motionRaster: ReturnType<typeof createMotionRaster>;
 
@@ -261,11 +264,54 @@ async function waitEncoderBackpressure(encoder: VideoEncoder): Promise<void> {
   });
 }
 
+// A worker serializes passes. Keep only the configured codec and an owned
+// description between flushes; never retain a previous pass's output arrays.
+interface WorkerTrack {
+  readonly encoder: VideoEncoder;
+  active?: VideoEncoderInit;
+  description?: Uint8Array<ArrayBuffer>;
+  submitted: number;
+  tail?: { occurrence: string; signature: string; frame: VideoFrame; segment: number };
+  expiry?: ReturnType<typeof setTimeout>;
+}
+let track: WorkerTrack | undefined;
+
+function retireTrack(): void {
+  const old = track;
+  if (!old) return;
+  track = undefined;
+  clearTimeout(old.expiry);
+  old.active = undefined;
+  old.tail?.frame.close();
+  try { if (old.encoder.state !== 'closed') old.encoder.close(); } catch { /* already reclaimed */ }
+}
+
+function startTrack(config: VideoEncoderConfig): WorkerTrack {
+  const instance: WorkerTrack = {
+    submitted: 0,
+    encoder: openVideoEncoder({
+      output(chunk, metadata) {
+        if (instance.active) instance.active.output(chunk, metadata);
+        else if (track === instance) retireTrack();
+      },
+      error(error) {
+        instance.active?.error(error);
+        if (track === instance) retireTrack();
+      },
+    }),
+  };
+  track = instance;
+  try { instance.encoder.configure(config); }
+  catch (error) { retireTrack(); throw encoderFailure(error); }
+  return instance;
+}
+
 async function runVideoEncoderPass(
   runs: readonly EvaluatedUniqueRun[],
   cfg: DirectBatchWorkerEncoderConfig,
   usePSkip: boolean,
   jobId: string,
+  segmentIndex: number,
 ): Promise<{
   avcC: Uint8Array<ArrayBuffer>;
   chunks: Uint8Array[];
@@ -278,6 +324,7 @@ async function runVideoEncoderPass(
   conversionMs: number;
   backpressureMs: number;
   flushMs: number;
+  encoderStarts: number;
 }> {
   const canvas = ensureSurface(cfg.width, cfg.height);
   const encodedChunks: Uint8Array[] = [];
@@ -289,7 +336,27 @@ async function runVideoEncoderPass(
   let lastChunkTimestampUs = Number.NEGATIVE_INFINITY;
   let hasTimestampReordering = false;
 
-  const encoder = openVideoEncoder({
+  const encoderConfig: AvcVideoEncoderConfig = {
+    codec: cfg.codec,
+    width: cfg.width,
+    height: cfg.height,
+    framerate: cfg.fps,
+    bitrate: cfg.bitrateKbps * 1_000,
+    hardwareAcceleration: cfg.hardwareAcceleration,
+    // 'realtime' guarantees bf=0 (strict display-order timestamps) across hardware
+    // NVENC/QSV/AMF and OpenH264 encoders so P-Skip & monotonic CFR muxing stay sound.
+    latencyMode: 'realtime',
+    avc: { format: 'avc' },
+  };
+
+  if (track?.encoder.state === 'closed') retireTrack();
+  const encoderStarts = track ? 0 : 1;
+  const current = track ?? startTrack(encoderConfig);
+  clearTimeout(current.expiry);
+  const { encoder } = current;
+  const timestamp = (index: number) => Math.round(((current.submitted + index) * 1_000_000) / cfg.fps);
+  let drained = false;
+  const callbacks: VideoEncoderInit = {
     output: (chunk, metadata) => {
       if (metadata?.decoderConfig?.description) {
         const desc = metadata.decoderConfig.description;
@@ -297,7 +364,7 @@ async function runVideoEncoderPass(
           ArrayBuffer.isView(desc)
             ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
             : new Uint8Array(desc);
-        if (!avcC) {
+        if (!avcC || !encodedChunks.length) {
           avcC = new Uint8Array(src); // owned copy safe for transfer
         } else if (src.byteLength !== avcC.byteLength || src.some((byte, index) => byte !== avcC![index])) {
           // Main muxes each closed segment with exactly one sample description.
@@ -307,7 +374,9 @@ async function runVideoEncoderPass(
           return;
         }
       }
-      if (chunk.timestamp <= lastChunkTimestampUs) {
+      // Independent GOPs have local mux clocks, but WebCodecs receives
+      // disjoint times so a stale callback cannot satisfy the next pass.
+      if (chunk.timestamp !== timestamp(encodedChunks.length) || chunk.timestamp <= lastChunkTimestampUs) {
         hasTimestampReordering = true;
       } else {
         lastChunkTimestampUs = chunk.timestamp;
@@ -321,19 +390,6 @@ async function runVideoEncoderPass(
     error: (err) => {
       encodeError = err instanceof Error ? err : new Error(String(err));
     },
-  });
-
-  const encoderConfig: AvcVideoEncoderConfig = {
-    codec: cfg.codec,
-    width: cfg.width,
-    height: cfg.height,
-    framerate: cfg.fps,
-    bitrate: cfg.bitrateKbps * 1_000,
-    hardwareAcceleration: cfg.hardwareAcceleration,
-    // 'realtime' guarantees bf=0 (strict display-order timestamps) across hardware
-    // NVENC/QSV/AMF and OpenH264 encoders so P-Skip & monotonic CFR muxing stay sound.
-    latencyMode: 'realtime',
-    avc: { format: 'avc' },
   };
 
   const frameDurationUs = Math.round(1_000_000 / cfg.fps);
@@ -365,6 +421,11 @@ async function runVideoEncoderPass(
   const cacheBackground = stationary && slots >= 4 && runs.length > 2 && repeated < slots &&
     first.model.layers.some(layer => layer.render.isBackground && layer.render.opacity === 1);
   if (!cacheBackground) painter.clearBackground();
+  if (!stationary || runs.some(run => run.occurrence !== first.occurrence) || repeated >= slots || current.tail?.segment === segmentIndex ||
+      current.tail?.occurrence !== first.occurrence || current.tail?.signature !== first.signature) {
+    current.tail?.frame.close();
+    current.tail = undefined;
+  }
 
   // Prefer complete snapshots over the optional moving-camera scratch space.
   // Enable direct motion raster on both software and hardware-hinted tracks (#2729).
@@ -380,14 +441,22 @@ async function runVideoEncoderPass(
   let motionScene: ReturnType<DirectStagePainter['prepareMotionScene']>;
   let localFrame: VideoFrame | undefined;
   try {
-    try { encoder.configure(encoderConfig); }
-    catch (error) { throw encoderFailure(error); }
+    current.active = callbacks;
+    // WebCodecs emits decoderConfig only when it changes, not on every IDR.
+    avcC = current.description?.slice() ?? null;
     if (moving) {
       const prepareT0 = performance.now();
       motionScene = painter.prepareMotionScene(runs, freeBytes - repeated * bytesPerFrame);
       paintMs += performance.now() - prepareT0;
     }
     const maxRetained = Math.floor((freeBytes - (motionScene?.byteLength ?? 0)) / bytesPerFrame);
+    // Transfer at most one snapshot from the preceding pass within this
+    // worker's unchanged media/viewport. Keep the normal per-worker limit.
+    const prior = current.tail;
+    current.tail = undefined;
+    if (prior && maxRetained > 0) {
+      retained.set(prior.signature, prior.frame);
+    } else prior?.frame.close();
     const context = raster && canvas.getContext('2d');
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
@@ -447,7 +516,7 @@ async function runVideoEncoderPass(
         }
         const encT0 = performance.now();
         const vf = new VideoFrame(retainedFrame ?? localFrame ?? canvas, {
-          timestamp: Math.round((encodedIndex * 1_000_000) / cfg.fps),
+          timestamp: timestamp(encodedIndex),
           duration: frameDurationUs,
         });
         try {
@@ -460,6 +529,16 @@ async function runVideoEncoderPass(
         encodeMs += performance.now() - encT0;
         chunkRepeatCounts.push(usePSkip ? run.repeatCount : 1);
         encodedIndex++;
+      }
+      if (i === runs.length - 1 && signature !== undefined && maxRetained > 0 && stationary &&
+          track === current && cancelledJobId !== jobId) {
+        try {
+          const frame = retainedFrame ?? localFrame ?? new VideoFrame(canvas, { timestamp: 0 });
+          current.tail = { segment: segmentIndex, signature, occurrence: run.occurrence, frame };
+          if (retainedFrame) retained.delete(signature);
+          retainedFrame = undefined;
+          localFrame = undefined;
+        } catch { /* optional cross-GOP snapshot */ }
       }
       localFrame?.close();
       localFrame = undefined;
@@ -483,13 +562,19 @@ async function runVideoEncoderPass(
         { fallbackReason: 'b-frame-reordering' },
       );
     }
+    if (cancelledJobId === jobId || current !== track) throw new Error('Batch video encoding cancelled.');
+    if (chunkFlags[0] !== 1) throw encoderFailure('Independent segment must start with a key frame.');
     if (!avcC) throw encoderFailure('WebCodecs VideoEncoder did not emit avcC decoderConfig.');
     if (encodedChunks.length !== chunkRepeatCounts.length) {
       throw encoderFailure(
         `WebCodecs chunk count mismatch: emitted ${encodedChunks.length} vs expected ${chunkRepeatCounts.length}.`,
       );
     }
+    current.description = avcC.slice();
+    current.submitted += encodedIndex;
+    drained = true;
     return {
+      encoderStarts,
       avcC,
       chunks: encodedChunks,
       chunkSizes,
@@ -503,11 +588,9 @@ async function runVideoEncoderPass(
     motionScene?.dispose();
     localFrame?.close();
     for (const frame of retained.values()) frame.close();
-    try {
-      if (encoder.state !== 'closed') encoder.close();
-    } catch {
-      /* ignore */
-    }
+    current.active = undefined;
+    if (!drained) retireTrack();
+    else current.expiry = setTimeout(() => { if (track === current) retireTrack(); }, 2000);
   }
 }
 
@@ -604,6 +687,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         occlusionSplit &&
         (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
       );
+      if (derived.hasMaskTargets) resolveDirectMasks(model, camera, project.assets);
       const check = canDirectPaintModel(model, {
         hasCoverageMasks: derived.hasMaskTargets,
         hasOcclusionSplits,
@@ -627,12 +711,13 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         project.characters,
       );
       const sig = buildDirectFrameSignature(model, camera ?? null, captions, occlusionSplit ?? null);
-      if (sig !== undefined && sig === lastSig && runs.length > 0) {
+      const occurrence = JSON.stringify([shot.id, position.occurrenceId]);
+      if (sig !== undefined && sig === lastSig && runs.at(-1)?.occurrence === occurrence) {
         runs[runs.length - 1]!.repeatCount++;
       } else {
         lastSig = sig;
         runs.push({
-          signature: sig,
+          signature: sig, occurrence,
           model,
           camera: camera ?? null,
           captions,
@@ -648,7 +733,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     const knownPSkip = pskipCapabilityCache.get(capKey);
     const tryPSkip = hasRepeats && knownPSkip !== false;
 
-    let pass = await runVideoEncoderPass(runs, cfg, tryPSkip, jobId);
+    let pass = await runVideoEncoderPass(runs, cfg, tryPSkip, jobId, segment.segmentIndex);
     const avccSupportsPSkip = canExpandAvccWithPSkip(pass.avcC);
     pskipCapabilityCache.set(capKey, avccSupportsPSkip);
 
@@ -667,12 +752,12 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       } catch { expands = false; }
     }
     const discarded = tryPSkip && !expands ? {
-      conversionMs: pass.conversionMs, backpressureMs: pass.backpressureMs, flushMs: pass.flushMs,
+      encoderStarts: pass.encoderStarts, conversionMs: pass.conversionMs, backpressureMs: pass.backpressureMs, flushMs: pass.flushMs,
     } : undefined;
     let discardedPass: ExportEncodedVideoBatchSegment['discardedPass'];
     if (tryPSkip && !expands) {
-      discardedPass = { paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
-      pass = await runVideoEncoderPass(runs, cfg, false, jobId);
+      discardedPass = { ...(!pass.paintedFrames && { carried: true }), paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
+      pass = await runVideoEncoderPass(runs, cfg, false, jobId, segment.segmentIndex);
     }
 
     const packedChunks = packChunks(pass.chunks);
@@ -686,11 +771,13 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       totalFrames: segment.frames.length,
       uniqueFrames: runs.length,
       paintedFrames: pass.paintedFrames,
+      ...(!pass.paintedFrames && { carried: true as const }),
       ...(discardedPass && { discardedPass }),
       paintMs: pass.paintMs + (discardedPass?.paintMs ?? 0),
       encodeMs: pass.encodeMs + (discardedPass?.encodeMs ?? 0),
       conversionMs: pass.conversionMs + (discarded?.conversionMs ?? 0),
       backpressureMs: pass.backpressureMs + (discarded?.backpressureMs ?? 0),
+      encoderStarts: pass.encoderStarts + (discarded?.encoderStarts ?? 0),
       flushMs: pass.flushMs + (discarded?.flushMs ?? 0),
       ...(tryPSkip ? { pskipSupported: expands } : !avccSupportsPSkip ? { pskipSupported: false } : {}),
       chunks: packedChunks,
@@ -700,6 +787,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     };
     post(outMsg, [packedChunks.buffer, pass.avcC.buffer]);
   } catch (error) {
+    retireTrack();
     const fallbackReason =
       error && typeof error === 'object' && 'fallbackReason' in error && typeof error.fallbackReason === 'string'
         ? error.fallbackReason
@@ -812,6 +900,7 @@ async function handleEncodePngChunk(msg: DirectBatchWorkerEncodePngChunkMessage)
         occlusionSplit &&
         (occlusionSplit.hiddenPartIdsByCharacterId.size > 0 || occlusionSplit.frontOverlaysAfterPropId.size > 0),
       );
+      if (derived.hasMaskTargets) resolveDirectMasks(model, camera, project.assets);
       const check = canDirectPaintModel(model, {
         hasCoverageMasks: derived.hasMaskTargets,
         hasOcclusionSplits,
@@ -897,6 +986,7 @@ let messageChain: Promise<void> = Promise.resolve();
 async function processWorkerMessage(msg: DirectBatchWorkerInMessage): Promise<void> {
   if (msg.type === 'init') {
     try {
+      retireTrack();
       activeJobId = msg.jobId;
       if (cancelledJobId === msg.jobId) cancelledJobId = null;
       currentProject = msg.project;
@@ -967,6 +1057,7 @@ workerScope.onmessage = (
   const msg = event.data;
   if (msg.type === 'cancel') {
     cancelledJobId = msg.jobId;
+    if (activeJobId === msg.jobId) retireTrack();
     return;
   }
   messageChain = messageChain.then(

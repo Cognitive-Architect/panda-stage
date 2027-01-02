@@ -330,7 +330,7 @@ export function SeriesDeliveryPanel({ roots = [], renderTrace, onOpenScene }: {
             if (!('capturedAt' in value) || value.jobId !== receipt.jobId) throw new Error('任务已变化，请重新核对。');
             setResults(results.map(item => item.jobId === value.jobId ? value : item));
           })}>取消这一份</button>}
-        {receipt && (receipt.snapshotId || (receipt.series?.redeliveryOf && receipt.state === 'attention' &&
+        {receipt && receipt.reason !== 'VISUAL_ENGINE_CHANGED' && (receipt.snapshotId || (receipt.series?.redeliveryOf && receipt.state === 'attention' &&
           receipt.hasStarted === false && receipt.reason && receipt.reason !== 'SUBMIT_AGAIN')) &&
           ['failed', 'attention'].includes(receipt.state) &&
           <button type="button" disabled={busy} onClick={() => void operate(async () => {

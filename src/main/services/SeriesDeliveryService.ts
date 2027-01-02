@@ -43,8 +43,9 @@ async function deliveryFile<T>(read: () => Promise<T>, recovery: string): Promis
 }
 const readSourceRoot = (root: string) => deliveryFile(() => realpath(root),
   '无法访问工程目录，请重新选择工程，或接回存放工程的磁盘后再试。');
-const readSourceSignature = (file: string) => deliveryFile(async () => digest(await readFile(file)),
+const readSourceBytes = (file: string) => deliveryFile(() => readFile(file),
   '无法读取已保存的工程文件，请检查读取权限；如果文件缺失，请从备份恢复后重新预览。');
+const readSourceSignature = async (file: string) => digest(await readSourceBytes(file));
 const outputDirectoryRecovery = '无法使用输出目录，请重新选择可写文件夹后再试。';
 
 async function cutReview(root: string, project: Project, scope: ExportScope, includeAudio = true) {
@@ -270,9 +271,14 @@ export class SeriesDeliveryService {
     }
   }
 
-  private openDeliveryProject(root: string) {
-    return deliveryFile(() => this.projects.openReadOnly(root),
+  private async openDeliveryProject(root: string, file: string) {
+    // Parse the bytes that supplied the receipt; re-read after hydration and
+    // at the existing commit boundaries so source replacement still pauses.
+    const bytes = await readSourceBytes(file);
+    const sourceSignature = digest(bytes);
+    const document = await deliveryFile(() => this.projects.openReadOnly(root, bytes),
       '无法打开此工程，请在编辑器中确认后重新保存；如果文件损坏，请从备份恢复后重新预览。');
+    return { sourceSignature, document };
   }
 
   private async audioStems(action: Extract<SeriesDeliveryAction, { kind: 'audio-stems' }>) {
@@ -290,8 +296,7 @@ export class SeriesDeliveryService {
         presetName: SERIES_AUDIO_BUS_LABELS[bus], error: '该批已有冻结录音；允许重试已有项，未分配的规格须另行确认保存版。' };
     }) };
     const root = await readSourceRoot(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
-    const sourceSignature = await readSourceSignature(file);
-    const { project } = await this.openDeliveryProject(root);
+    const { sourceSignature, document: { project } } = await this.openDeliveryProject(root, file);
     if (project.id !== action.projectId || project.updatedAt !== action.expectedUpdatedAt ||
       sourceSignature !== action.expectedSourceSignature || sourceSignature !== await readSourceSignature(file))
       throw new Error('保存版内容已变，重新读取后再确认分轨。');
@@ -398,8 +403,9 @@ export class SeriesDeliveryService {
       const linked = async () => (await lstat(file)).isFile() &&
         pathService.comparisonKey(await realpath(file)) === pathService.comparisonKey(file);
       if (!await linked()) return { savedProject: { status: 'unreadable' } };
-      const before = digest(await readFile(file));
-      const { project } = await this.projects.openReadOnly(root);
+      const bytes = await readFile(file);
+      const before = digest(bytes);
+      const { project } = await this.projects.openReadOnly(root, bytes);
       if (!await linked() || before !== digest(await readFile(file))) return { savedProject: { status: 'changed-during-check' } };
       if (project.id !== receipt.projectId) return { savedProject: { status: 'wrong-project' } };
       const frozen = before === series.sourceSignature;
@@ -567,9 +573,11 @@ export class SeriesDeliveryService {
     const file = path.join(root, PROJECT_FILE_NAME);
     const linked = async () => pathService.comparisonKey(root) === pathService.comparisonKey(original.projectRoot) &&
       (await lstat(file)).isFile() && pathService.comparisonKey(await realpath(file)) === pathService.comparisonKey(file);
-    if (!await linked() || await readSourceSignature(file) !== original.sourceSignature)
-      throw new Error('原保存稿已变化。');
-    const { project } = await this.openDeliveryProject(root);
+    if (!await linked()) throw new Error('原保存稿已变化。');
+    const bytes = await readSourceBytes(file);
+    if (digest(bytes) !== original.sourceSignature) throw new Error('原保存稿已变化。');
+    const { project } = await deliveryFile(() => this.projects.openReadOnly(root, bytes),
+      '无法打开此工程，请在编辑器中确认后重新保存；如果文件损坏，请从备份恢复后重新预览。');
     if (project.id !== row.projectId || project.updatedAt !== original.sourceUpdatedAt)
       throw new Error('原工程版本不一致。');
     const sequence = original.sequenceId ? project.editorialSequences?.find(item => item.id === original.sequenceId) : undefined;
@@ -622,8 +630,7 @@ export class SeriesDeliveryService {
       if (!path.isAbsolute(action.projectRoot) || !path.isAbsolute(action.outputPath) ||
           path.extname(action.outputPath).toLowerCase() !== '.mp4') throw new Error('请选择绝对工程路径和 MP4 烘焙目标。');
       const root = await readSourceRoot(action.projectRoot), file = path.join(root, PROJECT_FILE_NAME);
-      const sourceSignature = await readSourceSignature(file);
-      const { project } = await this.openDeliveryProject(root);
+      const { sourceSignature, document: { project } } = await this.openDeliveryProject(root, file);
       if (project.id !== action.projectId || project.updatedAt !== action.expectedSavedAt || sourceSignature !== await readSourceSignature(file))
         throw new Error('请先保存该剪辑并重新读取版本，再请求烘焙。');
       const baked = isolateOtioOccurrence(project, action.sequenceId, action.occurrenceId, action.jobId);
@@ -660,8 +667,7 @@ export class SeriesDeliveryService {
       if (!request.expectedSavedAt) throw new Error('重新准备需要明确选择已保存的源版本。');
       const root = await readSourceRoot(original.projectRoot);
       const file = path.join(root, PROJECT_FILE_NAME);
-      const sourceSignature = await readSourceSignature(file);
-      const { project } = await this.openDeliveryProject(root);
+      const { sourceSignature, document: { project } } = await this.openDeliveryProject(root, file);
       if (sourceSignature !== await readSourceSignature(file) || project.id !== row.projectId || project.updatedAt !== request.expectedSavedAt)
         throw new Error('所指定的保存版本已变化。');
       if (row.format !== 'mp4' && row.format !== 'webm' && row.format !== 'gif') throw new Error('重新准备需要正式视频交付规格。');
@@ -697,7 +703,7 @@ export class SeriesDeliveryService {
     if (action.kind === 'list-source') {
       if (!path.isAbsolute(action.root)) throw new Error('请选择已保存工程的绝对路径。');
       const root = await readSourceRoot(action.root), file = path.join(root, PROJECT_FILE_NAME);
-      const sourceSignature = await readSourceSignature(file), document = await this.openDeliveryProject(root);
+      const { sourceSignature, document } = await this.openDeliveryProject(root, file);
       if (sourceSignature !== await readSourceSignature(file)) throw new Error('已保存工程正在变化，请重新读取。');
       const project = document.project;
       return { root: document.projectRoot, projectId: project.id, name: project.name, updatedAt: project.updatedAt, sourceSignature,
@@ -770,8 +776,7 @@ export class SeriesDeliveryService {
         const root = await readSourceRoot(source.projectRoot);
         claimRoot(root, source.sequenceId);
         const file = path.join(root, PROJECT_FILE_NAME);
-        const sourceSignature = await readSourceSignature(file);
-        const document = await this.openDeliveryProject(root);
+        const { sourceSignature, document } = await this.openDeliveryProject(root, file);
         const project = document.project;
         projectName = project.name;
         const episode = project.seriesTemplate?.episode;

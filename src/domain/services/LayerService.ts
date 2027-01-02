@@ -6138,6 +6138,8 @@ export class LayerService {
   }
 
   private assertEditable(_shot: Shot, layer: Layer): void {
+    if (layer.missingOverrideFiles?.length)
+      throw new LayerServiceError('LAYER_LOCKED', '请补回 structures/' + layer.missingOverrideFiles[0]!.sha256 + '.json 后重开工程。');
     if (layer.locked) {
       throw new LayerServiceError(
         'LAYER_LOCKED',

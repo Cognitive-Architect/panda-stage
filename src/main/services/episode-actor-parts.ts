@@ -5,6 +5,8 @@ import { buildAdaptivePartsFromFlaGraphicSubtrees, collectFlaGraphicSubtreeSelec
 import { FlaEditableShapeRegionSchema, type FlaEditableShapeRegion } from '../../domain/fla-shape-vector';
 import type { ProductionCacheManager } from './ProductionCacheManager';
 
+export class UnsplittableActorPose extends Error {}
+
 const assembly = z.array(z.strictObject({
   nodePath: z.array(z.string()).min(1), label: z.string().optional(),
   regionRef: z.string().optional(), regionVector: FlaEditableShapeRegionSchema.optional(),
@@ -14,12 +16,12 @@ const assembly = z.array(z.strictObject({
 // Rebind to this project's nodes and issue fresh part IDs before manual adjustments.
 export async function prepareEpisodeActorParts(input: {
   project: Project; definition: FlaGraphicDefinition; sourceSha256: string; poses: Record<string, string>;
-  baseRegions?: ReadonlyMap<string, FlaEditableShapeRegion>;
+  referenceSymbol?: string; baseRegions?: ReadonlyMap<string, FlaEditableShapeRegion>;
   name: string; owner: string; productionCache?: ProductionCacheManager;
 }) {
   const { project, definition, productionCache } = input;
   const dependencyHash = createHash('sha256').update(JSON.stringify([
-    input.sourceSha256, Object.values(input.poses), definition.source.canvas, definition.source.anchor,
+    input.sourceSha256, input.referenceSymbol ?? definition.source.sourceLibraryItemName, Object.values(input.poses), definition.source.canvas, definition.source.anchor,
   ])).digest('hex');
   const descriptor = {
     key: 'actor-parts:' + dependencyHash, projectId: input.owner, category: 'assembled-actor' as const,
@@ -35,7 +37,7 @@ export async function prepareEpisodeActorParts(input: {
   }
   const started = performance.now();
   const { selections } = collectFlaGraphicSubtreeSelections({ definition, frameOrdinal: 0, assets: project.assets, isolatedRegions: input.baseRegions });
-  if (selections.length < 2) throw Error('底稿只有一个可编辑部件');
+  if (selections.length < 2) throw new UnsplittableActorPose('底稿只有一个可编辑部件');
   const parts = build(selections);
   await productionCache?.put({ ...descriptor, recomputeCostMs: performance.now() - started },
     Buffer.from(JSON.stringify(selections))).catch(() => undefined);

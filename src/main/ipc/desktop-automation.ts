@@ -1,3 +1,4 @@
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import { EpisodeCompileCreateCommand } from '../../shared/episode-production';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
@@ -104,6 +105,12 @@ const PRODUCTION_SCRIPT_TIMEOUT_MS = 120_000;
 const PRODUCTION_RECEIPT_LIMIT = 128;
 const STAGED_PRODUCTION_LIMIT = 8;
 const STAGED_PRODUCTION_MAX_BYTES = 256 * 1024;
+// Only authenticated correlated streams can pack existing staging chunks.
+// The independent submit and its exact digest/schema/permission checks stay unchanged.
+const PACKED_STAGE_MAX = 384 * 1024;
+const packedStageSchema = DesktopAutomationSocketRequestSchema.extend({
+  continuation: z.array(z.base64().min(4).max(32_768)).max(15),
+});
 const STAGED_PRODUCTION_TTL_MS = 5 * 60_000;
 type ScriptApplyCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'script.apply' }>;
 type DirectBatchCommand = Extract<DesktopAutomationRendererRequest['command'], { name: 'batch' }> & { expectedRevision: number };
@@ -525,6 +532,7 @@ export function registerUnavailableDesktopAutomation(ipcMain: IpcMain, getWindow
 
 /** The local socket has only this set of typed commands and never calls IPC chosen by the client. */
 export async function startDesktopAutomation(options: {
+  registerMaintenanceCheck?: (ready: () => boolean) => void;
   ipcMain: IpcMain;
   retainedVideoDecoder?: Pick<import('../services/FlaEmbeddedVideoService').FlaEmbeddedVideoService, 'readSampleFrame'>;
   getWindow: () => BrowserWindow | null;
@@ -539,7 +547,7 @@ export async function startDesktopAutomation(options: {
   cliFile: string;
   frameObservation?: Omit<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestStoryboard' | 'hasActiveCapture' | 'prepareRecentFrame' | 'discardPreparedFrame' | 'cancelActiveCapture' | 'waitForScreeningSettlement' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>
     & Partial<Pick<ReturnType<typeof createDesktopFrameObservationJobs>, 'requestStoryboard' | 'requestRehearsal' | 'controls' | 'playbackTail' | 'recordPlaybackOpened' | 'readPriorityFrame' | 'readRehearsalFrame' | 'readOcclusionPicture' | 'reviewFaceRepair' | 'summarizeRehearsalFrames' | 'inspectAuthorized' | 'readSavedFrameWindow' | 'readSavedSoundtrack' | 'screeningEvidence' | 'reconcileScreeningEvidence' | 'hasSilhouetteScope' | 'observationTiming' | 'subscribe'>>;
-  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'> &
+  exportJobs?: Omit<ReturnType<typeof createDesktopExportJobs>, 'hasOutstandingExport' | 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'> &
     Partial<Pick<ReturnType<typeof createDesktopExportJobs>, 'productionExportSource' | 'productionExportIdentity' | 'readPublishedVideo' | 'inspectPortableCopyJob' | 'subscribe' | 'requestTracked'>>;
   queueReady?: Promise<void>;
   exportQueue?: { worker: Pick<ExportQueue, 'command' | 'submit' | 'submitMany' | 'derive' | 'lookup'> & Partial<Pick<ExportQueue, 'provenance' | 'performanceDeliveryEvidence'>>;
@@ -552,6 +560,7 @@ export async function startDesktopAutomation(options: {
   seriesContinuity?: ReturnType<typeof createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   episodeProduction?: import('../services/EpisodeProductionService').EpisodeProductionService;
+  episodeEditor?: ReturnType<typeof import('./desktop-automation-worker').createEpisodeEditorCommands>;
   ensureEpisodeSession?: () => Promise<void>;
   openEpisodeEditor?: () => Promise<void>;
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
@@ -900,6 +909,7 @@ export async function startDesktopAutomation(options: {
 
   const canSealPackage = () => ![...production.values()].some(job => !job.result || (!job.result.ok && job.result.outcomeUnknown) ||
     job.steps?.some(step => step.status === 'unknown'));
+  options.registerMaintenanceCheck?.(() => !recoveryReservations.size && canSealPackage());
   async function runPortableClaim(service: NonNullable<typeof options.seriesTemplates>['projects'],
     action: Extract<PortableProjectHandoffAction, { kind: 'claim-unit' }>): Promise<DesktopAutomationResult> {
     const operationId = portableTargetOperationId(action.projectId, action.sourceOperationId, action.sourceUnitId);
@@ -1543,6 +1553,9 @@ export async function startDesktopAutomation(options: {
     job.steps = steps;
     const details = job.unitDetails = new Map();
     let revision = job.revision;
+    // Only the read-only observation suffix can advance to another revision.
+    // Never promote a later editor snapshot to a write/export authorization.
+    let observationBase: { root: string; project: Project } | undefined;
     const summarize = () => ({ revision, hasIssues: steps.some(step => step.status !== 'succeeded') });
     const checkpointUnavailable = () => {
       job.result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
@@ -1874,11 +1887,37 @@ export async function startDesktopAutomation(options: {
         } else {
           const jobs = options.frameObservation;
           const jobId = randomUUID();
-          readObservationScope(target, job.session, revision, scope => {
+          const independentReads = !job.recovery && units.slice(index).every(row => 'observe' in row &&
+            !row.dependsOn?.some(id => id !== row.observe.unitId));
+          readObservationScope(target, job.session, observationBase ? undefined : revision, scope => {
             if (job.cancelRequested) {
               step.status = 'cancelled'; stop(index + 1); return;
             }
             if (!scope.ok) { onOutcome(scope); return; }
+            if (independentReads) {
+              const live = options.readLiveProjectSnapshot?.(scope.root);
+              const project = live?.openInstanceId === job.session.instanceId &&
+                live.project.id === job.session.projectId && live.revision === scope.revision ? live.project : undefined;
+              if (!observationBase && project) observationBase = { root: scope.root, project };
+              if (observationBase && (!project || scope.root !== observationBase.root || scope.revision < revision)) {
+                onOutcome(failure('REVISION_CONFLICT', '无法验证当前观测版本。'));
+                return;
+              }
+              if (observationBase && project && project !== observationBase.project) {
+                // Exact shot, all shared catalogs/rights, and sequence layout.
+                // Ignore only unrelated shot bodies and the project timestamp.
+                const inputs = (value: Project) => ({ ...value, updatedAt: undefined,
+                  shots: value.shots.map(shot => shot.id === observedShot ? shot : [shot.id, shot.durationMs]) });
+                if (!sameSerializedValue(inputs(observationBase.project), inputs(project))) {
+                  step.status = 'blocked';
+                  step.code = 'REVISION_CONFLICT';
+                  step.message = '该观测的镜头或共享依赖已更改，请重新核对。';
+                  advance(index + 1);
+                  return;
+                }
+              }
+              if (observationBase) revision = scope.revision;
+            }
             const requested = jobs.request({ name: 'observe.frames', session: job.session, expectedRevision: revision,
               shotId: observedShot, jobId, samples: unit.observe.frameIndexes
                 ? { kind: 'frames', frameIndexes: unit.observe.frameIndexes } : { kind: 'milestones' } }, scope.root);
@@ -1900,7 +1939,7 @@ export async function startDesktopAutomation(options: {
                   ? result.data.error : 'No completed formal observation for this Shot and revision.'));
               }
             }, () => onOutcome(failure('COMMAND_FAILED', 'Formal observation failed.')));
-          });
+          }, independentReads && !!options.readLiveProjectSnapshot);
         }
         return;
       }
@@ -2038,7 +2077,7 @@ export async function startDesktopAutomation(options: {
   }
   const projects = changeSignal(), deliveries = changeSignal(), productions = changeSignal();
   // Session-local transport evidence only. Never retain command bodies or replay results.
-  type WireReceipt = { command: string; state: 'accepted' | 'replied' | 'unknown'; ok?: boolean; outcomeUnknown?: boolean };
+  type WireReceipt = { command: string; state: 'accepted' | 'replied' | 'unknown'; ok?: boolean; outcomeUnknown?: boolean; admitted?: true };
   const wireReceipts = new Map<string, WireReceipt>();
   const tracked = new WeakSet<Promise<void>>();
   const server = createServer(wire => bindConnection(wire));
@@ -2082,42 +2121,55 @@ export async function startDesktopAutomation(options: {
     let input = Buffer.alloc(0);
     let inputBytes = 0;
     let persistent = false;
+    let acceptsPackedStage = false;
+    let lastCorrection: string | undefined;
 
     async function parseLine(chunk: Buffer): Promise<void> {
       if (!wire) return;
       const socket = wire;
       const prefixBytes = inputBytes;
       const requestBytes = prefixBytes + chunk.byteLength;
-      if (requestBytes > DESKTOP_AUTOMATION_MAX_REQUEST_BYTES) {
+      const packed = acceptsPackedStage && (prefixBytes ? input[0] : chunk[0]) === 0;
+      const limit = packed ? PACKED_STAGE_MAX + 4 : DESKTOP_AUTOMATION_MAX_REQUEST_BYTES;
+      if (requestBytes > limit) {
         socket.removeListener('data', parseLine);
         socket.end(`${JSON.stringify(failure('INVALID_REQUEST', 'Request exceeds the local command size limit.'))}\n`);
         return;
       }
-      const newline = chunk.indexOf(10);
+      const newline = packed ? -1 : chunk.indexOf(10);
       let line = chunk;
       if (prefixBytes || newline === -1) {
         // A complete command needs no copy. Fragmented commands grow
         // amortized-linearly instead of repeatedly copying and rescanning.
         if (input.length < requestBytes) {
-          const expanded = Buffer.alloc(Math.min(DESKTOP_AUTOMATION_MAX_REQUEST_BYTES,
+          const expanded = Buffer.alloc(Math.min(limit,
             Math.max(requestBytes, 4096, input.length * 2)));
           input.copy(expanded, 0, 0, prefixBytes);
           input = expanded;
         }
         chunk.copy(input, prefixBytes);
         inputBytes = requestBytes;
-        if (newline === -1) return;
-        line = input.subarray(0, requestBytes);
+        if (packed) {
+          if (requestBytes < 4) return;
+          const length = input.readUInt32BE(0);
+          if (!length || length > PACKED_STAGE_MAX || requestBytes > length + 4) {
+            socket.removeListener('data', parseLine);
+            socket.end(JSON.stringify(failure('INVALID_REQUEST', 'Invalid packed upload length.')) + '\n');
+            return;
+          }
+          if (requestBytes < length + 4) return;
+        } else if (newline === -1) return;
+        line = input.subarray(packed ? 4 : 0, requestBytes);
       }
       input = Buffer.alloc(0);
       inputBytes = 0;
-      const end = prefixBytes + newline;
+      const end = packed ? line.length : prefixBytes + newline;
       socket.pause();
       socket.removeListener('data', parseLine);
       const received = performance.now();
       let value: unknown;
-      try { value = JSON.parse(line.subarray(0, end).toString('utf8')); } catch { /* validated below */ }
-      const parsed = DesktopAutomationSocketRequestSchema.safeParse(value);
+      try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line.subarray(0, end))); } catch { /* validated below */ }
+      const parsed = (packed ? packedStageSchema : DesktopAutomationSocketRequestSchema).safeParse(value);
       if (!parsed.success || line.subarray(end + 1).toString('utf8').trim()) {
         const mistaken = statusWithSession.safeParse(value);
         const hint = mistaken.success && 'session' in mistaken.data.command && timingSafeEqual(Buffer.from(mistaken.data.credential, 'hex'), secret)
@@ -2134,6 +2186,14 @@ export async function startDesktopAutomation(options: {
         return;
       }
       const { command, stream } = parsed.data;
+      const continuation = 'continuation' in parsed.data ? parsed.data.continuation as string[] : [];
+      if (packed && (!stream || command.name !== 'production.stage' || command.index !== 0 ||
+          command.count !== continuation.length + 1)) {
+        const result = failure('INVALID_REQUEST', 'Expected the complete staging upload.');
+        socket.end(JSON.stringify(stream ? { id: stream.id, result } : result) + '\n');
+        return;
+      }
+      if (stream && command.name === 'session.info') acceptsPackedStage = true;
       if (stream?.waitForObservationMs && command.name !== 'job.status') {
         socket.end(`${JSON.stringify({ id: stream.id, result: failure('INVALID_REQUEST', 'Only job.status may wait for an observation.') })}\n`);
         return;
@@ -2143,13 +2203,16 @@ export async function startDesktopAutomation(options: {
         return;
       }
       persistent = Boolean(stream);
-      return dispatchAuthenticated(command, received, stream);
+      return dispatchAuthenticated(command, received, stream, continuation);
     }
 
     async function dispatchAuthenticated(input: z.infer<typeof DesktopAutomationSocketCommandSchema>,
-      received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>) {
+      received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>, continuation: string[] = []) {
       const command = input.name === 'episode.compile' && input.mode === 'staged' ? readEditorUpload(input) : input;
       const authenticated = stream?.timings ? performance.now() : undefined;
+      const previousCorrection = lastCorrection;
+      lastCorrection = undefined;
+      let dispatchedEdit: string | undefined;
       let wireReceipt: WireReceipt | undefined;
       if (stream && command.name !== 'session.info') {
         if (wireReceipts.has(stream.id)) {
@@ -2218,7 +2281,15 @@ export async function startDesktopAutomation(options: {
         if (wireReceipt) {
           wireReceipt.state = 'replied';
           wireReceipt.ok = result.ok;
+          if (result.ok && command.name === 'episode.compile' && command.mode === 'create' &&
+              (command.action.kind === 'submit' || command.action.kind === 'submit-staged') &&
+              result.data.operationId === command.operationId && ['running', 'completed'].includes(String(result.data.status)))
+            wireReceipt.admitted = true;
           if (!result.ok && result.outcomeUnknown) wireReceipt.outcomeUnknown = true;
+        }
+        if (stream && dispatchedEdit && result.ok && result.data.changed === true) {
+          lastCorrection = dispatchedEdit;
+          result = { ...result, data: { ...result.data, correctionId: dispatchedEdit } };
         }
         activeRequestId = undefined;
         if (socket.destroyed) return;
@@ -2319,7 +2390,7 @@ export async function startDesktopAutomation(options: {
         reply({ ok: true, data: { ...identity, processId: process.pid,
           ...(command.wireRequestId && { wireReceipt: wireReceipts.get(command.wireRequestId) ?? { state: 'unknown' } }),
           editorReady: Boolean(editor && !editor.isDestroyed() &&
-            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true } : {}),
+            !editor.webContents.isLoadingMainFrame()), ...(stream ? { stream: true, packedStage: 'u32be-v1' } : {}),
           changeSubscriptions: ['production.status', ...(options.exportJobs?.subscribe || options.frameObservation ? ['job.status'] : []),
             ...(options.projectChangeEvents ? ['production-context', 'shot', 'object'] : [])] } });
         return;
@@ -2622,9 +2693,25 @@ export async function startDesktopAutomation(options: {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', '请重新读取桌面会话。'));
         else if (!options.episodeProduction) reply(failure('NOT_FOUND', '当前会话没有整集制作服务。'));
         else if (command.action.kind === 'openEditor') {
+          if (options.episodeEditor?.owns() && (!options.openEpisodeEditor || !options.episodeEditor.handoff())) {
+            reply(failure('UNAVAILABLE', '后台工程仍在处理，请稍后接手。'));
+            return;
+          }
           await options.openEpisodeEditor?.();
           reply({ ok: true, data: { status: 'opening' } });
         } else reply({ ok: true, data: await options.episodeProduction.runLegacy(command, libraryShelf, recoveryStore.episodeCompile) });
+        return;
+      }
+      if (command.name === 'project.open' && command.background ||
+          options.episodeEditor?.owns() && (command.name === 'project.open' || command.name === 'project.close' ||
+            command.name === 'project.save' || command.name === 'query' || command.name === 'dialogue.update' ||
+            command.name === 'undo' || command.name === 'redo')) {
+        if (!options.episodeEditor || options.getWindow()) {
+          reply(failure('UNAVAILABLE', '请使用指定的后台制作会话。'));
+          return;
+        }
+        if (isProjectIO(command.name)) socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+        reply(await options.episodeEditor.invoke(command, sessionId, () => !socket.destroyed && status !== null));
         return;
       }
       // A worker only starts the shared session for an explicit initial open.
@@ -2702,15 +2789,17 @@ export async function startDesktopAutomation(options: {
           return;
         }
         const upload = prior ?? { session, digest, count, chunks: [], bytes: 0, expiresAt: Date.now() + STAGED_PRODUCTION_TTL_MS };
-        const data = Buffer.from(chunk, 'base64');
-        const same = upload.chunks[index]?.equals(data) === true;
-        if (!same && (index !== upload.chunks.length || upload.bytes + data.length > STAGED_PRODUCTION_MAX_BYTES)) {
+        const parts = [chunk, ...continuation].map(part => Buffer.from(part, 'base64'));
+        const additional = parts.slice(Math.max(0, upload.chunks.length - index));
+        const total = additional.reduce((bytes, part) => bytes + part.length, upload.bytes);
+        if (index > upload.chunks.length || total > STAGED_PRODUCTION_MAX_BYTES ||
+            parts.some((part, i) => index + i < upload.chunks.length && !upload.chunks[index + i]!.equals(part))) {
           reply(failure('INVALID_REQUEST', 'Chunk is out of order, conflicts with a previous chunk, or exceeds the upload size limit.'));
           return;
         }
-        if (!same) {
-          upload.chunks.push(data);
-          upload.bytes += data.length;
+        if (additional.length) {
+          upload.chunks.push(...additional);
+          upload.bytes = total;
           stagedProduction.set(key, upload);
         }
         reply({ ok: true, data: { operationId, received: upload.chunks.length, count,
@@ -6498,9 +6587,13 @@ export async function startDesktopAutomation(options: {
             });
           },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
+        if (command.name === 'shot.rename' || command.name === 'dialogue.update') dispatchedEdit = requestId;
         bindLateDirector?.(requestId, target.webContents.id);
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
+            ...(localCommand && { workbenchTurn: true }),
+            ...(stream && command.name === 'undo' && previousCorrection && command.correctionOf === previousCorrection &&
+              { correctionTarget: previousCorrection }),
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
             // A frame request can beat the next React autosave effect. Synchronize
             // its project query before Main checks and freezes the requested revision.

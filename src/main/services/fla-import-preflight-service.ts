@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { libraryItemKey, makeSymbolAliasIndex, resolveSymbolAlias } from '../../shared/fla-xfl-symbol-aliases';
 import JSZip from 'jszip';
 import { queryWindowsFileAvailability } from './windows-volume';
 import { readZipFla } from './fla-library-zip';
@@ -38,9 +39,12 @@ export interface FlaPreflightResult {
   bytes: Uint8Array;
   entries: FlaArchiveEntry[];
   containsActionScript: boolean;
+  // Owned by this strict inspection only; not copied into the project or IPC.
+  actorXml?: { text: Map<string, string>; labels: Map<string, string> };
 }
 
 export interface FlaSourceBytes {
+  readonly fileVersion?: string;
   sourcePath: string;
   basename: string;
   byteLength: number;
@@ -275,7 +279,7 @@ function decodeXmlCharacterReferences(value: string): string {
   });
 }
 
-function* validateXml(text: string, entryName: string, folderReferences = false): Generator<void, boolean> {
+function* validateXml(text: string, entryName: string, folderReferences = false, labels?: Map<string, string>): Generator<void, boolean> {
   if (!text.trim()) {
     if (entryName === 'DOMDocument.xml') fail('MALFORMED_XFL', 'DOMDocument.xml is empty');
     return false;
@@ -345,6 +349,15 @@ function* validateXml(text: string, entryName: string, folderReferences = false)
     }
 
     if (depth === 0) {
+      if (labels && tagName === 'DOMSymbolItem' && /^LIBRARY\//iu.test(entryName)) {
+        // Use the root token we already validated, not a second document scan.
+        for (const [, key, , raw] of token.matchAll(/\s([A-Za-z_][\w.:-]*)\s*=\s*(["'])([\s\S]*?)\2/gu)) {
+          if (key !== 'name' || !raw) continue;
+          const name = decodeXmlCharacterReferences(raw.replaceAll('&amp;', '&#38;').replaceAll('&lt;', '&#60;')
+            .replaceAll('&gt;', '&#62;').replaceAll('&quot;', '&#34;').replaceAll('&apos;', '&#39;')).trim();
+          if (name && name.length <= 500) labels.set(entryName, name);
+        }
+      }
       rootCount += 1;
       if (rootCount > 1) fail('MALFORMED_XFL', `XML has multiple roots: ${entryName}`);
     }
@@ -393,8 +406,8 @@ function checkCancellation(signal?: AbortSignal): void {
   if (signal?.aborted) fail('USER_CANCELLED', 'FLA inspection was cancelled before parsing');
 }
 
-async function inspectXmlAsync(text: string, name: string, signal?: AbortSignal, folderReferences = false) {
-  const check = validateXml(text, name, folderReferences);
+async function inspectXmlAsync(text: string, name: string, signal?: AbortSignal, folderReferences = false, labels?: Map<string, string>) {
+  const check = validateXml(text, name, folderReferences, labels);
   let step = check.next();
   while (!step.done) {
     await yieldToMain();
@@ -571,16 +584,60 @@ export function preflightFlaBytes(
   };
 }
 
+const actorXmlEntry = (entry: FlaArchiveEntry) =>
+  entry.isXml && /^(?:DOMDocument\.xml$|LIBRARY\/)/iu.test(entry.name);
+
+// Under pressure, keep small shared parts and evict the largest unselected
+// entries for requested roots. Labels only become known during strict checks.
+// A cache preference never authorizes a symbol or changes validation order.
+function actorXmlReservation(entries: readonly FlaArchiveEntry[], symbols: readonly string[], release: (name: string) => void) {
+  const candidates = entries.filter(actorXmlEntry);
+  if (candidates.reduce((n, e) => n + e.uncompressedSize, 0) <= FLA_IMPORT_LIMITS.maxXmlBytes) return;
+  const roots = makeSymbolAliasIndex(symbols.map(name => ({ sourceLibraryItemName: libraryItemKey(name), userLabel: name })));
+  const reserved = new Set<FlaArchiveEntry>();
+  let space: number = FLA_IMPORT_LIMITS.maxXmlBytes;
+  const optional: FlaArchiveEntry[] = [];
+  for (const entry of candidates.sort((a, b) => a.uncompressedSize - b.uncompressedSize)) {
+    if (entry.uncompressedSize > space) break;
+    reserved.add(entry);
+    space -= entry.uncompressedSize;
+    optional.push(entry);
+  }
+  return (entry: FlaArchiveEntry, label: string | undefined) => {
+    const root = entry.name === 'DOMDocument.xml' || resolveSymbolAlias(roots, libraryItemKey(entry.name)) ||
+      (label && resolveSymbolAlias(roots, label));
+    if (!root) return reserved.has(entry);
+    if (reserved.delete(entry)) return true; // Pin a previously reserved slot.
+    while (space < entry.uncompressedSize && optional.length) {
+      const evicted = optional.pop()!;
+      if (!reserved.delete(evicted)) continue;
+      release(evicted.name);
+      space += evicted.uncompressedSize;
+    }
+    if (entry.uncompressedSize > space) return false;
+    space -= entry.uncompressedSize;
+    return true;
+  };
+}
+
 /** A file read or recovered copy is owned by Main. A hover without a path borrows its input. */
 export async function preflightFlaBytesAsync(
   source: FlaSourceBytes | { bytes: Uint8Array; basename: string; sourcePath?: string },
   signal?: AbortSignal,
+  actorSymbols?: readonly string[],
 ): Promise<FlaPreflightResult> {
   checkCancellation(signal);
   checkSourceSize(source.bytes);
   const bytes = source.sourcePath === undefined ? Uint8Array.from(source.bytes) : source.bytes;
   const { entries } = parseZip(bytes, false);
   let containsActionScript = false;
+  const actorXml = actorSymbols?.length ? { text: new Map<string, string>(), labels: new Map<string, string>() } : undefined;
+  // Bound the transient clone sent to the worker even for gigabyte-expanded archives.
+  let remainingChars: number = FLA_IMPORT_LIMITS.maxXmlBytes;
+  const reserve = actorXml && actorSymbols && actorXmlReservation(entries, actorSymbols, name => {
+    remainingChars += actorXml.text.get(name)?.length ?? 0;
+    actorXml.text.delete(name);
+  });
   let xmlCount = 0;
   for (const entry of entries) {
     if (!entry.isXml) continue;
@@ -590,7 +647,13 @@ export async function preflightFlaBytesAsync(
     checkCancellation(signal);
     const text = await readFlaArchiveEntryTextAsync(bytes, entry);
     checkCancellation(signal);
-    containsActionScript = await inspectXmlAsync(text, entry.name, signal) || containsActionScript;
+    containsActionScript = await inspectXmlAsync(text, entry.name, signal, false, actorXml?.labels) || containsActionScript;
+    if (actorXml && actorXmlEntry(entry)) {
+      if (reserve && !reserve(entry, actorXml.labels.get(entry.name))) continue;
+      if (text.length > remainingChars) continue;
+      actorXml.text.set(entry.name, text);
+      remainingChars -= text.length;
+    }
   }
   checkCancellation(signal);
   return {
@@ -601,6 +664,7 @@ export async function preflightFlaBytesAsync(
     bytes,
     entries,
     containsActionScript,
+    ...(actorXml && { actorXml }),
   };
 }
 
@@ -929,7 +993,7 @@ export async function readFlaSourceBytes(
       guard();
       const digest = sha256(bytes);
       if (expected.digest && digest !== expected.digest) return changed();
-      return { sourcePath, basename: basename(sourcePath), byteLength: bytes.byteLength, sha256: digest, bytes };
+      return { sourcePath, fileVersion: expected.metadata, basename: basename(sourcePath), byteLength: bytes.byteLength, sha256: digest, bytes };
     } catch (error) {
       if (error instanceof FlaPreflightError || error instanceof SelectedSourceAccessDenied) throw error;
       if (!(await matchesSelectedSource(sourcePath, expectedSourceVersion))) return changed();
@@ -938,7 +1002,7 @@ export async function readFlaSourceBytes(
   }
   let stat;
   try {
-    stat = await fs.stat(sourcePath);
+    stat = await fs.stat(sourcePath, { bigint: true });
   } catch {
     fail('UNSUPPORTED_FLA_CONTAINER', 'The selected FLA source is not readable');
   }
@@ -967,5 +1031,6 @@ export async function readFlaSourceBytes(
     byteLength: ownedBytes.byteLength,
     sha256: sha256(ownedBytes),
     bytes: ownedBytes,
+    fileVersion: selectedSourceVersion(stat),
   };
 }

@@ -32,9 +32,11 @@ export function storyboardInputFingerprint(project: Parameters<typeof captureSho
 /** Reviewed keys are an explicit instruction to skip unchanged pictures, never an approval or edit grant. */
 export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>[0],
   cmd: DesktopFrameObservationCommand, times: readonly number[], captureScope: string,
-  inputs?: ReturnType<typeof captureStoryboardInputs>) {
+  inputs?: ReturnType<typeof captureStoryboardInputs>, missingSource = false) {
   const shot = project.shots.find(item => item.id === cmd.shotId)!;
   const report = runLocalQaPreflight(project, {
+    ...(!cmd.region && !cmd.layerIds && { framing: { cameraMode: cmd.cameraMode,
+      output: cmd.output && { ...cmd.output, fit: cmd.output.fit ?? 'fit' as const } } }),
     shotIds: [shot.id], timesByShot: new Map([[shot.id, times]]),
   });
   const assets = new Map(project.assets.map(asset => [asset.id, asset.sha256]));
@@ -49,6 +51,9 @@ export function planStoryboardQa(project: Parameters<typeof runLocalQaPreflight>
   const exceptions = [...saved, ...(cmd.qa?.exceptions ?? []).filter(item => item.shotId === shot.id)
     .map(item => createCreativeException(item))];
   const issues = report.spans.map(span => {
+    // Missing-expression evidence deliberately omits the delivery viewport.
+    // It cannot authorize dismissing a border in another crop.
+    if (span.code === 'background-edge-unknown' || (missingSource && span.code === 'background-edge-gap')) return { ...span, exceptionId: undefined };
     const layer = span.layerIds.length === 1 && shot.layers.find(row => row.id === span.layerIds[0]);
     const result = matchCreativeException(exceptions, {
       characterId: layer && layer.source.kind === 'character' ? layer.source.characterId : undefined,

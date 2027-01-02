@@ -13,7 +13,7 @@ import {
   characterArmChainLabels, replaceArmChainPart, updateArmAssemblyPart, useCharacterArmTool,
   type CharacterArmAssembly,
 } from '../canvas/CharacterArmTool';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 
 interface CharacterArmChainControlProps {
   snapshot: EditorProjectSnapshot;
@@ -50,7 +50,7 @@ export function CharacterArmChainControl(props: CharacterArmChainControlProps): 
 function ArmChainForm({ snapshot, shot, layer, character, taskActive = true, embedded = false }: CharacterArmChainControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element | null {
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const instance = editorProjectStore.getProjectInstanceId();
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const address = { shotId: shot.id, layerId: layer.id, timeMs };

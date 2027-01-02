@@ -22,7 +22,7 @@ import { buildProject, IDS } from '../unit/domain/testProject';
 const run = promisify(execFile);
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
-it('delivers real independent transparent WebMs; missing second voice leaves first intact and retry restores only the second', async () => {
+it.each(['webm', 'gif'] as const)('delivers real independent transparent %s; missing second voice does not block silent delivery', async format => {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-actor-delivery-')));
   let queue: ExportQueue | undefined;
   try {
@@ -77,13 +77,30 @@ it('delivers real independent transparent WebMs; missing second voice leaves fir
       decryptStringAsync: async bytes => ({ result: bytes.toString(), shouldReEncrypt: false }),
     }, { getCurrentProjectSnapshot: () => snapshot });
     queue = new ExportQueue(store, exporter); await queue.open();
+    const state = async (id: string) => QueueReceiptSchema.parse(await queue!.command({ kind: 'status', jobId: id }));
+    if (format === 'gif') {
+      const gif = actorSegment({ ...batch, gifLoop: false }, 0, 'gif');
+      expect(gif.audio).toBe(false);
+      const gifPath = path.join(directory, 'actor.gif'), gifId = randomUUID();
+      await queue.submit(root, snapshot, { jobId: gifId, outputPath: gifPath, actorDelivery: gif,
+        target: { format: 'gif', gifLoop: gif.gifLoop, scope: projectActorDelivery(project, gif).scope,
+          output: actorOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, project, gif) } });
+      await vi.waitFor(async () => expect(await state(gifId)).toMatchObject({ state: 'completed', format: 'gif',
+        media: { width: 32, height: 32, frames: 6 } }), { timeout: 15000 });
+      const gifBytes = await readFile(gifPath);
+      expect(gifBytes.subarray(0, 6).toString()).toBe('GIF89a');
+      expect(gifBytes.includes('NETSCAPE2.0')).toBe(false);
+      const rgba = (await run(ffmpegPath, ['-v', 'error', '-i', gifPath, '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', '-'], { encoding: 'buffer' })).stdout;
+      expect([rgba[3], rgba[31 * 4 + 3]]).toEqual([255, 0]);
+      expect(JSON.stringify(project)).toBe(original);
+      return;
+    }
     const orders = ([0, 1] as const).map(index => {
       const actorDelivery = actorSegment(batch, index), projected = projectActorDelivery(project, actorDelivery);
       return { jobId: randomUUID(), outputPath: path.join(directory, 'actor-' + actorDelivery.range.startMs + '.webm'),
         actorDelivery, target: { format: 'webm' as const, scope: projected.scope, output: actorOutput(DEFAULT_EXPORT_OUTPUT_CONFIGURATION, project, actorDelivery) } };
     });
     expect((await queue.submitMany(root, snapshot, orders)).deliveries.every(row => row.ok)).toBe(true);
-    const state = async (id: string) => QueueReceiptSchema.parse(await queue!.command({ kind: 'status', jobId: id }));
     await vi.waitFor(async () => {
       expect(await state(orders[0]!.jobId)).toMatchObject({ state: 'completed', actorDelivery: orders[0]!.actorDelivery });
       expect(await state(orders[1]!.jobId)).toMatchObject({ state: 'attention', actorPreparationIssue: { code: 'REQUIRED_MEDIA_UNAVAILABLE' } });

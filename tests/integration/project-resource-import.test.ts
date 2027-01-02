@@ -4042,7 +4042,11 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
     ], bones: [{ id: handId, parentBoneId: null, partId: one.partId, semanticSlot: 'hand.R', name: '腕骨',
       restLocal: { x: 12, y: 3, rotationDeg: 0 }, length: 10 },
       { id: conflictBoneId, parentBoneId: handId, partId: conflictId, name: '另一只手', restLocal: { x: incoming ? 25 : 0, y: 0, rotationDeg: 0 } }] };
-    let saved = ProjectSchema.parse({ ...source.sourceProject, characters: [character] });
+    const assets = source.sourceProject.assets.map(asset => incoming && asset.id === secondAsset
+      ? { ...asset, flaSnapshot: { sourceBasename: 'actor.fla', sourceSha256: (restricted ? 'b' : 'a').repeat(64),
+        sourceLibraryItemName: 'Actor/Back', targetName: 'Back', renderTargetId: 'Back', selectedFrameIndex: 0,
+        previewSha256: asset.sha256 } } : asset);
+    let saved = ProjectSchema.parse({ ...source.sourceProject, assets, characters: [character] });
     if (restricted) saved = recordPartSourceEvidence(saved, secondAsset, saved.assets.find(asset => asset.id === secondAsset)!.sha256!, {
       use: 'adaptation', decision: 'restricted', basis: '新手势画稿只供原稿查看，不授权改编。',
     });
@@ -4181,6 +4185,18 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   expect(deniedVersion.version.restrictedArtworkUses).toMatchObject([{ assetId: secondAsset, use: 'adaptation' }]);
   await library.decideVersion(folder, old.entry.id, deniedVersion.version.id, 'approved');
   expect(readImageSourceEvidence(local.project, local.assetId, 'adaptation').status).toBe('unknown');
+  const selected = (sha256: string, libraryItemName: string) => runLibraryOperation(access, folder, {
+    kind: 'sync', characterId: character.id, selectedArtwork: { sha256, libraryItemName }, impactScope: { kind: 'episode' },
+  }, snapshot);
+  expect((await selected('a'.repeat(64), 'Actor/Back')).sync?.availableVersionId).toBe(incoming.version.id);
+  const latest = await library.resolveVersion(folder, old.entry.id, deniedVersion.version.id);
+  const versionFile = path.join(latest.projectRoot, 'project.json');
+  await rename(versionFile, versionFile + '.moved');
+  try { expect((await selected('a'.repeat(64), 'Actor/Back')).sync?.availableVersionId).toBe(incoming.version.id); }
+  finally { await rename(versionFile + '.moved', versionFile); }
+  await expect(selected('c'.repeat(64), 'Actor/Back')).rejects.toThrow('所选元件');
+  await expect(selected('a'.repeat(64), 'Actor/Front')).rejects.toThrow('所选元件');
+  expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
   const deniedScope = await runLibraryOperation(access, folder, { kind: 'sync', characterId: character.id,
     versionId: deniedVersion.version.id, impactScope: exactInstance }, snapshot);
   const deniedReport = ResourceLibraryNativeResponseSchema.parse({ status: 'sync-plan', sync: deniedScope.sync });
@@ -4771,6 +4787,14 @@ it('publishes only explicitly selected saved trial parts as pending version with
   expect((await projects.openReadOnly(explicitOld)).project.characters[0]).toMatchObject({ parts: [{ displayName: body.displayName }] });
   expect(await readFile(path.join(source.sourceRoot, 'project.json'))).toEqual(sourceBytes);
   expect(await readFile(path.join(oldEpisode, 'project.json'))).toEqual(oldBytes);
+  // A director may also publish an entire approved assembly, not just trial
+  // parts. A later ordinary release is not an approval of that release.
+  const full = await library.publishCharacter({ ...input, pendingReview: true });
+  await library.decideVersion(folder, first.entry.id, full.version.id, 'approved');
+  await library.publishCharacter(input);
+  const recast = await create('approved-full-assembly');
+  expect(cast(recast.project)?.importProvenance?.library).toMatchObject({ versionId: full.version.id, mode: 'frozen' });
+  expect(cast((await projects.openReadOnly(afterPromotion.projectRoot)).project)?.importProvenance?.library?.versionId).toBe(trialVersion.id);
   phase('reopen-and-source-integrity');
 });
 

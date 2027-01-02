@@ -174,6 +174,13 @@ export class OpacityPreviewStore {
   }
 
   private reconcile(): void {
+    const active = this.snapshot;
+    const live = this.dependencies.editorStore.getSnapshot();
+    if (active && live && live.revision !== active.revision && this.dependencies.editorStore === editorProjectStore &&
+        editorProjectStore.history.preservesDraft(live.project)) {
+      this.snapshot = { ...active, revision: live.revision };
+      this.emit();
+    }
     if (this.snapshot && !this.valid(this.snapshot.sessionId)) this.clear();
   }
 

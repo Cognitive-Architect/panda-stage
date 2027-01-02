@@ -72,6 +72,15 @@ const AssetPreviewAudioErrorResponseSchema = z
   })
   .strict();
 
+export const RetakeAudioRequestSchema = z.strictObject({
+  projectRoot: FileSystemPathSchema,
+  recordings: z.array(AssetPreviewAudioReadRequestSchema.pick({ assetId: true, sha256: true })).min(1).max(50),
+});
+export const RetakeAudioResponseSchema = z.array(z.strictObject({
+  assetId: z.uuid(), durationMs: z.int().positive(),
+  levels: z.array(z.strictObject({ timeMs: z.number(), level: z.number() })).max(3000),
+})).max(50).nullable();
+
 export const AssetPreviewAudioInfoResponseSchema = z.union([
   z
     .object({

@@ -1,3 +1,8 @@
+import { constants as bufferLimits } from 'node:buffer';
+import { lstatSync } from 'node:fs';
+import { selectedSourceVersion } from './selected-source-version';
+import { readPortableFile } from './portable-project-seal';
+import { pinOwnedDirectory } from './owned-directory';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { ZodError } from 'zod';
@@ -9,6 +14,7 @@ import {
   migrateProject,
   type Project,
 } from '../../domain';
+import { hydrateProjectFile } from './project-structure-files';
 import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { upgradeV48ShotMotion } from '../../domain/migrations/shot-motion-v48';
 import {
@@ -25,11 +31,22 @@ import {
   RecoveryFileSystemService, recoveryCheckpointDigest, recoveryCheckpointPath,
 } from './RecoveryFileSystemService';
 import {
-  RECOVERY_SHOT_DELTA_VERSION, RecoveryDeltaCheckpointSchema, RecoveryShotDeltaSchema,
+  RECOVERY_METADATA_DELTA_VERSION, RECOVERY_SHOT_DELTA_VERSION, RecoveryDeltaCheckpointSchema, RecoveryShotDeltaSchema,
   encodeRecoveryShotDelta, materializeRecoveryShotDelta,
   type RecoveryCheckpoint, type RecoveryHeader,
 } from './recovery-shot-delta';
 import { RecoverySnapshotEncoder } from './recovery-snapshot-encoder';
+
+// A delta's checkpoint may legitimately be linked to an earlier snapshot.
+// Pin even that link count until the complete candidate has been decoded.
+function recoveryWitness(file: string, checkpoint = false) {
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile() || (!checkpoint && stat.nlink !== 1n)) throw new Error('Unsafe recovery entry');
+  return () => {
+    const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    return !!current?.isFile() && stat.nlink === current.nlink && selectedSourceVersion(stat) === selectedSourceVersion(current);
+  };
+}
 
 const RECOVERY_FILE_PATTERN =
   /^(?<projectId>[0-9a-f-]{36})\.(?<savedAtMs>\d+)\.recovery\.json$/iu;
@@ -37,11 +54,13 @@ const RECOVERY_FILE_PATTERN =
 /** A historical draft is not disposable if it is the only retained version
  * of a named Take or finalized approval. Conservative when shared dependencies differ. */
 export function hasUnsettledImportantVersion(candidate: Project, formal: Project): boolean {
+  if (candidate === formal) return false;
   const takes = candidate.shotTakes ?? [];
   const finals = candidate.shotFinals ?? [];
   if (!takes.length && !finals.length) return false;
   if (candidate.id !== formal.id) return true;
-  const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+  const same = (left: unknown, right: unknown) =>
+    left === right || JSON.stringify(left) === JSON.stringify(right);
   // A version may depend on these shared definitions. Do not claim the formal
   // file protects it if those definitions differ, even if the Take ID matches.
   for (const key of ['assets', 'characters', 'animations', 'compositions', 'sharedScenes', 'voiceProfiles', 'subtitleStyles'] as const) {
@@ -54,7 +73,9 @@ export function hasUnsettledImportantVersion(candidate: Project, formal: Project
     if (!oldShot || !savedShot || !savedSet) return true;
     for (const take of set.takes) {
       const saved = savedSet.takes.find(row => row.id === take.id && row.name === take.name);
-      if (!saved || !same(readShotTake(oldShot, take.overrides), readShotTake(savedShot, saved.overrides))) return true;
+      if (!saved) return true;
+      if (oldShot === savedShot && take.overrides === saved.overrides) continue;
+      if (!same(readShotTake(oldShot, take.overrides), readShotTake(savedShot, saved.overrides))) return true;
     }
   }
   return finals.some(final => !formal.shotFinals?.some(saved => same(final, saved)));
@@ -69,11 +90,14 @@ export interface RecoveryRetentionOptions {
   /** When provided, only remove recovery files whose basenames are in this set. */
   onlyFileNames?: ReadonlySet<string>;
   preserveFileNames?: ReadonlySet<string>;
+  /** Already-validated formal project from a completed formal save; avoids re-reading project.json. */
+  formalProject?: Project;
 }
 
 export interface RecoveryDetectOptions {
   excludeFileNames?: ReadonlySet<string>;
   knownPendingFileNames?: ReadonlySet<string>;
+  onUnreadableOnly?: (count: number) => void;
 }
 
 export interface RecoveryAssertDiscardedOptions {
@@ -139,6 +163,17 @@ export class RecoveryService {
   constructor(options: RecoveryServiceOptions = {}) {
     this.fileSystem = options.fileSystem ?? new RecoveryFileSystemService();
     this.nowMs = options.nowMs ?? Date.now;
+  }
+
+  recoveryDirectory(projectRoot: string): string {
+    return this.fileSystem.recoveryDirectory(projectRoot);
+  }
+
+  editorOwner(root: string) { return this.fileSystem.editorOwner(root); }
+
+  assertTrialOwner(root: string, version?: string) {
+    if (!this.fileSystem.matchesTrial(root, version))
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, '正式稿已变更，请保留当前试改并另存。');
   }
 
   async writeRecovery(
@@ -211,6 +246,7 @@ export class RecoveryService {
 
     let candidate: RecoveryCandidate;
     let checkpoint: RecoveryCheckpoint;
+    let recoveryFilePath: string;
     try {
       const baseFormalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
@@ -229,8 +265,8 @@ export class RecoveryService {
         previousCheckpoint && ownedFileNames.has(previousCheckpoint.candidateName) ? previousCheckpoint : undefined,
       );
       checkpoint = written.checkpoint;
-      const recoveryFilePath = written.recoveryFilePath;
-      const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, recoveryFilePath);
+      recoveryFilePath = written.recoveryFilePath;
+      const artifactBytes = written.artifactBytes;
       candidate = { ...RecoveryCandidateHeaderSchema.parse({
         ...(artifactBytes === undefined ? {} : { artifactBytes }),
         projectRoot,
@@ -260,7 +296,8 @@ export class RecoveryService {
     for (const targetName of targets) {
       try {
         const target = path.join(recoveryDir, targetName);
-        const prior = previousCheckpoint?.candidateName === targetName
+        const prior = checkpoint.kind === 'linked' && previousCheckpoint?.candidateName === targetName &&
+          (previousCheckpoint.kind === 'full' || await this.fileSystem.hasCurrentManifest(target))
           ? previousCheckpoint.candidateProject ?? previousCheckpoint.project : undefined;
         if (prior ? hasUnsettledImportantVersion(prior, project) : await this.protectFromAutomaticCleanup(projectRoot, target, project)) {
           protectedFileNames.push(targetName);
@@ -268,6 +305,12 @@ export class RecoveryService {
         }
         await this.fileSystem.removeRecoveryCandidate(target);
         removedFileNames.push(targetName);
+        if (checkpoint.kind === 'linked' && previousCheckpoint?.candidateName === targetName) {
+          await this.fileSystem.refreshCheckpointProofAfterUnlink(
+            recoveryCheckpointPath(recoveryFilePath, checkpoint.nonce),
+            checkpoint.sha256,
+          );
+        }
       } catch (error) {
         cleanupFailures.push({
           fileName: targetName,
@@ -292,7 +335,7 @@ export class RecoveryService {
     header: RecoveryHeader,
     project: Project,
     previous?: RecoveryCheckpoint,
-  ): Promise<{ recoveryFilePath: string; checkpoint: RecoveryCheckpoint }> {
+  ): Promise<{ recoveryFilePath: string; checkpoint: RecoveryCheckpoint; artifactBytes: number }> {
     const target = path.join(this.fileSystem.recoveryDirectory(projectRoot), fileName);
     if (previous) {
       const nonce = randomUUID();
@@ -302,8 +345,14 @@ export class RecoveryService {
         const source = previous.kind === 'linked' ? recoveryCheckpointPath(prior, previous.nonce) : prior;
         if (await this.fileSystem.linkRecoveryCheckpoint(projectRoot, source, target, nonce, previous.sha256)) {
           try {
-            const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, delta, true);
-            return { recoveryFilePath, checkpoint: { ...previous, candidateName: fileName, kind: 'linked', nonce, candidateProject: project } };
+            const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(
+              projectRoot, fileName, delta, true, { companionNonce: nonce },
+            );
+            return {
+              recoveryFilePath,
+              artifactBytes: Buffer.byteLength(delta) + previous.byteLength,
+              checkpoint: { ...previous, candidateName: fileName, kind: 'linked', nonce, candidateProject: project },
+            };
           } catch (error) {
             // This transaction owns only the companion until the atomic
             // manifest is committed. The prior candidate must stay usable.
@@ -314,14 +363,45 @@ export class RecoveryService {
       }
     }
     const serialized = this.sessionEncoder.encode(header, project);
-    const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(projectRoot, fileName, serialized);
+    const sha256 = recoveryCheckpointDigest(serialized);
+    const byteLength = Buffer.byteLength(serialized);
+    const recoveryFilePath = await this.fileSystem.writeRecoveryAtomically(
+      projectRoot, fileName, serialized, false, { checkpointSha256: sha256 },
+    );
     return {
       recoveryFilePath,
+      artifactBytes: byteLength,
       checkpoint: {
         candidateName: fileName, kind: 'full', project,
-        byteLength: Buffer.byteLength(serialized), sha256: recoveryCheckpointDigest(serialized),
+        byteLength, sha256,
       },
     };
+  }
+
+  /** Only a locally remembered project ID at this exact path may seed an
+   * editor when project.json is unreadable. Never synthesize a saved baseline. */
+  async detectDamaged(root: string, id: string): Promise<RecoveryCandidate | null> {
+    this.assertTrialOwner(root);
+    const directory = this.recoveryDirectory(root);
+    const check = pinOwnedDirectory(directory);
+    const names = (await this.fileSystem.listRecoveryFiles(root))
+      .filter(name => RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === id)
+      .sort((a, b) => Number(b.split('.')[1]) - Number(a.split('.')[1]));
+    let skippedUnreadable = 0;
+    for (const name of names) {
+      check();
+      const file = path.join(directory, name);
+      const witnesses: (() => boolean)[] = [];
+      const parsed = await this.readCandidate(root, file, id, witnesses).catch(() => null);
+      check();
+      if (parsed && parsed.candidate.projectId === id && witnesses.every(matches => matches()) &&
+          name === this.fileName(id, parsed.candidate.savedAtMs) &&
+          !parsed.candidate.project.shots.some(shot => shot.projectedCompositionId)) {
+        return { ...parsed.candidate, ...(skippedUnreadable && { skippedUnreadable }) };
+      }
+      skippedUnreadable++;
+    }
+    return null;
   }
 
   async detectLatest(
@@ -329,8 +409,12 @@ export class RecoveryService {
     rawFormalProject: Project,
     options?: RecoveryDetectOptions,
   ): Promise<RecoveryCandidate | null> {
+    return this.detectOpened(rawProjectRoot, ProjectSchema.parse(rawFormalProject), options);
+  }
+
+  /** Formal project is owned and already validated by Main; historical files remain untrusted. */
+  async detectOpened(rawProjectRoot: string, formalProject: Project, options?: RecoveryDetectOptions): Promise<RecoveryCandidate | null> {
     const projectRoot = path.resolve(rawProjectRoot);
-    const formalProject = ProjectSchema.parse(rawFormalProject);
     const excludeFileNames = options?.excludeFileNames;
     const knownPendingFileNames = options?.knownPendingFileNames;
     const parsedCreatedAt = Date.parse(formalProject.createdAt);
@@ -341,6 +425,7 @@ export class RecoveryService {
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
       const names = await this.fileSystem.listRecoveryFiles(projectRoot);
+      let skippedUnreadable = 0;
       let latestFresh: RecoveryCandidate | null = null;
       let latestStale: RecoveryCandidate | null = null;
       const protectedVersions: NonNullable<RecoveryCandidate['protectedVersions']> = [];
@@ -358,7 +443,7 @@ export class RecoveryService {
           filePath,
           formalProject.id,
         );
-        if (!parsed) continue;
+        if (!parsed) { skippedUnreadable++; continue; }
         const { candidate, baseFormalModifiedAtMs } = parsed;
         // Content identity, not a process-local pending set or a wall clock,
         // determines whether this version is the only retained important work.
@@ -395,9 +480,12 @@ export class RecoveryService {
         }
       }
       const latest = latestFresh ?? latestStale;
-      if (!latest) return null;
+      if (!latest) {
+        if (skippedUnreadable) options?.onUnreadableOnly?.(skippedUnreadable);
+        return null;
+      }
       const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, latest.recoveryFilePath);
-      return { ...latest, ...(latest.project.arsenalNotes?.length ? { snapshotSha256: recoveryCheckpointDigest(JSON.stringify(latest.project)) } : {}), ...(artifactBytes === undefined ? {} : { artifactBytes }),
+      return { ...latest, ...(skippedUnreadable && { skippedUnreadable }), ...(latest.project.arsenalNotes?.length ? { snapshotSha256: recoveryCheckpointDigest(JSON.stringify(latest.project)) } : {}), ...(artifactBytes === undefined ? {} : { artifactBytes }),
         ...(protectedVersions.some(row => row.recoveryFilePath === latest.recoveryFilePath) ? { protectedVersion: true } : {}),
         ...(protectedVersions.length ? { protectedVersions: protectedVersions.sort((a, b) => b.savedAtMs - a.savedAtMs || a.recoveryFilePath.localeCompare(b.recoveryFilePath)) } : {}) };
     } catch (error) {
@@ -464,9 +552,9 @@ export class RecoveryService {
       }
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      const current = baseFormalSha256 && migrateProject(JSON.parse(
+      const current = baseFormalSha256 && migrateProject(await hydrateProjectFile(projectRoot, JSON.parse(
         await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)),
-      ));
+      )));
       if (candidate.savedAtMs <= formalModifiedAtMs || (current && this.formalChanged(baseFormalSha256, current))) {
         throw new RecoveryServiceError(
           'RECOVERY_STALE',
@@ -555,7 +643,7 @@ export class RecoveryService {
         throw error;
       });
       if (existing && (existing.candidate.project.shotTakes?.length || existing.candidate.project.shotFinals?.length)) {
-        const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
+        const formal = migrateProject(await hydrateProjectFile(projectRoot, JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)))));
         if (hasUnsettledImportantVersion(existing.candidate.project, formal)) {
           throw new Error('This snapshot contains a named or finalized version not proved retained in the formal project. Keep the recovery or save the important version before cleanup.');
         }
@@ -592,7 +680,8 @@ export class RecoveryService {
     const targets = [...names].filter(name => !options?.preserveFileNames?.has(name) &&
       RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId);
     if (!targets.length) return new Set();
-    const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
+    const formal = options?.formalProject
+      ?? migrateProject(await hydrateProjectFile(projectRoot, JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)))));
     if (formal.id !== projectId) throw new Error('Formal project identity changed before recovery cleanup.');
     return this.cleanupRecoveriesAgainst(projectRoot, targets, formal);
   }
@@ -728,10 +817,14 @@ export class RecoveryService {
     projectRoot: string,
     recoveryFilePath: string,
     expectedProjectId?: string,
+    witnesses?: (() => boolean)[],
   ): Promise<ParsedRecoveryCandidate> {
     let serialized: string;
     try {
-      serialized = await this.fileSystem.readText(recoveryFilePath);
+      if (witnesses) {
+        witnesses.push(recoveryWitness(recoveryFilePath));
+        serialized = (await readPortableFile(path.dirname(recoveryFilePath), [path.basename(recoveryFilePath)], bufferLimits.MAX_STRING_LENGTH)).toString('utf8');
+      } else serialized = await this.fileSystem.readText(recoveryFilePath);
     } catch (error) {
       const nodeCode = (error as NodeJS.ErrnoException | null)?.code;
       if (nodeCode === 'ENOENT' || nodeCode === 'ENOTDIR') {
@@ -784,8 +877,8 @@ export class RecoveryService {
     }
 
     const record = raw as Record<string, unknown>;
-    if (record.schemaVersion === RECOVERY_SHOT_DELTA_VERSION) {
-      return this.readShotDelta(projectRoot, recoveryFilePath, record, expectedProjectId);
+    if (record.schemaVersion === RECOVERY_SHOT_DELTA_VERSION || record.schemaVersion === RECOVERY_METADATA_DELTA_VERSION) {
+      return this.readShotDelta(projectRoot, recoveryFilePath, record, expectedProjectId, witnesses);
     }
     if (
       'schemaVersion' in record &&
@@ -924,6 +1017,7 @@ export class RecoveryService {
 
   private async readShotDelta(
     projectRoot: string, recoveryFilePath: string, record: Record<string, unknown>, expectedProjectId?: string,
+    witnesses?: (() => boolean)[],
   ): Promise<ParsedRecoveryCandidate> {
     if (expectedProjectId && typeof record.projectId === 'string' && record.projectId !== expectedProjectId) {
       throw new RecoveryServiceError('RECOVERY_PROJECT_MISMATCH', projectRoot, 'Recovery delta belongs to another Project.');
@@ -933,6 +1027,7 @@ export class RecoveryService {
       if (path.basename(recoveryFilePath) !== this.fileName(delta.projectId, delta.savedAtMs)) {
         throw new Error('Recovery delta filename does not match its identity.');
       }
+      witnesses?.push(recoveryWitness(recoveryCheckpointPath(recoveryFilePath, delta.checkpointNonce), true));
       const checkpointJson = await this.fileSystem.readRecoveryCheckpoint(
         projectRoot, recoveryFilePath, delta.checkpointNonce, delta.checkpointSha256,
       );

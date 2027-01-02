@@ -15,22 +15,10 @@
  *  - only the bounded SVG in, only bounded PNG bytes out.
  */
 
-import {
-  FLA_STATIC_TEXT_LIMITS,
-  computeAuthoritativeGraphicViewport,
-  layoutFlaStaticText,
-  renderedStaticTextViewBox,
-  type FlaStaticTextBounds,
-  type FlaStaticTextGraphicFraming,
-  type FlaStaticTextRenderItem,
-} from '../shared/fla-static-text';
-import {
-  FLA_SNAPSHOT_MAX_WIDTH,
-  FLA_SNAPSHOT_MAX_HEIGHT,
-  FLA_SNAPSHOT_MAX_PIXELS,
-} from '../shared/fla-snapshot-output-size';
-
-import { createCanvasStaticTextMeasurer, drawCanvasStaticText } from './fla-static-text-canvas';
+import type { FlaStaticTextGraphicFraming, FlaStaticTextRenderItem } from '../shared/fla-static-text';
+import { FLA_SNAPSHOT_MAX_WIDTH, FLA_SNAPSHOT_MAX_HEIGHT } from '../shared/fla-snapshot-output-size';
+import { paintStaticTextTiles } from '../shared/fla-static-text-canvas';
+import { composeStaticText } from '../shared/fla-static-text-composition';
 
 interface FlaSnapshotRenderRequest {
   requestId: string;
@@ -72,10 +60,6 @@ declare global {
   }
 }
 
-function formatNum(value: number): string {
-  return Number.isFinite(value) ? Number(value.toFixed(3)).toString() : '0';
-}
-
 function resolveStaticTextPlaceholders(
   svg: string,
   staticTexts?: readonly FlaStaticTextRenderItem[],
@@ -86,109 +70,7 @@ function resolveStaticTextPlaceholders(
 } {
   if (!staticTexts || staticTexts.length === 0) return { svg };
 
-  const measureCanvas = document.createElement('canvas');
-  measureCanvas.width = 1;
-  measureCanvas.height = 1;
-  const measureCtx = measureCanvas.getContext('2d');
-  if (!measureCtx) {
-    throw new Error('snapshot static text canvas 2D context is unavailable');
-  }
-
-  const measure = createCanvasStaticTextMeasurer(measureCtx);
-
-  let resolvedSvg = svg;
-  let totalRasterPixels = 0;
-  const measuredBoundsByPlaceholderId = new Map<string, FlaStaticTextBounds>();
-
-  for (const item of staticTexts) {
-    const layout = layoutFlaStaticText(item.descriptor, measure);
-    if (layout.truncated) {
-      throw new Error(
-        `BUDGET_EXCEEDED: Static text line count exceeds maximum ${FLA_STATIC_TEXT_LIMITS.maxLinesPerText} lines`,
-      );
-    }
-    measuredBoundsByPlaceholderId.set(item.placeholderId, layout.bounds);
-    const { x: bx, y: by, width: bw, height: bh } = layout.bounds;
-    const desiredScale = Math.min(4, Math.max(1, item.scaleHint));
-    const maxScaleX = FLA_STATIC_TEXT_LIMITS.maxRasterDimension / Math.max(1, bw);
-    const maxScaleY = FLA_STATIC_TEXT_LIMITS.maxRasterDimension / Math.max(1, bh);
-    const effectiveScale = Math.max(0.25, Math.min(desiredScale, maxScaleX, maxScaleY));
-    const pixelWidth = Math.max(1, Math.min(FLA_STATIC_TEXT_LIMITS.maxRasterDimension, Math.ceil(bw * effectiveScale)));
-    const pixelHeight = Math.max(1, Math.min(FLA_STATIC_TEXT_LIMITS.maxRasterDimension, Math.ceil(bh * effectiveScale)));
-
-    totalRasterPixels += pixelWidth * pixelHeight;
-    if (totalRasterPixels > FLA_STATIC_TEXT_LIMITS.maxTotalRasterPixels) {
-      throw new Error('BUDGET_EXCEEDED: snapshot static text raster pixel budget exceeded');
-    }
-
-    const textCanvas = document.createElement('canvas');
-    textCanvas.width = pixelWidth;
-    textCanvas.height = pixelHeight;
-    const ctx = textCanvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('snapshot static text draw context is unavailable');
-    }
-    ctx.clearRect(0, 0, pixelWidth, pixelHeight);
-    ctx.scale(pixelWidth / bw, pixelHeight / bh);
-    ctx.translate(-bx, -by);
-    drawCanvasStaticText(ctx, layout);
-
-    const dataUri = textCanvas.toDataURL('image/png');
-    const placeholderPattern = new RegExp(
-      `<image id="${item.placeholderId}"[^>]*\\/>`,
-      'u',
-    );
-    const replacement =
-      `<image id="${item.placeholderId}" x="${formatNum(bx)}" y="${formatNum(by)}" ` +
-      `width="${formatNum(bw)}" height="${formatNum(bh)}" preserveAspectRatio="none" href="${dataUri}"/>`;
-    resolvedSvg = resolvedSvg.replace(placeholderPattern, () => replacement);
-  }
-
-  let sourceViewport: { x: number; y: number; width: number; height: number } | undefined;
-  if (graphicFraming) {
-    const authoritative = computeAuthoritativeGraphicViewport(graphicFraming, measuredBoundsByPlaceholderId);
-    if (!authoritative) {
-      throw new Error('BUDGET_EXCEEDED: Graphic static text viewport is not finite');
-    }
-    if (
-      authoritative.outputWidth > FLA_SNAPSHOT_MAX_WIDTH ||
-      authoritative.outputHeight > FLA_SNAPSHOT_MAX_HEIGHT ||
-      authoritative.outputWidth * authoritative.outputHeight > FLA_SNAPSHOT_MAX_PIXELS
-    ) {
-      throw new Error(
-        `BUDGET_EXCEEDED: Measured Graphic viewport ${authoritative.outputWidth}x${authoritative.outputHeight} exceeds snapshot budget`,
-      );
-    }
-    const vb = renderedStaticTextViewBox(authoritative.viewBox);
-    const vbAttr = `${vb.x} ${vb.y} ${vb.width} ${vb.height}`;
-    resolvedSvg = resolvedSvg.replace(
-      /<svg\b([^>]*)>/u,
-      (_match, attrs: string) => {
-        const updated = attrs
-          .replace(/\bviewBox="[^"]*"/u, `viewBox="${vbAttr}"`)
-          .replace(/\bwidth="[^"]*"/u, `width="${authoritative.outputWidth}"`)
-          .replace(/\bheight="[^"]*"/u, `height="${authoritative.outputHeight}"`);
-        return `<svg${updated}>`;
-      },
-    );
-    resolvedSvg = resolvedSvg.replace(
-      /<filter\b([^>]*filterUnits="userSpaceOnUse"[^>]*)>/gu,
-      (_match, attrs: string) => {
-        const updated = attrs
-          .replace(/\bx="[^"]*"/u, `x="${vb.x}"`)
-          .replace(/\by="[^"]*"/u, `y="${vb.y}"`)
-          .replace(/\bwidth="[^"]*"/u, `width="${vb.width}"`)
-          .replace(/\bheight="[^"]*"/u, `height="${vb.height}"`);
-        return `<filter${updated}>`;
-      },
-    );
-    sourceViewport = authoritative.viewBox;
-  }
-
-  return {
-    svg: resolvedSvg,
-    ...(sourceViewport ? { sourceViewport } : {}),
-  };
+  return composeStaticText(svg, staticTexts, paintStaticTextTiles(staticTexts), graphicFraming);
 }
 
 function rasterizeSvg(

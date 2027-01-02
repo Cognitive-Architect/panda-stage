@@ -18,7 +18,8 @@ import { readImageSourceEvidence } from '../services/PartSourceEvidenceService';
 import { isNarratorDialogue } from '../models/dialogue';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { assertShotEditable } from '../models/shotFinal';
-import { applyEpisodePerformance, type SpeechLevels } from './episodePerformance';
+import { applyEpisodePerformance, type AcousticSegments, type SpeechLevels } from './episodePerformance';
+import type { PendingMouthAnalysisEntry } from '../services/MouthPoseRuleService';
 import { planScriptPerformance, resolveStagedSpeakers } from './scriptPerformancePlanner';
 import { parseScriptSceneInput } from './scriptPerformanceInput';
 import { applyGenesisScriptUpdate, captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
@@ -234,10 +235,10 @@ export function mixedEpisodeUpdateOperationId(project: Project, sheet: EpisodeCo
  * Generated WAVs use provisional IDs until the native batch importer verifies
  * them; the final schedule and exact recording versions must still agree. */
 export function stageEpisodeVoices(project: Project, sheet: EpisodeCompileMixedSheet,
-  recordings: Readonly<Record<number, string | null>>) {
+  recordings: Readonly<Record<number, string | null>>, preparedSyntax = parseScriptSceneInput) {
   const raw = sheet.shots.map(row => row.script).join('\n---\n');
   const source = stableReceiptJson(sheet);
-  const input = parseScriptSceneInput(raw);
+  const input = preparedSyntax(raw);
   const scenes = planAutoScenes(project, input.blocks, sceneOverrides(sheet));
   const { parsed, speakerLayer } = resolveStagedSpeakers(project, input, scenes);
   const service = new AutoSubtitleAudioService();
@@ -328,10 +329,11 @@ function sceneOverrides(sheet: EpisodeCompileMixedSheet) {
  * Planned new identities are provisional: do not report random scratch IDs as formal IDs. */
 export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet,
   creationAudio?: Readonly<Record<number, string | null>>, speechLevels?: SpeechLevels,
-  streamed?: ReturnType<typeof stageEpisodeVoices>, preparedMedia?: ReadonlyMap<string, string>) {
+  streamed?: ReturnType<typeof stageEpisodeVoices>, preparedMedia?: ReadonlyMap<string, string>, acoustic?: AcousticSegments,
+  preparedSyntax = parseScriptSceneInput) {
   const problems: { shotKey?: string; message: string }[] = [];
   const rows = sheet.shots.map(row => {
-    const parsed = parseScriptSceneInput(row.script);
+    const parsed = preparedSyntax(row.script);
     const valid = parsed.blocks.length === 1 && parsed.ok;
     if (!valid) problems.push({ shotKey: row.key, message: parsed.issues.map(issue => issue.message).join('；') ||
       '每条制作单镜头必须只包含一个明确的剧本镜头。' });
@@ -370,6 +372,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   let draftRowNumber = 0;
   const plan = !problems.length ? planScriptPerformance(update ? genesisScriptUpdateCandidateBase(project) : project,
     sheet.shots.map(row => row.script).join('\n---\n'), {
+    preparedSyntax,
     preparedVoices: !update && creationAudio ? streamed?.finish(project, sheet, creationAudio) : undefined,
     bindSpeakerInstances: true, retainScheduledShots: !update, createDraftRowId: () => 'mixed-row-' + ++draftRowNumber,
     speechPace: source?.speechPace,
@@ -387,7 +390,8 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const rawMapped = plan?.blocks.length === sheet.shots.length ? plan : undefined;
   // A performance instruction can fail locally without invalidating the script.
   const performanceProblems: typeof problems = [];
-  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, performanceProblems);
+  const pendingMouthAnalysis: PendingMouthAnalysisEntry[] = [];
+  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, performanceProblems, pendingMouthAnalysis, acoustic);
   if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
   let updatePlan: EpisodeUpdatePlan | undefined;
   const planUpdate = (selected = update?.selected) => {
@@ -761,7 +765,8 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     .filter(cut => localUpdate?.contentChangedShotIds.includes(cut.shotId))
     .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId })));
   const order = localUpdate?.order ?? (sheet.shotOrder && { keys: sheet.shotOrder, status: 'unavailable' as const });
-  const complete = contentComplete && order?.status !== 'conflict' && order?.status !== 'unavailable' && move?.receipt.status !== 'conflict';
+  const hasRequiredMouthGap = pendingMouthAnalysis.some(item => item.requiresMouth);
+  const complete = contentComplete && !hasRequiredMouthGap && order?.status !== 'conflict' && order?.status !== 'unavailable' && move?.receipt.status !== 'conflict';
   const previewIndex = sheet.shots.findIndex(row => row.key === sheet.previewShotKey);
   const previewBlocked = previewIndex >= 0 && !!shots[previewIndex] && hasRestriction(shots[previewIndex]!);
   const previewProject = finalProject;
@@ -776,7 +781,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   return {
     receipt: { status: 'planned', version: 2, source: sheet.source, operation: sheet.operation,
       productionMode: sheet.productionMode, executionSupported: !!localUpdate, complete, strictReady: sheet.productionMode === 'strict' && complete,
-      shots, problems, catalogSummary, ...(updateRows ? { updateRows } : {}), ...(order && { order }),
+      shots, problems, catalogSummary, ...(pendingMouthAnalysis.length ? { pendingMouthAnalysis } : {}), ...(updateRows ? { updateRows } : {}), ...(order && { order }),
       ...(move && { occurrenceMove: move.receipt }),
       ...(previewBlocked ? { previewBlockedReason: 'restricted-material' } : {}),
       authorization: sheet.authorizationRefs.map(reference => ({ reference, status: 'unverified' })),

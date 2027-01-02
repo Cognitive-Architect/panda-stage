@@ -1039,3 +1039,263 @@ it('retains the warm formal window after a successful direct PNG batch without l
     manager.close();
   }
 });
+
+describe('HiddenWindowManager direct retake retention (#2740)', () => {
+  const runDirectDelivery = async (
+    manager: HiddenWindowManager,
+    project: Project,
+    allowRetake = true,
+  ) => {
+    const jobId = randomUUID();
+    const ready = manager.prepareJob('formal');
+    manager.markReady(42);
+    await ready;
+    const frames = [{ frameIndex: 0, shotId: project.shots[0]!.id, timeMs: 0, shotLocalTimeMs: 0 }];
+    const batch = manager.encodeDirectVideoBatch({
+      project,
+      cameraMode: 'static',
+      renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+      media: [],
+      jobId,
+      bitrateKbps: 4800,
+      segments: [{ segmentIndex: 0, frames }],
+    });
+    await Promise.resolve();
+    const request = FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)![1];
+    const codec = 'avc1.42001F';
+    manager.markVideoBatchEncoded(42, {
+      jobId,
+      requestId: request.requestId,
+      ok: true,
+      workerCount: 1,
+      hardwareAccelerated: false,
+      codec,
+      paintMs: 1,
+      encodeMs: 1,
+      segments: [{
+        segmentIndex: 0,
+        avcC: new Uint8Array(11),
+        hardwareAccelerated: false,
+        codec,
+        totalFrames: 1,
+        uniqueFrames: 1,
+        paintedFrames: 1,
+        chunks: new Uint8Array(1),
+        chunkSizes: [1],
+        chunkFlags: [1],
+        chunkRepeatCounts: [1],
+      }],
+    });
+    await batch;
+    manager.releaseJob(jobId, allowRetake);
+    return jobId;
+  };
+
+  it('retains retake resources for 15s by default even when formalReuseIdleMs is the 2s default, and extends to 60s on continuous retakes of the same project', async () => {
+    vi.useFakeTimers();
+    const initialCount = FakeBrowserWindow.instances.length;
+    const manager = new HiddenWindowManager({ canKeepRetake: () => true });
+    const projectA = buildProject();
+    const projectB = { ...buildProject(), id: randomUUID() };
+    try {
+      // First export: must survive 3s+ (not torn down at 2s) and expire at 15s.
+      await runDirectDelivery(manager, projectA, true);
+      const firstWin = manager.getWindow();
+      expect(firstWin).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(manager.getWindow()).toBe(firstWin);
+
+      // Continuous retake #1 (same project): reuses same window and extends to 30s.
+      await runDirectDelivery(manager, projectA, true);
+      expect(manager.getWindow()).toBe(firstWin);
+      expect(FakeBrowserWindow.instances.length - initialCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(manager.getWindow()).toBe(firstWin);
+
+      // Continuous retake #2 (same project): reuses same window and extends to 60s max.
+      await runDirectDelivery(manager, projectA, true);
+      expect(manager.getWindow()).toBe(firstWin);
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(manager.getWindow()).toBe(firstWin);
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(manager.getWindow()).toBeNull();
+
+      // After expiry (cold start) or switching to a different project, resets back to 15s.
+      await runDirectDelivery(manager, projectA, true);
+      const coldWin = manager.getWindow();
+      expect(coldWin).not.toBeNull();
+      expect(coldWin).not.toBe(firstWin);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await runDirectDelivery(manager, projectB, true);
+      expect(manager.getWindow()).toBe(coldWin);
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(manager.getWindow()).toBeNull();
+    } finally {
+      manager.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('releases immediately on explicit disable (env or 0ms), foreground busy, low memory, and close/quit', async () => {
+    vi.useFakeTimers();
+    const project = buildProject();
+
+    // 1. Explicit disable via option directRetakeIdleMs: 0
+    const disabledByOption = new HiddenWindowManager({ directRetakeIdleMs: 0, canKeepRetake: () => true });
+    try {
+      await runDirectDelivery(disabledByOption, project, true);
+      expect(disabledByOption.getWindow()).toBeNull();
+    } finally {
+      disabledByOption.close();
+    }
+
+    // 2. Explicit disable via env PANDA_STAGE_EXPORT_RETAKE_REUSE=0
+    vi.stubEnv('PANDA_STAGE_EXPORT_RETAKE_REUSE', '0');
+    const disabledByEnv = new HiddenWindowManager({ canKeepRetake: () => true });
+    try {
+      await runDirectDelivery(disabledByEnv, project, true);
+      expect(disabledByEnv.getWindow()).toBeNull();
+    } finally {
+      disabledByEnv.close();
+      vi.unstubAllEnvs();
+    }
+
+    // 3. Foreground busy / low memory pressure releases active retake window within 1s
+    let foregroundBusy = false;
+    let lowMemory = false;
+    const manager = new HiddenWindowManager({ canKeepRetake: () => !foregroundBusy && !lowMemory });
+    try {
+      await runDirectDelivery(manager, project, true);
+      expect(manager.getWindow()).not.toBeNull();
+      foregroundBusy = true;
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(manager.getWindow()).toBeNull();
+
+      foregroundBusy = false;
+      await runDirectDelivery(manager, project, true);
+      expect(manager.getWindow()).not.toBeNull();
+      lowMemory = true;
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(manager.getWindow()).toBeNull();
+
+      // 4. Normal quit (close) releases immediately and resets streak
+      lowMemory = false;
+      await runDirectDelivery(manager, project, true);
+      expect(manager.getWindow()).not.toBeNull();
+      manager.close();
+      expect(manager.getWindow()).toBeNull();
+    } finally {
+      manager.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores stale releaseJob calls from another job while a direct PNG/video batch owns the window', async () => {
+    const manager = new HiddenWindowManager({ canKeepRetake: () => true });
+    const project = buildProject();
+    const frames = [{ frameIndex: 0, shotId: project.shots[0]!.id, timeMs: 0, shotLocalTimeMs: 0 }];
+    try {
+      const ready = manager.prepareJob('formal');
+      manager.markReady(42);
+      await ready;
+      const activeJobId = randomUUID();
+      const staleJobId = randomUUID();
+      const batch = manager.encodeDirectPngBatch({
+        jobId: activeJobId,
+        project,
+        cameraMode: 'static',
+        renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        media: [],
+        frames,
+      });
+      await Promise.resolve();
+      // Stale releaseJob from a different job must NOT steal the lock or close the window.
+      manager.releaseJob(staleJobId);
+      expect(manager.getWindow()).not.toBeNull();
+      const sent = FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)![1];
+      manager.markPngBatchEncoded(42, {
+        requestId: sent.requestId,
+        jobId: activeJobId,
+        ok: true,
+        workerCount: 1,
+        paintedFrames: 1,
+        paintMs: 1,
+        encodeMs: 1,
+        frameIndices: [0],
+        frameUniqueMap: [0],
+        uniquePngs: new Uint8Array([137, 80, 78, 71]),
+        uniquePngSizes: [4],
+      });
+      await expect(batch).resolves.toMatchObject({ ok: true });
+      // Window must still be open until activeJobId releases it.
+      expect(manager.getWindow()).not.toBeNull();
+      manager.releaseJob(activeJobId);
+      expect(manager.getWindow()).toBeNull();
+    } finally {
+      manager.close();
+    }
+  });
+
+  it('keeps the warm window alive during a retake formal export handoff to observation without extending to observation idle timeout', async () => {
+    vi.useFakeTimers();
+    const manager = new HiddenWindowManager({ formalReuseIdleMs: 600_000, canKeepRetake: () => true });
+    const project = buildProject();
+    const frames = [{ frameIndex: 0, shotId: project.shots[0]!.id, timeMs: 0, shotLocalTimeMs: 0 }];
+    try {
+      // Export 1 establishes retake window
+      await runDirectDelivery(manager, project, true);
+      const warmWin = manager.getWindow();
+      expect(warmWin).not.toBeNull();
+
+      // Export 2 starts on warm retake window and encodes a batch, then yields to observation
+      const export2Id = randomUUID();
+      await manager.prepareJob('formal');
+      expect(manager.getWindow()).toBe(warmWin);
+      const batch = manager.encodeDirectVideoBatch({
+        project,
+        cameraMode: 'static',
+        renderSettings: DEFAULT_EXPORT_OUTPUT_CONFIGURATION,
+        media: [],
+        jobId: export2Id,
+        bitrateKbps: 4800,
+        segments: [{ segmentIndex: 0, frames }],
+      });
+      await Promise.resolve();
+      const sent = FakeBrowserWindow.instances.at(-1)!.webContents.send.mock.calls.at(-1)![1];
+      manager.markVideoBatchEncoded(42, {
+        jobId: export2Id,
+        requestId: sent.requestId,
+        ok: true,
+        workerCount: 1,
+        hardwareAccelerated: false,
+        codec: 'avc1.42001F',
+        paintMs: 1,
+        encodeMs: 1,
+        segments: [{
+          segmentIndex: 0,
+          avcC: new Uint8Array(11),
+          hardwareAccelerated: false,
+          codec: 'avc1.42001F',
+          totalFrames: 1,
+          uniqueFrames: 1,
+          paintedFrames: 1,
+          chunks: new Uint8Array(1),
+          chunkSizes: [1],
+          chunkFlags: [1],
+          chunkRepeatCounts: [1],
+        }],
+      });
+      await batch;
+
+      // Formal export yields to observation via beginBoundedFormalReuse + releaseJob(export2Id)
+      const finishWarmTurn = manager.beginBoundedFormalReuse();
+      manager.releaseJob(export2Id);
+      // Warm window must remain open for the observation handoff!
+      expect(manager.getWindow()).toBe(warmWin);
+      finishWarmTurn();
+    } finally {
+      manager.close();
+      vi.useRealTimers();
+    }
+  });
+});

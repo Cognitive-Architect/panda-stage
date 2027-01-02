@@ -74,7 +74,7 @@ interface Harness {
   controller: ProjectSessionController;
   store: EditorProjectStore;
   writeRecovery: ReturnType<typeof vi.fn>;
-  open: ReturnType<typeof vi.fn>;
+  open: ReturnType<typeof vi.fn<(root: string) => Promise<unknown>>>;
   openRecent: ReturnType<typeof vi.fn>;
   track: ReturnType<typeof vi.fn>;
   stop: ReturnType<typeof vi.fn>;
@@ -231,6 +231,22 @@ describe('ProjectSessionController transactional switching', () => {
 
   beforeEach(() => {
     harness = createHarness();
+  });
+
+  it('defers a dirty trial switch to one upgrade dialog and preserves the trial on cancel', async () => {
+    harness.open.mockResolvedValueOnce({ ok: true, value: { projectRoot: PROJECT_A_ROOT, project: PROJECT_A,
+      upgradeSourceVersion: 'a'.repeat(64), upgradeDestination: 'D:/existing.pandastage' } });
+    await openDirtyProjectA(harness);
+    const trial = harness.store.getSnapshot();
+    const pending = await harness.controller.switchProject(PROJECT_B_ROOT).catch(error => error);
+    expect(pending).toMatchObject({ name: 'ProjectSessionSwitchError', root: PROJECT_B_ROOT, projectId: PROJECT_B.id });
+    expect(harness.confirmSwitch).not.toHaveBeenCalled();
+    expect(harness.controller.getSnapshot().upgradeDestination).toBe('D:/existing.pandastage');
+    expect(harness.autosave.trackedProjectCount()).toBe(1);
+    expect(harness.store.getSnapshot()).toBe(trial);
+    pending.check();
+    harness.store.updateProject({ ...PROJECT_A, name: '更新' });
+    expect(() => pending.check()).toThrow();
   });
 
   it('keeps the old dirty project and autosave when opening the new path fails', async () => {
@@ -751,4 +767,65 @@ it.each([true, false])('validates the reopened saved document before switching, 
   expect(harness.track).toHaveBeenCalledTimes(1);
   expect(harness.confirmSwitch).not.toHaveBeenCalled();
   expect(harness.stop).not.toHaveBeenCalled();
+});
+
+it('ignores a late open and preserves edits made during an unrelated read', async () => {
+  const h = createHarness();
+  const document = await h.open(PROJECT_A_ROOT);
+  let release!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  h.open.mockImplementationOnce(async () => { await pause; return document; });
+  const stale = h.controller.switchProject(PROJECT_A_ROOT);
+  await h.controller.switchProject(PROJECT_B_ROOT);
+  release();
+  await expect(stale).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+  expect(h.store.getSnapshot()?.project.id).toBe(PROJECT_B.id);
+  expect(h.track).toHaveBeenCalledTimes(1);
+  const next = h.controller.switchProject(PROJECT_A_ROOT);
+  h.store.editProject(project => ({ ...project, name: 'Edited during read' }), 'manual');
+  await expect(next).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+  expect(h.store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'Edited during read' } });
+  expect(h.stop).not.toHaveBeenCalled();
+});
+
+it('hands a parsed private browser response to the store once without trusting direct or read-only input', async () => {
+  const { openForEditor, openRecentForEditor } = await import('../../src/renderer/window-contracts');
+  const opened = { projectRoot: PROJECT_A_ROOT, project: PROJECT_A, openToken: crypto.randomUUID() };
+  vi.stubGlobal('window', { pandaStage: {
+    project: { open: async () => ({ ok: true, value: opened }) },
+    recentProjects: { open: async () => ({ ok: true, document: opened }) },
+  } });
+  try {
+    const store = new EditorProjectStore();
+    await openForEditor(PROJECT_A_ROOT);
+    store.open(PROJECT_A_ROOT, PROJECT_A);
+    expect(store.getSnapshot()?.project).toBe(PROJECT_A);
+    store.open(PROJECT_A_ROOT, PROJECT_A);
+    expect(store.getSnapshot()?.project).not.toBe(PROJECT_A);
+    await openRecentForEditor(PROJECT_A_ROOT, PROJECT_A.id, 'read-only');
+    store.open(PROJECT_A_ROOT, PROJECT_A);
+    expect(store.getSnapshot()?.project).not.toBe(PROJECT_A);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('abandons a slow recent read before tracking and keeps the replacement owner', async () => {
+  const harness = createHarness();
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  harness.openRecent.mockImplementationOnce(async () => {
+    await waiting;
+    return { ok: true, document: { projectRoot: PROJECT_B_ROOT, project: PROJECT_B } };
+  });
+  const request = new AbortController();
+  const read = harness.controller.switchRecentProject(PROJECT_B_ROOT, PROJECT_B.id, undefined,
+    { signal: request.signal, finish: vi.fn() });
+  request.abort();
+  await expect(read).rejects.toMatchObject({ code: 'SWITCH_CANCELLED' });
+  await harness.controller.switchProject(PROJECT_A_ROOT);
+  finish();
+  await waiting;
+  expect(harness.controller.getSnapshot().trackedProjectRoot).toBe(PROJECT_A_ROOT);
+  expect(harness.store.getSnapshot()?.project.id).toBe(PROJECT_A.id);
 });

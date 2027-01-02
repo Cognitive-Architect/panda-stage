@@ -1,3 +1,4 @@
+import { visualContract } from './export-visual-intermediate';
 import type { DeliveryAudioWindowEvidence, SeriesArtifactInspection } from '../../shared/series-delivery-response';
 import { DELIVERY_REVIEW_RANGE_CAPACITY, DELIVERY_REVIEW_RANGE_PAGE, type DeliveryProvenanceAction, type DeliveryProvenanceResult } from '../../shared/delivery-provenance';
 import { equivalentDeliveryRanges, equivalentDeliveryScope, equivalentDecodedDeliveryScope, equivalentDeliveryFrameClocks, equivalentDeliveryAudioFrames, simpleDeliverySoundFrames, freezeDeliveryProvenance, sealedPerformanceRange, locateDeclaredDeliveryReview, locateDeclaredDeliveryRanges, locateDeliveryProvenance } from './delivery-provenance';
@@ -30,6 +31,10 @@ type Batch = { media: ReturnType<Store['batchReader']>; pending: Promise<void>;
   dialogueSilence?: FrozenExportInput['candidate']['dialogueSilence'] };
 type Current = { id: string; nativeId?: string; stop?: boolean; yielded?: boolean; work?: AbortController; publishing?: boolean };
 const find = (index: QueueIndex, id: string) => index.items.find(i => i.jobId === id);
+function needsVisualChoice(item: QueueItem) {
+  return item.snapshotId && !item.series?.audioStem && !item.work && item.visualContract !== visualContract();
+}
+
 const finished = (item: QueueItem) => item.state === 'completed' || item.state === 'cancelled';
 
 export async function claimQueueProfile(profile: string) {
@@ -101,6 +106,12 @@ function canYieldTo(index: QueueIndex, active: QueueItem, urgent: QueueItem) {
 }
 
 export class ExportQueue {
+  canCollectStructures(projectId: string): boolean {
+    return !this.stopped && !this.storageError && !this.freezing.size &&
+      !this.index.items.some(item => item.projectId === projectId &&
+        (!finished(item) || (item.snapshotId && !item.released)));
+  }
+
   private index: QueueIndex = { version: 1, resumeOnStartup: false, paused: false, items: [] };
   private current?: Current;
   private readonly freezing = new Map<string, AbortController>();
@@ -142,6 +153,11 @@ export class ExportQueue {
         item.reason = 'SUBMIT_AGAIN';
         changed = true;
       }
+      if (!finished(item) && needsVisualChoice(item)) {
+        item.state = 'attention';
+        item.reason = 'VISUAL_ENGINE_CHANGED';
+        changed = true;
+      }
     }
     if (!index.resumeOnStartup && index.items.some(item => item.state === 'queued')) {
       index.paused = true;
@@ -181,7 +197,8 @@ export class ExportQueue {
   private receipt(item: QueueItem) {
     const active = this.current?.id === item.jobId && this.current.nativeId;
     const live = active && this.exporter.getJob(active);
-    const { signature, sourceIdentity, work, deliveryRangeReview, ...result } = item;
+    const { signature, sourceIdentity, work, deliveryRangeReview, visualContract, ...result } = item;
+    void visualContract;
     void work;
     void deliveryRangeReview;
     void signature;
@@ -349,6 +366,7 @@ export class ExportQueue {
           signature: createHash('sha256').update(snapshotId).digest('hex'), revision, capturedAt, format,
           submittedAt: input.candidate.preparationTiming?.submittedAt ?? new Date().toISOString(),
           outputPath: outputIntent.targetPath, ...(purpose && { purpose }), deliverySpec: this.deliverySpec(input.candidate), attempts: 0, hasStarted: false, state: 'queued' };
+        entry.visualContract = visualContract();
         index.items.push(entry);
         return entry;
       });
@@ -465,6 +483,7 @@ export class ExportQueue {
         if (!item.series?.audioStem) this.assertSeparateOutput(index, id, candidate.outputIntent.targetPath, item.purpose);
         item.snapshotId = candidate.snapshotId;
         item.deliverySpec = this.deliverySpec(candidate);
+        if (!item.series?.audioStem) item.visualContract = visualContract();
         item.capturedAt = candidate.capturedAt;
         if (!item.series?.audioStem) item.outputPath = candidate.outputIntent.targetPath;
         if (item.series) item.series.mediaFingerprint = mediaFingerprint(candidate.mediaManifest);
@@ -535,10 +554,16 @@ export class ExportQueue {
         current.capturedAt = prepared!.capturedAt;
         current.dirty = prepared!.dirtyAtCapture;
         current.deliverySpec = this.deliverySpec(prepared!);
+        if (renewed && !current.series?.audioStem) current.visualContract = visualContract();
         if (renewed?.submission.series) current.series = { ...renewed.submission.series,
           mediaFingerprint: mediaFingerprint(prepared!.mediaManifest) };
-        current.state = 'queued';
-        delete current.reason;
+        if (needsVisualChoice(current)) {
+          current.state = 'attention';
+          current.reason = 'VISUAL_ENGINE_CHANGED';
+        } else {
+          current.state = 'queued';
+          delete current.reason;
+        }
         return current;
       });
       if (next.state === 'cancelled') await this.store.release(prepared.snapshotId, jobId);
@@ -813,6 +838,10 @@ export class ExportQueue {
         item.state = 'queued';
       } else if (action.kind === 'retry' && ['failed', 'attention'].includes(item.state)) {
         if (!item.snapshotId && !item.work) throw new QueueCommandError('SUBMIT_AGAIN');
+        if (needsVisualChoice(item)) {
+          if (!action.acceptVisualChange) throw new QueueCommandError('VISUAL_ENGINE_CHANGED');
+          item.visualContract = visualContract();
+        }
         item.attempts = 0;
         item.state = 'queued';
         delete item.reason;

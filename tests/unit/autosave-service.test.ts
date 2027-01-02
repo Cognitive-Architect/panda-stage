@@ -1,4 +1,4 @@
-import { mkdtempSync, rmdirSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,7 +15,7 @@ import { migrateProject } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotService } from '../../src/domain/services/ShotService';
 
-const PROJECT_ROOT = mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'autosave-owner-'));
+const PROJECT_ROOT = realpathSync.native(mkdtempSync(path.join(process.env.RUNNER_TEMP ?? tmpdir(), 'autosave-owner-')));
 afterAll(() => rmdirSync(PROJECT_ROOT));
 
 function project(name: string): Project {
@@ -536,6 +536,7 @@ describe('AutosaveService', () => {
     const cleanupAfterFormalSave = vi.fn().mockResolvedValue(undefined);
     const service = new AutosaveService({
       recoveryService: {
+        recoveryDirectory: (root: string) => new RecoveryService().recoveryDirectory(root),
         writeRecovery: vi.fn().mockResolvedValue({}),
         writeSessionRecovery,
         cleanupAfterFormalSave,
@@ -762,6 +763,7 @@ describe('AutosaveService', () => {
     const histXPath = path.join(PROJECT_ROOT, 'recovery', histXName);
     const service = new AutosaveService({
       recoveryService: {
+        recoveryDirectory: (root: string) => new RecoveryService().recoveryDirectory(root),
         writeRecovery: vi.fn().mockResolvedValue({}),
       } as unknown as RecoveryService,
     });
@@ -989,6 +991,7 @@ describe('AutosaveService', () => {
     store.open(PROJECT_ROOT, base);
     const service = new AutosaveService({
       recoveryService: {
+        recoveryDirectory: (root: string) => new RecoveryService().recoveryDirectory(root),
         writeRecovery: vi.fn().mockResolvedValue({}),
       } as unknown as RecoveryService,
     });

@@ -2,7 +2,7 @@
 
 ## 进程边界
 
-- **Renderer**：`EditorShell` 拥有项目会话生命周期，`EditorWorkbench` / Dockview 管理布局。正式工程快照、dirty、revision 归 `EditorProjectStore`；选择、草稿与播放属于会话状态。有效编辑走正式领域服务及编辑事务；撤销和重做由 `HistoryStore` 管理，不写入工程文件。
+- **Renderer**：`EditorShell` 拥有项目会话生命周期，`EditorWorkbench` / Dockview 管理布局。本地进行中的编辑、dirty、revision 归 `EditorProjectStore`，脚本与可见编辑器经同一事务提交给 Main；选择、草稿与播放属于会话状态。有效编辑走正式领域服务及编辑事务；撤销和重做由 `HistoryStore` 管理，不写入工程文件。
 - **Main**：项目和素材文件、保存与恢复、外部进程、导出输入和输出事务。Renderer 通过受信窗口和 [IPC 合同](ipc.md) 请求这些能力；Preload 仅暴露白名单，不给 Renderer Node.js 文件或进程访问。
 - **隐藏导出 Renderer**：接收已冻结的项目、媒体和按帧请求；复用领域求值和共享舞台，根据镜头内时间渲染画面及字幕，回传 PNG 字节，不直接写盘。
 
@@ -69,11 +69,17 @@ Autosave is a recovery mechanism, not a replacement for formal save.
 `AutosaveService` runs in Electron Main and owns one 30-second interval per
 tracked project root. Renderer sends a runtime-validated snapshot containing
 the formal project, the central editor `dirty` state, and an integer revision.
+Main retains the acknowledged snapshot, revision, dirty state, saved baseline and
+adjacent shot history for the pinned open instance. On renderer crash the trusted
+replacement can reconnect through autosave.track. History transfers only validated
+data within the existing compact history budget; missing deltas or unsupported
+commands truncate history, never the current snapshot. Unacknowledged edits and
+view gestures are not recoverable through this channel.
 Clean snapshots never write. A dirty revision is written once; later timer
 ticks skip it until a newer revision arrives.
 
 ```text
-EditorProjectStore (single dirty/revision source)
+EditorProjectStore (single editing client)
   -> frozen Preload autosave.track/update/updateShots/stop
   -> trusted-window IPC + on-disk project-ID validation
   -> AutosaveService (one timer and one in-flight write per project root)

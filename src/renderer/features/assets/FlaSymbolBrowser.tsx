@@ -58,7 +58,8 @@ const queryReferences = (request: PictureRequest): ReferenceGroup =>
   })) : [{ ...pictureFile(request.reference), aspect: request.aspect ?? 'appearance', region: request.reference.region }] : []);
 const activities = { search: '查找中', preview: '预览中', prepare: '准备中', commit: '正在放入镜头' } as const;
 
-export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf, onOpenShelf }: {
+export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, onClose, setBusy, lastSearch, docked, onExpand, initialShelf, onOpenShelf, approvedActorCheck }: {
+  approvedActorCheck?: import('./ArsenalActorWork').ApprovedActorCheck;
   onOpenShelf?(plan: string): void;
   initialShelf?: boolean;
   docked?: boolean;
@@ -958,7 +959,7 @@ export function FlaSymbolBrowser({ libraryToken, directory, snapshot, onPlace, o
       <div className="arsenal-center" onDoubleClick={event => {
         if (!locked && (event.target as HTMLElement).closest('button[data-cover-index], button[data-trial-candidate], button.arsenal-shelf-item')) openQuick();
       }}>
-        {actor && <ArsenalActor draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
+        {actor && <ArsenalActor approvedActorCheck={approvedActorCheck} draggable={draggable} query={actorQuery} anchor={actor.anchor} selected={selected} preview={preview} busy={!!activity}
           workScope={!snapshot.dirty && editorProjectStore.getProjectInstanceId() !== null ? { projectRoot: snapshot.projectRoot,
             projectId: snapshot.project.id, openInstanceId: editorProjectStore.getProjectInstanceId()!, revision: snapshot.revision } : undefined}
           invoke={invoke} onClose={closeActor}

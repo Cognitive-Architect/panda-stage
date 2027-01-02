@@ -36,7 +36,7 @@ export const AssetFolderRelinkScopeSchema = z.strictObject({
   projectRoot: z.string().trim().min(1).max(32767), projectId: z.uuid(), openInstanceId: z.int().positive(), revision: z.int().nonnegative(),
 });
 const relinkCandidate = z.strictObject({ id: z.uuid(), label: z.string().min(1).max(32767) });
-const relinkRow = z.strictObject({ assetId: z.uuid(), name: z.string(),
+const relinkRow = z.strictObject({ actorSource: z.literal(true).optional(), assetId: z.uuid(), name: z.string(),
   status: z.enum(['matched', 'ambiguous', 'conflict', 'missing', 'unverified']),
   candidates: z.array(relinkCandidate), sameNameConflicts: z.int().nonnegative(),
 });

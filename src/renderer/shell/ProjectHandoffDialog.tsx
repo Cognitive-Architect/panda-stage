@@ -24,6 +24,7 @@ const identity = z.object({ originProjectId: z.uuid(), sealedProjectId: z.uuid()
 const manifestPage = z.object({
   assets: z.array(z.object({ assetId: z.uuid(), name: z.string().optional(), byteCount: z.int().nonnegative(), sha256: sha,
     state: z.enum(['verified', 'missing', 'missing-or-changed']).optional() })),
+  structures: z.array(z.object({ missing: z.boolean().optional(), location: z.string().optional(), sha256: sha, byteCount: z.int().nonnegative() })).optional(), structureTotal: z.int().optional(),
   assetTotal: z.int().nonnegative(), nextAssetOffset: z.int().nullable(),
 });
 const sourceProgressSchema = z.object({ operationId: z.uuid(), sourceRevision: z.int().nonnegative(),
@@ -55,7 +56,7 @@ const receivedSchema = z.object({ comparison: comparisonSchema.optional(), recei
 const receiveStatusSchema = receivedSchema.extend({ projectRoot: z.string().min(1), receiveId: z.uuid() });
 const rangeSchema = identity.extend({ kind: z.enum(['project-package', 'project-managed-asset']),
   byteOffset: z.int().nonnegative(), byteCount: z.int().nonnegative(), totalBytes: z.int().nonnegative(),
-  nextOffset: z.int().nonnegative().nullable(), assetId: z.uuid().optional(), packageSha256: sha.optional() });
+  nextOffset: z.int().nonnegative().nullable(), assetId: z.union([z.uuid(), sha]).optional(), packageSha256: sha.optional() });
 const sealReceiptSchema = z.object({ status: z.string(), error: z.string().optional(), packagePath: z.string().optional(),
   packageRef: z.object({ sha256: sha, totalBytes: z.int().nonnegative() }).optional(),
   copy: z.object({ projectId: z.uuid(), projectRoot: z.string() }).optional() });
@@ -94,6 +95,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   const [directory, setDirectory] = useState('');
   const [name, setName] = useState('');
   const [split, setSplit] = useState(false);
+  const [recoveryCopy, setRecoveryCopy] = useState(false);
   const [sourceOperation, setSourceOperation] = useState('');
   const [authorizedSource, setAuthorizedSource] = useState<string>();
   const sourceKey = source ? JSON.stringify([source.projectId, source.instanceId, source.revision, source.dirty]) : '';
@@ -197,7 +199,7 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
       if (session.projectId !== source.projectId || session.instanceId !== source.instanceId) throw Error('当前工程已变更，请重新选择。');
       const command: SealCommand = { name: 'project.save-as', session, expectedRevision: source.revision,
         jobId: crypto.randomUUID(), parentDirectory: directory.trim(), projectName: name.trim(), sealPackage: true, handoffNoteIds: selectedNoteIds,
-        ...(split && { splitManifest: true }), ...(sourceOperation.trim() && { sourceOperationId: sourceOperation.trim() }) };
+        ...(split && { splitManifest: true }), ...(split && recoveryCopy && { recoveryCopy: true }), ...(sourceOperation.trim() && { sourceOperationId: sourceOperation.trim() }) };
       setSealCommand(command); setSealReceipt(undefined); setSealAuthorized(false);
       // A lost IPC reply is not proof of a failed write. Keep the exact request for status-only lookup.
       const result = await window.pandaStage.desktopAutomation.projectHandoff({ kind: 'seal', command, authorize: 'local-copy' });
@@ -205,15 +207,15 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
         if (!result.outcomeUnknown) setSealCommand(undefined);
         throw Error(result.message);
       }
-      showSeal(sealReceiptSchema.parse(result.data));
+      showSeal(sealReceiptSchema.parse(result.data), command);
     });
   }
 
-  function showSeal(receipt: z.infer<typeof sealReceiptSchema>) {
+  function showSeal(receipt: z.infer<typeof sealReceiptSchema>, command = sealCommand) {
     setSealReceipt(receipt);
     if (receipt.status === 'completed' && receipt.packagePath && receipt.packageRef) {
       clearPackageInspection(); setPackagePath(receipt.packagePath); setDigest(receipt.packageRef.sha256);
-      setNotice('已封存独立副本，保留原工程。可复制封存路径及原摘要进行接收。');
+      setNotice(command?.recoveryCopy ? '已封存恢复副本，请按缺件清单补齐元件。' : '已封存独立副本，保留原工程。可复制封存路径及原摘要进行接收。');
     } else if (receipt.status === 'failed') setNotice(receipt.error ?? '封存失败；原工程不变。');
     else setNotice('封存尚未结算，请查询原作业。');
   }
@@ -307,10 +309,10 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   }); }
   async function receive() {
     await perform(async () => {
-      if (!inspect || !receiveAuthorized || receiveUnknown || (inspect.format === 'split-manifest' && !allowMissing)) return;
+      if (!inspect || !receiveAuthorized || receiveUnknown || (inspect.missingManagedFiles > 0 && !allowMissing)) return;
       setReceiveAuthorized(false);
       const command = { kind: 'receive' as const, ...packageIdentity, parentDirectory: directory.trim(), projectName: name.trim(),
-        ...(inspect.format === 'split-manifest' && allowMissing && { allowMissing: true as const }) };
+        ...(inspect.missingManagedFiles > 0 && allowMissing && { allowMissing: true as const }) };
       const pending = { command, receiveId: crypto.randomUUID(), source: { originProjectId: inspect.originProjectId, sealedProjectId: inspect.sealedProjectId,
         sha256: inspect.sha256, revision: inspect.revision } };
       setReceivePending(pending);
@@ -330,11 +332,12 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
     });
   }
   async function restore() { await perform(async () => {
-    const selected = received?.managedDependencies?.assets.find(row => row.assetId === restoreAsset && row.state === 'missing');
+    const selected = received?.managedDependencies?.assets.find(row => row.assetId === restoreAsset && row.state === 'missing') ??
+      received?.managedDependencies?.structures?.find(row => row.sha256 === restoreAsset && row.missing);
     if (!selected || !restoreAuthorized || !restoreFile.trim()) return;
     const assetFile = restoreFile.trim();
     resetTargetInspection(); // On transport loss, re-inspect original receiver; never silently repeat.
-    await handoff({ kind: 'restore-dependency', ...targetIdentity, assetId: selected.assetId, assetFile }, true);
+    await handoff({ kind: 'restore-dependency', ...targetIdentity, assetId: restoreAsset, assetFile }, true);
     await inspectTarget(targetOffset);
     setNotice('已核验并补齐选定缺件；未覆盖已有素材。');
   }); }
@@ -357,7 +360,8 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
         <p>{source ? <>{source.name} · 修订 {source.revision} · {source.dirty ? '未保存，请先保存' : '已保存'}</> : '请先打开并保存源工程。'}</p>
         <fieldset disabled={busy || sealUnsettled || !source || source.dirty}>
           {destination}
-          <label><input type="checkbox" checked={split} onChange={e => { setSplit(e.target.checked); setSealAuthorized(false); }} />分离素材清单（接收后另补素材）</label>
+          <label><input type="checkbox" checked={split} onChange={e => { setSplit(e.target.checked); setRecoveryCopy(false); setSealAuthorized(false); }} />分离素材清单（接收后另补素材）</label>
+          {split && <label><input type="checkbox" checked={recoveryCopy} onChange={e => { setRecoveryCopy(e.target.checked); setSealAuthorized(false); }} />封存恢复副本，允许缺少元件</label>}
           <label className="new-project-field">已停止、明确授权的生产操作 ID（选填）
             <input value={sourceOperation} onChange={e => { setSourceOperation(e.target.value); setSealAuthorized(false); }} /></label>
           {!!source?.notes.length && <details>
@@ -396,12 +400,17 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
           <CreativeKnowledgeEvidence knowledge={inspect.creativeKnowledge} />
           {inspect.managedManifest && <details><summary>分离素材清单（本页 {inspect.managedManifest.assets.length} / {inspect.managedManifest.assetTotal}）</summary>
             <ul>{inspect.managedManifest.assets.map(row => <li key={row.assetId}>{row.name && <strong>{row.name} · </strong>}<code>{row.assetId}</code> · {row.byteCount} 字节 · <code>{row.sha256}</code></li>)}</ul>
+            {inspect.managedManifest.structures && <>
+              <p>请一并传输 {inspect.managedManifest.structureTotal} 份元件文件，放在清单旁的 structures 目录。</p>
+              <ul>{inspect.managedManifest.structures.map(row => <li key={row.sha256}>{row.missing && '缺件 · '}{row.location} <code>{row.sha256}.json</code> · {row.byteCount} 字节</li>)}</ul>
+            </>}
             {sourceOffset > 0 && <Button type="button" variant="secondary" onClick={() => void inspectPackage(Math.max(0, sourceOffset - 64))}>上一页</Button>}
             {inspect.managedManifest.nextAssetOffset !== null && <Button type="button" variant="secondary" onClick={() => void inspectPackage(inspect.managedManifest!.nextAssetOffset!)}>下一页</Button>}
           </details>}
           <details><summary>核验限定字节范围</summary>
             <label className="new-project-field">读取对象<select value={readAsset} onChange={e => { setReadAsset(e.target.value); setRange(undefined); setOffset(0); }}>
-              <option value="">封存清单文件</option>{inspect.managedManifest?.assets.map(row => <option key={row.assetId} value={row.assetId}>{row.name ?? row.assetId}</option>)}</select></label>
+              <option value="">封存清单文件</option>{inspect.managedManifest?.assets.map(row => <option key={row.assetId} value={row.assetId}>{row.name ?? row.assetId}</option>)}
+              {inspect.managedManifest?.structures?.map(row => <option key={row.sha256} value={row.sha256}>元件 {row.sha256}.json</option>)}</select></label>
             <label className="new-project-field">起始偏移<input type="number" min={0} value={offset} onChange={e => { setOffset(Number(e.target.value)); setRange(undefined); }} /></label>
             <label className="new-project-field">最大字节数<input type="number" min={1} max={MAX_OBSERVATION_FRAME_CHUNK_BYTES} value={limit} onChange={e => { setLimit(Number(e.target.value)); setRange(undefined); }} /></label>
             <Button type="button" variant="secondary" disabled={!validRead} onClick={() => void readRange(offset)}>读取并核验</Button>
@@ -409,9 +418,9 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
               {range.nextOffset !== null && <Button type="button" variant="secondary" onClick={() => void readRange(range.nextOffset!)}>读取下一段</Button>}</p>}
           </details>
           {destination}
-          {inspect.format === 'split-manifest' && <label><input type="checkbox" checked={allowMissing} onChange={e => { setAllowMissing(e.target.checked); setReceiveAuthorized(false); }} />明确允许缺件接收，缺失素材相关范围待补证</label>}
+          {inspect.missingManagedFiles > 0 && <label><input type="checkbox" checked={allowMissing} onChange={e => { setAllowMissing(e.target.checked); setReceiveAuthorized(false); }} />明确允许缺件接收，保存为恢复副本</label>}
           <label><input type="checkbox" checked={receiveAuthorized} onChange={e => setReceiveAuthorized(e.target.checked)} />我确认获准接收到所选独立目录。</label>
-          <Button type="button" disabled={receiveUnknown || !receiveAuthorized || !directory.trim() || !name.trim() || (inspect.format === 'split-manifest' && !allowMissing)}
+          <Button type="button" disabled={receiveUnknown || !receiveAuthorized || !directory.trim() || !name.trim() || (inspect.missingManagedFiles > 0 && !allowMissing)}
             onClick={() => void receive()}>接收独立工程</Button>
         </>}
         {receiveUnknown && <p role="alert">接收结果尚未核实。原目标：{receivePending.command.parentDirectory} / {receivePending.command.projectName} · 原摘要 {receivePending.command.sha256}。{receivePending.target ? "请核验原目标工程及 ID，不要重复接收。" : "没有可信目标 ID，结果仍未知；不要重复接收。"}</p>}
@@ -450,6 +459,10 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
               </>}
             </details>
             {received.managedDependencies && <>
+              <ul>{received.managedDependencies.structures?.filter(row => row.missing).map(row => <li key={row.sha256}>
+                {row.location} <code>{row.sha256}.json</code>
+                <Button type="button" variant="secondary" onClick={() => { setRestoreAsset(row.sha256); setRestoreFile(''); setRestoreAuthorized(false); setClaimUnit(''); setClaimAuthorized(false); setComparison(undefined); }}>选定补件</Button>
+              </li>)}</ul>
               <ul>{received.managedDependencies.assets.map(row => <li key={row.assetId}>{row.name && <strong>{row.name} · </strong>}<code>{row.assetId}</code> · {row.byteCount} 字节 ·
                 {row.state === 'verified' ? '已核验' : row.state === 'missing' ? '缺失（仅此依赖待补证）' : '缺失或有变化（不可覆盖）'}
                 {row.state === 'missing' && <Button type="button" variant="secondary" onClick={() => { setRestoreAsset(row.assetId); setRestoreFile(''); setRestoreAuthorized(false); setClaimUnit(''); setClaimAuthorized(false); setComparison(undefined); }}>选定补件</Button>}</li>)}</ul>

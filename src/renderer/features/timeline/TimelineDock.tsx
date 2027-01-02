@@ -72,6 +72,7 @@ import {
   timelineUiStore,
   rememberTimelineLayerGroup, recallTimelineLayerGroup,
   useTimelineCurrentTime,
+  useTimelineSnapGuideTime,
   type TimelineTrackFilter,
 } from './timelineUiStore';
 import {
@@ -248,12 +249,24 @@ function TimelinePlayheadHandle({
   laneLabelWidth: number;
   pixelsPerMs: number;
 }): React.JSX.Element {
-  const currentTimeMs = useTimelineCurrentTime();
+  const handleRef = useRef<HTMLSpanElement>(null);
+  const initialX = laneLabelWidth + timeToPx(timelineUiStore.getCursorTime(), pixelsPerMs);
+  useLayoutEffect(() => {
+    const sync = () => {
+      const el = handleRef.current;
+      if (!el) return;
+      const x = laneLabelWidth + timeToPx(timelineUiStore.getCursorTime(), pixelsPerMs);
+      el.style.transform = `translateX(${x}px) translateX(-50%)`;
+    };
+    sync();
+    return timelineUiStore.subscribeCursor(sync);
+  }, [laneLabelWidth, pixelsPerMs]);
   return (
     <span
+      ref={handleRef}
       className="timeline-playhead-handle"
       aria-hidden="true"
-      style={{ left: laneLabelWidth + timeToPx(currentTimeMs, pixelsPerMs) }}
+      style={{ left: 0, transform: `translateX(${initialX}px) translateX(-50%)` }}
     />
   );
 }
@@ -265,15 +278,53 @@ function TimelinePlayheadLine({
   laneLabelWidth: number;
   pixelsPerMs: number;
 }): React.JSX.Element {
-  const currentTimeMs = useTimelineCurrentTime();
+  const lineRef = useRef<HTMLDivElement>(null);
+  const initialTime = timelineUiStore.getCursorTime();
+  const initialX = laneLabelWidth + timeToPx(initialTime, pixelsPerMs);
+  useLayoutEffect(() => {
+    const sync = () => {
+      const el = lineRef.current;
+      if (!el) return;
+      const timeMs = timelineUiStore.getCursorTime();
+      const x = laneLabelWidth + timeToPx(timeMs, pixelsPerMs);
+      el.style.transform = `translateX(${x}px)`;
+      el.dataset.currentTime = String(timeMs);
+    };
+    sync();
+    return timelineUiStore.subscribeCursor(sync);
+  }, [laneLabelWidth, pixelsPerMs]);
   return (
     <div
+      ref={lineRef}
       className="timeline-playhead"
       data-testid="timeline-playhead"
       style={{
-        left: `${laneLabelWidth + timeToPx(currentTimeMs, pixelsPerMs)}px`,
+        left: 0,
+        transform: `translateX(${initialX}px)`,
       }}
-      data-current-time={currentTimeMs}
+      data-current-time={initialTime}
+    />
+  );
+}
+
+function TimelineSnapGuide({
+  laneLabelWidth,
+  pixelsPerMs,
+}: {
+  laneLabelWidth: number;
+  pixelsPerMs: number;
+}): React.JSX.Element | null {
+  const snapGuideTimeMs = useTimelineSnapGuideTime();
+  if (snapGuideTimeMs === null) return null;
+  return (
+    <div
+      aria-hidden="true"
+      className="timeline-snap-guide"
+      data-testid="timeline-snap-guide"
+      data-snap-time-ms={snapGuideTimeMs}
+      style={{
+        left: `${laneLabelWidth + timeToPx(snapGuideTimeMs, pixelsPerMs)}px`,
+      }}
     />
   );
 }
@@ -311,8 +362,8 @@ export function TimelineDock({
   );
   const playbackActive = playbackStatus !== 'idle';
   const ui = useSyncExternalStore(
-    playbackActive ? timelineUiStore.subscribeSettings : timelineUiStore.subscribe,
-    timelineUiStore.getSnapshot,
+    playbackActive ? timelineUiStore.subscribeSettings : timelineUiStore.subscribeCommittedUi,
+    timelineUiStore.getCommittedSnapshot,
   );
   const rememberedGroup = useSyncExternalStore(selectionStore.subscribe, selectionStore.getRememberedLayerGroup);
   const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
@@ -998,7 +1049,7 @@ export function TimelineDock({
         // Ordinary same-shot paste keeps authored targets. Cross-shot paste
         // requires a real selected Part in an explicit, current instance scope.
         const remap = command === 'paste-to-part' || clipboard.shotId !== shot.id ? target : undefined;
-        const pasted = commitPartAttachmentPaste(snapshot, projectInstance, shot, clipboard, ui.currentTimeMs, { target: remap });
+        const pasted = commitPartAttachmentPaste(snapshot, projectInstance, shot, clipboard, timelineUiStore.getCurrentTime(), { target: remap });
         for (const layerId of new Set(pasted.map((ref) => ref.layerId))) {
           timelineUiStore.setTrackExpanded(trackScopeKey, layerId, true);
         }
@@ -1078,7 +1129,7 @@ export function TimelineDock({
     if (mod && keyLower === 'v') {
       event.preventDefault();
       try {
-        const targetTime = resolveTimelineFrameTime(ui.currentTimeMs, shot.durationMs);
+        const targetTime = resolveTimelineFrameTime(timelineUiStore.getCurrentTime(), shot.durationMs);
         commitPasteDiscreteKeys(snapshot, projectInstance, shot.id, targetTime);
       } catch {
         // Conflict/incompatibility handled locally
@@ -2047,17 +2098,7 @@ export function TimelineDock({
                 </div>
                 )}
               </div>
-              {ui.snapGuideTimeMs !== null ? (
-                <div
-                  aria-hidden="true"
-                  className="timeline-snap-guide"
-                  data-testid="timeline-snap-guide"
-                  data-snap-time-ms={ui.snapGuideTimeMs}
-                  style={{
-                    left: `${laneLabelWidth + timeToPx(ui.snapGuideTimeMs, pixelsPerMs)}px`,
-                  }}
-                />
-              ) : null}
+              <TimelineSnapGuide laneLabelWidth={laneLabelWidth} pixelsPerMs={pixelsPerMs} />
               {!(!playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project) ? (
                 <TimelinePlayheadLine laneLabelWidth={laneLabelWidth} pixelsPerMs={pixelsPerMs} />
               ) : null}

@@ -181,12 +181,15 @@ describe('FlaStaticSnapshotWindowManager — physical cancellation (Corrective C
     };
     const warm = await run(REQUEST_A);
     expect(warm.isDestroyed()).toBe(false);
+    expect(await run(REQUEST_B)).toBe(warm);
+    expect(mgr.snapshotWindowsCreated).toBe(1);
     mgr.setEditorOpen(false);
     expect(warm.isDestroyed()).toBe(true);
     await expect(mgr.rasterize(input)).rejects.toMatchObject({ code: 'RENDER_CANCELLED' });
     expect(fakeState.instances).toHaveLength(1);
     mgr.setEditorOpen(true);
     expect(await run(REQUEST_B)).not.toBe(warm);
+    expect(mgr.snapshotWindowsCreated).toBe(2);
     mgr.close();
     mgr.setEditorOpen(true);
     await expect(mgr.rasterize(input)).rejects.toMatchObject({ code: 'RENDER_CANCELLED' });

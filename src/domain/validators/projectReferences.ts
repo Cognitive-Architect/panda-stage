@@ -190,6 +190,7 @@ export function validateProjectReferences(
         return;
       }
 
+      if (isFlaGraphic && animation.missingStructureFile && !frame.assetId) return;
       const asset = frame.assetId ? assets.get(frame.assetId) : undefined;
       if (!asset || asset.kind !== 'image') {
         addIssue(
@@ -298,7 +299,7 @@ export function validateProjectReferences(
             );
             return;
           }
-          if (!definition.structure && !visualSource.nodePath) {
+          if (!definition.structure && !definition.missingStructureFile && !visualSource.nodePath) {
             addIssue(
               context,
               [
@@ -800,12 +801,15 @@ export function validateProjectReferences(
         return;
       }
       const definition = animations.get(source.animationId);
-      if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) {
+      if (!definition || !isFlaGraphicDefinition(definition) || (!definition.structure && !definition.missingStructureFile)) {
         addIssue(context, [...sourcePath, 'animationId'], `${owner} requires a structured FLA Graphic Definition.`);
       }
     };
 
     shot.layers.forEach((layer, layerIndex) => {
+      if (layer.missingOverrideFiles && (layer.source.kind !== 'animation' ||
+          layer.missingOverrideFiles.some(dep => layer[dep.type] !== undefined)))
+        addIssue(context, [...pathPrefix, 'layers', layerIndex, 'missingOverrideFiles'], '请先补回缺失的元件覆写。');
       if (layer.source.kind !== 'character') return;
       if (layer.characterBoneBasePose) {
         const character = characters.get(layer.source.characterId);
@@ -882,7 +886,7 @@ export function validateProjectReferences(
         if (
           !definition ||
           !isFlaGraphicDefinition(definition) ||
-          !definition.structure
+          (!definition.structure && !definition.missingStructureFile)
         ) {
           addIssue(
             context,

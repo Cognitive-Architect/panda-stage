@@ -1090,8 +1090,8 @@ it('saves a shared background for explicitly selected new shots without rebuildi
   expect(editor.getSnapshot()!.project).toEqual(before.project);
 });
 
-it('resolves a forward-declared Shot alias into a formal observation only after its source is saved', async () => {
-  const { directory, root, editor, scripts, sync } = await harness(undefined, false, editorProjectStore);
+it.each([false, true])('resolves a forward-declared Shot alias into a formal observation only after its source is saved (interleave: %s)', async interleave => {
+  const { directory, root, editor, scripts, sync, autosave } = await harness(undefined, false, editorProjectStore);
   const audioAssetId = randomUUID();
   const wav = await readFile(path.resolve('tests/fixtures/assets/熊猫 声音.wav'));
   await writeFile(path.join(root, 'assets/voice.wav'), wav);
@@ -1125,13 +1125,22 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
         ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result }));
     } };
   let observed: Record<string, unknown> = {};
+  const completed: string[] = [];
   const frameObservation = {
     reviewComparison: () => undefined,
     readReviewStill: async () => undefined,
     readSavedStill: async () => undefined,
     requestSaved: vi.fn(),
     has: (jobId: string) => jobId === observed.jobId,
-    whenSettled: () => Promise.resolve(),
+    whenSettled: async () => {
+      completed.push(observed.jobId as string);
+      if (!interleave || completed.length !== 1) return;
+      editor.editProject(current => ({ ...current, shots: current.shots.map(shot =>
+        shot.name === '另一镜' ? { ...shot, name: '导演精修' } : shot) }), '手改另一镜');
+      editor.editProject(current => ({ ...current, name: '比较用' }), '临时名称');
+      expect(editor.undo()).toBe(true);
+      await sync();
+    },
     request: captureObservation,
     inspect: () => ({ ok: true as const, data: observed }),
   };
@@ -1145,6 +1154,7 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
   }
   const close = await startDesktopAutomation({ ipcMain: ipc as unknown as IpcMain, userData: directory,
     cliFile: path.resolve('scripts/panda-live.cjs'), appVersion: 'test', frameObservation,
+    readLiveProjectSnapshot: value => autosave.borrowValidatedSnapshot(value),
     getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow });
   try {
     const run = async (name: string, params?: object) => JSON.parse((await promisify(execFile)(process.execPath,
@@ -1154,25 +1164,32 @@ it('resolves a forward-declared Shot alias into a formal observation only after 
       projectId: before.project.id, instanceId: editor.getProjectInstanceId() };
     const receipt = { session, operationId: randomUUID() };
     const args = { ...receipt, expectedRevision: before.revision };
-    const create = { id: 'create', script: '镜头：有名镜头\n对白：\n旁白：有录音。',
-      shotAliases: { hero: 1 }, audioByOrdinal: { 1: { audioAssetId, sourceStartMs: 40, sourceEndMs: 200 } } };
+    const create = { id: 'create', script: '镜头：有名镜头\n对白：\n旁白：有录音。' + (interleave ? '\n---\n镜头：另一镜\n时长：2s\n对白：\n旁白：另一句。' : ''),
+      shotAliases: { hero: 1, ...(interleave && { other: 2 }) }, audioByOrdinal: { 1: { audioAssetId, sourceStartMs: 40, sourceEndMs: 200 } } };
     const look = { id: 'review', dependsOn: ['create'], observe: { unitId: 'create', shotAlias: 'hero', frameIndexes: [0, 4] } };
     await expect(run('production.submit', { ...args, script: { units: [{ ...look, observe: { ...look.observe, shotAlias: 'unknown' } }, create] } }))
       .rejects.toMatchObject({ stdout: expect.stringContaining('INVALID_REQUEST') });
     expect(kinds).toEqual([]);
-    await run('production.submit', { ...args, script: { units: [look, create] } });
+    const extra = interleave ? [
+      { ...look, id: 'changed', observe: { ...look.observe, shotAlias: 'other' } }, { ...look, id: 'again' },
+    ] : [];
+    await run('production.submit', { ...args, script: { units: [look, ...extra, create] } });
     let status = await run('production.status', receipt);
     for (let attempt = 0; attempt < 8 && status.data.status === 'running'; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 35));
       status = await run('production.status', receipt);
     }
     const target = editor.getSnapshot()!.project.shots.find(shot => shot.name === '有名镜头')!;
-    expect(status).toMatchObject({ ok: true, data: { status: 'completed', steps: [
+    expect(status).toMatchObject({ ok: true, data: { status: interleave ? 'partial' : 'completed', steps: [
       { id: 'create', status: 'succeeded', shotAliases: { hero: target.id } },
-      { id: 'review', status: 'succeeded', revision: before.revision + 1, observationJobId: observed.jobId, shotIds: [target.id] },
+      { id: 'review', status: 'succeeded', revision: before.revision + 1, observationJobId: completed[0], shotIds: [target.id] },
+      ...(interleave ? [{ id: 'changed', status: 'blocked', code: 'REVISION_CONFLICT' },
+        { id: 'again', status: 'succeeded', revision: before.revision + 4, observationJobId: completed[1], shotIds: [target.id] }] : []),
     ] } });
-    expect(kinds).toEqual(['script.apply', 'query']);
-    expect(editor.history.getSnapshot().undoCount).toBe(2);
+    expect(kinds).toEqual(['script.apply', 'query', ...(interleave ? ['query', 'query'] : [])]);
+    expect(completed).toHaveLength(interleave ? 2 : 1);
+    expect(editor.history.getSnapshot().undoCount).toBe(interleave ? 3 : 2);
+    if (interleave) expect(editor.history.getSnapshot().redoCount).toBe(1);
     expect(JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8')).shots)
       .toContainEqual(expect.objectContaining({ id: target.id, name: '有名镜头',
         dialogues: [expect.objectContaining({ audioClipId: expect.any(String) })],

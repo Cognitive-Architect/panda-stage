@@ -657,6 +657,9 @@ export function FlaCharacterImportFlow({
         !isActiveRequest
       ) return null;
       activePartRequestRef.current = null;
+      if (invalidatedRef.current || !sameProjectIdentity(
+        currentIdentity, editorProjectStore.getSnapshot(), editorProjectStore.getProjectInstanceId(),
+      )) return null;
       if (response.ok && response.status === 'PREVIEW_READY' && !pick) {
         poseCacheRef.current.set(poseKey, response);
         poseCachedAtRef.current.set(poseKey, Date.now());
@@ -1127,6 +1130,8 @@ export function FlaCharacterImportFlow({
       previewUrls.current = next;
     };
     if (!preview?.ok || preview.status !== 'PREVIEW_READY') {
+      // Keep the last pixels only. The previous plan must no longer be actionable.
+      if (!preview && (phase === 'preparing' || frameInteractionRef.current) && !invalidatedRef.current) return;
       releaseUnused();
       setPreviewImages(null);
       return undefined;
@@ -1156,7 +1161,7 @@ export function FlaCharacterImportFlow({
       : [];
     setPreviewImages({ source, reassembled, parts });
     releaseUnused();
-  }, [preview, pickedRequest]);
+  }, [preview, pickedRequest, phase]);
 
   const selectedTarget = candidateEntries.find(
     (entry) => entry.target.renderTargetId === selectedTargetId && (entry.target.selectedFrameIndex ?? 0) === selectedFrameIndex,
@@ -2276,6 +2281,12 @@ export function FlaCharacterImportFlow({
                       className="fla-character-import-reassembled"
                       data-testid="fla-character-import-graphic-preview"
                       src={activeGraphicPreviewUrl}
+                    />
+                  ) : previewImages && (phase === 'preparing' || (phase === 'selecting' && frameInteractionRef.current)) ? (
+                    <img
+                      alt="上一个姿势（正在加载新姿势）"
+                      className="fla-character-import-reassembled"
+                      src={compareMode === 'source' ? previewImages.source : previewImages.reassembled ?? previewImages.source}
                     />
                   ) : pickable && previewImages ? (
                     <input

@@ -1,3 +1,6 @@
+import { opacityPreviewStore } from '../../src/renderer/stores/opacityPreviewStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
@@ -80,6 +83,23 @@ it('reads a fragmented UTF-8 command, then a complete command on the same connec
       expect(JSON.stringify(receipt)).not.toContain('panda-stream-fragments');
       socket.write(frame(randomUUID(), { name: 'session.info', wireRequestId: randomUUID() }));
       expect(await readJsonLine(lines)).toMatchObject({ result: { ok: true, data: { wireReceipt: { state: 'unknown' } } } });
+      const operationId = randomUUID();
+      const envelope = { protocol: DESKTOP_AUTOMATION_PROTOCOL, credential, stream: { id: randomUUID() },
+        command: { name: 'production.stage', session: { sessionId: receipt.result.data.sessionId, purpose: 'episode.compile.create' },
+          operationId, digest: 'f'.repeat(64), index: 0, count: 2, chunk: 'YWJj' }, continuation: ['ZGVm'] };
+      const payload = Buffer.from(JSON.stringify(envelope));
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(payload.length);
+      socket.write(length.subarray(0, 1));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      socket.write(Buffer.concat([length.subarray(1), payload.subarray(0, -1)]));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      socket.write(payload.subarray(-1));
+      expect(await readJsonLine(lines)).toMatchObject({ id: envelope.stream.id, result: { ok: true, data: { received: 2, status: 'ready' } } });
+      socket.write(frame(randomUUID(), { name: 'session.info' }));
+      expect(await readJsonLine(lines)).toMatchObject({ result: { ok: true } });
+      socket.write(Buffer.from([0, 0, 0, 0]));
+      expect(await readJsonLine(lines)).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
     } finally {
       socket.destroy();
     }
@@ -1106,6 +1126,61 @@ it('resumes harmless reads on the same live descriptor after an idle connection 
     await new Promise<void>(resolve => server.close(() => resolve()));
     await rm(dir, { force: true, recursive: true });
   }
+});
+
+it('retains legacy chunking without a negotiated upload and checks a lost receipt without re-submitting', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-legacy-'));
+  const file = path.join(dir, 'session.json');
+  const sessionId = randomUUID(), operationId = randomUUID();
+  const seen: string[] = [];
+  let submittedId: string | undefined;
+  const unexpected = new Set<Error>();
+  const server = createServer(socket => {
+    let closing = false;
+    // Windows can reset the peer during intentional disconnect or client
+    // shutdown. Readline re-emits input errors independently of the socket.
+    const onError = (error: NodeJS.ErrnoException) => {
+      if (!closing || error.code !== 'ECONNRESET') unexpected.add(error);
+    };
+    socket.on('error', onError);
+    const lines = createInterface({ input: socket });
+    lines.on('error', onError);
+    lines.on('line', line => {
+      const { stream, command } = JSON.parse(line);
+      seen.push(command.name);
+      if (command.name === 'production.submit') {
+        submittedId = stream.id;
+        closing = true;
+        socket.destroy();
+        return;
+      }
+      const data = command.name === 'session.info' ? { sessionId, stream: true,
+        ...(submittedId && command.wireRequestId === submittedId && {
+          wireReceipt: { state: 'replied', command: 'production.submit', ok: true },
+        }) } : { status: 'uploading' };
+      const reply = JSON.stringify({ id: stream.id, result: { ok: true, data } }) + '\n';
+      if (command.name === 'session.info' && submittedId) {
+        closing = true;
+        socket.end(reply);
+      } else socket.write(reply);
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as import('node:net').AddressInfo;
+  await writeFile(file, JSON.stringify({ protocol: DESKTOP_AUTOMATION_PROTOCOL, port, credential: 'a'.repeat(64) }));
+  const client = startClient(file);
+  try {
+    const lost = await client.send({ name: 'production.submit', operationId, session: { sessionId, projectId: randomUUID(), instanceId: 1 },
+      expectedRevision: 0, script: '文'.repeat(23000) });
+    expect(lost.result).toMatchObject({ outcomeUnknown: true, operationId, wireRequestId: submittedId,
+      wireReceipt: { state: 'replied', command: 'production.submit', ok: true } });
+    expect(seen).toEqual(['session.info', 'production.stage', 'production.stage', 'production.stage', 'production.submit', 'session.info']);
+  } finally {
+    client.stop();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { force: true, recursive: true });
+  }
+  expect([...unexpected]).toEqual([]);
 });
 
 it('recovers a lost job read once and retains the original identities on an interrupted write', async () => {
@@ -5461,4 +5536,77 @@ it('prepares exact named wardrobe variants on shared actors and preserves accept
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(final.shots);
     for(const row of assets) expect(createHash('sha256').update(await readFile(path.join(root,row.relativePath))).digest('hex')).toBe(row.sha256);
   } finally { client.stop(); wire.stop(); editorProjectStore.clear(); await rm(dir,{recursive:true,force:true}); }
+});
+
+it('protects a live gesture, keeps redo across pending rehearsal and limits correction to the last edit on its own stream', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'panda-stream-history-'));
+  const project = new ShotService().duplicate(buildProject(), IDS.shot);
+  project.shots[0]!.layers.find(layer => layer.id === IDS.layerChar)!.depth = 0;
+  const sibling = project.shots.find(row => row.id !== IDS.shot)!;
+  editorProjectStore.open(dir, project);
+  const history = editorProjectStore.history;
+  const wire = await openWire(dir, request => executeDesktopAutomation(request, () => false));
+  const client = startClient(wire.file), peer = startClient(wire.file);
+  const session = { projectId: project.id, instanceId: editorProjectStore.getProjectInstanceId(), sessionId: wire.sessionId };
+  const send = async (command: object, sender = client) => (await sender.send({ ...command, session })).result;
+  const rename = (title: string) => ({ name: 'shot.rename', title, shotId: sibling.id });
+  const revision = () => editorProjectStore.getSnapshot()!.revision;
+  try {
+    editorProjectStore.editProject(current => ({ ...current, name: '导演初稿' }), '改名');
+    shotStore.select(IDS.shot);
+    selectionStore.select(IDS.layerChar);
+    const drag = opacityPreviewStore.begin(IDS.layerChar)!;
+    expect(drag.setOpacity(0.4)).toBe(true);
+    const key = { name: 'layer.keyframe', shotId: IDS.shot, layerId: IDS.layerChar,
+      edit: { kind: 'upsert', timeMs: 500, values: { 'transform.offsetX': -120 } } };
+    expect(await send({ ...key, expectedRevision: revision() })).toMatchObject({ ok: false, message: expect.stringContaining('试调') });
+    const edited = await send({ ...rename('独立编辑'), expectedRevision: revision() });
+    expect(edited).toMatchObject({ ok: true, data: { changed: true, correctionId: expect.any(String) } });
+    expect(drag.setOpacity(0.6)).toBe(true);
+    drag.cancel();
+    expect(history.origin('undo')).toBe('自动化');
+    const correct = { name: 'undo', correctionOf: edited.data.correctionId };
+    expect(await send(correct, peer)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+    expect(await send(correct)).toMatchObject({ ok: true, data: { changed: true } });
+    expect(history.origin('undo')).toBe('导演');
+    expect(history.origin('redo')).toBe('自动化');
+    expect(await send({ ...rename('保住重做'), expectedRevision: revision() })).toMatchObject({
+      ok: false, message: expect.stringContaining('比较历史'),
+    });
+    expect(history.getSnapshot().redoCount).toBe(1);
+    expect(await send(correct)).toMatchObject({ ok: false });
+    const rehearse = (action: object) => executeDesktopAutomation(DesktopAutomationRendererRequestSchema.parse({
+      requestId: randomUUID(), sessionId: wire.sessionId, deadlineMs: Date.now() + 5000, appVersion: 'test',
+      command: { name: 'rehearsal', session, action },
+    }), () => false);
+    const start = rehearse({ kind: 'start', expectedRevision: revision(), goal: '测试', shotIds: [IDS.shot],
+      variants: ['A', 'B'].map(title => ({ label: title, operations: [{ ...rename(title), shotId: IDS.shot }] })) });
+    if (!start.ok) throw Error(start.message);
+    const confirm = () => rehearse({ kind: 'confirm', expectedRevision: revision(), setId: start.data.setId,
+      candidateId: (start.data.candidates as {id: string}[])[0]!.id });
+    expect(confirm()).toMatchObject({ ok: false, message: expect.stringContaining('比较历史') });
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(confirm()).toMatchObject({ ok: true, data: { changed: true } });
+    expect(editorProjectStore.getSnapshot()!.project.shots.find(shot => shot.id === sibling.id)?.name).toBe('独立编辑');
+    expect(history.getSnapshot()).toMatchObject({ undoCount: 3, redoCount: 0 });
+    expect(editorProjectStore.undo(true)).toBe(true);
+    expect(await send({ ...rename('导演比较中'), expectedRevision: revision() })).toMatchObject({
+      ok: false, message: expect.stringContaining('比较历史'),
+    });
+    expect(editorProjectStore.redo()).toBe(true);
+    expect(await send({ name: 'undo' })).toMatchObject({ ok: true, data: { changed: true } });
+    expect(history.getSnapshot().redoCount).toBe(1);
+    const next = await send({ ...rename('二次编辑'), expectedRevision: revision() });
+    expect(next).toMatchObject({ ok: true, data: { changed: true } });
+    expect(history.getSnapshot().redoCount).toBe(0);
+    editorProjectStore.editProject(current => ({ ...current, name: '导演精修' }), '改名');
+    expect(await send({ name: 'undo', correctionOf: next.data.correctionId })).toMatchObject({ ok: false });
+    expect(editorProjectStore.getSnapshot()!.project.name).toBe('导演精修');
+  } finally {
+    client.stop();
+    peer.stop();
+    wire.stop();
+    editorProjectStore.clear();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

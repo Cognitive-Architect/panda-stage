@@ -131,22 +131,28 @@ export function registerExportPreparationIpcHandlers(
         const { scope } = projectActorDelivery(current.project, item.actorDelivery);
         const result = await queue.submitMany(action.projectRoot, current, [{ jobId: randomUUID(), outputPath: item.outputPath,
           actorDelivery: item.actorDelivery, cameraMode: 'static',
-          target: { format: 'webm', scope, output: actorOutput(item.actorOutput, current.project, item.actorDelivery) } }], undefined, action.dialogueSilence);
+          target: { format: item.format === 'gif' ? 'gif' : 'webm', scope,
+            ...(item.format === 'gif' && { gifLoop: item.actorDelivery.gifLoop ?? true }),
+            output: actorOutput(item.actorOutput, current.project, item.actorDelivery) } }], undefined, action.dialogueSilence);
         if (!result.deliveries[0]?.ok) throw new QueueCommandError('PREPARATION_FAILED');
         return contract.response.parse({ ok: true, data: result.deliveries[0].data });
       }
       if (action.kind === 'actor-batch') {
         if (!queue.submitMany) throw new QueueCommandError('QUEUE_UNAVAILABLE');
-        const { root, outputPath, snapshot } = await service.consumeActorBatchSelection(action.selectionId, action.revision);
+        const formats = action.batch.formats ?? ['webm'] as const;
+        const { root, outputPath, snapshot } = await service.consumeActorBatchSelection(action.selectionId, action.revision,
+          formats.includes('webm') ? 'webm' : 'gif');
         const base = path.parse(outputPath);
-        const requests = ([0, 1] as const).map(index => {
-          const actorDelivery = actorSegment(action.batch, index);
+        const requests = ([0, 1] as const).flatMap(index => formats.map(format => {
+          const actorDelivery = actorSegment(action.batch, index, format);
           const { scope } = projectActorDelivery(snapshot.project, actorDelivery);
           const { startMs, endMs } = actorDelivery.range;
-          return { jobId: randomUUID(), outputPath: path.join(base.dir, base.name + '-' + actorDelivery.layerId.slice(0, 8) + '-' + startMs + '-' + endMs + '.webm'),
-            target: { format: 'webm' as const, scope, output: actorOutput(action.output, snapshot.project, actorDelivery) },
+          return { jobId: randomUUID(), outputPath: path.join(base.dir, base.name + '-' + actorDelivery.layerId.slice(0, 8) + '-' + startMs + '-' + endMs + '.' + format),
+            target: { format, scope, ...(format === 'gif' && { gifLoop: actorDelivery.gifLoop ?? true }),
+              output: actorOutput(format === 'gif' ? { ...action.output, quality: action.batch.gifQuality ?? 'standard' }
+                : action.output, snapshot.project, actorDelivery) },
             actorDelivery, cameraMode: 'static' as const };
-        });
+        }));
         const result = await queue.submitMany(root, snapshot, requests, undefined, action.dialogueSilence);
         const first = result.deliveries.find(row => row.ok);
         if (!first?.ok || result.deliveries.some(row => !row.ok)) throw new QueueCommandError('COPIES_INCOMPLETE');
@@ -178,6 +184,12 @@ export function registerExportPreparationIpcHandlers(
       return contract.response.parse({ ok: false, problem });
     }
   });
+  ipc.handle(exportPreparationInvoke.pinReview, (event, raw: unknown) => {
+    const contract = exportPreparationInvoke.pinReview;
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+    return contract.response.parse(dependencies.service.pinReview(contract.request.parse(raw)));
+  });
+
   ipc.handle(exportPreparationInvoke.probe, async (event, rawRequest: unknown) => {
     assertChannelTrustedSender(event, dependencies.getMainWindow(), exportPreparationInvoke.probe.channel);
     const request = exportPreparationInvoke.probe.request.parse(rawRequest);

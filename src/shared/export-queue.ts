@@ -31,7 +31,7 @@ export const QueueActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('series-urgency'), jobId: z.uuid(), batchId: z.uuid(), urgent: z.boolean() }),
   z.strictObject({ kind: z.literal('pause'), jobId: z.uuid().optional() }),
   z.strictObject({ kind: z.literal('resume'), jobId: z.uuid().optional() }),
-  z.strictObject({ kind: z.literal('retry'), jobId: z.uuid() }),
+  z.strictObject({ kind: z.literal('retry'), jobId: z.uuid(), acceptVisualChange: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal('cancel'), jobId: z.uuid() }),
   z.strictObject({ kind: z.literal('dismiss'), jobId: z.uuid() }),
   z.strictObject({ kind: z.literal('preferences'), resumeOnStartup: z.boolean() }),
@@ -39,6 +39,7 @@ export const QueueActionSchema = z.discriminatedUnion('kind', [
 export type QueueAction = z.infer<typeof QueueActionSchema>;
 
 export const QueueItemSchema = z.strictObject({
+  visualContract: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   jobId: z.uuid(), signature: z.string().regex(/^[a-f0-9]{64}$/u), snapshotId: z.uuid().optional(),
   projectId: z.uuid(), projectName: z.string(), revision: z.number().int().nonnegative(),
   capturedAt: z.string().datetime(), submittedAt: z.string().datetime().optional(), dirty: z.boolean(), outputPath: z.string(), format: z.string(),
@@ -94,7 +95,7 @@ export const QueueItemSchema = z.strictObject({
   }).optional(),
 });
 export type QueueItem = z.infer<typeof QueueItemSchema>;
-export const QueueReceiptSchema = QueueItemSchema.omit({ signature: true, sourceIdentity: true, work: true, deliveryRangeReview: true }).extend({ canReview: z.boolean().optional(), phase: z.string().optional() });
+export const QueueReceiptSchema = QueueItemSchema.omit({ visualContract: true, signature: true, sourceIdentity: true, work: true, deliveryRangeReview: true }).extend({ canReview: z.boolean().optional(), phase: z.string().optional() });
 export type QueueReceipt = z.infer<typeof QueueReceiptSchema>;
 export const QueuePageSchema = z.strictObject({
   paused: z.boolean(), resumeOnStartup: z.boolean(), storageError: z.boolean(),

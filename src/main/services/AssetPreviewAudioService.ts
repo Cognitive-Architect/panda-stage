@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
+import { statSync, type BigIntStats } from 'node:fs';
 import { mkdtemp, readFile, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DialogueSilenceIntervalsSchema, type DialogueSilenceIntervals } from '../../shared/dialogue-silence';
@@ -10,6 +10,7 @@ import {
   ASSET_PREVIEW_AUDIO_MAX_BYTES,
   AssetDialogueSilenceRequestSchema,
   type AssetDialogueSilenceRequest,
+  RetakeAudioRequestSchema,
   AssetPreviewAudioReadRequestSchema,
   type AssetPreviewAudioErrorResponse,
   type AssetPreviewAudioInfoResponse,
@@ -21,7 +22,7 @@ import { filesystemPermissionErrorCode } from './filesystem-permission-error';
 import { resolveProjectAssetPath } from './project-asset-path';
 
 import { MOUTH_POSE_SAMPLE_RATE, MouthPoseAnalysisRequestSchema, type MouthPoseAnalysisResponse } from '../../shared/mouth-pose-analysis-api';
-import { analyzeMouthPosePcm } from './analyze-mouth-pose-pcm';
+import { analyzeMouthPosePcm, completeVerifiedMp3Levels } from './analyze-mouth-pose-pcm';
 import { locateDialogueRecording } from '../../shared/dialogue-alignment';
 import { LocalDialogueRequestSchema, type LocalDialogueResponse } from '../../shared/local-dialogue-timing';
 import type { LocalDialogueRecognition } from './LocalDialogueRecognition';
@@ -37,7 +38,7 @@ export interface AssetPreviewAudioServiceOptions {
   /** Reuse only a successful hash check for the same immutable project/file identity. */
   enableValidatedHashIndex?: boolean;
   audioTiming?: Pick<FFmpegAdapter, 'analyzeAudioTiming'> &
-    Partial<Pick<FFmpegAdapter, 'decodeMouthPosePcm' | 'decodeMouthPosePcmFromWavBytes' | 'supportsInMemoryWav'>>;
+    Partial<Pick<FFmpegAdapter, 'decodeMouthPosePcm' | 'decodeMouthPosePcmFromWavBytes' | 'supportsInMemoryWav' | 'prepareDialogueAudioBatch'>>;
 }
 
 export interface AssetPreviewAudioHashIndexSnapshot {
@@ -344,6 +345,52 @@ export class AssetPreviewAudioService {
       joined.push([start, end]);
     }
     return joined;
+  }
+
+  /** Only accept registered project assets. Reuse the preview digest index and
+   * check the whole batch again after the slowest decode has completed. */
+  async prepareRetakeAudio(raw: unknown) {
+    const { projectRoot, recordings } = RetakeAudioRequestSchema.parse(raw);
+    if (!this.audioTiming?.prepareDialogueAudioBatch) return null;
+    const resolved = this.resolveTrackedProject(projectRoot, recordings[0]!.assetId);
+    if (!resolved.ok) return [];
+    const { project } = resolved;
+    const work = [];
+    for (const { assetId, sha256 } of recordings) {
+      const asset = project.assets.find(a => a.id === assetId);
+      if (asset?.kind !== 'audio' || asset.sha256 !== sha256 || !asset.durationMs ||
+          asset.durationMs > 120_000 || !['audio/wav', 'audio/mpeg'].includes(asset.mimeType)) continue;
+      try {
+        const sourcePath = await this.resolveAssetPath(projectRoot, asset.relativePath);
+        if (!sourcePath) continue;
+        const request = { projectRoot, assetId, sha256 };
+        const before = await stat(sourcePath, { bigint: true });
+        const version = this.fileFingerprint(before);
+        if (!version || !before.isFile() || before.size <= 0n || before.size > BigInt(ASSET_PREVIEW_AUDIO_MAX_BYTES)) continue;
+        const key = this.hashIndexKey(request, project, assetId, sourcePath);
+        if (this.validatedHashes.get(key) !== version && !(await this.readProjectAudio(project, request)).ok) continue;
+        const assertCurrent = () => {
+          if (this.fileFingerprint(statSync(sourcePath, { bigint: true })) !== version) throw Error('Recording changed.');
+        };
+        assertCurrent();
+        work.push({ id: assetId, sourcePath, sha256, expectedDurationMs: asset.durationMs, assertCurrent, mimeType: asset.mimeType });
+      } catch { /* A single unreadable source stays out of this rehearsal. */ }
+    }
+    if (!work.length) return [];
+    const batch = await this.audioTiming.prepareDialogueAudioBatch(work, AbortSignal.timeout(30_000));
+    // A missing tool or unwritable scratch directory still permits the verified Web Audio path.
+    if (batch.abortedReason) return null;
+    return work.flatMap(({ id, expectedDurationMs, assertCurrent, mimeType }) => {
+      try { assertCurrent(); } catch { return []; }
+      const entry = batch.results.get(id);
+      if (!entry || entry.durationMs > expectedDurationMs + 1 ||
+          (mimeType === 'audio/wav' && entry.durationMs + 1 < expectedDurationMs)) return [];
+      return [{
+        assetId: id, durationMs: Math.min(expectedDurationMs, Math.ceil(entry.durationMs)),
+        levels: mimeType === 'audio/mpeg'
+          ? completeVerifiedMp3Levels(entry.levels, entry.durationMs, expectedDurationMs) : entry.levels,
+      }];
+    });
   }
 
   async getInfo(rawRequest: unknown): Promise<AssetPreviewAudioInfoResponse> {

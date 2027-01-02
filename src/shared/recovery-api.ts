@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { ProjectDocumentSchema } from './project-api';
 import { ProjectSchema } from '../domain/models/project';
+import { RecoveryMetadataSchema } from './recovery-metadata';
 import { ArsenalNoteSchema } from '../domain/models/arsenalNote';
+import { DialogueSchema } from '../domain/models/dialogue';
 import { ShotSchema } from '../domain/models/shot';
 import { IsoDateTimeSchema } from '../domain/models/common';
 import { AnimationPropertySchema, AnimationTargetRefSchema } from '../domain/models/animationCore';
@@ -39,8 +41,9 @@ const RecoveryTimeSelectionSchema = z.discriminatedUnion('kind', [
 ]);
 // Optional editor return address: not a second Project or an executable task.
 export const RecoveryEditingContextSchema = z.strictObject({
-  shotId: z.uuid(),
+  shotId: z.uuid().nullable(),
   scopeKey: z.string().max(65536),
+  trialHistory: z.string().max(8 * 1024 * 1024).optional(),
   timeMs: z.number().finite().nonnegative(),
   selectedLayerIds: z.array(z.uuid()).max(1000),
   primaryLayerId: z.uuid().nullable(),
@@ -80,6 +83,8 @@ export const RecoveryCandidateHeaderSchema = z
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
     staleAgainstFormal: z.boolean().optional(),
+    skippedUnreadable: z.int().positive().optional(),
+    damagedOpenToken: z.uuid().optional(),
     artifactBytes: z.number().int().nonnegative().optional(),
     protectedVersion: z.boolean().optional(),
     snapshotSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
@@ -109,6 +114,20 @@ export const AutosaveTrackRequestSchema = z
   })
   .strict();
 
+export const OpenedTrackRequestSchema = z.strictObject({
+  projectRoot: FileSystemPathSchema, projectId: z.uuid(), openToken: z.uuid(),
+  openInstanceId: z.int().positive(), cancel: z.literal(true).optional(),
+  resume: z.strictObject({ project: ProjectSchema, revision: RevisionSchema, dirty: z.literal(true) }).optional(),
+});
+export type OpenedTrackRequest = z.infer<typeof OpenedTrackRequestSchema>;
+export const TrackRequestSchema = z.union([OpenedTrackRequestSchema, AutosaveTrackRequestSchema,
+  z.strictObject({ reconnect: z.literal(true), acceptedToken: z.uuid().optional() })]);
+const ReconnectedSessionSchema = z.strictObject({
+  projectRoot: FileSystemPathSchema, project: ProjectSchema, saved: ProjectSchema,
+  openInstanceId: z.int().positive(), revision: RevisionSchema, savedRevision: RevisionSchema,
+  dirty: z.boolean(), updateToken: z.uuid(), history: z.string().max(8 * 1024 * 1024).optional(),
+});
+export type ReconnectedSession = z.infer<typeof ReconnectedSessionSchema>;
 export const AutosaveUpdateRequestSchema = AutosaveTrackRequestSchema;
 export const AUTOSAVE_MAX_SHOT_REPLACEMENTS = 32;
 export const AutosaveShotUpdateRequestSchema = z.strictObject({
@@ -123,7 +142,13 @@ export const AutosaveShotUpdateRequestSchema = z.strictObject({
   dirty: z.boolean(),
   updatedAt: IsoDateTimeSchema,
   editingContext: RecoveryEditingContextSchema.optional(),
+  historyStep: z.strictObject({ automated: z.boolean().optional(), action: z.enum(['edit', 'undo', 'redo']), label: z.string().max(1024) }).optional(),
+  metadata: RecoveryMetadataSchema.optional(),
   replacements: z.array(z.union([z.strictObject({
+    index: z.number().int().nonnegative(),
+    shotId: z.uuid(),
+    dialogues: z.array(DialogueSchema),
+  }), z.strictObject({
     index: z.number().int().nonnegative(),
     shotId: z.uuid(),
     offsets: z.array(z.number().finite()).min(1).max(4096),
@@ -182,6 +207,15 @@ export const RecoveryProtectedCopyResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema, outcomeUnknown: z.literal(true).optional() }),
 ]);
 
+export const TrackResponseSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true), reconnected: ReconnectedSessionSchema.optional(), opened: z.strictObject({
+    openInstanceId: z.int().positive(), updateToken: z.uuid(), candidate: RecoveryCandidateSchema.nullable(),
+    unreadableOnly: z.int().positive().optional(),
+  }).optional() }),
+  z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema }),
+]);
+export type TrackResponse = z.infer<typeof TrackResponseSchema>;
+
 export const RecoveryAcknowledgeResponseSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true) }).strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
@@ -197,6 +231,7 @@ export const RecoveryDetectResponseSchema = z.discriminatedUnion('ok', [
     .object({
       ok: z.literal(true),
       candidate: RecoveryCandidateSchema.nullable(),
+      unreadableOnly: z.int().positive().optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),

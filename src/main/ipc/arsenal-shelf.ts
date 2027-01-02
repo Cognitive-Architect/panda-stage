@@ -18,7 +18,7 @@ import { createAgentAccess } from './arsenal-access';
 import { transferShelf } from './arsenal-shelf-transfer';
 import { taxonomyMappings, changeTaxonomy, taxonomyExpansions } from './arsenal-taxonomy';
 import type { ArsenalProjectVerifier, ArsenalRelatedUseProof } from './arsenal-related-use';
-import { runActorWork } from './arsenal-actor-work';
+import { actorFolderBindings, runActorWork } from './arsenal-actor-work';
 import { recordActorTrial, runActorTrials } from './arsenal-actor-trials';
 import { materialDetached, runMaterialLinks } from './arsenal-material-links';
 export { actorKey, ShelfNotice };
@@ -740,7 +740,9 @@ export function createArsenalShelf(userData: string, thumbnail = reduce,
       if (database() !== db) throw new ShelfNotice('资料库已变化，请重新预览。');
     });
   };
-  return { ...access, bundle, openDatabase: (expectedOwner?: string, additionalRoots: string[] = []): StoreProof => { const db = database(expectedOwner); return { owner: storeOwner(db), permissions: permissionRecords(db, additionalRoots) }; }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
+  return { ...access, bundle,
+    actorBindings: (scope: Parameters<typeof actorFolderBindings>[2]) => actorFolderBindings(database, verifyProject, scope),
+    openDatabase: (expectedOwner?: string, additionalRoots: string[] = []): StoreProof => { const db = database(expectedOwner); return { owner: storeOwner(db), permissions: permissionRecords(db, additionalRoots) }; }, run, actors, sourceEvidence, transfer, retainedInspection, currentRetainedInspection, readRetainedCover, mayPreview, setAgentPreview, mayPreviewPath,
     recordActorTrial: (directory: string, selection: Parameters<typeof recordActorTrial>[2], evidence: Parameters<typeof recordActorTrial>[3], signal: AbortSignal) =>
       recordActorTrial(database(), directory, selection, evidence, signal),
     materialDetached: async (directory: string, source: Parameters<typeof materialDetached>[2], companion: Parameters<typeof materialDetached>[3]) =>

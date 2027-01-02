@@ -17,6 +17,8 @@ export type ProductionCacheCategory =
   | 'audio-pcm'
   | 'tts-audio'
   | 'assembled-actor'
+  | 'image-proof'
+  | 'structure-proof'
   | 'fla-raster';
 
 export interface ProductionCacheDescriptor {
@@ -109,6 +111,8 @@ const CATEGORY_EVICTION_WEIGHT: Record<ProductionCacheCategory, number> = {
   'video-segment': 4,
   'tts-audio': 3,
   'audio-pcm': 2,
+  'image-proof': 1,
+  'structure-proof': 1,
   'fla-raster': 1,
 };
 
@@ -155,6 +159,7 @@ export class ProductionCacheManager {
   private entries = new Map<string, ProductionCacheRecord>();
   private loaded = false;
   private openPromise: Promise<void> | null = null;
+  private readonly activeSegments = new Set<Set<string>>();
   private mutationQueue: Promise<void> = Promise.resolve();
   private evictedCount = 0;
   private evictedBytes = 0;
@@ -371,10 +376,66 @@ export class ProductionCacheManager {
     });
   }
 
+  /** Keep only keys while a direct export streams payloads to disk. The
+   * serialized commit snapshots the live index, never a task-local copy. */
+  beginSegmentTask() {
+    const keys = new Set<string>();
+    this.activeSegments.add(keys);
+    let dirty = false;
+    const changed = () => { dirty = true; };
+    const checkpoint = async () => {
+      const count = this.entries.size;
+      await this.enforceBudget();
+      if (!dirty && count === this.entries.size) return;
+      await this.persistIndex().catch(() => this.persistIndex());
+      dirty = false;
+    };
+    return {
+      // Only a sealed job receipt may nominate an exact object lost between
+      // rename and the batched index checkpoint. Never enumerate orphan files.
+      recover: (descriptor: ProductionCacheDescriptor, expected: string) => this.serializeMutation(async () => {
+        await this.open();
+        if (this.entries.has(descriptor.key) || descriptor.category !== 'video-segment' ||
+            descriptor.projectId !== descriptor.authorizationScope || descriptor.allowCrossEpisodeReuse !== false ||
+            !/^[0-9a-f]{64}$/.test(expected)) return false;
+        const relativePath = objectPath(descriptor);
+        if (!relativePath) return false;
+        const file = this.resolveSafeObjectPath(relativePath);
+        if (!file || !await cacheDirectory(this.rootDir, path.dirname(file))) return false;
+        const info = await lstat(file).catch(() => undefined);
+        if (!info?.isFile() || info.nlink !== 1 || !info.size || info.size > 128 * 1024 ** 2 ||
+            this.getMetrics().totalBytes + info.size > this.maxBytes) return false;
+        const bytes = await readFile(file);
+        if (bytes.length !== info.size || sha256Hex(bytes) !== expected) return false;
+        keys.add(descriptor.key);
+        this.entries.set(descriptor.key, { ...descriptor, relativePath, contentSha256: expected, sizeBytes: info.size,
+          createdAtMs: info.mtimeMs, lastAccessedAtMs: Date.now(), hitCount: 0 });
+        changed();
+        return true;
+      }),
+      get: async (query: Parameters<ProductionCacheManager['get']>[0]) => {
+        await this.serializeMutation(async () => { keys.add(query.key); });
+        return this.get(query, changed);
+      },
+      putMany: (items: Parameters<ProductionCacheManager['putMany']>[0]) => {
+        for (const item of items) keys.add(item.descriptor.key);
+        return this.writeMany(items, changed);
+      },
+      checkpoint: () => this.serializeMutation(checkpoint),
+      finish: () => this.serializeMutation(async () => {
+        if (this.activeSegments.delete(keys)) await checkpoint();
+      }),
+    };
+  }
+
   /** Write a batch of cache entries and persist the index once (#2722). */
   async putMany(
     items: ReadonlyArray<{ readonly descriptor: ProductionCacheDescriptor; readonly payload: Uint8Array }>,
   ): Promise<ProductionCacheRecord[]> {
+    return this.writeMany(items);
+  }
+
+  private async writeMany(items: Parameters<ProductionCacheManager['putMany']>[0], defer?: () => void) {
     if (items.length === 0) return [];
     return this.serializeMutation(async () => {
       await this.open();
@@ -387,7 +448,8 @@ export class ProductionCacheManager {
         }
         return records;
       } finally {
-        if (dirty) await this.persistIndex();
+        if (dirty && defer) defer();
+        else if (dirty) await this.persistIndex();
       }
     });
   }
@@ -406,7 +468,7 @@ export class ProductionCacheManager {
     readonly deliverySpecHash: string;
     readonly dependencyHash: string;
     readonly pipelineVersion: string;
-  }): Promise<ProductionCacheLookupResult> {
+  }, deferPromotion?: () => void): Promise<ProductionCacheLookupResult> {
     await this.open();
     const record = this.entries.get(query.key);
     if (!record) {
@@ -468,7 +530,8 @@ export class ProductionCacheManager {
         hitCount: current.hitCount + 1,
       };
       this.entries.set(query.key, updated);
-      if (promote) await this.serializeMutation(() => this.persistIndex()).catch(() => undefined);
+      if (promote && deferPromotion) deferPromotion();
+      else if (promote) await this.serializeMutation(() => this.persistIndex()).catch(() => undefined);
       this.hits += 1;
       const crossEpisode = record.projectId !== query.projectId;
       if (crossEpisode) this.crossEpisodeHits += 1;
@@ -506,8 +569,9 @@ export class ProductionCacheManager {
     const now = Date.now();
     // Weighted LRU + category value + recompute-cost eviction (#2722 Q18):
     // Disposable short previews always evict before high-value formal production outputs.
+    const active = [...this.activeSegments];
     const candidates = [...this.entries.values()]
-      .filter((rec) => rec.key !== protectedKey && (!previewOnly || rec.isPreview))
+      .filter((rec) => !active.some(keys => keys.has(rec.key)) && rec.key !== protectedKey && (!previewOnly || rec.isPreview))
       .sort((a, b) => {
         if (Boolean(a.isPreview) !== Boolean(b.isPreview)) {
           return a.isPreview ? -1 : 1;
@@ -524,6 +588,7 @@ export class ProductionCacheManager {
     if (previewOnly && total - candidates.reduce((sum, rec) => sum + rec.sizeBytes, 0) > this.maxBytes) return false;
     for (const victim of candidates) {
       if (total <= this.maxBytes) break;
+      if ([...this.activeSegments].some(keys => keys.has(victim.key))) continue;
       try { this.evictedBytes += await this.removeObject(victim); } catch { continue; }
       total -= victim.sizeBytes;
       this.evictedCount += 1;

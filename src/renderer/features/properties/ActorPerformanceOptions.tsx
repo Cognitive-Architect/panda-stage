@@ -3,7 +3,7 @@ import type { Layer, Project, Shot } from '../../../domain';
 import { planActorCalibration, type ActorCalibrationInput } from '../../../domain/services/ActorCalibrationService';
 import { inspectActorPerformance } from '../../../domain/services/ActorPerformanceService';
 import { useActionWorkbench } from '../actions/actionWorkbench';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -20,7 +20,7 @@ export function ActorPerformanceOptions({ snapshot, shot, layer, suspended, onPr
   const [pose, setPose] = useState('');
   const [calibration, setCalibration] = useState<{ snapshot: EditorProjectSnapshot; timeMs: number; plan: ReturnType<typeof planActorCalibration> }>();
   const [side, setSide] = useState<'L' | 'R'>('L');
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const workbench = useActionWorkbench();
   const instance = editorProjectStore.getProjectInstanceId();
   const fit = open ? inspectActorPerformance(snapshot.project, shot, layer, { timeMs: currentTimeMs, includeRehearsalPlan: true }) : undefined;

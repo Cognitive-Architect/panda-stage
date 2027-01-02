@@ -67,18 +67,30 @@ function Controls({ context: { projectRoot, projectId, openInstanceId, revision 
       void control({ operation: 'cache', action: { kind: 'inspect' } });
     }
   }, [idle, control, pending, confirm]);
+  const active = idle && idle.phase !== 'inactive' && idle.phase !== 'cancelled';
+  const working = Boolean(active && ['preparing', 'rendering', 'waiting', 'paused'].includes(idle.phase));
   useEffect(() => {
-    if (pending || !idle || confirm) return;
+    if (pending || confirm || !working) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) void control({ operation: 'idle', action: { kind: 'status' } }, true);
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [control, idle, pending, confirm]);
+  }, [control, working, pending, confirm]);
+  useEffect(() => {
+    if (pending || confirm) return;
+    const syncOnFocus = () => {
+      if (!document.hidden) void control({ operation: 'idle', action: { kind: 'status' } }, true);
+    };
+    window.addEventListener('focus', syncOnFocus);
+    document.addEventListener('visibilitychange', syncOnFocus);
+    return () => {
+      window.removeEventListener('focus', syncOnFocus);
+      document.removeEventListener('visibilitychange', syncOnFocus);
+    };
+  }, [control, pending, confirm]);
 
   const run = (action: IdleRenderAction) => void control({ operation: 'idle', action });
   const manage = (action: ExportCacheAction) => void control({ operation: 'cache', action });
-  const active = idle && idle.phase !== 'inactive' && idle.phase !== 'cancelled';
-  const working = active && ['preparing', 'rendering', 'waiting', 'paused'].includes(idle.phase);
   const paused = idle?.phase === 'paused';
   const scope = (idle?.preparingScope ?? idle?.scope)?.kind;
   const setting = cache?.policy.profile;

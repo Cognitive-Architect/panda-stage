@@ -1,12 +1,15 @@
-import { OwnedDirectoryChangedError, type OwnedTreeLedger } from './owned-directory';
+import { tryParseImageAppend } from '../../domain/models/project';
+import { OwnedDirectoryChangedError, OwnedTreeLedger, pinOwnedDirectory } from './owned-directory';
 import { summarizeArsenalNoteTransfer } from '../../domain/services/ArsenalNotes';
 import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
+import { readFileSync, lstatSync, realpathSync } from 'node:fs';
+import { selectedSourceVersion } from './selected-source-version';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
-import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableDelivery, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import { areJsonValuesEqual } from '../../shared/json-value-equality';
@@ -29,6 +32,7 @@ import {
   type PortableCreativeKnowledge,
   projectNameIssue,
   type ProjectCreateMetadata,
+  ProjectDocumentSchema,
   type ProjectDocument,
   type SavedPerformanceIssue,
   type ProjectErrorCode,
@@ -48,6 +52,8 @@ import { resolveProjectAssetPath } from './project-asset-path';
 import type { RecoveryProtectedCopyRequest } from '../../shared/recovery-api';
 import type { DesktopProjectHandoffWorkbenchRequest } from '../../shared/desktop-automation-api';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { recordUpgradeReceipt } from './project-structure-cleanup';
+import { encodeProjectFile, hasStructureFiles, hydrateProjectFile } from './project-structure-files';
 import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 import { claimLocalProfileLease } from './local-profile-lease';
 import type { EditorSaveOwner } from './AutosaveService';
@@ -84,11 +90,18 @@ function portableCreativeKnowledge(sealed: Project, current: Project): PortableC
   };
 }
 
+const OpenedHeader = ProjectDocumentSchema.omit({ project: true });
+
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
-type SaveBase = { project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
+type SavedFile = { serialized: string; journal?: string };
+type SaveBase = { disk?: SavedFile; lane?: SaveLane; project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
 
 export interface ProjectServiceOptions {
+  /** Production routes pre-migration trials to application-owned recovery. */
+  onTrialOpen?: (root: string, sourceVersion?: string) => void;
+  /** Select the new disk layout only for newly created projects. */
+  structureFiles?: boolean;
   fileSystem?: ProjectFileSystemService;
   castNewSeriesEpisode?: (document: ProjectDocument, template: Project, recognizedDefault: boolean) => Promise<ProjectDocument>;
   now?: () => Date;
@@ -110,6 +123,9 @@ export interface ProjectServiceOptions {
     projectRoot: string,
   ) => ProjectRevisionSnapshot | null;
   borrowTrackedProjectForSave?: (request: ProjectTrackedSaveRequest) => Project | null;
+  getTrackedUpdateToken?: (
+    request: Pick<ProjectTrackedSaveRequest, 'projectRoot' | 'projectId' | 'openInstanceId' | 'revision'>,
+  ) => string | undefined;
   borrowSaveOwner?: (projectRoot: string) => EditorSaveOwner | null;
   canRestorePortableDependency?: () => boolean;
 }
@@ -120,6 +136,28 @@ export interface ProjectRevisionSnapshot {
   project: Project;
   revision: number;
   openInstanceId?: number | null;
+}
+
+export type ProjectTrackedSaveDocument = ProjectDocument & {
+  fileVersion?: string;
+  nextUpdateToken?: string;
+};
+
+interface AcceptedSave {
+  proof: ProjectTrackedSaveRequest;
+  project: Project;
+  owner?: EditorSaveOwner | null;
+  epoch?: number;
+}
+
+interface SaveLane {
+  installedBytes?: string;
+  active: AcceptedSave;
+  pending?: {
+    save: AcceptedSave;
+    resolve: (document: ProjectTrackedSaveDocument) => void;
+    reject: (error: unknown) => void;
+  };
 }
 
 export interface ProjectTransaction {
@@ -169,12 +207,19 @@ export class ProjectService {
     | null;
 
   private readonly borrowTrackedProjectForSave: ProjectServiceOptions['borrowTrackedProjectForSave'];
+  private readonly getTrackedUpdateToken: ProjectServiceOptions['getTrackedUpdateToken'];
   private readonly borrowSaveOwner: ProjectServiceOptions['borrowSaveOwner'];
   private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
+  private readonly structureFiles: boolean;
+  private readonly onTrialOpen?: ProjectServiceOptions['onTrialOpen'];
+  private readonly trialSources = new WeakSet<Project>();
+  private readonly separated = new WeakSet<Project>();
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
-  private lastTrackedWrite?: { root: string; version: string; project: WeakRef<Project> };
+  private lastTrackedWrite?: { disk: SavedFile; root: string; version: string; project: Project; openToken?: string };
 
   constructor(options: ProjectServiceOptions = {}) {
+    this.structureFiles = options.structureFiles ?? false;
+    this.onTrialOpen = options.onTrialOpen;
     this.fileSystem = options.fileSystem ?? new ProjectFileSystemService();
     this.now = options.now ?? (() => new Date());
     this.createId = options.createId ?? randomUUID;
@@ -188,8 +233,16 @@ export class ProjectService {
     this.getCurrentProjectSnapshot =
       options.getCurrentProjectSnapshot ?? null;
     this.borrowTrackedProjectForSave = options.borrowTrackedProjectForSave;
+    this.getTrackedUpdateToken = options.getTrackedUpdateToken;
     this.borrowSaveOwner = options.borrowSaveOwner;
     this.canRestorePortableDependency = options.canRestorePortableDependency;
+  }
+
+  /** Background series writes share the same on-disk format policy, not editor
+   * callbacks or recovery registrations. Recheck the file under the writer lock. */
+  seriesWriter(coordinator: ProjectOperationCoordinator = this.coordinator, onProjectSaved?: ProjectServiceOptions['onProjectSaved']) {
+    return new ProjectService({ coordinator, onProjectSaved, structureFiles: this.structureFiles,
+      onTrialOpen: this.onTrialOpen ? () => undefined : undefined });
   }
 
   async create(
@@ -254,23 +307,40 @@ export class ProjectService {
    * @param templateRoot - Optional source template directory.
    * @returns The freshly created project document.
    */
-  async publishEpisode(parent: string, project: Project, staging: string, receipt: string, commitGuard: () => void = () => {}, onOwnedDirectory?: (check: () => void) => void,
-    publication?: EpisodePublicationEvidence): Promise<ProjectDocument> {
+  async publishEpisode(parent: string, project: Project, staging: string, receipt: string | ((project: Project) => string), commitGuard: () => void = () => {}, onOwnedDirectory?: (check: () => void) => void,
+    publication?: EpisodePublicationEvidence, verifyInputs?: () => void): Promise<ProjectDocument> {
     const root = this.resolveNewProjectRoot(parent, project.name);
+    // A draft lives in a user-visible directory too. Only remove the
+    // leaves this publication created and can still account for.
+    const ledger = publication?.ledger ?? new OwnedTreeLedger(root);
+    // Private stage reads keep their own descriptor and digest checks. Recheck
+    // the retained actor/shot set per asset and at publication, not for every
+    // chunk of an unrelated file. Access is still checked on every I/O.
+    const evidence = publication ?? { ledger, beforeAsset: verifyInputs, expected: new Map(project.assets.flatMap(asset =>
+      asset.sha256 ? [[asset.relativePath, asset.sha256] as const] : [])) };
     return this.writeNewProject(root, () => ProjectSchema.parse(project), staging,
-      { requireAllAssets: true, commitGuard: publication ? () => { commitGuard(); publication.ledger.assertFinalizedFiles(); } : commitGuard,
-        writeGuard: commitGuard, onOwnedDirectory, ledger: publication?.ledger, publication,
-        verifyCopy: async () => {
+      { requireAllAssets: true, commitGuard: () => { commitGuard(); verifyInputs?.(); ledger.assertFinalizedFiles(); },
+        writeGuard: commitGuard, onOwnedDirectory, ledger, publication: evidence,
+        verifyCopy: async normalized => {
+          verifyInputs?.();
+          const payload = typeof receipt === 'string' ? receipt : receipt(normalized);
           const receiptPath = path.join(root, 'episode-receipt.json');
-          if (!publication) { await writeFile(receiptPath, receipt, { flag: 'wx' }); return; }
           commitGuard();
           const handle = await open(receiptPath, 'wx', 0o600);
           try {
-            publication.ledger.trackFile(receiptPath, await handle.stat({ bigint: true }));
-            commitGuard(); await handle.writeFile(receipt, 'utf8'); await handle.sync();
+            ledger.trackFile(receiptPath, await handle.stat({ bigint: true }));
+            commitGuard(); await handle.writeFile(payload, 'utf8'); await handle.sync();
+          } catch (error) {
+            // Interrupted bytes might include a different writer's changes.
+            ledger.forgetFile(receiptPath);
+            throw error;
           } finally { await handle.close(); }
-          publication.ledger.finalizeDocument(receiptPath, receipt);
-        } });
+          ledger.finalizeDocument(receiptPath, payload);
+        } }).catch(error => {
+          if (!publication && error instanceof OwnedDirectoryChangedError)
+            throw new OwnedDirectoryChangedError(project.name + '.pandastage：' + error.message);
+          throw error;
+        });
   }
 
   async createAt(
@@ -300,7 +370,7 @@ export class ProjectService {
     return this.coordinator.runExclusive(source, async () => {
       let template: Project;
       try {
-        template = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+        template = migrateProject(await hydrateProjectFile(source, JSON.parse(await this.fileSystem.readProjectFile(source))));
       } catch (error) {
         throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
       }
@@ -350,11 +420,12 @@ export class ProjectService {
     });
   }
 
-  async readSeriesTemplate(rawTemplateRoot: string): Promise<Project> {
+  async readSeriesTemplate(rawTemplateRoot: string, pinnedBytes?: Buffer): Promise<Project> {
     const source = this.pathService.resolve(rawTemplateRoot);
     if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION))
       throw new ProjectServiceError('INVALID_TEMPLATE', source, '请指定已有 Panda Stage 系列模板。');
-    const project = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+    const serialized = pinnedBytes ? pinnedBytes.toString('utf8') : await this.fileSystem.readProjectFile(source);
+    const project = migrateProject(await hydrateProjectFile(source, JSON.parse(serialized)));
     if (project.seriesTemplate?.kind !== 'template') throw new ProjectServiceError('INVALID_TEMPLATE', source, '此目录不是版本化系列模板。');
     return project;
   }
@@ -376,7 +447,7 @@ export class ProjectService {
     return this.coordinator.runExclusive(source, async () => {
       let template: Project;
       try {
-        template = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+        template = migrateProject(await hydrateProjectFile(source, JSON.parse(await this.fileSystem.readProjectFile(source))));
       } catch (error) {
         throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
       }
@@ -421,6 +492,130 @@ export class ProjectService {
     this.assertAuthoritativeSaveSnapshot(source, parsed, request.revision, request.openInstanceId);
   }
 
+  /** Upgrade keeps the logical identity. The exclusive reservation stays unopenable
+   * until the native atomic project.json install; never rename over someone else's directory. */
+  async upgradeProject(request: {
+    projectRoot: string; project: Project; upgradeSourceVersion: string;
+    parentDirectory?: string; projectName?: string;
+    editor?: { openInstanceId: number; revision: number };
+  }, assertActive: () => void = () => {}): Promise<{ document: ProjectDocument; reused: boolean }> {
+    const root = this.resolveProjectRoot(request.projectRoot);
+    const source = this.resolveProjectRoot(await realpath(root));
+    const parent = request.parentDirectory ? await realpath(request.parentDirectory) : path.dirname(source);
+    const destination = this.resolveNewProjectRoot(parent, request.projectName ??
+      path.basename(source, path.extname(source)) + '-新版');
+    const relative = path.relative(source, destination);
+    if (!relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep)))
+      throw new ProjectServiceError('INVALID_PROJECT_ROOT', destination, '新版不能放入原稿目录。');
+    const checkParent = pinOwnedDirectory(parent);
+    const checkSource = pinOwnedDirectory(source);
+    return this.coordinator.runExclusive(source, async () => {
+      const version = await this.fileSystem.projectFileVersion(source);
+      const validate = () => {
+        assertActive(); checkParent(); checkSource();
+        if (!version || !this.fileSystem.matchesProjectVersion(source, version) ||
+            !this.fileSystem.matchesProjectVersion(root, version)) throw this.diskChanged(source);
+      };
+      const original = await this.openReadOnly(source, undefined, true);
+      validate();
+      const project = ProjectSchema.parse(request.project);
+      if (original.project.id !== project.id || original.upgradeSourceVersion !== request.upgradeSourceVersion)
+        throw this.diskChanged(source);
+      const guard = () => {
+        validate();
+        if (request.editor) this.assertOpenInstance(root, { ...request.editor, projectId: project.id, project });
+        else if (this.getCurrentProjectSnapshot?.(root) || this.getCurrentProjectSnapshot?.(source) ||
+                 !areJsonValuesEqual(original.project, project)) throw this.diskChanged(source);
+      };
+      guard();
+      // A missing legacy file must remain relinkable on the new side. Only
+      // confirmed absences already in the original catalog qualify, never a
+      // corrupt file, denied read, or a dependency lost during publication.
+      const missing = new Set<string>();
+      if (request.editor) for (const asset of original.project.assets) {
+        try {
+          if (!await resolveProjectAssetPath(source, asset.relativePath,
+            { preservePermissionErrors: true, preserveMissingErrors: true })) throw this.diskChanged(source);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          missing.add(asset.relativePath);
+        }
+      }
+      const receipt = path.join(destination, '.upgrade-source');
+      const proof = createHash('sha256').update(JSON.stringify([source, destination,
+        project.id, request.upgradeSourceVersion, project, [...missing]])).digest('hex');
+      const existing = await lstat(destination).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (existing) {
+        const checkExisting = pinOwnedDirectory(destination);
+        const witness = await lstat(receipt);
+        if (!witness.isFile() || witness.size !== proof.length) throw this.diskChanged(destination);
+        const handle = await open(receipt, 'r');
+        try {
+          const actual = await handle.stat();
+          if (actual.ino !== witness.ino || actual.dev !== witness.dev || await handle.readFile('utf8') !== proof)
+            throw this.diskChanged(destination);
+        } finally { await handle.close(); }
+        const targetVersion = await this.fileSystem.projectFileVersion(destination);
+        const document = await this.openReadOnly(destination, undefined, true);
+        const hasher = new HashService();
+        const checked = new Map<string, string>();
+        for (const asset of [...original.project.assets, ...project.assets]) {
+          let actual = checked.get(asset.relativePath);
+          if (!actual) {
+            const location = await resolveProjectAssetPath(destination, asset.relativePath, {
+              preservePermissionErrors: true, preserveMissingErrors: true,
+            }).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT' || !missing.has(asset.relativePath)) throw error;
+              return undefined;
+            });
+            if (location === undefined) continue;
+            if (!location) throw this.diskChanged(destination);
+            actual = (await hasher.hashFile(location)).hex;
+            checked.set(asset.relativePath, actual);
+          }
+          const originalFile = !asset.sha256 && await resolveProjectAssetPath(source, asset.relativePath);
+          const expected = asset.sha256 ?? (originalFile && (await hasher.hashFile(originalFile)).hex);
+          if (expected !== actual) throw this.diskChanged(destination);
+        }
+        checkExisting(); guard();
+        if (!targetVersion || !this.fileSystem.matchesProjectVersion(destination, targetVersion) ||
+            document.upgradeSourceVersion || !areJsonValuesEqual(document.project, project)) throw this.diskChanged(destination);
+        return { document, reused: true };
+      }
+      const ledger = new OwnedTreeLedger(destination);
+      const expected = new Map<string, string>();
+      const dependencies = [...original.project.assets, ...project.assets];
+      for (const asset of dependencies) if (asset.sha256) {
+        if (expected.has(asset.relativePath) && expected.get(asset.relativePath) !== asset.sha256)
+          throw this.diskChanged(source);
+        expected.set(asset.relativePath, asset.sha256);
+      }
+      let assertTarget: (() => void) | undefined;
+      const document = await this.writeNewProject(destination, () => project, source, {
+        structureFiles: true, requireAllAssets: true, commitGuard: guard, writeGuard: validate,
+        allowMissingAsset: relative => missing.has(relative),
+        ledger, publication: { ledger, expected }, extraPaths: original.project.assets.map(asset => asset.relativePath),
+        onOwnedDirectory: check => { assertTarget = check; },
+        verifyCopy: async () => {
+          validate(); assertTarget!();
+          const handle = await open(receipt, 'wx', 0o600);
+          try {
+            ledger.trackFile(receipt, await handle.stat({ bigint: true }));
+            await handle.writeFile(proof); await handle.sync();
+          } finally { await handle.close(); }
+          ledger.finalizeDocument(receipt, proof);
+          await recordUpgradeReceipt(receipt, project.id, proof, assertTarget!);
+        },
+      }).catch(error => {
+        if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof Error) throw error.cause;
+        throw error;
+      });
+      return { document, reused: false };
+    });
+  }
+
   async saveAsCopy(request: {
     projectRoot: string;
     parentDirectory: string;
@@ -428,6 +623,7 @@ export class ProjectService {
     project: Project;
     revision: number;
     openInstanceId: number;
+    protectMedia?: true;
     handoffNoteIds?: readonly string[];
   }, assertOpenInstance: () => void, verifyCopiedAssets?: (root: string, project: Project) => Promise<void>,
   allowMissingAsset?: (relativePath: string) => boolean): Promise<ProjectDocument> {
@@ -463,8 +659,22 @@ export class ProjectService {
             throw Error('所选交接场记已变化，请重新核对。');
           scopedProject = { ...project, arsenalNotes: notes.length ? notes : undefined };
         }
+        if (request.protectMedia && scopedProject.assets.some(asset => !asset.sha256)) {
+          // Only a live conflict copy can acquire evidence for legacy media.
+          // Historical recovery must keep requiring the original recorded digest.
+          const hasher = new HashService();
+          const assets = [];
+          for (const asset of scopedProject.assets) {
+            if (asset.sha256) assets.push(asset);
+            else {
+              const file = await this.protectedMediaPath(realSource, asset.relativePath);
+              assets.push({ ...asset, sha256: (await hasher.hashFile(file)).hex });
+            }
+          }
+          scopedProject = { ...scopedProject, assets };
+        }
         return await this.writeNewProject(destination, () => this.createCopySnapshot(scopedProject, request.projectName),
-          source, { requireAllAssets: true, commitGuard: check, allowMissingAsset,
+          source, { structureFiles: true, requireAllAssets: true, commitGuard: check, allowMissingAsset,
             ...(verifyCopiedAssets && { verifyCopy: (snapshot: Project) => verifyCopiedAssets(destination, snapshot) }) });
       } catch (error) {
         if (error instanceof AtomicWriteCommitRejectedError && error.cause instanceof ProjectServiceError) {
@@ -475,6 +685,45 @@ export class ProjectService {
     });
   }
 
+  private async protectedMediaPath(canonical: string, relative: string) {
+    const file = relative.includes(':') ? null : await resolveProjectAssetPath(canonical, relative);
+    const relation = file && path.relative(canonical, file);
+    if (!file || !relation || path.isAbsolute(relation) || !relation.startsWith('assets' + path.sep))
+      throw new HistoricalAssetError('missing', relative);
+    return file;
+  }
+
+  private async verifyProtectedAssets(root: string, project: Project) {
+    const hasher = new HashService();
+    const canonical = await realpath(root);
+    const pins = new Map<string, string>();
+    for (const asset of project.assets) {
+      if (!asset.sha256) throw new HistoricalAssetError('unverified', asset.relativePath);
+      const file = await this.protectedMediaPath(canonical, asset.relativePath);
+      const version = selectedSourceVersion(await lstat(file, { bigint: true }));
+      if ((await hasher.hashFile(file)).hex !== asset.sha256)
+        throw new HistoricalAssetError('changed', asset.relativePath);
+      pins.set(file, version);
+    }
+    return () => {
+      for (const [file, version] of pins) {
+        if (!this.pathService.same(realpathSync(file), file) ||
+            selectedSourceVersion(lstatSync(file, { bigint: true })) !== version) throw this.diskChanged(root);
+      }
+    };
+  }
+
+  async openProtectedCopy(root: string, expectedId: string) {
+    return this.withSavedSnapshot(root, async document => {
+      if (document.project.id !== expectedId) return document; // Caller reports the identity mismatch.
+      const check = await this.verifyProtectedAssets(document.projectRoot, document.project);
+      const current = await this.openReadOnly(document.projectRoot);
+      if (!areJsonValuesEqual(document.project, current.project)) throw this.diskChanged(root);
+      check();
+      return current;
+    });
+  }
+
   /** Explicit frozen recovery authority, never the live editor save-copy or restore path. */
   async copyProtectedRecovery(request: RecoveryProtectedCopyRequest,
     loadHistorical: (formal: Project) => Promise<Project>): Promise<ProjectDocument> {
@@ -482,21 +731,6 @@ export class ProjectService {
     const destination = this.resolveNewProjectRoot(parent, request.projectName);
     const digest = (value: unknown) => createHash('sha256').update(stableReceiptJson(value)).digest('hex');
     const requestSha256 = digest({ ...request, action: undefined, destination });
-    const verifyAssets = async (root: string, project: Project) => {
-      const hasher = new HashService();
-      const canonical = await realpath(root);
-      for (const asset of project.assets) {
-        if (!asset.sha256) throw new HistoricalAssetError('unverified', asset.relativePath);
-        const file = asset.relativePath.includes(':') ? null : await resolveProjectAssetPath(root, asset.relativePath);
-        const relation = file && path.relative(canonical, file);
-        if (!file || !relation || path.isAbsolute(relation) || !relation.startsWith('assets' + path.sep)) {
-          throw new HistoricalAssetError('missing', asset.relativePath);
-        }
-        if ((await hasher.hashFile(file)).hex !== asset.sha256) {
-          throw new HistoricalAssetError('changed', asset.relativePath);
-        }
-      }
-    };
     if (request.action === 'inspect') {
       // Read-only inspection of a previously authorized exact destination.
       // The source may now have been settled, deleted or closed; no source
@@ -506,7 +740,7 @@ export class ProjectService {
         const { historicalRecoveryCopyReceipt: receipt, ...project } = document.project;
         if (document.project.id !== request.operationId || receipt?.requestSha256 !== requestSha256 ||
             receipt.projectSha256 !== digest(project)) throw new Error('Original copy result is unknown or changed.');
-        await verifyAssets(destination, document.project);
+        (await this.verifyProtectedAssets(destination, document.project))();
         return document;
       });
     }
@@ -528,14 +762,14 @@ export class ProjectService {
       const historical = await readHistorical();
       const detached = { ...historical };
       delete detached.seriesTemplate;
-      await verifyAssets(source, historical);
+      (await this.verifyProtectedAssets(source, historical))();
       try {
         return await this.writeNewProject(destination, () => {
           const project = this.createCopySnapshot(detached, request.projectName, { id: request.operationId, timestamp: this.now().toISOString() });
           return ProjectSchema.parse({ ...project, historicalRecoveryCopyReceipt: { requestSha256, projectSha256: digest(project) } });
         }, realSource,
         { requireAllAssets: true, commitGuard: () => undefined, verifyCopy: async snapshot => {
-          await verifyAssets(destination, snapshot);
+          (await this.verifyProtectedAssets(destination, snapshot))();
           if (stableReceiptJson(await readHistorical()) !== stableReceiptJson(historical)) throw new Error('Historical source changed before publication.');
         } });
       } catch (error) {
@@ -549,14 +783,15 @@ export class ProjectService {
   }
 
   async inspectPortableCopy(packagePath: string, sha256: string, assetOffset?: number) {
-    const seal = await readPortableProjectSeal(packagePath, sha256);
-    const { entries, managed, splitManifest, project, progress, ...identity } = seal;
+    const seal = await readPortableProjectSeal(packagePath, sha256, true);
+    const { entries, managed, splitManifest, project, progress, originProjectId, sealedProjectId, revision } = seal;
+    const identity = { originProjectId, sealedProjectId, revision, sha256 };
+    const { missingManagedFiles } = await portableDelivery(packagePath, seal);
     return { ...identity, purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
       assetFiles: managed.size, shotCount: project.shots.length,
       creativeKnowledge: portableCreativeKnowledge(project, project),
-      ...(splitManifest ? { missingManagedFiles: managed.size - entries.size, dependencyState: 'missing-until-explicitly-restored' }
-        : { missingManagedFiles: 0, dependencyState: 'sealed-assets-present' }),
-      ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: 'sealed-manifest-digest-only',
+      missingManagedFiles, dependencyState: missingManagedFiles ? 'missing-until-explicitly-restored' : 'sealed-assets-present',
+      ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: missingManagedFiles - seal.missingStructures.size === managed.size ? 'sealed-manifest-digest-only' : 'verified-managed-files',
         managedManifest: portableManagedManifestPage(seal, assetOffset) }),
       productionState: progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false,
       ...(progress && { sourceProgress: progress }) };
@@ -571,33 +806,32 @@ export class ProjectService {
   }
 
   async receivePortableCopy(request: ReceiveRequest, receiveId?: string) {
-    const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
-    if (sealed.splitManifest && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
+    const sealed = await readPortableProjectSeal(request.packagePath, request.sha256, request.allowMissing);
+    const { missingManagedFiles, copyMedia } = await portableDelivery(request.packagePath, sealed);
+    if (missingManagedFiles && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
     const parent = await realpath(request.parentDirectory);
     const destination = this.resolveNewProjectRoot(parent, request.projectName);
     // An imported copy is deliberately not registered as the former series episode:
     // that would reintroduce the origin's operation IDs and collision authority.
     const detached = { ...sealed.project };
     delete detached.seriesTemplate;
+    const ledger = new OwnedTreeLedger(destination);
+    const parentUnchanged = pinOwnedDirectory(parent);
     const document = await this.coordinator.runExclusive(destination, () =>
       this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
-        requireAllAssets: !sealed.splitManifest, commitGuard: () => undefined,
+        structureFiles: true, requireAllAssets: missingManagedFiles === sealed.missingStructures.size, ledger, writeGuard: parentUnchanged,
+        commitGuard: () => ledger.assertFinalizedFiles(),
         verifyCopy: async snapshot => {
-          for (const [relative, bytes] of sealed.entries) {
-            const file = path.join(destination, ...relative.split('/'));
-            await mkdir(path.dirname(file), { recursive: true });
-            if (!this.pathService.same(await realpath(path.dirname(file)), path.dirname(file)))
-              throw Error('Receiving asset directory was redirected.');
-            await writeFile(file, bytes, { flag: 'wx' });
-          }
+          await copyMedia(destination, ledger);
           await retainPortableReceiveReceipt(destination, snapshot.id, request.packagePath, request.sha256,
-            receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id));
+            receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id), ledger, sealed.missingStructures);
         },
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
       sealedProjectId: sealed.sealedProjectId, sourceRevision: sealed.revision, sha256: sealed.sha256,
       purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
-      ...(sealed.splitManifest && { format: 'split-manifest', missingManagedFiles: sealed.managed.size, dependencyState: 'missing-until-explicitly-restored' }),
+      ...(sealed.splitManifest && { format: 'split-manifest', missingManagedFiles,
+        dependencyState: missingManagedFiles ? 'missing-until-explicitly-restored' : 'sealed-assets-present' }),
       productionState: sealed.progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false };
   }
 
@@ -611,7 +845,7 @@ export class ProjectService {
     return this.coordinator.runExclusive(root, async () => {
       const { project } = await this.openReadOnly(root);
       if ('projectId' in input && project.id !== input.projectId) throw Error('Received project identity changed.');
-      const { receipt, base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
+      const { receipt, base } = await readPortableReceiveReceipt(root, project.id, request.sha256, true);
       if ('command' in input && receipt.receiveRequestSha256 !== receiveRequestDigest(input.command, input.receiveId, root, project.id))
         throw Error('Original receive request does not match this receipt.');
       const comparison = request.latePackage
@@ -641,14 +875,15 @@ export class ProjectService {
     const root = await canonicalPortableProjectRoot(this.resolveProjectRoot(request.projectRoot));
     return this.coordinator.runExclusive(root, async () => {
       assertIdle();
-      const { project } = await this.openReadOnly(root);
+      const { project, upgradeSourceVersion } = await this.openReadOnly(root);
+      if (upgradeSourceVersion) throw Error('请先保存为新版，再补回素材。');
       if (project.id !== request.projectId) throw Error('Received project identity changed.');
-      const { base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
+      const { base } = await readPortableReceiveReceipt(root, project.id, request.sha256, true);
       const guard = async () => {
         assertIdle();
         const saved = await this.openReadOnly(root);
-        if (stableReceiptJson(saved.project) !== stableReceiptJson(project)) throw Error('Receiving Project changed.');
-        await readPortableReceiveReceipt(root, project.id, request.sha256);
+        if (saved.upgradeSourceVersion || stableReceiptJson(saved.project) !== stableReceiptJson(project)) throw Error('Receiving Project changed.');
+        await readPortableReceiveReceipt(root, project.id, request.sha256, true);
       };
       return restorePortableManagedAsset(root, project, base, request.assetId, request.assetFile, guard, assertIdle);
     });
@@ -667,8 +902,9 @@ export class ProjectService {
   }
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
-    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
-      allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void; onOwnedDirectory?: (check: () => void) => void; ledger?: OwnedTreeLedger; publication?: EpisodePublicationEvidence }): Promise<ProjectDocument> {
+    options?: { structureFiles?: boolean; requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
+      allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void; onOwnedDirectory?: (check: () => void) => void; ledger?: OwnedTreeLedger; publication?: EpisodePublicationEvidence | Omit<EpisodePublicationEvidence, 'sourceLedger'>;
+      extraPaths?: string[] }): Promise<ProjectDocument> {
     options?.writeGuard?.();
     let assertOwned: (() => void) | undefined;
     if (options?.writeGuard) await this.fileSystem.createProjectTree(projectRoot, options.writeGuard, check => { assertOwned = check; options.onOwnedDirectory?.(check); }, options.ledger);
@@ -682,22 +918,33 @@ export class ProjectService {
       const project = snapshot();
       if (copyFrom) {
         // Publication may move each verified source file; logical aliases share that file.
-        const paths = [...new Set(project.assets.map(asset => asset.relativePath))];
+        const paths = [...new Set([...project.assets.map(asset => asset.relativePath), ...(options?.extraPaths ?? [])])];
         if (options?.writeGuard) await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths,
           options.requireAllAssets, options.allowMissingAsset, guard, options.publication);
         else await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, paths, options?.requireAllAssets, options?.allowMissingAsset);
       }
       guard?.();
+      let verify: (() => void) | undefined;
+      const separated = options?.structureFiles ?? this.structureFiles;
+      const text = separated
+        ? await encodeProjectFile(projectRoot, project, guard ?? options?.commitGuard, undefined, options?.ledger, check => { verify = check; })
+        : this.serialize(project);
       await options?.verifyCopy?.(project);
       guard?.();
       if (guard) await this.fileSystem.writeProjectFileAtomically(projectRoot,
-        this.serialize(project), () => { assertOwned?.(); options!.commitGuard(); }, undefined, guard, assertOwned, options?.ledger);
-      else await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
+        text, () => { assertOwned?.(); options!.commitGuard(); verify?.(); }, undefined, guard, assertOwned, options?.ledger);
+      else await this.fileSystem.writeProjectFileAtomically(projectRoot, text,
+        verify ? () => { options?.commitGuard(); verify?.(); } : options?.commitGuard);
+      if (separated) this.separated.add(project);
       options?.ledger?.assertFinalizedFiles();
       return this.document(projectRoot, project);
     } catch (error) {
       if (options?.ledger) {
-        if (!await options.ledger.cleanupWithin(projectRoot)) throw new OwnedDirectoryChangedError('目标工程中有未知或未核实的残留，保留供核对。');
+        if (!await options.ledger.cleanupWithin(projectRoot)) {
+          const retained = options.ledger.retainedDocument;
+          throw new OwnedDirectoryChangedError(retained ? '目标工程中有未核实的文件，已保留供核对：' + retained :
+            '目标工程中有未知或未核实的残留，保留供核对。');
+        }
         throw error;
       }
       if (guard) {
@@ -711,15 +958,50 @@ export class ProjectService {
     }
   }
 
-  async open(rawProjectRoot: string): Promise<ProjectDocument> {
-    const document = await this.openReadOnly(rawProjectRoot);
-    await this.onProjectOpened?.(document.projectRoot, document.project);
+  /** Only offer the exact validated object we just opened to the editor. */
+  offerOpened(document: ProjectDocument): ProjectDocument {
+    const last = this.lastTrackedWrite;
+    if (!last || last.project !== document.project || last.root !== document.projectRoot) return document;
+    last.openToken = randomUUID();
+    // The migrated project is exactly the one held for the one-shot handoff.
+    // Revalidate only the envelope assembled by Main (including recents).
+    const { project, ...header } = document;
+    return { ...OpenedHeader.parse({ ...header, openToken: last.openToken }), project };
+  }
+
+  claimOpened(request: import('../../shared/recovery-api').OpenedTrackRequest) {
+    const last = this.lastTrackedWrite;
+    if (!last || !last.openToken || last.openToken !== request.openToken ||
+        last.root !== request.projectRoot || last.project.id !== request.projectId) throw this.diskChanged(request.projectRoot);
+    delete last.openToken;
+    const check = () => {
+      if (!this.fileSystem.matchesProjectVersion(last.root, last.version)) throw this.diskChanged(last.root);
+    };
+    check();
+    return { project: last.project, check };
+  }
+
+  async open(rawProjectRoot: string, checkRead?: () => void): Promise<ProjectDocument> {
+    const projectRoot = this.resolveProjectRoot(rawProjectRoot);
+    const version = await this.fileSystem.projectFileVersion(projectRoot);
+    const journal = this.borrowTrackedProjectForSave ? await this.fileSystem.projectJournal(projectRoot) : undefined;
+    let disk: SavedFile | undefined;
+    const document = await this.openReadOnly(rawProjectRoot, undefined, false, serialized => { disk = { serialized, journal }; });
+    checkRead?.();
+    this.onTrialOpen?.(document.projectRoot, document.upgradeSourceVersion);
+    if (!document.upgradeSourceVersion || !this.onTrialOpen)
+      await this.onProjectOpened?.(document.projectRoot, document.project);
+    checkRead?.();
+    if (disk && version && this.fileSystem.matchesProjectVersion(document.projectRoot, version)) {
+      this.lastTrackedWrite = { disk, root: document.projectRoot, version, project: document.project };
+    }
     return document;
   }
 
   /** An internal read owner may supply the exact bytes it has already pinned
    * from this root. Parsing, migration and projection rejection stay here. */
-  async openReadOnly(rawProjectRoot: string, pinnedBytes?: Uint8Array): Promise<ProjectDocument> {
+  async openReadOnly(rawProjectRoot: string, pinnedBytes?: Uint8Array, forUpgrade = false,
+    capture?: (serialized: string) => void): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     let serialized: string;
     try {
@@ -731,6 +1013,7 @@ export class ProjectService {
     let input: unknown;
     try {
       input = JSON.parse(serialized);
+      capture?.(serialized);
     } catch (error) {
       throw new ProjectServiceError(
         'INVALID_JSON',
@@ -742,9 +1025,18 @@ export class ProjectService {
 
     try {
       const sourceVersion = detectSchemaVersion(input);
-      const project = migrateProject(input);
+      const project = migrateProject(await hydrateProjectFile(projectRoot, input, false, undefined, capture && this.trackedSaveEncoder));
+      if (hasStructureFiles(input)) this.separated.add(project);
       this.assertNoCompositionProjection(projectRoot, project);
-      return this.document(projectRoot, project, sourceVersion);
+      const document = this.document(projectRoot, project, sourceVersion);
+      // Production uses structural files and private trial recovery together.
+      // Current-schema inline originals are old-layout too, not writable just
+      // because they did not require a logical schema migration.
+      const trial = document.migrated || (this.structureFiles && !!this.onTrialOpen);
+      if (!hasStructureFiles(input) && (forUpgrade || trial))
+        document.upgradeSourceVersion = createHash('sha256').update(serialized).digest('hex');
+      if (this.onTrialOpen && trial && document.upgradeSourceVersion) this.trialSources.add(project);
+      return document;
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }
@@ -768,39 +1060,95 @@ export class ProjectService {
     );
   }
 
-  /** Use the existing formal save writer with the exact acknowledged Main-owned Project. */
-  async saveTracked(request: ProjectTrackedSaveRequest): Promise<ProjectDocument> {
+  private readonly saving = new WeakMap<EditorSaveOwner, SaveLane>();
+
+  private staleSave(proof: ProjectTrackedSaveRequest) {
+    const current = this.getCurrentProjectSnapshot?.(proof.projectRoot);
+    return new ProjectServiceError(
+      'PROJECT_SAVE_STALE_REVISION', proof.projectRoot,
+      '该次保存请求已经过期，当前修改仍然保留。',
+      { currentProject: current?.project, currentRevision: current?.revision },
+    );
+  }
+
+  /** Freeze at admission, not after waiting for an earlier atomic replace. */
+  async saveTracked(request: ProjectTrackedSaveRequest): Promise<ProjectTrackedSaveDocument> {
     const projectRoot = this.resolveProjectRoot(request.projectRoot);
+    const proof = { ...request, projectRoot };
+    const project = this.borrowTrackedProjectForSave?.(proof);
+    if (!project) throw this.staleSave(proof);
+    const owner = this.borrowSaveOwner?.(projectRoot);
+    const save: AcceptedSave = { project, proof, owner, epoch: owner?.writeEpoch };
+    if (!owner || !proof.receiptOnly) return this.writeAccepted(save);
+    const lane = this.saving.get(owner);
+    if (lane) {
+      if (lane.active.epoch !== owner.writeEpoch || proof.revision <= lane.active.proof.revision ||
+          (lane.pending && proof.revision <= lane.pending.save.proof.revision)) throw this.staleSave(proof);
+      return new Promise((resolve, reject) => {
+        if (lane.pending) lane.pending.reject(this.staleSave(lane.pending.save.proof));
+        lane.pending = { save, resolve, reject };
+      });
+    }
+    const created: SaveLane = { active: save };
+    this.saving.set(owner, created);
+    return this.advanceSave(owner, created);
+  }
+
+  private async advanceSave(owner: EditorSaveOwner, lane: SaveLane, previousVersion?: string): Promise<ProjectTrackedSaveDocument> {
+    try {
+      const result = await this.writeAccepted(lane.active, previousVersion, lane);
+      const next = lane.pending;
+      if (!next) this.saving.delete(owner);
+      else if (!result.fileVersion || owner.revision !== lane.active.proof.revision) {
+        this.saving.delete(owner);
+        next.reject(this.diskChanged(next.save.proof.projectRoot));
+      } else {
+        lane.active = next.save;
+        lane.pending = undefined;
+        void this.advanceSave(owner, lane, result.fileVersion).then(next.resolve, next.reject);
+      }
+      return result;
+    } catch (error) {
+      this.saving.delete(owner);
+      lane.pending?.reject(error);
+      throw error;
+    }
+  }
+
+  private writeAccepted({ project, proof, owner, epoch }: AcceptedSave, previousVersion?: string, lane?: SaveLane) {
+    const { projectRoot } = proof;
+    const check = () => {
+      if (owner && (this.borrowSaveOwner?.(projectRoot) !== owner || owner.writeEpoch !== epoch)) throw this.staleSave(proof);
+      if (this.borrowTrackedProjectForSave?.(proof) === project) return;
+      const current = this.getCurrentProjectSnapshot?.(projectRoot);
+      if (!owner || !proof.receiptOnly || !current || current.openInstanceId !== proof.openInstanceId ||
+          current.project.id !== proof.projectId || current.revision <= proof.revision || owner.revision >= proof.revision) {
+        throw this.staleSave(proof);
+      }
+    };
     return this.coordinator.runExclusive(projectRoot, async () => {
-      const proof = { ...request, projectRoot };
-      const project = this.borrowTrackedProjectForSave?.(proof);
-      const stale = () => {
-        const current = this.getCurrentProjectSnapshot?.(projectRoot);
-        return new ProjectServiceError(
-          'PROJECT_SAVE_STALE_REVISION', projectRoot,
-          `Cannot save revision ${request.revision} at ${projectRoot}: the acknowledged open Project changed. Refresh and retry without discarding newer changes.`,
-          { currentProject: current?.project, currentRevision: current?.revision },
-        );
-      };
-      if (!project) throw stale();
-      const owner = this.borrowSaveOwner?.(projectRoot);
+      check();
       const version = await this.fileSystem.projectFileVersion(projectRoot);
+      if (previousVersion && previousVersion !== version) throw this.diskChanged(projectRoot);
       const last = this.lastTrackedWrite;
-      const previous = last?.root === projectRoot ? last.project.deref() : undefined;
+      const previous = last && this.pathService.same(last.root, projectRoot) ? last.project : undefined;
       let existingDocument: ProjectDocument;
-      if (previous && last && last.version === version) {
+      let disk: SavedFile | undefined;
+      if (previous && last && version && last.version === version) {
+        disk = last.disk;
         existingDocument = this.document(projectRoot, previous);
-        await this.onProjectOpened?.(projectRoot, previous);
+        if (!this.trialSources.has(previous)) await this.onProjectOpened?.(projectRoot, previous);
       } else {
         existingDocument = await this.open(projectRoot);
+        if (this.lastTrackedWrite?.project === existingDocument.project) disk = this.lastTrackedWrite.disk;
       }
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
-        projectRoot, project, request.revision, 'explicit-save', { project: existingDocument.project, version, owner },
-        () => {
-          if (this.borrowTrackedProjectForSave?.(proof) !== project) throw stale();
-        },
+        projectRoot, project, proof.revision, 'explicit-save', { disk, lane, project: existingDocument.project, version, owner },
+        check,
         true,
+        undefined,
+        proof.receiptOnly ? proof : undefined,
       );
     });
   }
@@ -827,6 +1175,9 @@ export class ProjectService {
       const owner = this.borrowSaveOwner?.(editorRoot ?? projectRoot);
       const version = await this.fileSystem.projectFileVersion(projectRoot);
       const existingDocument = await this.open(projectRoot);
+      // Asset transactions may copy media before calling save.
+      if (this.trialSources.has(existingDocument.project))
+        throw new ProjectServiceError('SAVE_FAILED', projectRoot, '请先保存为新版，再导入素材。');
       const base = { project: existingDocument.project, version, owner };
       return operation({
         projectRoot,
@@ -859,14 +1210,17 @@ export class ProjectService {
     enforceAuthoritativeSnapshot = false,
     editorRoot?: string,
   ): Promise<ProjectDocument> {
-    const base = knownBase ?? {
+    const base: SaveBase = knownBase ?? {
       owner: this.borrowSaveOwner?.(projectRoot),
       version: await this.fileSystem.projectFileVersion(projectRoot),
       project: (await this.open(projectRoot)).project,
     };
+    // Close and switch save a full snapshot without going through the queued writer.
+    if (!knownBase && this.lastTrackedWrite?.project === base.project) base.disk = this.lastTrackedWrite.disk;
     let project: Project;
     try {
-      project = ProjectSchema.parse(rawProject);
+      const previous = !enforceAuthoritativeSnapshot && knownBase?.owner?.project;
+      project = (previous && tryParseImageAppend(previous, rawProject)) || ProjectSchema.parse(rawProject);
     } catch (error) {
       throw this.mapError('save', projectRoot, error);
     }
@@ -917,13 +1271,17 @@ export class ProjectService {
     commitGuard?: () => void,
     tracked = false,
     editorRoot?: string,
-  ): Promise<ProjectDocument> {
+    receiptProof?: ProjectTrackedSaveRequest,
+  ): Promise<ProjectTrackedSaveDocument> {
     try {
       this.assertNoCompositionProjection(projectRoot, project);
       const { project: previous, version, owner } = base;
+      if (this.trialSources.has(previous))
+        throw new ProjectServiceError('SAVE_FAILED', projectRoot, '请先在编辑器中保存为新版，原稿保持不变。');
       const liveRoot = editorRoot ?? projectRoot;
+      if (owner?.recoveryOnly) throw this.diskChanged(projectRoot);
       if (owner && !areJsonValuesEqual(previous, owner.project)) throw this.diskChanged(projectRoot);
-      const serialized = tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project);
+      const separated = this.separated.has(previous);
       // Pin I/O to the physical directory. All local instances and aliases share
       // the short replacement lease, including writers without an editor.
       const physicalRoot = await realpath(projectRoot);
@@ -939,19 +1297,40 @@ export class ProjectService {
           throw new ProjectServiceError('PROJECT_SAVE_STALE_REVISION', projectRoot, '其他窗口正在保存这个工程。请稍后重试。');
         throw error;
       });
+      let installedVersion: string | undefined;
       try {
-        await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, () => {
+        let verify: (() => void) | undefined;
+        const serialized = separated
+          ? await encodeProjectFile(physicalRoot, project, () => { checkOwner(); commitGuard?.(); },
+            tracked ? this.trackedSaveEncoder : undefined, undefined, check => { verify = check; })
+          : tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project);
+        await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, journal => {
           commitGuard?.();
           checkOwner();
+          verify?.();
           if (!version || !this.fileSystem.matchesProjectVersion(physicalRoot, version) ||
             (!this.pathService.same(liveRoot, physicalRoot) && !this.fileSystem.matchesProjectVersion(liveRoot, version)))
             throw this.diskChanged(projectRoot);
-        }, installed => {
+          // The first write of each lane also needs the exact opened/installed
+          // bytes unless the independent NTFS journal still proves their identity.
+          const queued = base.lane?.installedBytes;
+          if (queued !== undefined || (source === 'explicit-save' && (!journal || journal !== base.disk?.journal))) {
+            const expected = queued ?? base.disk?.serialized;
+            if (expected === undefined) throw this.diskChanged(projectRoot);
+            try {
+              const bytes = readFileSync(this.fileSystem.projectFilePath(physicalRoot));
+              if (!bytes.equals(Buffer.from(expected))) throw this.diskChanged(projectRoot);
+            } catch { throw this.diskChanged(projectRoot); }
+          }
+        }, (installed, journal) => {
+          if (base.lane) base.lane.installedBytes = serialized;
           // A transaction may restore its original document after a downstream failure.
+          installedVersion = installed;
           base.version = installed;
           base.project = project;
-          if (tracked) this.lastTrackedWrite = { root: projectRoot, version: installed, project: new WeakRef(project) };
-        });
+          if (separated) this.separated.add(project);
+          if (tracked) this.lastTrackedWrite = { disk: { serialized, journal }, root: projectRoot, version: installed, project };
+        }, undefined, undefined, undefined, source === 'explicit-save' && !!base.disk?.journal);
       } finally {
         await release();
       }
@@ -962,6 +1341,20 @@ export class ProjectService {
         });
       } catch (error) {
         this.onPostSaveError(error);
+      }
+      if (tracked && receiptProof) {
+        const nextUpdateToken = this.getTrackedUpdateToken?.({
+          projectRoot,
+          projectId: project.id,
+          openInstanceId: receiptProof.openInstanceId,
+          revision: receiptProof.revision,
+        });
+        return {
+          ...this.document(projectRoot, project),
+          ...(savedPerformanceIssues?.length && { savedPerformanceIssues }),
+          ...(installedVersion ? { fileVersion: installedVersion } : {}),
+          ...(nextUpdateToken ? { nextUpdateToken } : {}),
+        };
       }
       // Return a detached result to callers, not the borrowed Main snapshot.
       return { ...this.document(projectRoot, tracked ? structuredClone(project) : project),

@@ -603,6 +603,7 @@ function collectResourceClosure(
   selections: readonly ProjectResourceImportSelection[],
   catalogs: ResourceClosureCatalogs,
   observeAsset?: (asset: Asset) => void,
+  purpose: 'import' | 'delivery' = 'import',
 ): ProjectResourceImportClosure {
   const { assetsById, animationsById, charactersById, voiceProfilesById, subtitleStylesById, shotTemplatesById,
     shotsById, scenesById, motionPresets, actionRecipes } = catalogs;
@@ -651,7 +652,7 @@ function collectResourceClosure(
       return;
     }
     observeAsset?.(asset);
-    const unsupported = isAssetSupportedForCrossProjectImport(asset);
+    const unsupported = purpose === 'import' ? isAssetSupportedForCrossProjectImport(asset) : null;
     if (unsupported) {
       issues.push(`${ownerLabel}依赖的“${asset.name}”：${unsupported}`);
       return;
@@ -906,10 +907,11 @@ function collectResourceClosure(
             issues.push(`${ruleLabel}引用了该角色不存在的表情（${missingExpression}）。${alternative}`);
           }
           if (rule.actionId) {
-            const action = character.actions?.find(candidate => candidate.id === rule.actionId);
+            const action: CharacterAction | undefined = character.actions?.find(candidate => candidate.id === rule.actionId);
             if (!action) {
               issues.push(`${ruleLabel}引用了该角色不存在的动作（${rule.actionId}）。${alternative}`);
-            } else if ('instanceScope' in action && action.instanceScope) {
+            } else if ('kind' in action && action.instanceScope &&
+                (purpose === 'import' || action.instanceScope.layerId !== rule.layerId)) {
               // The import's action map can fall back to a shared origin for
               // placements; doing that for an editable rule could change its behavior.
               issues.push(`${ruleLabel}使用了无法原样复制的实例私有动作“${action.name}”。请改用共享动作，或跳过这个镜头。`);
@@ -1059,6 +1061,7 @@ const shotDependencyCatalogs = new WeakMap<Project, ResourceClosureCatalogs>();
 const latestShotAssets = new WeakMap<Shot, {
   projectId: string;
   inputs: readonly (WeakRef<object> | undefined)[];
+  purpose: 'import' | 'delivery';
   closure: ShotAssetClosure;
 }>();
 
@@ -1067,7 +1070,7 @@ const latestShotAssets = new WeakMap<Shot, {
  * but not transferable assets still impact the Shot; unresolved branches are
  * disclosed as issues. This is not evidence of visible pixels.
  */
-export function projectShotAssetClosure(project: Project, shotId: string): ShotAssetClosure | undefined {
+export function projectShotAssetClosure(project: Project, shotId: string, purpose: 'import' | 'delivery' = 'import'): ShotAssetClosure | undefined {
   let catalogs = shotDependencyCatalogs.get(project);
   if (!catalogs) {
     catalogs = createResourceClosureCatalogs(project);
@@ -1078,15 +1081,16 @@ export function projectShotAssetClosure(project: Project, shotId: string): ShotA
   const sources: (object | undefined)[] = [project.assets, project.animations, project.characters,
     project.voiceProfiles, project.subtitleStyles, project.sharedScenes];
   const previous = latestShotAssets.get(shot);
-  if (previous?.projectId === project.id && previous.inputs.every((ref, index) =>
+  if (previous?.projectId === project.id && previous.purpose === purpose && previous.inputs.every((ref, index) =>
     ref ? sources[index] !== undefined && ref.deref() === sources[index] : sources[index] === undefined)) {
     return previous.closure;
   }
   const assetIds = new Set<string>();
   const result = collectResourceClosure(project, [{ kind: 'whole-shot', id: shotId }], catalogs,
-    asset => assetIds.add(asset.id));
+    asset => assetIds.add(asset.id), purpose);
   const closure = { assetIds, issueCount: result.issues.length };
   latestShotAssets.set(shot, {
+    purpose,
     projectId: project.id,
     inputs: sources.map(source => source ? new WeakRef(source) : undefined),
     closure,

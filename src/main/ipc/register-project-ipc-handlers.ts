@@ -24,6 +24,7 @@ interface ProjectIpcHandlerDependencies {
     request: ProjectSwitchGuardRequest,
   ) => Promise<ProjectSwitchGuardOutcome>;
   onProjectAccessed?: (document: ProjectDocument) => void | Promise<void>;
+  onUpgradePublished?: (document: ProjectDocument, source: string, version: string) => Promise<void>;
   onProjectContextChanged?: () => void;
   onRecentProjectError?: (error: unknown) => void;
 }
@@ -73,6 +74,16 @@ export function registerProjectIpcHandlers(
   dependencies: ProjectIpcHandlerDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  // Only the trusted current editor may cancel its in-flight upgrade. A
+  // cancellation after publication cannot roll back the newly owned document.
+  const upgrades = new Map<string, AbortController>();
+  ipc.handle(projectInvoke.cancelUpgrade, async (event, rawRequest: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.cancelUpgrade.channel);
+    const { operationId } = projectInvoke.cancelUpgrade.request.parse(rawRequest);
+    const active = upgrades.get(operationId);
+    active?.abort();
+    return { accepted: !!active };
+  });
 
   ipc.handle(
     projectInvoke.chooseDirectory,
@@ -216,6 +227,29 @@ export function registerProjectIpcHandlers(
       assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.saveCopy.channel);
       const request = projectInvoke.saveCopy.request.parse(rawRequest);
       try {
+        if (request.upgradeSourceVersion) {
+          const operationId = request.upgradeOperationId;
+          if (operationId && upgrades.has(operationId)) throw Error('该升级已在进行。');
+          const active = new AbortController();
+          if (operationId) upgrades.set(operationId, active);
+          let document: ProjectDocument;
+          try {
+            ({ document } = await dependencies.projectService.upgradeProject({
+              ...request, upgradeSourceVersion: request.upgradeSourceVersion,
+              editor: { openInstanceId: request.openInstanceId, revision: request.revision },
+            }, () => { if (active.signal.aborted) throw Error('已取消保存新版。'); }));
+          } finally {
+            if (operationId) upgrades.delete(operationId);
+          }
+          try {
+            await dependencies.onUpgradePublished?.(document, request.projectRoot, request.upgradeSourceVersion);
+          } catch (error) {
+            // The native commit is final even if the launcher cannot be updated.
+            document = { ...document, upgradeRecentFailed: true };
+            dependencies.onRecentProjectError?.(error);
+          }
+          return projectInvoke.saveCopy.response.parse({ ok: true, value: document });
+        }
         const value = await dependencies.projectService.saveAsCopy(request, () => {
           dependencies.projectService.assertOpenInstance(request.projectRoot, {
             projectId: request.project.id,
@@ -286,6 +320,8 @@ export function registerProjectIpcHandlers(
         );
         dependencies.onProjectContextChanged?.();
         await recordProjectAccess(dependencies, value);
+        const offered = dependencies.projectService.offerOpened?.(value);
+        if (offered && offered !== value && offered.openToken) return { ok: true, value: offered } satisfies ProjectOperationResponse;
         return projectInvoke.open.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.projectRoot, 'OPEN_FAILED');
@@ -308,9 +344,17 @@ export function registerProjectIpcHandlers(
           : await dependencies.projectService.save(request.projectRoot, request.project, request.revision);
         await recordProjectAccess(dependencies, value);
         if ('updateToken' in request && request.receiptOnly) {
-          const { project, ...receipt } = value;
+          const { project, nextUpdateToken, ...receipt } = value as Awaited<
+            ReturnType<ProjectService['saveTracked']>
+          >;
           return projectInvoke.save.response.parse({
-            ok: true, receipt, proof: { ...request, projectId: project.id },
+            ok: true,
+            receipt,
+            proof: {
+              ...request,
+              projectId: project.id,
+              ...(nextUpdateToken ? { nextUpdateToken } : {}),
+            },
           });
         }
         return projectInvoke.save.response.parse({ ok: true, value });
@@ -321,6 +365,8 @@ export function registerProjectIpcHandlers(
   );
 
   return () => {
+    for (const active of upgrades.values()) active.abort();
+    upgrades.clear();
     ipc.dispose();
   };
 }

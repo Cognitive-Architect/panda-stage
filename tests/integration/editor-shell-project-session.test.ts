@@ -9,7 +9,7 @@ import {
   AutosaveService,
   type AutosaveClock,
 } from '../../src/main/services/AutosaveService';
-import type { RecoveryService } from '../../src/main/services/RecoveryService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
 import {
   ProjectSessionController,
   type ProjectSessionApi,
@@ -1109,11 +1109,12 @@ describe('EditorShell project session integration', () => {
     const recoveryCandidate: RecoveryCandidate = {
       ...candidate(recoveredProject),
       projectRoot,
-      recoveryFilePath: `${projectRoot}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
+      recoveryFilePath: path.join(projectRoot, 'recovery', `${PROJECT.id}.4102444800000.recovery.json`),
     };
     const store = new EditorProjectStore();
     const autosave = new AutosaveService({
       recoveryService: {
+        recoveryDirectory: (root: string) => new RecoveryService().recoveryDirectory(root),
         writeRecovery: vi.fn().mockResolvedValue(undefined),
       } as unknown as RecoveryService,
       clock: inertClock,

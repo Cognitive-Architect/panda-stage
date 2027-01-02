@@ -47,6 +47,7 @@ function projectService(): ProjectService {
     createAt: vi.fn(),
     saveAsTemplate: vi.fn(),
     saveAsCopy: vi.fn(),
+    upgradeProject: vi.fn(),
     assertOpenInstance: vi.fn(),
     inspectTemplate: vi.fn(),
     open: vi.fn(),
@@ -69,6 +70,7 @@ describe('project IPC handlers', () => {
     });
 
     expect([...electronMocks.handlers.keys()]).toEqual([
+      IPC_CHANNELS.PROJECT_CANCEL_UPGRADE,
       IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY,
       IPC_CHANNELS.PROJECT_OPEN_FOLDER,
       IPC_CHANNELS.PROJECT_CONFIRM_SWITCH,
@@ -85,6 +87,50 @@ describe('project IPC handlers', () => {
 
     remove();
     expect(electronMocks.handlers.size).toBe(0);
+  });
+
+  it('passes authenticated scoped upgrade cancellation into the native commit guard', async () => {
+    const service = projectService();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    vi.mocked(service.upgradeProject).mockImplementation(async (_request, guard) => {
+      await pending;
+      guard!();
+      throw Error('unexpected publication');
+    });
+    const published = vi.fn();
+    registerProjectIpcHandlers({ getMainWindow: () => mainWindow(), projectService: service, onUpgradePublished: published });
+    const save = electronMocks.handlers.get(IPC_CHANNELS.PROJECT_SAVE_COPY)!;
+    const cancel = electronMocks.handlers.get(IPC_CHANNELS.PROJECT_CANCEL_UPGRADE)!;
+    const id = '60000000-0000-4000-8000-000000000001';
+    const response = save(event(), { projectRoot: 'D:/projects/Episode.pandastage', project: migrateProject(exampleProject),
+      revision: 4, openInstanceId: 7, parentDirectory: 'D:/projects', projectName: 'Upgrade',
+      upgradeOperationId: id, upgradeSourceVersion: 'a'.repeat(64) });
+    await expect(cancel(event(41), { operationId: id })).rejects.toThrow('untrusted sender');
+    await expect(cancel(event(), { operationId: '60000000-0000-4000-8000-000000000002' })).resolves.toEqual({ accepted: false });
+    await expect(cancel(event(), { operationId: id })).resolves.toEqual({ accepted: true });
+    finish();
+    await expect(response).resolves.toMatchObject({ ok: false, error: { message: expect.stringContaining('已取消保存新版') } });
+    expect(published).not.toHaveBeenCalled();
+    await expect(cancel(event(), { operationId: id })).resolves.toEqual({ accepted: false });
+  });
+
+  it('reports the published path even if updating the upgrade continuation fails', async () => {
+    const service = projectService();
+    const project = migrateProject(exampleProject);
+    const projectRoot = 'D:/projects/Upgrade.pandastage';
+    vi.mocked(service.upgradeProject).mockResolvedValue({ reused: false, document: {
+      projectRoot, projectFilePath: projectRoot + '/project.json', project, migrated: false, sourceVersion: PROJECT_SCHEMA_VERSION,
+    } });
+    const onRecentProjectError = vi.fn();
+    registerProjectIpcHandlers({ getMainWindow: () => mainWindow(), projectService: service, onRecentProjectError,
+      onUpgradePublished: async () => { throw Error('launcher unavailable'); } });
+    await expect(electronMocks.handlers.get(IPC_CHANNELS.PROJECT_SAVE_COPY)!(event(), {
+      projectRoot: 'D:/projects/Episode.pandastage', project, revision: 4, openInstanceId: 7,
+      parentDirectory: 'D:/projects', projectName: 'Upgrade', upgradeSourceVersion: 'a'.repeat(64),
+      upgradeOperationId: '60000000-0000-4000-8000-000000000001',
+    })).resolves.toMatchObject({ ok: true, value: { projectRoot, upgradeRecentFailed: true } });
+    expect(onRecentProjectError).toHaveBeenCalledOnce();
   });
 
   it('registers every project channel through its shared invoke contract', () => {
@@ -126,8 +172,24 @@ describe('project IPC handlers', () => {
     await expect(handler(event(), proof)).resolves.toEqual({ ok: true, value: document });
     expect(service.saveTracked).toHaveBeenCalledWith(proof);
     const compact = { ...proof, receiptOnly: true };
+    const rotatedToken = '60000000-0000-4000-8000-000000000002';
+    vi.mocked(service.saveTracked).mockResolvedValueOnce({
+      ...document,
+      fileVersion: '1/2/3/4/5',
+      nextUpdateToken: rotatedToken,
+    } as typeof document);
     const response = await handler(event(), compact);
-    expect(response).toMatchObject({ ok: true, receipt: { projectRoot }, proof: compact });
+    expect(response).toEqual({
+      ok: true,
+      receipt: {
+        projectRoot,
+        projectFilePath: `${projectRoot}/project.json`,
+        migrated: false,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
+        fileVersion: '1/2/3/4/5',
+      },
+      proof: { ...compact, nextUpdateToken: rotatedToken },
+    });
     expect(response).not.toHaveProperty('receipt.project');
     expect(response).not.toHaveProperty('value');
     expect(service.save).not.toHaveBeenCalled();

@@ -227,10 +227,10 @@ function buildSources(
   );
   const upcoming = plan.recentAnimationAssetIds.flatMap((assetId) => {
     const frame = project.animations
-      .flatMap((animation) => animation.frames)
+      .flatMap<Project['animations'][number]['frames'][number]>((animation) => animation.frames)
       .find((candidate) => candidate.assetId === assetId);
     const sourceUrl = assetUrls[assetId];
-    if (!frame || !sourceUrl) return [];
+    if (!frame?.sha256 || !sourceUrl) return [];
     return [{
       id: `prewarm:${assetId}`,
       assetId,

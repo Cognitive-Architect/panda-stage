@@ -89,6 +89,10 @@ describe('RecentProjectsService', () => {
     expect(configPath.startsWith(projectRoot)).toBe(false);
 
     await rm(projectRoot, { recursive: true, force: true });
+    const entry = { projectRoot: path.resolve(projectRoot), projectId: created.project.id };
+    expect(await recentProjects.list('known')).toMatchObject([{ ...entry, status: 'checking' }]);
+    expect(await recentProjects.list({ ...entry, projectId: IDS[2]! })).toEqual([]);
+    expect(await recentProjects.list(entry)).toMatchObject([{ ...entry, status: 'missing' }]);
     expect(await recentProjects.list()).toEqual([
       expect.objectContaining({
         projectRoot: path.resolve(projectRoot),

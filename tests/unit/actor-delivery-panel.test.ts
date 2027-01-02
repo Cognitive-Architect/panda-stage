@@ -44,6 +44,16 @@ it('uses the actual export options to review both disjoint actor ranges and subm
     expect(onExport.mock.calls[0]).toMatchObject([{ format: 'webm' }, undefined, { kind: 'shot', shotId: IDS.shot },
       { transparent: true, audio: false, fps: 24, width: 1920, height: 1080 },
       { actorBatch: { layerId: IDS.layerChar, ranges: [{ startMs: 0, endMs: 750 }, { startMs: 2250, endMs: 3000 }] } }]);
+    const checkbox = (label: string) => [...host.querySelectorAll<HTMLInputElement>('input[type=checkbox]')].find(el =>
+      el.parentElement?.textContent?.includes(label))!;
+    await act(() => checkbox('GIF（无声').click());
+    await act(() => button('另存两段并排队').click());
+    expect(onExport.mock.calls[1]![4].actorBatch.formats).toEqual(['webm', 'gif']);
+    await act(() => checkbox('透明 WebM').click());
+    await act(() => checkbox('循环播放 GIF').click());
+    await act(() => button('另存两段并排队').click());
+    expect(onExport.mock.calls[2]![0].format).toBe('gif');
+    expect(onExport.mock.calls[2]![4].actorBatch).toMatchObject({ formats: ['gif'], gifLoop: false });
     expect(JSON.stringify(project)).toBe(original);
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });
@@ -214,5 +224,21 @@ it('preserves ordinary direct export by default and queues explicitly chosen for
     expect(submit.textContent).toBe('选择输出位置');
     await act(() => submit.click());
     expect(onExport.mock.calls[1]).toHaveLength(4);
+  } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
+});
+
+it('does not turn a vanished reviewed shot into an implicit whole-project export', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = buildProject(), onExport = vi.fn();
+  const host = document.createElement('div'); document.body.append(host);
+  const root = createRoot(host);
+  try {
+    const props = { project, initial: DEFAULT_EXPORT_PREFERENCES, playheadMs: 0, projectRoot: 'D:/scene',
+      initialPreviewRange: 'shot' as const, autoCameraEnabled: false, onCancel: () => undefined, onExport };
+    await act(() => root.render(createElement(ExportOptionsDialog, { ...props, shot: project.shots[0] })));
+    await act(() => root.render(createElement(ExportOptionsDialog, { ...props, shot: undefined })));
+    await act(() => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+    expect(onExport).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('所看镜头已不存在');
   } finally { await act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

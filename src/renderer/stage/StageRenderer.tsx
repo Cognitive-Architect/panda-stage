@@ -27,6 +27,7 @@ import type { DirectExportViewport } from '../../shared/stage/direct-export-view
 import {
   visualHeadGroupRenderTransform,
   type LayerVisualHeadGroup,
+  type LayerVisualParts,
   type VisualLocalRect,
 } from '../../domain/selectors/visualParts';
 import {
@@ -57,6 +58,7 @@ import {
   shouldReuseStageCompositeCache,
 } from './compositeCacheSignature';
 import {
+  hasPreviewDiagnostics,
   previewDiagnosticNow,
   previewDiagnosticScenePixelRatio,
   recordPreviewDiagnostic,
@@ -111,6 +113,8 @@ type StageRendererProps = StageReadiness & {
   layerEffectPreview?: LayerEffectPreview;
   project: Project;
   evaluatedShot: EvaluatedShot;
+  /** Optional precomputed per-layer visuals for this frame to avoid duplicate resolution. */
+  precomputedVisuals?: ReadonlyMap<string, LayerVisualParts>;
   assetUrls: StageAssetUrlMap;
   /** Small ordered window of upcoming Product Preview source assets to decode. */
   prewarmAssetIds?: readonly string[];
@@ -128,6 +132,8 @@ type StageRendererProps = StageReadiness & {
   degraded?: boolean;
   /** The fixed stage label is Preview chrome and is omitted from formal MP4 frames. */
   showStageLabel?: boolean;
+  /** Suppress per-frame debug JSON serialization during active production playback. */
+  suppressDebugAttrs?: boolean;
   drawMode?: ExportDrawMode;
   /** Optional CSS viewport display scale from CanvasStage for 1:1 physical-pixel direct rendering. */
   displayScale?: number;
@@ -767,6 +773,7 @@ const PersistentStageParts = memo(StagePartImages, (before, after) => {
 export function StageRenderer({
   project,
   evaluatedShot,
+  precomputedVisuals,
   assetUrls,
   prewarmAssetIds = [],
   caption,
@@ -781,6 +788,7 @@ export function StageRenderer({
   renderToken,
   degraded = false,
   showStageLabel = true,
+  suppressDebugAttrs = false,
   drawMode = 'legacy-raf',
   preferDirectCanvas,
   displayScale,
@@ -860,7 +868,11 @@ export function StageRenderer({
           .filter(([assetId, url]) => assetUrls[assetId] === url)
           .map(([assetId]) => assetId),
       );
-      const model = buildStageRenderModel(stageSize ? { ...project, ...stageSize } : project, evaluatedShot, assetUrls, failedImageAssetIds, { camera, collectCandidates: false });
+      const model = buildStageRenderModel(stageSize ? { ...project, ...stageSize } : project, evaluatedShot, assetUrls, failedImageAssetIds, {
+        camera,
+        collectCandidates: false,
+        precomputedVisuals,
+      });
       recordPreviewDuration('stage-render-model', startedAt, {
         timeMs: evaluatedShot.timeMs,
         layerCount: model.layers.length,
@@ -875,7 +887,7 @@ export function StageRenderer({
         error: error instanceof Error ? error : new Error('舞台模型无效。'),
       };
     }
-  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project, stageSize]);
+  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, precomputedVisuals, project, stageSize]);
   const layers = modelResult.model?.layers ?? [];
   const { sources, imageSourceKey } = useMemo(() => {
     const model = modelResult.model;
@@ -1045,6 +1057,8 @@ export function StageRenderer({
     return undefined;
   }, [displayCaption, displayCaptionStyle, outputCaptions]);
   const { paint, failed } = useInteractivePaint(`${project.id}:${displayModel?.shotId}`);
+  const directModel = useMemo(() => displayModel && coverageMaskClips.clips.size
+    ? { ...displayModel, coverageClips: coverageMaskClips.clips } : displayModel, [displayModel, coverageMaskClips]);
   const useDirectCanvas = Boolean(
     preferDirectCanvas &&
       !degraded && !failed &&
@@ -1054,10 +1068,10 @@ export function StageRenderer({
       !dirtyRectScope &&
       !layerEffectPreview &&
       !displayOverlay?.length &&
-      displayModel &&
-      coverageMaskClips.clips.size === 0 &&
-      canDirectPaintModel(displayModel, {
-        hasCoverageMasks: false,
+      directModel &&
+      !coverageMaskClips.unresolvedMaskLayerIds.size &&
+      canDirectPaintModel(directModel, {
+        hasCoverageMasks: Boolean(coverageMaskClips.clips.size),
         hasOcclusionSplits,
         hasExplicitBackground: Boolean(directOutput?.fill),
       }).supported,
@@ -1075,8 +1089,8 @@ export function StageRenderer({
       return;
     }
     const canvas = directCanvasRef.current;
-    if (!canvas || !displayModel || (!displayReady && !committedFrame)) return;
-    const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
+    if (!canvas || !displayModel || !directModel || (!displayReady && !committedFrame)) return;
+    const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter(true));
     const borrowed = borrowedImagesRef.current;
     const scopeKey = `${project.id}:${displayModel.shotId}`;
     if (borrowed.scopeKey !== scopeKey) {
@@ -1115,7 +1129,7 @@ export function StageRenderer({
         ? Math.min(baseRatio, Math.max(0.25, displayScale * deviceRatio))
         : baseRatio;
     const paintStartedAt = previewDiagnosticNow();
-    paint(painter, canvas, displayModel, {
+    paint(painter, canvas, directModel, {
       camera: displayCamera ?? null,
       solidClear,
       directOutput: directOutput ?? null,
@@ -1133,6 +1147,7 @@ export function StageRenderer({
     assetUrls,
     captionArea,
     directCaptions,
+    directModel,
     directOutput,
     displayCamera,
     displayModel,
@@ -1291,9 +1306,20 @@ export function StageRenderer({
     return () => window.cancelAnimationFrame(frame);
   }, [displayReady, onDisplayReady, renderToken]);
 
+  const emitStageDebug = !suppressDebugAttrs || hasPreviewDiagnostics();
+  const lastStageDebugAttrsRef = useRef<{
+    layerRenderJson: string;
+    coverageMaskLayerIds: string;
+    coverageMaskTargetJson: string;
+    coverageMaskUnresolvedLayerIds: string;
+    pinWarpLayerIds: string;
+    pinWarpInvalidLayerIds: string;
+    cameraView: string;
+  } | null>(null);
   const stageDebugAttrs = useMemo(() => {
     if (!displayModel) return null;
-    return {
+    if (!emitStageDebug) return lastStageDebugAttrsRef.current;
+    const next = {
       layerRenderJson: JSON.stringify(displayModel.layers.map((layer) => layer.render)),
       coverageMaskLayerIds: JSON.stringify(
         displayModel.layers.filter((layer) => !isDrawableStageLayer(layer)).map((layer) => layer.id),
@@ -1317,8 +1343,11 @@ export function StageRenderer({
           .filter((layer) => layer.pinWarp?.status === 'invalid')
           .map((layer) => layer.id),
       ),
+      cameraView: displayCamera ? JSON.stringify(displayCamera) : '',
     };
-  }, [coverageMaskClips, displayModel]);
+    lastStageDebugAttrsRef.current = next;
+    return next;
+  }, [coverageMaskClips, displayCamera, displayModel, emitStageDebug]);
 
   if (!modelResult.model || (error && !committedFrame)) {
     return (
@@ -1353,7 +1382,7 @@ export function StageRenderer({
       data-caption-text={displayCaption ?? ''}
       data-layer-render-json={stageDebugAttrs?.layerRenderJson ?? '[]'}
       data-layer-visual-state-json={
-        showStageLabel
+        showStageLabel && emitStageDebug
           ? JSON.stringify(
               displayModel!.layers.map(({ id, visual }) => ({
                 layerId: id,
@@ -1381,7 +1410,7 @@ export function StageRenderer({
       data-stage-draw-mode={drawMode}
       data-stage-shot-id={displayModel!.shotId}
       data-stage-time={displayModel!.timeMs}
-      data-camera-view={displayCamera ? JSON.stringify(displayCamera) : ''}
+      data-camera-view={stageDebugAttrs?.cameraView ?? ''}
       data-testid="stage-renderer"
     >
       {showStageLabel && outputCaptions && subtitleStackNeedsRoom(outputCaptions, displayModel!.height, captionArea, subtitleViewport?.subtitleAnchorY) && (

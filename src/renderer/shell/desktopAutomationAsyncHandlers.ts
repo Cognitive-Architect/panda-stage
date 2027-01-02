@@ -84,8 +84,11 @@ export async function executeAsyncQueuedDesktopAutomation(input: {
 
   switch (route.kind) {
     case 'episodeAudio':
-      return prepareEpisodeAudio(request, route.command, canCommit, (episodeAudioMs, recordingSteps) =>
-        executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps }, getState().previewDraft));
+      return prepareEpisodeAudio(request, route.command, canCommit, (episodeAudioMs, recordingSteps, revision) =>
+        executeDesktopAutomation({ ...request, episodeAudioMs, recordingSteps,
+          command: route.command.name === 'episode.retake' && revision !== undefined
+            ? { ...route.command, expectedRevision: revision } : route.command,
+        }, getState().previewDraft));
     case 'confirmAndObserve': {
       const before = editorProjectStore.getSnapshot();
       const { session } = route.command;

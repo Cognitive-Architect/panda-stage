@@ -254,6 +254,25 @@ export class ExportQueueStore {
     } finally { await service.dispose(); }
   }
 
+  private segmentReceipt(id: string, jobId: string) {
+    const folder = this.snapshot(id);
+    const file = path.join(folder, 'segments.json');
+    const digest = z.string().regex(/^[0-9a-f]{64}$/);
+    const schema = z.strictObject({ version: z.literal(1), id: z.literal(id), jobId: z.literal(jobId),
+      entries: z.record(digest, digest) });
+    const load = async (): Promise<Record<string, string>> => {
+      await directory(this.root);
+      await directory(folder);
+      const saved = await this.read(file, indexLimit);
+      return saved === undefined ? {} : schema.parse(saved).entries;
+    };
+    return { load, append: async (group: Record<string, string>) => {
+      const entries = { ...await load(), ...group };
+      if (Object.keys(entries).length > 8192) return;
+      await this.write(file, schema.parse({ version: 1, id, jobId, entries }), indexLimit);
+    } };
+  }
+
   async acquire(id: string, jobId: string): Promise<FrozenExportInput> {
     const candidate = await this.candidate(id, jobId);
     await assertFrozenOutputUnchanged(candidate);
@@ -266,7 +285,7 @@ export class ExportQueueStore {
       if (!await checkFile(file)) throw new Error('FROZEN_MEDIA_UNAVAILABLE');
       return readFrozenAssetFile(file, mime);
     } });
-    return { candidate, media, allowFrozenDraftReuse: true };
+    return { candidate, media, allowFrozenDraftReuse: true, segmentReceipt: this.segmentReceipt(id, jobId) };
   }
 
   /** An abandoned or foreign file must not be swept up with our media. */
@@ -287,6 +306,8 @@ export class ExportQueueStore {
       }
       await rmdir(media).catch(() => undefined);
     }
+    const receipt = path.join(folder, 'segments.json');
+    if (await this.segmentReceipt(id, jobId).load().catch(() => undefined) && await checkFile(receipt)) await unlink(receipt);
     await unlink(path.join(folder, 'selection.json'));
     await rmdir(folder).catch(() => undefined);
   }

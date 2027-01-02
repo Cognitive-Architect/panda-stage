@@ -11,14 +11,14 @@ import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../d
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import type { StageHit } from '../actions/actionWorkbench';
-import { timelineUiStore, useTimelineUi } from './timelineUiStore';
+import { timelineUiStore, useTimelineCommittedUi } from './timelineUiStore';
 
 export type RequestFootContactPick = (layerId: string, apply: (hit: StageHit) => void) => void;
 
 export function FootContactControls({ shot, layerId, onPick, onClose, suspended = false }: {
   shot: Shot; layerId: string; onPick: RequestFootContactPick; onClose: () => void; suspended?: boolean;
 }) {
-  const ui = useTimelineUi();
+  const ui = useTimelineCommittedUi();
   const fps = editorProjectStore.getEditingSnapshot()?.project.fps;
   const maxFrame = frameIndexForTimeMs(lastValidFrameTime(shot.durationMs - 1, fps), fps);
   const position = (state: typeof ui) => {

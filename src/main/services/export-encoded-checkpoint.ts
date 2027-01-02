@@ -27,7 +27,9 @@ export async function stageTrack(source: string, destination: string, independen
   // A file that may become a user's editable deliverable must not share its
   // filesystem identity with a private checkpoint, even on the same volume.
   if (independent) {
-    await copyFile(source, destination, constants.COPYFILE_EXCL);
+    // FICLONE requests an independent CoW file where supported. Unlike
+    // FICLONE_FORCE the same exclusive operation also works on ordinary disks.
+    await copyFile(source, destination, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
     return 'copy';
   }
   try {

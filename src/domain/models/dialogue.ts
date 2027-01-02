@@ -185,9 +185,18 @@ export const DialogueV22Schema = z
     speechArrangement: SpeechArrangementSchema.optional(),
     // Source-relative automatic mouth levels, 40 ms per digit. Absent on legacy lines.
     speechSteps: z.discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('temporary') }),
-      z.strictObject({ kind: z.literal('recording'), sha256: z.hash('sha256'),
-        steps: z.string().min(1).max(90000).regex(/^[012]+$/u) }),
+      z.strictObject({
+        kind: z.literal('temporary'),
+        reason: z.enum(['unvoiced', 'analysis-unavailable']).optional(),
+        sha256: z.hash('sha256').optional(),
+      }),
+      z.strictObject({
+        kind: z.literal('recording'),
+        sha256: z.hash('sha256'),
+        steps: z.string().min(1).max(90000).regex(/^[012]+$/u),
+        mode: z.enum(['open-close', 'energy', 'acoustic']).optional(),
+        ruleVersion: z.int().positive().max(1000).optional(),
+      }),
     ]).optional(),
     autoSpeechDisabled: z.boolean().optional(),
     speechHeadPartIds: z.array(IdSchema).min(1).max(128).optional(),

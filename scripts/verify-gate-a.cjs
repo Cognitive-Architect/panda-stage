@@ -4,13 +4,14 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
-const releaseDirectory = path.join(root, 'release');
+const media8 = process.argv.includes('--media-8');
+const releaseDirectory = path.join(root, 'release', media8 ? 'media-8' : '');
 const unpackedDirectory = path.join(releaseDirectory, 'win-unpacked');
 const executablePath = path.join(unpackedDirectory, 'Panda Stage.exe');
 const resourcesDirectory = path.join(unpackedDirectory, 'resources');
 const ffmpegPath = path.join(resourcesDirectory, 'media', 'ffmpeg.exe');
 const ffprobePath = path.join(resourcesDirectory, 'media', 'ffprobe.exe');
-const evidenceDirectory = path.join(root, 'dist', 'verification', 'gate-a');
+const evidenceDirectory = path.join(root, 'dist', 'verification', media8 ? 'gate-a-media-8' : 'gate-a');
 const outputRoot = path.join(evidenceDirectory, '打包输出 中文 空格 🐼');
 const missingRoot = path.join(evidenceDirectory, '资源缺失负向测试');
 const keyFrames = [0, 24, 48, 71];
@@ -136,6 +137,7 @@ async function findInstaller() {
 }
 
 async function main() {
+  if (media8) require('./media-8-pins.cjs').checkMedia8(resourcesDirectory, true);
   await fs.access(executablePath);
   await fs.access(ffmpegPath);
   await fs.access(ffprobePath);
@@ -143,6 +145,21 @@ async function main() {
   await fs.rm(evidenceDirectory, { recursive: true, force: true });
   await fs.mkdir(evidenceDirectory, { recursive: true });
 
+  const mediaVersions = [];
+  if (media8) {
+    for (const exe of [ffmpegPath, ffprobePath]) {
+      const version = await run(exe, ['-version'], { env: isolatedEnvironment({}) });
+      const text = version.stdout.toString('utf8');
+      if (version.code !== 0 || !text.includes('8.1.1-essentials_build-www.gyan.dev')) throw Error('Unexpected media version: ' + exe);
+      mediaVersions.push(text);
+    }
+    // Reuse production capability checks, including the mixed-alpha round trip.
+    const { FFmpegAdapter } = require('../dist-electron/main/services/FFmpegAdapter.js');
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath, packaged: true });
+    const output = { width: 32, height: 32, fps: 24, fit: 'fit', quality: 'standard', transparent: true };
+    await adapter.validateWorkbenchOutput('webm', { ...output, audio: true });
+    await adapter.validateWorkbenchOutput('gif', { ...output, audio: false });
+  }
   const packagedRun = await run(executablePath, [], {
     cwd: unpackedDirectory,
     env: isolatedEnvironment({
@@ -316,6 +333,7 @@ async function main() {
       isolatedPath: `${process.env.SystemRoot || 'C:\\Windows'}\\System32`,
       globalNodePnpmFfmpegRequired: false,
     },
+    ...(media8 && { mediaVersions }),
     artifacts: {
       installer: {
         path: path.relative(root, installerPath),

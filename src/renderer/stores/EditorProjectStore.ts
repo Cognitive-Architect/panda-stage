@@ -1,16 +1,13 @@
+import { prepareEditorCommit } from '../../domain/prepare-editor-commit';
+import { tryParseImageAppend } from '../../domain/models/project';
+import { consumeParsedOpen } from '../window-contracts';
 import { bindEditorSnapshot } from '../../domain/editor-project-edit';
 import { sameSerializedValue } from '../../shared/json-value-equality';
-import { shareValidatedShotInputs } from '../../domain/validated-shot-sharing';
 import { projectCompositionShot } from '../../domain/models/shot';
-import { followEffectCues } from '../../domain/services/EffectCueService';
-import { guardFinalShots } from '../../domain/services/ShotFinalService';
-import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
-  reconcileSharedSceneLocalOverrides,
   scanAssetReferences,
-  tryParseProjectEdit,
   type Asset,
   type Project,
 } from '../../domain';
@@ -314,20 +311,45 @@ export class EditorProjectStore {
     return () => this.changeListeners.delete(listener);
   };
 
-  open(projectRoot: string, rawProject: Project): void {
+  nextOpenInstance(): number { return this.nextProjectInstanceId + 1; }
+  abandonOpenInstance(id: number): void {
+    this.nextProjectInstanceId = Math.max(this.nextProjectInstanceId, id);
+  }
+
+  /** Restore only into a new renderer. The Main-held saved version, not the
+   * latest disk read, remains the comparison point for Undo and pending saves. */
+  reconnect(input: import('../../shared/recovery-api').ReconnectedSession): void {
     this.assertNoProjectOperation();
+    if (this.snapshot || this.nextProjectInstanceId || input.savedRevision > input.revision ||
+        input.project.id !== input.saved.id || input.project.createdAt !== input.saved.createdAt ||
+        (!input.dirty && !sameSerializedValue(input.project, input.saved))) {
+      throw Error('工程已切换，请重新接手。');
+    }
     this.history.clear();
+    this.nextProjectInstanceId = this.activeProjectInstanceId = input.openInstanceId;
+    this.savedProject = input.saved;
+    this.lastSavedRevision = input.savedRevision;
+    this.snapshot = { projectRoot: input.projectRoot, project: input.project, revision: input.revision, dirty: input.dirty };
+    if (input.history) this.history.restoreTrial(input.project, input.history, next => this.applyHistoryProject(next), input.saved);
+    this.emit();
+  }
+
+  open(projectRoot: string, rawProject: Project, upgradedFrom?: EditorProjectSnapshot, recoveryOnly = false): void {
+    this.assertNoProjectOperation();
+    if (upgradedFrom && (this.snapshot !== upgradedFrom || !sameSerializedValue(upgradedFrom.project, rawProject)))
+      throw new Error('升级前的编辑已变化，请先核对新版。');
+    if (!upgradedFrom) this.history.clear();
     this.compositionScopes.length = 0;
     this.compositionViewCache = null;
-    const project = ProjectSchema.parse(rawProject);
+    const project = consumeParsedOpen(projectRoot, rawProject) ? rawProject : ProjectSchema.parse(rawProject);
     this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
-    this.savedProject = project;
+    this.savedProject = recoveryOnly ? null : project;
     this.lastSavedRevision = 0;
     this.snapshot = {
       projectRoot,
       project,
-      dirty: false,
+      dirty: recoveryOnly,
       revision: 0,
     };
     this.emit();
@@ -431,29 +453,11 @@ export class EditorProjectStore {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
     }
-    rawProject = followEffectCues(current.project, rawProject);
-    const local = tryParseProjectEdit(current.project, rawProject);
-    const parsedProject = local ?? ProjectSchema.parse(rawProject);
-    this.assertSameProject(current.project, parsedProject);
-    // Validated immutable catalogs that the domain transform did not replace
-    // keep their original identity across motion-only commits and History.
-    // Changed catalogs and all untrusted data keep the parsed canonical form.
-    const previous = current.project;
-    const canonical = {
-      ...parsedProject,
-      shots: local?.shots ?? shareValidatedShotInputs(previous, rawProject, parsedProject),
-      assets: rawProject.assets === previous.assets ? previous.assets : parsedProject.assets,
-      animations: rawProject.animations === previous.animations ? previous.animations : parsedProject.animations,
-      characters: rawProject.characters === previous.characters ? previous.characters : parsedProject.characters,
-    };
-    const project = preserveShotTakes(previous, reconcileSharedSceneLocalOverrides(
-      previous,
-      reconcileFlaGraphicLayerOverrides(previous, canonical),
-    ));
-    guardFinalShots(previous, project);
+    const project = prepareEditorCommit(current.project, rawProject);
     if (sameSerializedValue(project, current.project)) {
       return { project: current.project, changed: false };
     }
+    this.history.checkPendingEdit(current.project, project);
     beforeCommit?.(current.project, project);
     this.history.execute(
       new ProjectCommand(
@@ -468,7 +472,7 @@ export class EditorProjectStore {
     return { project, changed: true };
   }
 
-  restore(rawProject: Project): void {
+  restore(rawProject: Project, trialHistory?: string): void {
     this.assertNoProjectOperation();
     const current = this.requireSnapshot();
     const parsedProject = ProjectSchema.parse(rawProject);
@@ -476,6 +480,7 @@ export class EditorProjectStore {
     const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
     this.assertAssetDeleteCompatible(current.project, project);
     this.history.clear();
+    if (trialHistory) this.history.restoreTrial(project, trialHistory, next => this.applyHistoryProject(next), this.savedProject ?? undefined);
     this.snapshot = {
       ...current,
       project,
@@ -485,9 +490,9 @@ export class EditorProjectStore {
     this.emit();
   }
 
-  undo(): boolean {
+  undo(protectRedo = false): boolean {
     this.assertNoProjectOperation();
-    return this.history.undo();
+    return this.history.undo(protectRedo);
   }
 
   redo(): boolean {
@@ -618,7 +623,7 @@ export class EditorProjectStore {
     savedRevision: number,
   ): SaveAcknowledgement {
     const current = this.requireSnapshot();
-    const savedProject = ProjectSchema.parse(rawSavedProject);
+    const savedProject = tryParseImageAppend(current.project, rawSavedProject) ?? ProjectSchema.parse(rawSavedProject);
     this.assertSameProject(current.project, savedProject);
     if (
       !Number.isInteger(baseRevision) ||

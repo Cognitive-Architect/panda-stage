@@ -66,6 +66,7 @@ import {
   formatProductPreviewTimecode,
   parseProductPreviewTimecode,
   stepProductPreviewFrame,
+  stepProjectPreviewFrame,
   isProductPreviewMouthFallbackFailure,
   listProductPreviewAssetIds,
   projectProductPreviewDialogue,
@@ -74,6 +75,7 @@ import {
   resolveProductPreviewClockTime,
   resolveProductPreviewTransportAction,
   resolveProductPreviewVisibilityPause,
+  sampleAnimationFrameTimeMs,
   type ProductPreviewClockAnchor,
   type ProductPreviewRange,
   type ProductPreviewTransportAction,
@@ -236,6 +238,7 @@ export function ProductPreviewOverlay({
   const initialAutoplayRequestRef = useRef(false);
   const playbackStartRequestRef = useRef(0);
   const playbackStartPendingRef = useRef(false);
+  const waitingPicture = useRef<{ scope: object; request: number } | null>(null);
   const playbackClockAnchorRef =
     useRef<ProductPreviewClockAnchor | null>(null);
   const playbackClockGenerationRef = useRef(0);
@@ -283,6 +286,10 @@ export function ProductPreviewOverlay({
   useEffect(() => { onPosition?.(displayedTimeMs); }, [displayedTimeMs, onPosition]);
   const activeShotTimeMs =
     range === 'project' ? projectPosition.shotLocalTimeMs : displayedTimeMs;
+  // Audition windows and lens comparisons have exact, potentially sub-frame boundaries.
+  const sampledShotTimeMs = shot && !previewClip && !audition && !comparison
+    ? sampleAnimationFrameTimeMs(activeShotTimeMs, shot.durationMs, project.fps)
+    : activeShotTimeMs;
   const activeShotIndex =
     range === 'project'
       ? projectPosition.shotIndex
@@ -393,6 +400,7 @@ export function ProductPreviewOverlay({
       anchoredAtMs: number,
     ): void => {
       const positionMs = auditionWindow ? Math.max(auditionWindow.startMs, Math.min(auditionWindow.endMs - 1, next.timeMs)) : next.timeMs;
+      waitingPicture.current = null;
       playbackStartRequestRef.current += 1;
       playbackStartPendingRef.current = false;
       setPlaybackStartPending(false);
@@ -643,6 +651,9 @@ export function ProductPreviewOverlay({
         durationMsRef.current,
       );
       if (pause) commitTransportState(pause, now);
+      else if (document.visibilityState === 'hidden' && waitingPicture.current) {
+        commitTransportState({ playing: false, timeMs: timeMsRef.current, repositionAudio: false }, now);
+      }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     if (document.visibilityState === 'hidden') onVisibilityChange();
@@ -655,8 +666,9 @@ export function ProductPreviewOverlay({
     const current = anchor
       ? resolveProductPreviewClockTime(anchor, performance.now(), durationMs).timeMs
       : timeMsRef.current;
-    applyTransportAction({ type: 'seek', timeMs: stepProductPreviewFrame(current, durationMs, direction) });
-  }, [applyTransportAction, durationMs]);
+    applyTransportAction({ type: 'seek', timeMs: range === 'project'
+      ? stepProjectPreviewFrame(project, current, direction) : stepProductPreviewFrame(current, durationMs, direction) });
+  }, [applyTransportAction, durationMs, range, project]);
 
   const toggleFullscreen = (): void => {
     const overlay = overlayRef.current;
@@ -749,15 +761,15 @@ export function ProductPreviewOverlay({
       if (!shot) return null;
       const startedAt = previewDiagnosticNow();
       const evaluated = outputLayerId
-        ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, activeShotTimeMs, undefined, dialogueSilence, outputLayerId))
-        : evaluatePreparedShotAtTime(prepareShotCached(project, shot), activeShotTimeMs);
+        ? selectExportDrawingLayers(evaluateExportShotAtTime(project, shot, sampledShotTimeMs, undefined, dialogueSilence, outputLayerId))
+        : evaluatePreparedShotAtTime(prepareShotCached(project, shot), sampledShotTimeMs);
       recordPreviewDuration('evaluate-shot', startedAt, {
-        timeMs: activeShotTimeMs,
+        timeMs: sampledShotTimeMs,
         layerCount: evaluated.layers.length,
       });
       return evaluated;
     },
-    [activeShotTimeMs, dialogueSilence, outputLayerId, project, shot],
+    [sampledShotTimeMs, dialogueSilence, outputLayerId, project, shot],
   );
   const activeCue = !outputLayerId && evaluatedShot
     ? evaluateSubtitleAtTime(cues, evaluatedShot.timeMs)
@@ -766,7 +778,7 @@ export function ProductPreviewOverlay({
     () => shot && !outputLayerId ? prepareShotCamera(project, shot, autoCameraEnabled ? 'speaker-focus' : 'static') : null,
     [project, shot, autoCameraEnabled, outputLayerId],
   );
-  const camera = cameraPlan?.(activeShotTimeMs);
+  const camera = cameraPlan?.(sampledShotTimeMs);
   const renderedShot = useMemo(
     () => {
       if (!shot || !evaluatedShot || outputLayerId) return evaluatedShot;
@@ -889,9 +901,10 @@ export function ProductPreviewOverlay({
             shot,
             renderedShot,
             new Set(degradedAssetIds),
+            imagePlan.resolvedVisualsByLayer,
           )
         : renderedShot,
-    [degradedAssetIds.join('|'), project, renderedShot, shot],
+    [degradedAssetIds.join('|'), imagePlan.resolvedVisualsByLayer, project, renderedShot, shot],
   );
   const previewDegraded =
     (degradedAssetIds.length > 0 || failedExpressionAssetIds.length > 0) &&
@@ -1054,7 +1067,26 @@ export function ProductPreviewOverlay({
     audioController.prepareForPlayback,
     project,
   ]);
+  // A second use of the same Shot (even with the same character) owns a
+  // different timeline interval. Only continuous playback inside one interval
+  // may hold an older picture; a seek must await its own frame.
+  const occurrenceKey = JSON.stringify([projectRoot, project.id, currentVersion, range,
+    activeShotIndex, shot?.id, outputLayerId, auditionEpoch]);
+  const pictureScope = useMemo(() => ({}), [occurrenceKey, project, seekRevision]);
+  const pictureHost = useRef<HTMLDivElement | null>(null);
+  const presented = useRef<object | null>(null);
+  const handlePresented = useCallback(() => {
+    presented.current = pictureScope;
+    handleInitialStageReady();
+    const pending = waitingPicture.current;
+    if (pending?.scope !== pictureScope || pending.request !== playbackStartRequestRef.current) return;
+    waitingPicture.current = null;
+    playbackStartPendingRef.current = false;
+    setPlaybackStartPending(false);
+    applyTransportAction({ type: 'play' });
+  }, [applyTransportAction, handleInitialStageReady, pictureScope]);
   const lastReadyVisual = useRef<{
+    scope: object;
     assetUrls: typeof assets.urls;
     caption: typeof caption;
     captionStyle: typeof captionStyle;
@@ -1076,6 +1108,7 @@ export function ProductPreviewOverlay({
       return;
     }
     lastReadyVisual.current = {
+      scope: pictureScope,
       assetUrls: displayAssetUrls,
       caption,
       captionStyle,
@@ -1103,9 +1136,10 @@ export function ProductPreviewOverlay({
     camera,
     displayedShot,
     previewDegraded,
+    pictureScope,
   ]);
   const previous = assets.status === 'loading' ? lastReadyVisual.current : null;
-  const heldVisual = previous?.project === project && previous.projectRoot === projectRoot &&
+  const heldVisual = playing && previous?.scope === pictureScope && presented.current === pictureScope && previous.project === project && previous.projectRoot === projectRoot &&
     previous.range === range && previous.outputLayerId === outputLayerId ? previous : null;
   const initialReadinessError =
     initialReadiness === 'error' ||
@@ -1122,6 +1156,36 @@ export function ProductPreviewOverlay({
           : assets.status;
   const showAngleGrid = compareCurrentOccurrence && !initialReadinessError &&
     assets.status === 'ready' && !!renderedShot && !previewDegraded;
+  const lastOccurrence = useRef(activeShotIndex);
+  useLayoutEffect(() => {
+    const crossed = lastOccurrence.current !== activeShotIndex;
+    lastOccurrence.current = activeShotIndex;
+    const pending = waitingPicture.current;
+    if (pending && (!previewSurfaceActive || pending.scope !== pictureScope || initialReadinessError || showAngleGrid)) {
+      commitTransportState({ playing: false, timeMs: displayedTimeMs, repositionAudio: false }, performance.now());
+      return;
+    }
+    if (!playing || !playbackClockAnchorRef.current || !shot || showAngleGrid) return;
+    if (!initialReadinessError && presented.current === pictureScope) return;
+    // Replays may already have the exact decoded image. Only inspect the
+    // current incoming stage on the first commit of an interval.
+    if (!initialReadinessError && assets.status !== 'loading' &&
+        (assetIds.length === 0 || pictureHost.current?.querySelector('[data-stage-display-ready="true"]'))) {
+      presented.current = pictureScope;
+      return;
+    }
+    // Freeze both clocks at the incoming edit, not at the time the image
+    // happens to decode. The normal preparation path rechecks permission.
+    const position = crossed && range === 'project'
+      ? Math.max(projectPosition.shotStartMs, previewClip?.startMs ?? 0) : displayedTimeMs;
+    commitTransportState({ playing: false, timeMs: position, repositionAudio: false }, performance.now());
+    if (initialReadinessError || !previewSurfaceActive) return;
+    waitingPicture.current = { scope: pictureScope, request: playbackStartRequestRef.current };
+    playbackStartPendingRef.current = true;
+    setPlaybackStartPending(true);
+  }, [assetIds.length, assets.status, commitTransportState, displayedTimeMs, initialReadinessError,
+    activeShotIndex, pictureScope, playing, previewClip, previewSurfaceActive, projectPosition.shotStartMs,
+    range, shot, showAngleGrid]);
   const atEnd = durationMs > 0 && displayedTimeMs >= durationMs;
   const sourceRatio = project.width / project.height;
   const frameRatio = previewGeometry ? previewGeometry.width / previewGeometry.height : sourceRatio;
@@ -1304,6 +1368,7 @@ export function ProductPreviewOverlay({
               </div>}
               <div className="product-preview-stage-scroll" data-actual-size={actualSize} tabIndex={actualSize ? 0 : undefined}>
               <div
+                key={occurrenceKey}
                 className="product-preview-stage"
                 data-preview-image-source="bounded-original"
                 data-preview-stage-fit="contain"
@@ -1340,10 +1405,10 @@ export function ProductPreviewOverlay({
                       gridAutoRows: 'minmax(0, 1fr)' }}>
                     {lenses.map(({ angle, cameraAt }) => <section key={angle} aria-label={SCENE_ANGLE_LABELS[angle]}>
                       <div className="product-preview-angle-stage">
-                        <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} camera={cameraAt(activeShotTimeMs)}
+                        <CanvasStage assetUrls={assets.urls} evaluatedShot={renderedShot} precomputedVisuals={imagePlan.resolvedVisualsByLayer} camera={cameraAt(sampledShotTimeMs)}
                           caption={caption} captionStyle={captionStyle} captions={captions}
                           preferDirectCanvas
-                          project={project} onError={() => setAngleComparisonError(true)}
+                          project={project} suppressDebugAttrs={playing} onError={() => setAngleComparisonError(true)}
                           onImageResourceFailure={handleImageResourceFailure} />
                       </div>
                       {onSceneCut ? <button type="button" onClick={() => writeCut(angle)}>切到{SCENE_ANGLE_LABELS[angle]}</button>
@@ -1354,10 +1419,10 @@ export function ProductPreviewOverlay({
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
                         <CanvasStage key={audition ? 'outgoing:' + auditionEpoch : undefined} assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
-                          captions={outgoingEditorialCaptions ?? outgoing.captions} preferDirectCanvas project={project} onError={handleInitialStageError} />
+                          captions={outgoingEditorialCaptions ?? outgoing.captions} preferDirectCanvas project={project} suppressDebugAttrs={playing} onError={handleInitialStageError} />
                       </div>
                     </div>}
-                    <div className={transitionWeights ? 'product-preview-incoming' : undefined}
+                    <div ref={pictureHost} className={transitionWeights ? 'product-preview-incoming' : undefined}
                       style={transitionWeights ? { position: 'absolute', inset: 0, '--picture-opacity': transitionWeights.to,
                       '--picture-clip': transitionWeights.wipe === null ? undefined : transition?.direction === 'right'
                         ? `inset(0 0 0 ${100 - transitionWeights.wipe * 100}%)`
@@ -1375,11 +1440,8 @@ export function ProductPreviewOverlay({
                       captions={captions}
                       overlayCaptions={overlayCaptions}
                       evaluatedShot={renderedShot}
-                      onDisplayReady={
-                        initialReadiness === 'preparing'
-                          ? handleInitialStageReady
-                          : undefined
-                      }
+                      precomputedVisuals={imagePlan.resolvedVisualsByLayer}
+                      onDisplayReady={presented.current === pictureScope ? undefined : handlePresented}
                       onError={handleInitialStageError}
                       onImageResourceFailure={handleImageResourceFailure}
                       onReady={
@@ -1389,6 +1451,7 @@ export function ProductPreviewOverlay({
                       }
                       preferDirectCanvas
                       project={project}
+                      suppressDebugAttrs={playing}
                       previewDirtyRectScope={incrementalPreview && previewSurfaceActive ? project.id + ':' + renderedShot.shotId : undefined}
                     />
                     </div>
@@ -1415,15 +1478,12 @@ export function ProductPreviewOverlay({
                       overlayCaptions={overlayCaptions}
                       degraded
                       evaluatedShot={displayedShot}
-                      onDisplayReady={
-                        initialReadiness === 'preparing'
-                          ? handleInitialStageReady
-                          : undefined
-                      }
+                      onDisplayReady={presented.current === pictureScope ? undefined : handlePresented}
                       onError={handleInitialStageError}
                       onImageResourceFailure={handleImageResourceFailure}
                       preferDirectCanvas
                       project={project}
+                      suppressDebugAttrs={playing}
                     />
                     <div
                       className="product-preview-message product-preview-warning"
@@ -1496,7 +1556,7 @@ export function ProductPreviewOverlay({
                   className="product-preview-controls"
                 >
                   <button
-                    aria-label={playing ? '暂停' : '播放'}
+                    aria-label={playing || playbackStartPending ? '暂停' : '播放'}
                     aria-pressed={playing}
                     className="product-preview-icon-button task4-hit-target"
                     data-task4-core={
@@ -1519,10 +1579,10 @@ export function ProductPreviewOverlay({
                           : 'play',
                       })
                     }
-                    title={playing ? '暂停' : '播放'}
+                    title={playing || playbackStartPending ? '暂停' : '播放'}
                     type="button"
                   >
-                    {playing ? (
+                    {playing || playbackStartPending ? (
                       <span
                         aria-hidden="true"
                         className="product-preview-icon"

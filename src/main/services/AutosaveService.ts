@@ -1,12 +1,17 @@
-import { areJsonValuesEqual } from '../../shared/json-value-equality';
+import { HistoryStore } from '../../history/HistoryStore';
+import { ProjectCommand } from '../../history/commands/ProjectCommand';
+import { prepareEditorCommit } from '../../domain/prepare-editor-commit';
+import { DialogueService } from '../../domain/services/DialogueService';
+import { areJsonValuesEqual, sameSerializedValue } from '../../shared/json-value-equality';
+import { tryParseProjectEdit } from '../../domain/models/project';
 import { mapShotOffsets } from '../../shared/export-types';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
+import { PathService } from './PathService';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
-  tryParseProjectShotEdit,
   type Project,
 } from '../../domain';
 import {
@@ -22,7 +27,6 @@ import {
   RecoveryServiceError,
   hasUnsettledImportantVersion,
 } from './RecoveryService';
-import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { pinOwnedDirectory } from './owned-directory';
 import { claimEditorLease, hasEditorLease } from './local-profile-lease';
@@ -52,6 +56,10 @@ export interface AutosaveClock {
 }
 
 interface SavedVersion {
+  // Accepted writes survive ordinary newer edits, not an ownership discontinuity.
+  recoveryOnly?: boolean;
+  writeEpoch?: number;
+  pinRecovery?: () => () => void;
   project: Project;
   revision: number;
   directory?: { root: string; check: () => void };
@@ -82,9 +90,13 @@ function recoveryRoot(session: AutosaveSession): string {
 }
 
 interface AutosaveSession {
+  readonly history: HistoryStore;
+  disconnected?: boolean;
   projectRoot: string;
   project: Project;
   saved: SavedVersion;
+  openToken?: string;
+  releaseRecovery?: () => void;
   releaseLease?: () => void;
   releaseDirtyLease?: () => void;
   openInstanceId: number | null;
@@ -96,6 +108,7 @@ interface AutosaveSession {
   inFlight: Promise<void> | null;
   recoveryCleanup: Promise<void> | null;
   discarding: boolean;
+  resumedRoot?: string;
   sessionWrittenFileNames: Set<string>;
   recoveryCheckpoint?: RecoveryCheckpoint;
   editingContext?: RecoveryEditingContext;
@@ -135,9 +148,19 @@ export class AutosaveService {
   private readonly clock: AutosaveClock;
   private readonly onError: (error: RecoveryError) => void;
   private readonly sessions = new Map<string, AutosaveSession>();
+  private readonly paths = new PathService();
+
+  // Keep ordinary sessions keyed by their exact registered path. Only a
+  // successful recovery resume can authorize a second spelling for this owner.
+  private sessionAt(root: string) {
+    return this.sessions.get(root) ?? (process.platform === 'win32'
+      ? [...this.sessions.values()].find(session => session.resumedRoot === root)
+      : undefined);
+  }
+
   // A guarded close/switch may roll back after teardown. The temporary
   // target has no editor instance and must not displace this owner.
-  private stoppedEditor?: Pick<AutosaveSession, 'projectRoot' | 'openInstanceId' | 'saved'>;
+  private stoppedEditor?: Pick<AutosaveSession, 'projectRoot' | 'openInstanceId' | 'saved' | 'openToken' | 'revision'>;
   private readonly coordinator: ProjectOperationCoordinator;
   private readonly onSnapshotChange?: AutosaveServiceOptions['onSnapshotChange'];
 
@@ -151,20 +174,73 @@ export class AutosaveService {
   }
 
   track(rawRequest: AutosaveTrackRequest): void {
-    const request = this.parseRequest(rawRequest);
+    this.trackValidated(this.parseRequest(rawRequest));
+  }
+
+  /** One-shot Main handoff; never accepts a renderer-supplied project. */
+  trackOpened(projectRoot: string, project: Project, openInstanceId: number, openToken: string, recoveryOnly = false): string {
+    if (this.sessionAt(path.resolve(projectRoot))) throw Error('工程已在编辑，请重新核对。');
+    this.trackValidated({ projectRoot, project, openInstanceId, revision: 0, dirty: false });
+    const session = this.sessionAt(path.resolve(projectRoot))!;
+    session.openToken = openToken;
+    if (recoveryOnly) session.saved.recoveryOnly = true;
+    this.onSnapshotChange?.(session.projectRoot, project.id, openInstanceId, 0);
+    return session.updateToken;
+  }
+
+  /** A damaged formal file cannot authorize registration. Resume only its
+   * existing, pinned recovery owner after an interrupted close or switch. */
+  resumeDamaged(request: import('../../shared/recovery-api').OpenedTrackRequest): void {
+    const { projectRoot, projectId, openToken, openInstanceId, resume } = request;
+    const root = this.paths.resolve(projectRoot);
+    const owner = this.sessionAt(root) ??
+      [...this.sessions.values()].find(session => session.saved.recoveryOnly && this.paths.same(session.projectRoot, root)) ??
+      this.stoppedEditor;
+    if (!resume || request.cancel || !owner?.saved.recoveryOnly || !owner.saved.directory ||
+        !this.paths.same(owner.projectRoot, root) || owner.openInstanceId !== openInstanceId || owner.openToken !== openToken ||
+        owner.saved.project.id !== projectId || resume.project.id !== projectId ||
+        resume.project.createdAt !== owner.saved.project.createdAt || resume.revision < owner.revision ||
+        resume.revision < owner.saved.revision) throw Error('恢复会话已变化，无法继续自动保存。');
+    owner.saved.directory.check();
+    this.trackValidated({ ...resume, projectRoot: owner.projectRoot, openInstanceId });
+    const resumed = this.sessions.get(owner.projectRoot)!;
+    resumed.openToken = openToken;
+    resumed.resumedRoot = root;
+  }
+
+  /** A lost opening reply can only retract that untouched provisional registration. */
+  cancelOpened(request: import('../../shared/recovery-api').OpenedTrackRequest): void {
+    const session = this.sessionAt(path.resolve(request.projectRoot));
+    if (!session || session.openToken !== request.openToken || session.openInstanceId !== request.openInstanceId ||
+        session.project.id !== request.projectId || session.dirty || session.revision !== 0) return;
+    this.clock.clearInterval(session.timer);
+    this.releaseEditor(session, false);
+  }
+
+  private trackValidated(request: AutosaveTrackRequest): void {
     const projectRoot = path.resolve(request.projectRoot);
-    const existing = this.sessions.get(projectRoot);
+    const existing = this.sessionAt(projectRoot);
+    if ([...this.sessions.values()].some(other => other.disconnected)) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, '请先接回原会话。');
+    }
     if (existing) {
       this.applyUpdate(existing, request);
       return;
     }
 
     const stopped = this.stoppedEditor;
-    this.stoppedEditor = undefined;
     const rollback = stopped && stopped.projectRoot === projectRoot && stopped.openInstanceId === request.openInstanceId &&
       stopped.saved.project.id === request.project.id && stopped.saved.revision <= request.revision;
     const saved = rollback ? stopped.saved : savedVersion(projectRoot, request);
+    if (saved.directory) saved.pinRecovery ??= this.recoveryService.editorOwner?.(saved.directory.root);
+    if (saved.directory && [...this.sessions.values()].some(other => other.saved.directory &&
+        this.paths.same(other.saved.directory.root, saved.directory!.root))) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, '同一工程已从另一位置打开，请先接回原会话。');
+    }
+    this.stoppedEditor = undefined;
     const session: AutosaveSession = {
+      history: new HistoryStore(),
+      releaseRecovery: saved.pinRecovery?.(),
       projectRoot,
       project: request.project,
       saved,
@@ -194,21 +270,34 @@ export class AutosaveService {
     this.sessions.set(projectRoot, session);
   }
 
+  /** Resolve the selected project's recovery address through its existing
+   * owner. A lexical alias is accepted only while it still pins this open's
+   * physical root, and only for that owner's exact recovery directory. */
+  private matchesRestoreOwner(session: AutosaveSession, recoveryFilePath: string): boolean {
+    try {
+      const physicalRoot = recoveryRoot(session);
+      if (path.relative(physicalRoot, realpathSync.native(session.projectRoot)) !== '') return false;
+      const physicalRecovery = path.resolve(this.recoveryService.recoveryDirectory(physicalRoot));
+      const directory = path.dirname(recoveryFilePath);
+      if (path.relative(physicalRecovery, directory) === '') return true;
+      const lexicalRecovery = path.resolve(this.recoveryService.recoveryDirectory(session.projectRoot));
+      return path.relative(lexicalRecovery, directory) === '' &&
+        path.relative(physicalRecovery, realpathSync.native(directory)) === '';
+    } catch { return false; }
+  }
+
   issueRestoreAdoptionToken(
     rawProjectRoot: string,
     candidate: RecoveryCandidate,
   ): string | null {
     const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(projectRoot);
     if (!session || session.project.id !== candidate.projectId) return null;
     const recoveryFilePath = path.resolve(candidate.recoveryFilePath);
-    const recoveryDirectory = path.resolve(
-      path.join(projectRoot, RECOVERY_DIRECTORY_NAME),
-    );
     const fileName = path.basename(recoveryFilePath);
     const match = RECOVERY_FILE_PATTERN.exec(fileName);
     if (
-      path.dirname(recoveryFilePath) !== recoveryDirectory ||
+      !this.matchesRestoreOwner(session, recoveryFilePath) ||
       match?.groups?.projectId !== session.project.id
     ) {
       return null;
@@ -218,7 +307,7 @@ export class AutosaveService {
     const token = randomUUID();
     session.issuedRestoreReceipts.set(token, {
       token,
-      projectRoot,
+      projectRoot: session.projectRoot,
       projectId: session.project.id,
       openInstanceId: session.openInstanceId,
       recoveryFilePath,
@@ -234,7 +323,7 @@ export class AutosaveService {
     rawRecoveryFilePath: string,
   ): void {
     const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(projectRoot);
     if (!session) return;
     const fileName = path.basename(rawRecoveryFilePath);
     if (!session.sessionWrittenFileNames.has(fileName)) {
@@ -245,7 +334,7 @@ export class AutosaveService {
   getKnownPendingHistoricalFileNames(
     rawProjectRoot: string,
   ): ReadonlySet<string> {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     return session
       ? new Set(session.knownPendingHistoricalFileNames)
       : new Set<string>();
@@ -254,7 +343,7 @@ export class AutosaveService {
   getSessionWrittenRecoveryFileNames(
     rawProjectRoot: string,
   ): ReadonlySet<string> {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     return session
       ? new Set(session.sessionWrittenFileNames)
       : new Set<string>();
@@ -263,9 +352,12 @@ export class AutosaveService {
   getSettledRecoveryFileNames(
     rawProjectRoot: string,
     source: ProjectSaveSource,
+    committedRevision?: number,
   ): ReadonlySet<string> | null {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session) return null;
+    // A newer recovery can already exist before the waiting save acquires the lock.
+    if (committedRevision !== undefined && committedRevision < session.revision) return new Set();
     if (source === 'transaction') {
       return new Set(session.sessionWrittenFileNames);
     }
@@ -279,7 +371,7 @@ export class AutosaveService {
     rawProjectRoot: string,
     settledFileNames: ReadonlySet<string>,
   ): void {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session) return;
     for (const fileName of settledFileNames) {
       session.sessionWrittenFileNames.delete(fileName);
@@ -291,7 +383,7 @@ export class AutosaveService {
 
   /** Ownership ends, not the retained artifact. Make it visible to normal historical detection. */
   retainHistoricalRecoveryFiles(rawProjectRoot: string, fileNames: ReadonlySet<string>): void {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session) return;
     for (const fileName of fileNames) {
       session.sessionWrittenFileNames.delete(fileName);
@@ -304,7 +396,7 @@ export class AutosaveService {
   update(rawRequest: AutosaveTrackRequest): string {
     const request = this.parseRequest(rawRequest);
     const projectRoot = path.resolve(request.projectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(projectRoot);
     if (!session) {
       throw new Error(`Autosave session is not tracked: ${projectRoot}`);
     }
@@ -339,14 +431,14 @@ export class AutosaveService {
   async updateAndCheckpoint(request: AutosaveTrackRequest): Promise<string> {
     const token = this.update(request);
     const root = path.resolve(request.projectRoot);
-    const session = this.sessions.get(root);
+    const session = this.sessionAt(root);
     if (session) await this.flushImportantCheckpoints(root, session, request.revision);
     return token;
   }
 
   private async flushImportantCheckpoints(root: string, session: AutosaveSession, throughRevision = Infinity): Promise<void> {
     while ([...session.importantCheckpoints.keys()].some(revision => revision <= throughRevision)) {
-      if (this.sessions.get(root) !== session || session.discarding) {
+      if (this.sessionAt(root) !== session || session.discarding) {
         throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, 'Important checkpoint still pending; the Project session changed.');
       }
       await this.tick(root);
@@ -355,7 +447,7 @@ export class AutosaveService {
 
   updateShots(request: AutosaveShotUpdateRequest): string {
     const projectRoot = path.resolve(request.projectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(projectRoot);
     const stale = () => new RecoveryServiceError(
       'RECOVERY_CONTEXT_CHANGED', projectRoot, 'The autosave baseline changed; send the current full snapshot.',
     );
@@ -378,32 +470,44 @@ export class AutosaveService {
       if (!previous || replaced.has(index) || previous.id !== ('shot' in edit ? edit.shot.id : edit.shotId)) throw stale();
       replaced.add(index);
       if ('shot' in edit) shots[index] = edit.shot;
+      else if ('dialogues' in edit) shots[index] = { ...previous, dialogues: edit.dialogues };
       else {
         let count = 0;
         shots[index] = mapShotOffsets(previous, value => edit.offsets[count++] ?? value);
         if (count !== edit.offsets.length) throw stale();
       }
     }
-    const project = tryParseProjectShotEdit(session.project, {
-      ...session.project, shots, updatedAt: request.updatedAt,
+    const project = tryParseProjectEdit(session.project, {
+      ...session.project, ...request.metadata, shots, updatedAt: request.updatedAt,
     });
     if (!project) throw stale();
 
-    this.applyUpdate(session, { ...request, project });
+    const before = session.project;
+    const step = request.historyStep;
+    this.applyUpdate(session, { ...request, project }, true);
+    // Keep the existing immutable objects, not an additional full snapshot per
+    // edit. Missing revisions break the history chain, never the current draft.
+    const history = session.history;
+    if (!step || request.revision !== request.baseRevision + 1) history.clear();
+    else if (step.action === 'edit') {
+      const end = step.automated && history.beginAutomation(session.updateToken, () => undefined);
+      try { history.recordApplied(new ProjectCommand(step.label, before, project, () => undefined)); }
+      finally { if (end) end(); }
+    } else if (!history.replayAccepted(step.action, before, project)) history.clear();
     return session.updateToken;
   }
 
   async tick(rawProjectRoot: string): Promise<void> {
-    const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session || session.discarding) return;
+    const projectRoot = session.projectRoot;
     if (!session.releaseLease || (session.dirty && !session.releaseDirtyLease)) syncEditorLeases(session, session.dirty);
     if (!session.importantCheckpoints.size && (!session.dirty || session.revision <= session.lastSavedRevision)) return;
     if (session.inFlight) return session.inFlight;
 
     const write = this.coordinator
-      .runExclusive(projectRoot, async () => {
-        const current = this.sessions.get(projectRoot);
+      .runExclusive(session.projectRoot, async () => {
+        const current = this.sessionAt(projectRoot);
         if (!current || current.discarding) return;
         const pending = current.importantCheckpoints.entries().next().value;
         if (!pending && (!current.dirty || current.revision <= current.lastSavedRevision)) return;
@@ -420,9 +524,9 @@ export class AutosaveService {
             previousSessionFiles,
             current.recoveryCheckpoint,
             editingContext,
-            current.saved.project,
+            current.saved.recoveryOnly ? undefined : current.saved.project,
           );
-          const latest = this.sessions.get(projectRoot);
+          const latest = this.sessionAt(projectRoot);
           if (!latest) return;
           const writtenFileName = result.candidate?.recoveryFilePath
             ? path.basename(result.candidate.recoveryFilePath)
@@ -466,7 +570,7 @@ export class AutosaveService {
             recoveryRoot(current),
             project,
           );
-          const latest = this.sessions.get(projectRoot);
+          const latest = this.sessionAt(projectRoot);
           if (!latest) return;
           const writtenFileName = written?.recoveryFilePath
             ? path.basename(written.recoveryFilePath)
@@ -490,7 +594,7 @@ export class AutosaveService {
         }
       })
       .finally(() => {
-        const current = this.sessions.get(projectRoot);
+        const current = this.sessionAt(projectRoot);
         if (current?.inFlight === write) current.inFlight = null;
       });
     session.inFlight = write;
@@ -499,7 +603,7 @@ export class AutosaveService {
 
   async stop(rawProjectRoot: string): Promise<void> {
     const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(projectRoot);
     if (!session) return;
     this.clock.clearInterval(session.timer);
     try {
@@ -523,10 +627,14 @@ export class AutosaveService {
 
   private releaseEditor(session: AutosaveSession, allowRollback = true): void {
     const { projectRoot, openInstanceId, saved } = session;
-    if (this.sessions.get(projectRoot) !== session) return;
-    if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
+    if (this.sessionAt(projectRoot) !== session) return;
+    saved.writeEpoch = (saved.writeEpoch ?? 0) + 1;
+    if (allowRollback && openInstanceId !== null) this.stoppedEditor = {
+      projectRoot, openInstanceId, saved, openToken: session.openToken, revision: session.revision,
+    };
     session.releaseDirtyLease?.();
     session.releaseLease?.();
+    session.releaseRecovery?.();
     this.sessions.delete(projectRoot);
     this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
   }
@@ -536,9 +644,9 @@ export class AutosaveService {
     expectedProjectId: string,
     options: { retainTracking?: boolean } = {},
   ): Promise<void | (() => void)> {
-    const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session) return;
+    const projectRoot = session.projectRoot;
     if (session.project.id !== expectedProjectId) {
       throw new RecoveryServiceError(
         'RECOVERY_PROJECT_MISMATCH',
@@ -551,11 +659,12 @@ export class AutosaveService {
     const approvedInstance = session.openInstanceId;
     await this.flushImportantCheckpoints(projectRoot, session);
     if (session.revision !== approvedRevision || session.openInstanceId !== approvedInstance) throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, 'Project changed while awaiting important checkpoint.');
+    session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
     session.discarding = true;
     this.clock.clearInterval(session.timer);
     try {
       await session.inFlight?.catch(() => undefined);
-      await this.coordinator.runExclusive(projectRoot, async () => {
+      await this.coordinator.runExclusive(session.projectRoot, async () => {
         const sessionOwned = new Set(session.sessionWrittenFileNames);
         if (sessionOwned.size > 0) {
           const protectedNames = await this.recoveryService.cleanupAfterFormalSave(
@@ -577,7 +686,7 @@ export class AutosaveService {
         }
       });
       const finish = () => {
-        if (this.sessions.get(projectRoot) !== session ||
+        if (this.sessionAt(projectRoot) !== session ||
             session.openInstanceId !== approvedInstance || session.revision !== approvedRevision) return;
         this.clock.clearInterval(session.timer);
         this.releaseEditor(session, false);
@@ -607,7 +716,7 @@ export class AutosaveService {
   }
 
   async waitForIdle(rawProjectRoot: string): Promise<void> {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     await session?.inFlight;
   }
 
@@ -642,6 +751,69 @@ export class AutosaveService {
     return null;
   }
 
+  /** Main editor commands use the same versioned owner, not a hidden or shadow editor. */
+  workerTurn(root: string, owner: EditorSaveOwner, expected: { projectId: string; instanceId: number; revision: number },
+    action?: 'undo' | 'redo' | { shotId: string; dialogueId: string; text: string }) {
+    const session = this.sessionAt(root);
+    if (!session || this.sessions.size !== 1 || session.saved !== owner || session.discarding ||
+        session.disconnected || !session.openToken || owner.recoveryOnly || expected.instanceId !== session.openInstanceId ||
+        expected.projectId !== session.project.id || expected.revision !== session.revision ||
+        !this.paths.same(recoveryRoot(session), realpathSync.native(root))) throw Error('工程版本已变化，请核对。');
+    const { history, project: before } = session;
+    const replay = typeof action === 'string';
+    const label = !replay ? 'Edit dialogue' : action === 'undo' ?
+      history.getSnapshot().nextUndoLabel : history.getSnapshot().nextRedoLabel;
+    const next = !action ? undefined : action === 'undo' ? history.projectBeforeUndo(1) :
+      action === 'redo' ? history.projectAfterRedo() :
+        prepareEditorCommit(before, new DialogueService({ ownsValidatedSnapshot: project => project === before })
+          .update(before, action));
+    const changed = !!next && !sameSerializedValue(next, before);
+    if (next && changed) {
+      if (!replay && history.getSnapshot().redoCount) throw Error('请先完成历史比较，已保留重做记录。');
+      this.applyUpdate(session, { projectRoot: root, project: next, openInstanceId: expected.instanceId,
+        revision: expected.revision + 1, dirty: !sameSerializedValue(next, owner.project) }, true);
+      if (replay) {
+        if (!history.replayAccepted(action, before, next)) history.clear();
+      } else {
+        const end = history.beginAutomation(session.updateToken, () => undefined);
+        try { history.recordApplied(new ProjectCommand('Edit dialogue', before, next, () => undefined)); }
+        finally { end(); }
+      }
+    }
+    return { revision: session.revision, dirty: session.dirty, changed, label, updateToken: session.updateToken };
+  }
+
+  /** One renderer died. Only offer an unambiguous, already accepted Main
+   * session to its replacement. Opening, trial and damaged owners stay guarded. */
+  disconnectEditor(): void {
+    if (this.sessions.size !== 1) return;
+    const session = this.sessions.values().next().value!;
+    if (session.openToken && !session.saved.recoveryOnly && !session.discarding &&
+        session.openInstanceId !== null) session.disconnected = true;
+  }
+
+  reconnectEditor(acceptedToken?: string): import('../../shared/recovery-api').ReconnectedSession | undefined {
+    if (this.sessions.size !== 1) return;
+    const session = this.sessions.values().next().value!;
+    if (!session.disconnected || session.discarding || session.openInstanceId === null ||
+        session.saved.revision > session.revision || session.saved.recoveryOnly ||
+        !this.paths.same(recoveryRoot(session), realpathSync.native(session.projectRoot))) return;
+    this.recoveryService.assertTrialOwner(session.projectRoot);
+    // Read-only and retryable until this renderer actually accepts the
+    // response. The existing per-update token pins the exact instance/revision.
+    if (acceptedToken !== undefined) {
+      if (acceptedToken !== session.updateToken) throw Error('原会话已更新，请重新接手。');
+      session.disconnected = false;
+      return;
+    }
+    return {
+      projectRoot: session.projectRoot, project: session.project, saved: session.saved.project,
+      openInstanceId: session.openInstanceId, revision: session.revision, savedRevision: session.saved.revision,
+      dirty: session.dirty, updateToken: session.updateToken,
+      history: session.history.trialHistory(session.project, session.saved.project),
+    };
+  }
+
   /** The native close guard has synchronized the single current editor. Never
    * choose another tracked root when the current instance is ambiguous. */
   getSingleTrackedProjectSnapshot(): AutosaveTrackRequest | null {
@@ -651,7 +823,7 @@ export class AutosaveService {
 
   /** Hot observation checks compare only these fields. Never expose the live drawing tree. */
   getProjectSnapshotIdentity(rawProjectRoot: string) {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session) return null;
     return {
       project: { id: session.project.id },
@@ -671,7 +843,7 @@ export class AutosaveService {
   /** Main-only readers. Each edit replaces the validated tree. Never mutate it
    * or hand it out to callers that expect their own editable copy. */
   borrowValidatedSnapshot(rawProjectRoot: string): Readonly<AutosaveTrackRequest> | null {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session) return null;
     return {
       projectRoot: session.projectRoot,
@@ -687,34 +859,53 @@ export class AutosaveService {
   /** Main-only read. Updates replace this validated value, so concurrent part reads
    * can borrow it without cloning all of the project's drawings per request. */
   borrowProjectForCanvas(projectRoot: string): Project | null {
-    const session = this.sessions.get(path.resolve(projectRoot));
+    const session = this.sessionAt(path.resolve(projectRoot));
     return session && !session.discarding ? session.project : null;
   }
 
   /** Main-only immutable borrow to save the identical already validated payload. */
   borrowTrackedProjectForSave(request: ProjectTrackedSaveRequest): Project | null {
-    const session = this.sessions.get(path.resolve(request.projectRoot));
+    const session = this.sessionAt(path.resolve(request.projectRoot));
     if (!session || session.discarding || session.project.id !== request.projectId ||
         session.openInstanceId !== request.openInstanceId || session.revision !== request.revision ||
         session.updateToken !== request.updateToken) return null;
     return session.project;
   }
 
+  /** Return the actually rotated token only while the session still matches
+   * the exact clean revision that formal save just settled. */
+  getSavedUpdateToken(
+    request: Pick<ProjectTrackedSaveRequest, 'projectRoot' | 'projectId' | 'openInstanceId' | 'revision'>,
+  ): string | undefined {
+    const session = this.sessionAt(path.resolve(request.projectRoot));
+    if (
+      !session ||
+      session.discarding ||
+      session.dirty ||
+      session.project.id !== request.projectId ||
+      session.openInstanceId !== request.openInstanceId ||
+      session.revision !== request.revision
+    ) {
+      return undefined;
+    }
+    return session.updateToken;
+  }
+
   /** The last authoritative disk baseline, never the unsaved edit buffer. */
   getSavedProjectForRoot(rawProjectRoot: string): Project | null {
-    const saved = this.borrowSaveOwner(rawProjectRoot)?.project;
-    return saved ? structuredClone(saved) : null;
+    const saved = this.borrowSaveOwner(rawProjectRoot);
+    return saved && !saved.recoveryOnly ? structuredClone(saved.project) : null;
   }
 
   /** Main-only. Recovery writes do not advance the formal baseline. */
   borrowSaveOwner(rawProjectRoot: string): EditorSaveOwner | null {
-    return this.sessions.get(path.resolve(rawProjectRoot))?.saved ?? null;
+    return this.sessionAt(path.resolve(rawProjectRoot))?.saved ?? null;
   }
 
   /** Adopt a transaction's verified on-disk result when its save callback
    * did not run. The caller holds the project transaction lock. */
   settleRecoveredFormalSave(rawProjectRoot: string, project: Project, baseRevision: number, openInstanceId: number): boolean {
-    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     const revision = baseRevision + 1;
     if (!session || session.openInstanceId !== openInstanceId || session.project.id !== project.id ||
       (session.revision !== baseRevision && session.revision !== revision) ||
@@ -732,7 +923,7 @@ export class AutosaveService {
     owner?: EditorSaveOwner | null,
   ): void {
     const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessions.get(projectRoot);
+    const session = this.sessionAt(projectRoot);
     // The disk write may finish between stop and a guarded rollback. Only
     // the original owner can advance that baseline, never a reopened editor.
     const saved = session?.saved ?? (owner && this.stoppedEditor?.projectRoot === projectRoot ? this.stoppedEditor.saved : undefined);
@@ -757,6 +948,8 @@ export class AutosaveService {
       (revision === session.revision &&
         !projectsEqual(session.project, project))
     ) {
+      // An Undo during the write may have returned to the former clean baseline.
+      syncEditorLeases(session, true);
       session.lastSavedRevision = Math.max(
         session.lastSavedRevision,
         revision,
@@ -764,6 +957,7 @@ export class AutosaveService {
       return;
     }
     session.updateToken = randomUUID();
+    if (revision !== session.revision) session.history.clear();
     session.project = project;
     syncEditorLeases(session, false);
     session.revision = revision;
@@ -776,14 +970,16 @@ export class AutosaveService {
   /** Called only after a coordinated transaction has restored its previous disk document. */
   restoreAfterFailedSave(rawRequest: AutosaveTrackRequest, failedProject: Project): void {
     const request = this.parseRequest(rawRequest);
-    const session = this.sessions.get(path.resolve(request.projectRoot));
+    const session = this.sessionAt(path.resolve(request.projectRoot));
     if (!session || session.project.id !== request.project.id ||
         session.openInstanceId !== (request.openInstanceId ?? null) ||
         session.revision !== request.revision + 1 ||
         !projectsEqual(session.project, failedProject)) {
       throw new Error('The Project changed after the failed save; its autosave snapshot cannot be restored.');
     }
+    session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
     session.updateToken = randomUUID();
+    session.history.clear();
     session.project = request.project;
     session.revision = request.revision;
     syncEditorLeases(session, request.dirty);
@@ -813,6 +1009,7 @@ export class AutosaveService {
   private applyUpdate(
     session: AutosaveSession,
     request: AutosaveTrackRequest,
+    incremental = false,
   ): void {
     if (session.project.id !== request.project.id) {
       throw new Error(
@@ -849,7 +1046,11 @@ export class AutosaveService {
     }
     const wasDirty = session.dirty;
     const sameContent = request.revision === session.revision && projectsEqual(session.project, request.project);
+    if (!sameContent && request.revision === session.revision) {
+      session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
+    }
     if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
+    if (!sameContent && !incremental) session.history.clear();
     if (!sameContent) session.project = request.project;
     syncEditorLeases(session, request.dirty);
     session.editingContext = request.editingContext;
@@ -899,6 +1100,7 @@ export class AutosaveService {
       receipt.projectRoot === session.projectRoot &&
       receipt.projectId === session.project.id &&
       receipt.recoveryFilePath === resolvedPath &&
+      this.matchesRestoreOwner(session, resolvedPath) &&
       sameInstance &&
       session.revision === receipt.issuedAtRevision &&
       request.revision > receipt.issuedAtRevision &&

@@ -77,6 +77,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
   const [upgradeRoot, setUpgradeRoot] = useState('');
   const [upgradeVersion, setUpgradeVersion] = useState('');
   const [upgradeSelection, setUpgradeSelection] = useState('');
+  const [upgradeEpisodes, setUpgradeEpisodes] = useState<string[]>([]);
   const [candidateName, setCandidateName] = useState('');
   const [templateSceneCopy, setTemplateSceneCopy] = useState<NonNullable<SeriesBatchReceipt['templateSceneCopy']>>();
   const [upgradePreview, setUpgradePreview] = useState<{
@@ -189,6 +190,7 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           if (action.kind === 'status') setStatusIssue('');
           if (action.kind === 'urgent-episode' || action.kind === 'apply-template-upgrade') setSavedPlan(undefined);
           if (action.kind === 'apply-template-upgrade' || previousBatchId !== response.value.batchId) setUpgradePreview(undefined);
+          if (action.kind === 'upgrade-projects' || previousBatchId !== response.value.batchId) setUpgradeEpisodes([]);
           if (action.kind === 'submit' || previousBatchId !== response.value.batchId) {
             setPreviewPlan(undefined); setSavedPlan(undefined);
           }
@@ -332,6 +334,24 @@ export function SeriesBatchPanel({ template, directory, defaults, onOpen, onOpen
           继续此批次
         </button>
       </p>}
+      {receipt && <fieldset disabled={busy}>
+        <legend>保留原稿并升级工程</legend>
+        {receipt.episodes.map(row => <div key={row.episodeId}>
+          <label><input type="checkbox" checked={upgradeEpisodes.includes(row.episodeId)}
+            disabled={!row.projectRoot || !['completed', 'partial'].includes(row.state)}
+            onChange={event => {
+              const selected = event.target.checked;
+              setUpgradeEpisodes(items => selected ? [...items, row.episodeId] : items.filter(id => id !== row.episodeId));
+            }} />{row.name}</label>
+          {row.projectUpgrade && <p>{row.projectUpgrade.state === 'blocked' ? '待处理：' + row.projectUpgrade.message
+            : row.projectUpgrade.state === 'reused' ? '已复用' : '已升级'} · 原稿：{row.projectRoot}
+            {row.projectUpgrade.destination && <> · 新版：{row.projectUpgrade.destination}</>}</p>}
+        </div>)}
+        <button type="button" disabled={!upgradeEpisodes.length}
+          onClick={() => void invoke({ kind: 'upgrade-projects', batchId: receipt.batchId, episodeIds: upgradeEpisodes })}>
+          仅升级选中 {upgradeEpisodes.length} 集
+        </button>
+      </fieldset>}
       {receipt && <fieldset disabled={busy}>
         <legend>系列模板升级与试用</legend>
         {!upgradePreview && receipt.sceneComparisons?.map(proof => <button type="button" key={proof.candidateProjectId}

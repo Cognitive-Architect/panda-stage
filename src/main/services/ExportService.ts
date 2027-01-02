@@ -1,3 +1,4 @@
+import { HashService } from './HashService';
 import { convertRgbaToI420 } from '../../shared/rgba-to-i420';
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
@@ -17,7 +18,7 @@ import { readFrozenMediaBytes } from './ExportPreparationService';
 import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import type { ExportCacheAction } from '../../shared/export-cache';
-import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
+import { segmentReceipt, inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planEditorialMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
@@ -45,7 +46,7 @@ import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
-import { frozenMixFileStamp, type DecodedMp4Segments, type FFmpegAdapter, type PreparedMixProbe } from './FFmpegAdapter';
+import { segmentDecodeKeys, validPictureRows, frozenMixFileStamp, type DecodedMp4Segments, type FFmpegAdapter, type PreparedMixProbe } from './FFmpegAdapter';
 import {
   prepareExportVideoFrameSupply,
   type ExportVideoFrameSupply,
@@ -169,6 +170,7 @@ export interface FullProbeMediaAdapter {
       overwrite: boolean;
     },
     signal?: AbortSignal,
+    actorGifPixels?: number,
   ): Promise<unknown>;
   renderObservationSoundtrack?: FFmpegAdapter['renderObservationSoundtrack'];
   clearAudioMixCache?: FFmpegAdapter['clearAudioMixCache'];
@@ -383,6 +385,22 @@ export class ExportJobError extends Error {
 
 type JobListener = (update: ExportJobUpdate) => void;
 
+/** Reuse only the revision reader's table for this exact staged movie.
+ * Wait for both readers before the export owner can remove the staging file. */
+export async function probeLongDelivery(signal: AbortSignal, frames: number, full: () => Promise<VideoProbeResult>,
+  readTable: () => Promise<string[] | undefined>, candidate: string[] | undefined, current: () => Promise<boolean>) {
+  const rows = candidate && validPictureRows(candidate, frames);
+  const reuse = rows && await current();
+  const [checked, table] = await Promise.allSettled([full(), reuse ? rows : readTable()]);
+  signal.throwIfAborted();
+  if (checked.status === 'rejected') throw checked.reason;
+  if (reuse && !await current()) throw Error('发布检查期间成片或检查工具发生变化，请重新导出。');
+  const packets = table.status === 'fulfilled' ? table.value : undefined;
+  if (rows && !reuse && (!packets || rows.some((row, index) => row !== packets[index])))
+    throw Error('发布检查期间画面样本发生变化，未发布。');
+  return { result: checked.value, packets };
+}
+
 async function deliveryIdentity(file: string) {
   const entry = await lstat(file, { bigint: true }).catch(() => undefined);
   return entry?.isFile() && entry.nlink === 1n
@@ -407,7 +425,7 @@ export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
-  private foregroundRequest?: { priority: ForegroundRenderPriority; requestedAt: number; grant: () => Promise<void> };
+  private foregroundRequest?: { priority: ForegroundRenderPriority; requestedAt: number; grant: () => Promise<void> | undefined };
   private foregroundTurn?: Promise<void>;
   private activatingExport = false;
   private get foregroundOwnsRenderer(): boolean { return !!this.foregroundTurn; }
@@ -421,7 +439,9 @@ export class ExportService {
   private readonly directDrawingKeysByOwner = new Map<string, Map<string, string>>();
   private readonly loadedDrawingKeyOwners = new Set<string>();
   private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
-  private lastDecodedSegments?: { tool: string; segments: DecodedMp4Segments };
+  // A checked segmented delivery can guide lazy renderer startup even
+  // if it does not qualify for reusable, content-bound decode keys.
+  private lastDecodedSegments?: { owner: string; tool: string; keys?: string[] };
   private cacheChange?: Promise<unknown>;
 
 
@@ -688,6 +708,10 @@ export class ExportService {
       this.foregroundRequest = { priority, requestedAt: performance.now(), grant: () => {
         signal.removeEventListener('abort', abort);
         this.foregroundRequest = undefined;
+        if (signal.aborted) {
+          reject(signal.reason);
+          return undefined;
+        }
         this.foregroundTurn = new Promise<void>(finished => {
           let released = false;
           resolve(() => {
@@ -695,6 +719,7 @@ export class ExportService {
             released = true;
             this.foregroundTurn = undefined;
             finished();
+            this.notifyRendererAvailable();
           });
         });
         return this.foregroundTurn;
@@ -1100,6 +1125,7 @@ export class ExportService {
           input.candidate.project.shots.length > 1 && ProjectSchema.safeParse(localProject).success;
         localShot = Boolean(local || project.shots.length === 1);
         const sourceProject = local ? localProject : this.pngSourceProject(input, localProject);
+        const hasher = new HashService();
         const cleanupPng = (fileName: string) =>
           rm(path.join(directory, prefix + fileName.slice('frame'.length)), { force: true });
         const encodeBatch = this.renderer.encodeDirectPngBatch.bind(this.renderer);
@@ -1121,6 +1147,15 @@ export class ExportService {
             Boolean(input.observationBatch && localShot && request.frames.length > 1)),
           writeFrame: writePng,
           cleanupFrame: cleanupPng,
+          verifyFrame: async (fileName, digest) => {
+            const file = path.join(directory, prefix + fileName.slice('frame'.length));
+            const info = await lstat(file).catch(error => {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            });
+            if (!info) return false;
+            if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw Error('PNG 暂存目标已变化。');
+            return (await hasher.hashFile(file, active.controller.signal)).hex === digest;
+          },
           signal: active.controller.signal,
           onProgress: (completed) => {
             record.completedFrames = Math.min(record.totalFrames, completed);
@@ -1171,7 +1206,7 @@ export class ExportService {
             fallbacks: [],
             renderedFrames: directPngResult.paintedFrames,
             discardedCaptures: 0,
-            visualReuseFrames: directPngResult.totalFrames - directPngResult.paintedFrames,
+            visualReuseFrames: Math.max(0, directPngResult.totalFrames - directPngResult.paintedFrames),
             checkpointFrames: 0,
             encodedReuseFrames: 0,
             repeatedSegmentFrames: 0,
@@ -2330,12 +2365,14 @@ export class ExportService {
       let checkedSilentPicture = false;
       const pictureMismatch = new Error('混音封装前后画面不一致，未发布。请重新导出。');
       let closedStarts: number[] | undefined;
+      let checkedDeliveryVersion: string | undefined;
       let inspectedSegments: DecodedMp4Segments | undefined;
       let inspectedEdition: { tool: string; file: string; packets?: string[] } | undefined;
       const probeIdentity = () => adapter.getProbeIdentity?.().catch(() => undefined);
       const probeDelivery = (file: string, digest?: string) => measure('probeMs', async () => {
         // Compare the staged delivery with the rows actually checked against
         // the published movie. Reopening the source could see a replacement.
+        checkedDeliveryVersion = undefined;
         const copied = checkedSilentPicture && sourcePackets ? await adapter.matchesMp4Picture?.(
           sourcePackets, file, record.totalFrames, signal) : undefined;
         if (copied === false) throw pictureMismatch;
@@ -2343,9 +2380,16 @@ export class ExportService {
         const preparingProof = Boolean(protection && (retainingPicture || currentEdition()));
         const before = (closedStarts || ((uncached || preparingProof) && currentEdition())) && adapter.getProbeIdentity
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
+        const tool = before?.[0];
+        const prior = closedStarts && tool && before?.[1]
+          ? this.lastDecodedSegments?.owner === owner && this.lastDecodedSegments.tool === tool && this.lastDecodedSegments.keys
+            ? this.lastDecodedSegments.keys
+            : this.productionCache && this.pictureProtection && this.visualIntermediate?.active
+              ? await segmentReceipt(owner, tool, this.pictureProtection, this.productionCache).load().catch(() => undefined)
+              : undefined
+          : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
-          closedStarts, before?.[0] && this.lastDecodedSegments?.tool === before[0]
-            ? this.lastDecodedSegments.segments : undefined, signal,
+          closedStarts, prior, signal,
           !idle && record.drawing?.mode !== 'quiet' && !this.foregroundRequest && !this.foregroundOwnsRenderer &&
           !this.foregroundWork?.() && availableParallelism() >= 6);
         const usesPersistedProof = Boolean(
@@ -2361,22 +2405,28 @@ export class ExportService {
         let result: VideoProbeResult;
         if (!usesPersistedProof && !copied && !revision?.decoded && !revision?.probe &&
             (uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
-          const [checked, table] = await Promise.allSettled([
-            full(), adapter.mp4PictureTable(file, record.totalFrames, signal),
-          ]);
-          signal.throwIfAborted();
-          if (checked.status === 'rejected') throw checked.reason;
-          result = checked.value;
-          if (table.status === 'fulfilled') packets = table.value;
+          if (file === finalOutputStagingPath) checkedDeliveryVersion = before[1];
+          ({ result, packets } = await probeLongDelivery(signal, record.totalFrames, full,
+            () => adapter.mp4PictureTable!(file, record.totalFrames, signal), revision?.candidate?.rows,
+            async () => Boolean(before[0] && before[1] && before[0] === await probeIdentity() && before[1] === await deliveryIdentity(file))));
         } else {
           result = revision?.probe ?? (copied || revision?.decoded
             ? await adapter.probeVideo(file, signal, record.totalFrames) : await full());
           packets = sourcePackets ?? revision?.candidate?.rows;
         }
         if (copied && publishedTool && publishedTool !== await probeIdentity()) result = await full();
+        if (revision?.candidate && before?.[1]) {
+          if (file === finalOutputStagingPath) checkedDeliveryVersion = before[1];
+          if (tool !== await probeIdentity() || before[1] !== await deliveryIdentity(file)) throw pictureMismatch;
+          const checked = revision.checkedFrames ?? decodedFrames;
+          if (checked !== undefined) {
+            intervals.segmentDecodedFrames = checked;
+            intervals.segmentVerifiedReuseFrames = record.totalFrames - checked;
+          }
+        }
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
-        inspectedSegments = revision?.candidate;
+        inspectedSegments = revision?.candidate?.rows === packets ? revision?.candidate : undefined;
         const proofEligible = Boolean(
           revision?.probe ||
           revision?.decoded ||
@@ -2574,12 +2624,15 @@ export class ExportService {
       const foregroundYield: ExportExecutionWork['foregroundYield'] = {
         resumedTurns: 0, requestWaitMs: 0, foregroundHoldMs: 0, resumePreparationMs: 0,
       };
-      const yieldToObservation = (mayYieldEarly = false) => {
-        if (!this.foregroundRequest || !rendererPrepared) return;
+      const canYieldToObservation = (mayYieldEarly = false) => {
+        if (!this.foregroundRequest || !rendererPrepared) return false;
         const firstTurn = idle ? !idleHasYielded : mayYieldEarly && this.foregroundRequest.priority !== 'batch-analysis';
-        if (!firstTurn && !idle && framesInTurn === 0) return;
+        if (!firstTurn && !idle && framesInTurn === 0) return false;
         const share = foregroundExportShares[this.foregroundRequest.priority];
-        if (!firstTurn && framesInTurn < share.frames && performance.now() - lastTurnStarted < share.ms) return;
+        return firstTurn || framesInTurn >= share.frames || performance.now() - lastTurnStarted >= share.ms;
+      };
+      const yieldToObservation = (mayYieldEarly = false) => {
+        if (!canYieldToObservation(mayYieldEarly)) return;
         this.throwIfCancelled(active);
         return (async () => {
           // Reuse the existing one-window lease across the actual transfer,
@@ -2848,7 +2901,7 @@ export class ExportService {
               media: ExportService.formalImageMedia(input.media),
               renderSettings: settings,
               streamSegments: this.renderer.supportsSegmentStreaming,
-              shouldYield: () => Boolean(this.foregroundRequest),
+              shouldYield: () => canYieldToObservation(lastDirectCompleted === 0),
               encodeDirectVideoBatch: this.renderer.encodeDirectVideoBatch.bind(this.renderer),
               ...(!idle && this.renderer.loadFormal && this.renderer.renderFrame ? {
                 renderFallbackSegment: async (spec, _reason, _profile, segSignal) => {
@@ -3328,6 +3381,7 @@ export class ExportService {
             ...(quality ? { quality } : {}), ...(videoBitrateKbps ? { videoBitrateKbps } : {}),
             ...(webmAlpha ? { webmAlpha: true } : {}), overwrite: false },
           active.controller.signal,
+          ...(gif && input.candidate.actorDelivery ? [gif.width * gif.height] : []),
         );
       }
       this.throwIfCancelled(active);
@@ -3460,6 +3514,7 @@ export class ExportService {
       this.emit(record);
       await assertOutputTargetUnchanged();
       const stagedIdentity = await deliveryIdentity(finalOutputStagingPath);
+      if (checkedDeliveryVersion && stagedIdentity !== checkedDeliveryVersion) throw pictureMismatch;
       if (canReplace && targetIdentity) {
         const warning = await this.fileSystem.commitFormalOutputReplacement!(
           finalOutputStagingPath, resolvedOutputPath, targetIdentity,
@@ -3482,9 +3537,15 @@ export class ExportService {
       const verified = record.publishedFileIdentity && stagedIdentity === inspectedEdition?.file ? decoded : undefined;
       if ((!restoredEdition || verified) && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) {
-          this.lastDecodedSegments = inspectedEdition && stagedIdentity === inspectedEdition.file &&
-            (verified || await probeIdentity() === inspectedEdition.tool)
-            ? { tool: inspectedEdition.tool, segments: inspectedSegments } : undefined;
+          const keys = segmentDecodeKeys(inspectedSegments);
+          if (record.publishedFileIdentity && inspectedEdition && stagedIdentity === inspectedEdition.file &&
+              (verified || await probeIdentity() === inspectedEdition.tool)) {
+            const tool = inspectedEdition.tool;
+            this.lastDecodedSegments = { owner, tool, keys };
+            if (keys && cachePlan?.writable && this.productionCache && this.pictureProtection && this.visualIntermediate?.active) {
+              await segmentReceipt(owner, tool, this.pictureProtection, this.productionCache).save(keys).catch(() => undefined);
+            }
+          }
         }
         this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey: edition ? shortKey : undefined,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };

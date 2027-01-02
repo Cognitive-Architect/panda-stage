@@ -541,7 +541,8 @@ describe('Product Preview mouth integration - Phase 3 C', () => {
       'utf8',
     );
 
-    expect(overlay).toMatch(/evaluatePreparedShotAtTime\(prepareShotCached\(project, shot\), activeShotTimeMs\)/u);
+    expect(overlay).toContain('sampleAnimationFrameTimeMs(activeShotTimeMs, shot.durationMs, project.fps)');
+    expect(overlay).toContain('evaluatePreparedShotAtTime(prepareShotCached(project, shot), sampledShotTimeMs)');
     expect(overlay).toContain('evaluateSubtitleAtTime(cues, evaluatedShot.timeMs)');
     expect(overlay).toContain('projectProductPreviewDialogue(');
     expect(overlay).not.toContain('activeCue?.id ?? null');

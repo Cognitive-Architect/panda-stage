@@ -107,6 +107,206 @@ import {
 // persist it as the character's frozen animation basis.
 const liveCharacterPoseBasis = new WeakMap<Project, Map<string, AdaptiveShotMotion | null>>();
 
+const validImageAssetIdsByAssets = new WeakMap<Project['assets'], ReadonlySet<string>>();
+
+function getValidImageAssetIds(assets: Project['assets']): ReadonlySet<string> {
+  const cached = validImageAssetIdsByAssets.get(assets);
+  if (cached) return cached;
+  const set = new Set<string>();
+  for (const candidate of assets) {
+    if (candidate.kind === 'image') set.add(candidate.id);
+  }
+  validImageAssetIdsByAssets.set(assets, set);
+  return set;
+}
+
+type AdaptivePartsVisualCacheEntry = {
+  readonly evaluated: EvaluatedLayer;
+  readonly assets: Project['assets'];
+  readonly animations: Project['animations'];
+  readonly character: Project['characters'][number];
+  readonly timeMs: number;
+  readonly collectCandidates: boolean;
+  readonly hasAnimatedPartGraphic: boolean;
+  readonly shotEvents: readonly unknown[];
+  readonly partOrderSignature: string;
+  readonly unavailableChecks: ReadonlyMap<string, boolean>;
+  readonly visual: LayerVisualParts;
+};
+
+const adaptivePartsVisualCache = new WeakMap<Layer, AdaptivePartsVisualCacheEntry>();
+
+function sameOptionalObject<T extends object>(a: T | undefined, b: T | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a) as (keyof T)[];
+  const keysB = Object.keys(b) as (keyof T)[];
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    const va = a[key];
+    const vb = b[key];
+    if (va !== vb) {
+      if (va && vb && typeof va === 'object' && typeof vb === 'object') {
+        if (!sameOptionalObject(va as object, vb as object)) return false;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function sameOptionalStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameOptionalAttachments(
+  a: EvaluatedLayer['characterPartAttachments'],
+  b: EvaluatedLayer['characterPartAttachments'],
+): boolean {
+  if (a === b) return true;
+  const lenA = a?.length ?? 0;
+  const lenB = b?.length ?? 0;
+  if (lenA === 0 && lenB === 0) return true;
+  if (!a || !b || lenA !== lenB) return false;
+  for (let i = 0; i < lenA; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameUnavailableChecks(
+  checks: ReadonlyMap<string, boolean>,
+  isImageUnavailable?: (assetId: string) => boolean,
+): boolean {
+  for (const [assetId, expected] of checks) {
+    if (Boolean(isImageUnavailable?.(assetId)) !== expected) return false;
+  }
+  return true;
+}
+
+function isAdaptivePoseUnchanged(a: EvaluatedLayer, b: EvaluatedLayer): boolean {
+  return (
+    a.zIndex === b.zIndex &&
+    a.activeSkinId === b.activeSkinId &&
+    a.currentExpressionId === b.currentExpressionId &&
+    a.mouthOpen === b.mouthOpen &&
+    a.mouthHeight === b.mouthHeight &&
+    a.mouthOverrideAssetId === b.mouthOverrideAssetId &&
+    a.mouthFallbackPartId === b.mouthFallbackPartId &&
+    a.talkingAnimationElapsedMs === b.talkingAnimationElapsedMs &&
+    !a.characterAction &&
+    !b.characterAction &&
+    a.layeredCharacterAction === b.layeredCharacterAction &&
+    a.characterBonePose === b.characterBonePose &&
+    a.animationValues === b.animationValues &&
+    sameOptionalObject(a.mouthPose, b.mouthPose) &&
+    sameOptionalObject(a.headGroupTransform, b.headGroupTransform) &&
+    sameOptionalStringArray(a.speechHeadPartIds, b.speechHeadPartIds) &&
+    sameOptionalAttachments(a.characterPartAttachments, b.characterPartAttachments)
+  );
+}
+
+const shotVisualCandidateCache = new WeakMap<Project, WeakMap<Shot, readonly string[]>>();
+
+/**
+ * Collects candidate image asset IDs (alternate expressions, talking sources,
+ * mouth overrides, and multi-frame FLA graphic parts) for all characters in a
+ * shot, cached per `(Project, Shot)` so hot per-frame evaluation can run with
+ * `collectCandidates: false` while prefetch still prepares upcoming visuals.
+ */
+export function collectShotVisualCandidateAssetIds(
+  project: Project,
+  shot: Shot,
+): readonly string[] {
+  let byShot = shotVisualCandidateCache.get(project);
+  const existing = byShot?.get(shot);
+  if (existing) return existing;
+
+  const validImageAssetIds = getValidImageAssetIds(project.assets);
+  const candidateAssetIds = new Set<string>();
+  const collectFaceSource = (faceSource: CharacterFaceSource): void => {
+    const resolved = resolveCharacterFaceSourceOrNull(project, faceSource);
+    if (!resolved) return;
+    for (const id of resolved.flaGraphic?.resourceAssetIds ?? (resolved.assetId ? [resolved.assetId] : [])) {
+      if (validImageAssetIds.has(id)) candidateAssetIds.add(id);
+    }
+  };
+
+  for (const layer of shot.layers) {
+    if (layer.source.kind !== 'character') continue;
+    const character = resolveLayerCharacter(project, layer);
+    if (!character) continue;
+    if (character.mode === 'adaptive-parts') {
+      for (const { animationId } of character.faceBinding ? listCharacterTalkingSources(character) : []) {
+        const talking = findTalkingAnimation(project, animationId);
+        if (!talking) continue;
+        for (const assetId of listTalkingAnimationImageIds(talking)) {
+          if (validImageAssetIds.has(assetId)) candidateAssetIds.add(assetId);
+        }
+      }
+      for (const expression of character.expressions ?? []) {
+        collectFaceSource(resolveExpressionVisualSource(expression));
+      }
+      const configuredMouth = resolveMouthVisualSource(character);
+      if (configuredMouth) collectFaceSource(configuredMouth);
+      for (const part of character.parts) {
+        const visualSource = resolveCharacterPartVisualSource(part);
+        if (
+          visualSource.kind !== 'fla-graphic' ||
+          visualSource.nodePath ||
+          visualSource.regionRef ||
+          visualSource.regionVector
+        ) continue;
+        const definition = project.animations.find(
+          (candidate): candidate is FlaGraphicDefinition =>
+            isFlaGraphicDefinition(candidate) &&
+            candidate.id === visualSource.animationId,
+        );
+        if (!definition || definition.frames.length <= 1) continue;
+        for (const frame of definition.frames) {
+          const evaluatedFrame = evaluateFlaGraphicVisual({
+            definition,
+            frameOrdinal: frame.ordinal,
+            mode: 'instance',
+            instanceTransformOverrides: visualSource.instanceTransformOverrides,
+          });
+          if (!evaluatedFrame) continue;
+          for (const assetId of evaluatedFrame.resourceAssetIds) {
+            if (validImageAssetIds.has(assetId)) candidateAssetIds.add(assetId);
+          }
+        }
+      }
+    } else {
+      for (const expression of character.expressions) {
+        collectFaceSource(resolveExpressionVisualSource(expression));
+      }
+      const configuredMouth = resolveMouthVisualSource(character);
+      if (configuredMouth) collectFaceSource(configuredMouth);
+      for (const { animationId } of listCharacterTalkingSources(character)) {
+        const talking = findTalkingAnimation(project, animationId);
+        if (!talking) continue;
+        for (const assetId of listTalkingAnimationImageIds(talking)) {
+          if (validImageAssetIds.has(assetId)) candidateAssetIds.add(assetId);
+        }
+      }
+    }
+  }
+
+  const frozen = Object.freeze([...candidateAssetIds]);
+  if (!byShot) {
+    byShot = new WeakMap();
+    shotVisualCandidateCache.set(project, byShot);
+  }
+  byShot.set(shot, frozen);
+  return frozen;
+}
+
 function resolveLiveCharacterPoseBasis(
   project: Project, character: Extract<Project['characters'][number], { mode: 'adaptive-parts' }>,
   layerId: string, requireBasis: boolean,
@@ -215,6 +415,7 @@ export type VisualPartSource =
   | {
       kind: 'adaptive-part-fla-graphic';
       characterPartId: string;
+      missingTransform?: string;
       animationId: string;
     };
 
@@ -1198,16 +1399,17 @@ function adaptivePartVisuals(
       if (
         !definition ||
         !isFlaGraphicDefinition(definition) ||
-        (!definition.structure && !visualSource.nodePath)
+        (!definition.structure && !definition.missingStructureFile && !visualSource.nodePath)
       ) {
         throw new Error(
           `Adaptive Part ${part.partId} references unknown or unstructured FLA Graphic Definition: ${visualSource.animationId}.`,
         );
       }
-      if (visualSource.nodePath || visualSource.regionRef || visualSource.regionVector) {
+      const missingTransform = visualSource.missingOverrideFiles?.[0]?.sha256;
+      if (missingTransform || definition.missingStructureFile || visualSource.nodePath || visualSource.regionRef || visualSource.regionVector) {
         const pinnedFrameOrdinal =
           visualSource.poseFrameOrdinal ?? (definition.frames[0]?.ordinal ?? 0);
-        const evaluated = definition.structure && visualSource.nodePath
+        const evaluated = !missingTransform && definition.structure && visualSource.nodePath
           ? evaluateFlaGraphicVisual({
               definition,
               frameOrdinal: pinnedFrameOrdinal,
@@ -1273,6 +1475,7 @@ function adaptivePartVisuals(
             kind: 'adaptive-part-fla-graphic',
             characterPartId: part.partId,
             animationId: definition.id,
+            ...(missingTransform ? { missingTransform } : {}),
           },
           flaGraphic: subtreeVisual,
           localRect: tightBounds ?? {
@@ -2064,6 +2267,8 @@ function resolveLayerVisualPartsBase(
       (candidate) => candidate.id === source.animationId,
     );
     if (animation && 'kind' in animation && animation.kind === 'fla-graphic') {
+      if (layer.missingOverrideFiles || animation.missingOverrideFiles)
+        return baseResult(evaluated, 'fla-graphic', null, [], null, { required: [], candidates: [], fallback: [] });
       const frameOrdinal =
         evaluated.animationFrame?.animationId === animation.id
           ? evaluated.animationFrame.frameOrdinal
@@ -2084,7 +2289,7 @@ function resolveLayerVisualPartsBase(
       if (!flaGraphic) {
         throw new Error('Cannot resolve FLA Graphic frame ' + frameOrdinal + ' for layer ' + layer.id + '.');
       }
-      const bakedAsset = flaGraphic.structureFrame
+      const bakedAsset = flaGraphic.structureFrame || animation.missingStructureFile
         ? resolveImageAsset(project, flaGraphic.frameAssetId)
         : imageAsset(project, flaGraphic.frameAssetId, layer.id);
       const parts: LayerVisualPart[] = bakedAsset
@@ -2238,6 +2443,49 @@ function resolveLayerVisualPartsBase(
     throw new Error(`Cannot resolve Character ${source.characterId}.`);
   }
   if (character.mode === 'adaptive-parts') {
+    const collectCandidates = options?.collectCandidates !== false;
+    const shotTimelineEvents = 'timelineEvents' in shot && Array.isArray(shot.timelineEvents) ? shot.timelineEvents : [];
+    const switchTimeMs = evaluated.visualSwitchTimeMs ?? timeMs;
+    const orderEvents = shotTimelineEvents
+      .filter((event) =>
+        event.type === 'character-part-order' &&
+        event.layerId === layer.id &&
+        event.startMs <= switchTimeMs,
+      )
+      .sort((a, b) => a.startMs - b.startMs);
+    const partOrderSignature = orderEvents.length > 0
+      ? orderEvents.map((event) => event.type === 'character-part-order' ? `${event.partId}:${event.drawOrder}` : '').join('|')
+      : '';
+    const cachedAdaptive = !nativeAction ? adaptivePartsVisualCache.get(layer) : undefined;
+    if (
+      cachedAdaptive &&
+      cachedAdaptive.assets === project.assets &&
+      cachedAdaptive.animations === project.animations &&
+      cachedAdaptive.character === character &&
+      cachedAdaptive.collectCandidates === collectCandidates &&
+      cachedAdaptive.partOrderSignature === partOrderSignature &&
+      sameUnavailableChecks(cachedAdaptive.unavailableChecks, isImageUnavailable)
+    ) {
+      if (cachedAdaptive.evaluated === evaluated && cachedAdaptive.timeMs === timeMs) {
+        return cachedAdaptive.visual;
+      }
+      if (
+        (!cachedAdaptive.hasAnimatedPartGraphic || cachedAdaptive.timeMs === timeMs) &&
+        isAdaptivePoseUnchanged(cachedAdaptive.evaluated, evaluated)
+      ) {
+        return { ...cachedAdaptive.visual, ownerTransform: ownerTransform(evaluated) };
+      }
+    }
+
+    const unavailableChecks = new Map<string, boolean>();
+    const trackedIsImageUnavailable = isImageUnavailable
+      ? (assetId: string): boolean => {
+          const unavailable = isImageUnavailable(assetId);
+          unavailableChecks.set(assetId, unavailable);
+          return unavailable;
+        }
+      : undefined;
+
     const authoredClip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
     const layeredAction = evaluated.layeredCharacterAction;
     const clip = authoredClip ?? (layeredAction || layer.characterBoneBasePose || (evaluated.characterBonePose?.length && !(evaluated.animationValues?.length))
@@ -2256,7 +2504,7 @@ function resolveLayerVisualPartsBase(
         if (protectedParts.has(partId)) continue;
         const authoredBase = partOverrides?.[partId]?.visual;
         const { visual } = resolveCharacterPartInstanceVisualSelection(
-          project, layer, character, partId, active.get(partId), isImageUnavailable,
+          project, layer, character, partId, active.get(partId), trackedIsImageUnavailable,
         );
         if (!visual) continue;
         replacements.set(partId, visual);
@@ -2280,7 +2528,7 @@ function resolveLayerVisualPartsBase(
             replacements.has(partId) || basis.visualSource.kind !== 'image') continue;
         const part = resolvedParts.get(partId);
         const source = part && resolveCharacterPartVisualSource(part);
-        if (source?.kind !== 'image' || isImageUnavailable?.(source.assetId) ||
+        if (source?.kind !== 'image' || trackedIsImageUnavailable?.(source.assetId) ||
             JSON.stringify(source) === JSON.stringify(basis.visualSource)) continue;
         const originalBounds = characterPartInstanceSourceBounds(project, partId, basis.visualSource);
         const replacementBounds = characterPartInstanceSourceBounds(project, partId, source);
@@ -2531,14 +2779,6 @@ function resolveLayerVisualPartsBase(
       });
     }
     // V4.05 (Q62-Q63): Apply discrete character-part-order timeline events up to current timeMs.
-    const shotTimelineEvents = 'timelineEvents' in shot && Array.isArray(shot.timelineEvents) ? shot.timelineEvents : [];
-    const orderEvents = shotTimelineEvents
-      .filter((event) =>
-        event.type === 'character-part-order' &&
-        event.layerId === layer.id &&
-        event.startMs <= (evaluated.visualSwitchTimeMs ?? timeMs),
-      )
-      .sort((a, b) => a.startMs - b.startMs);
     if (orderEvents.length > 0) {
       const orderByPartId = new Map<string, number | null>();
       for (const event of orderEvents) {
@@ -2557,11 +2797,7 @@ function resolveLayerVisualPartsBase(
           .sort((a, b) => a.drawOrder - b.drawOrder);
       }
     }
-    const validImageAssetIds = new Set(
-      project.assets
-        .filter((candidate) => candidate.kind === 'image')
-        .map((candidate) => candidate.id),
-    );
+    const validImageAssetIds = getValidImageAssetIds(project.assets);
     const assembly = parts;
     const faceProjection = projectAdaptivePartsFaceVisual({
       project,
@@ -2572,7 +2808,7 @@ function resolveLayerVisualPartsBase(
       sourceExpressionId: source.expressionId,
       preservePartId: evaluated.mouthFallbackPartId,
       validImageAssetIds,
-      isImageUnavailable,
+      isImageUnavailable: trackedIsImageUnavailable,
     });
     parts = [...faceProjection.parts];
     const headDelta = evaluated.headGroupTransform;
@@ -2687,7 +2923,7 @@ function resolveLayerVisualPartsBase(
         }
       }
     }
-    return { ...baseResult(
+    const adaptiveResult: LayerVisualParts = { ...baseResult(
       nativeAction ? { ...evaluated, ...nativeAction.ownerTransform } : evaluated,
       'adaptive-parts-character',
       null,
@@ -2708,6 +2944,36 @@ function resolveLayerVisualPartsBase(
         })),
       },
     ), ...(nativeFaceCalibrationTarget && { nativeFaceCalibrationTarget }) };
+    if (!nativeAction) {
+      for (const assetId of requiredAssetIds) {
+        if (!unavailableChecks.has(assetId)) unavailableChecks.set(assetId, Boolean(isImageUnavailable?.(assetId)));
+      }
+      for (const assetId of faceProjection.fallbackAssetIds) {
+        if (!unavailableChecks.has(assetId)) unavailableChecks.set(assetId, Boolean(isImageUnavailable?.(assetId)));
+      }
+      if (faceProjection.activeFace?.assetId && !unavailableChecks.has(faceProjection.activeFace.assetId)) {
+        unavailableChecks.set(faceProjection.activeFace.assetId, Boolean(isImageUnavailable?.(faceProjection.activeFace.assetId)));
+      }
+      if (faceProjection.activeFace?.fallbackAssetId && !unavailableChecks.has(faceProjection.activeFace.fallbackAssetId)) {
+        unavailableChecks.set(faceProjection.activeFace.fallbackAssetId, Boolean(isImageUnavailable?.(faceProjection.activeFace.fallbackAssetId)));
+      }
+      // A bitmap fallback can become a structured graphic again on the next frame.
+      const hasAnimatedPartGraphic = parts.some(part => part.flaGraphic || part.source.kind === 'adaptive-part-fla-graphic');
+      adaptivePartsVisualCache.set(layer, {
+        evaluated,
+        assets: project.assets,
+        animations: project.animations,
+        character,
+        timeMs,
+        collectCandidates,
+        hasAnimatedPartGraphic,
+        shotEvents: shotTimelineEvents,
+        partOrderSignature,
+        unavailableChecks,
+        visual: adaptiveResult,
+      });
+    }
+    return adaptiveResult;
   }
   const resolved = resolveCharacterFace(
     project,

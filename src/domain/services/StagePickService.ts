@@ -460,10 +460,11 @@ function collectEditableAlternatives(
   return out;
 }
 
-function hitTestEvaluatedLayer(
+export function hitTestEvaluatedLayer(
   point: Point,
   displayMatrix: AffineMatrix2D,
   visual: LayerVisualParts,
+  accept?: (part: LayerVisualParts['parts'][number], uv: Point) => boolean,
 ): boolean {
   const headPartIds = new Set(visual.headGroup?.partIds ?? []);
   const headMatrix = visual.headGroup
@@ -483,9 +484,12 @@ function hitTestEvaluatedLayer(
       : partLocal;
     const partDisplay = multiplyAffineMatrices(displayMatrix, inLayer);
     const inverse = invertAffineMatrix(partDisplay);
-    if (inverse && pointInRect(projectAffinePoint(inverse, point), rect)) {
-      return true;
-    }
+    if (!inverse) continue;
+    const local = projectAffinePoint(inverse, point);
+    if (pointInRect(local, rect) && (!accept || accept(part, {
+      x: (local.x - rect.x) / rect.width,
+      y: (local.y - rect.y) / rect.height,
+    }))) return true;
   }
   if (!testedAnyPart) {
     const inverse = invertAffineMatrix(displayMatrix);

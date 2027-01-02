@@ -1,3 +1,5 @@
+import type { FlaShapeIR } from '../../domain/fla-shape-ir';
+import { computeFlaShapeRegionBounds, splitSubpathContours, type FlaEditableShapeRegion } from '../../domain/fla-shape-vector';
 import type { FlaGraphicSourceLayerEvidence } from '../../domain/models/flaGraphicSourceEvidence';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { isolateFlaMotion, observeFlaSourceMotionRange } from './fla-source-motion-range';
@@ -886,6 +888,7 @@ function parseBitmapFillPaint(
 }
 
 interface ReconstructedFill {
+  readonly commands: readonly FlaPathCommand[];
   readonly style: ParsedShapeStyle;
   readonly paint: ReconstructedFillPaint | BitmapFillPaint;
   readonly pathD: string;
@@ -1707,6 +1710,7 @@ function reconstructFills(
     fills.push({
       style,
       paint,
+      commands: stitched.commands,
       pathD: commandsToSvgPath(stitched.commands),
       contourCount: stitched.contourCount,
       boundarySegmentCount: segments.length,
@@ -3480,6 +3484,7 @@ export type FlaStaticSnapshotBitmapMediaLookup = (
 ) => FlaStaticSnapshotBitmapMediaLookupResult;
 
 export interface BuildComposedSvgSuccess extends BuildSvgSuccess {
+  readonly localShape?: FlaShapeIR;
   readonly symbolChoices?: FlaSymbolChoices;
   /** Bounded Main-side receipt facts used by acceptance evidence. */
   readonly composition: {
@@ -3554,6 +3559,7 @@ export interface BuildComposedSvgSuccess extends BuildSvgSuccess {
 export type BuildComposedSvgResult = BuildComposedSvgSuccess | BuildSvgFailure;
 
 export interface BuildComposedSvgInput {
+  readonly captureLocalShape?: boolean;
   readonly symbolVisibility?: FlaSymbolVisibility;
   readonly displayList: FlaResolvedDisplayList;
   /** Stable catalog identity used to scope deterministic SVG paint-server ids. */
@@ -4188,6 +4194,35 @@ function flattenResolvedDisplayList(
   return { ok: true, leaves, groupCount, expandedSymbolCount, symbolChoices, hiddenGroup, scale9Diagnostics: [...scale9Diagnostics] };
 }
 
+// Consume exactly the stitched boundaries of the compatibility drawing. Never
+// project a partial set of fills, and never expose batch-owned mutable commands.
+function editableLocalFills(fills: readonly ReconstructedFill[], viewBox: Rect2D): FlaShapeIR | undefined {
+  if (!fills.length) return;
+  const regions: FlaEditableShapeRegion[] = [];
+  for (const { paint, commands } of fills) {
+    if ('bitmapPath' in paint || paint.gradientType) return;
+    // Match commandsToSvgPath's precision on fractional Animate edges.
+    const round = (n: number) => Number.isInteger(n) ? n : Number(n.toFixed(4));
+    const isolated = commands.map((c): FlaPathCommand => {
+      switch (c.type) {
+        case 'Z': return { type: 'Z' };
+        case 'M':
+        case 'L': return { type: c.type, x: round(c.x), y: round(c.y) };
+        case 'Q': return { type: 'Q', cx: round(c.cx), cy: round(c.cy), x: round(c.x), y: round(c.y) };
+        case 'C': return { type: 'C', c1x: round(c.c1x), c1y: round(c.c1y),
+          c2x: round(c.c2x), c2y: round(c.c2y), x: round(c.x), y: round(c.y) };
+      }
+    });
+    const contours = splitSubpathContours(isolated);
+    regions.push({
+      regionRef: 'ir-region-' + regions.length,
+      fill: { kind: 'solid', color: paint.svgPaint, opacity: paint.opacity, fillRule: 'nonzero' },
+      contours, strokes: [], bounds: computeFlaShapeRegionBounds({ contours, strokes: [] }),
+    });
+  }
+  return { version: 1, viewBox: { ...viewBox }, regions, coveragePathData: fills.map(fill => fill.pathD) };
+}
+
 /**
  * C02 compositor for an already-resolved C01 tree. It flattens drawable leaves
  * and applies each absolute worldTransform once; group transforms are never
@@ -4729,6 +4764,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
   const openCompositeGroups: Array<{ group: CompositeGroup; close: string; coveredClips: number }> = [];
   let openLayer: FlaResolvedDisplayLayer | null = null;
   let openLayerFilter = false;
+  let localFills: readonly ReconstructedFill[] | undefined;
   for (const { layer, node, compositeGroups, scale9 } of flattened.leaves) {
     if (openLayer !== layer) {
       while (openCompositeGroups.length > 0) {
@@ -4856,6 +4892,11 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
       }
       fillBoundarySegmentCount += reconstructed.result.boundarySegmentCount;
       fillContourCount += reconstructed.result.contourCount;
+      if (input.captureLocalShape && flattened.leaves.length === 1 && !layer.frameFilter &&
+          !scale9 && !leafClips?.length && !compositeGroups.length && !representation.strokeStyles.length &&
+          matrixToSvgTransform(node.worldTransform) === 'matrix(1 0 0 1 0 0)') {
+        localFills = reconstructed.result.fills;
+      }
       for (const fill of reconstructed.result.fills) {
         const { paint } = fill;
         const pathBytes = Buffer.byteLength(fill.pathD, 'utf8');
@@ -5262,6 +5303,7 @@ export function buildSvgForResolvedDisplayList(input: BuildComposedSvgInput): Bu
     pathCommandCount,
     firstFillColor,
     hasRenderablePath: fillRegionCount > 0 || strokePathCount > 0,
+    ...(localFills && { localShape: editableLocalFills(localFills, viewBox) }),
     ...(flattened.symbolChoices ? { symbolChoices: flattened.symbolChoices } : {}),
     ...(maskWarnings.size ? { maskWarning: [...maskWarnings].join('；').slice(0, 500) } : {}),
     ...(ikPoseWarning ? { ikPoseWarning } : {}),

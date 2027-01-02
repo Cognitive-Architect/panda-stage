@@ -231,6 +231,9 @@ export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend(
 });
 
 export const ProjectSaveCopyRequestSchema = ProjectSaveRequestSchema.extend({
+  protectMedia: z.literal(true).optional(),
+  upgradeSourceVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  upgradeOperationId: z.uuid().optional(),
   parentDirectory: FileSystemPathSchema,
   projectName: ProjectNameSchema,
   openInstanceId: z.number().int().positive(),
@@ -268,7 +271,11 @@ export const ProjectDocumentSchema = z
     projectFilePath: FileSystemPathSchema,
     project: ProjectSchema,
     migrated: z.boolean(),
+    upgradeRecentFailed: z.literal(true).optional(),
+    upgradeDestination: FileSystemPathSchema.optional(),
+    upgradeSourceVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     sourceVersion: z.literal(READABLE_PROJECT_SCHEMA_VERSIONS),
+    openToken: z.uuid().optional(),
     savedPerformanceIssues: z.array(SavedPerformanceIssueSchema).optional(),
   })
   .strict();
@@ -302,13 +309,25 @@ export const ProjectOperationResponseSchema = z.discriminatedUnion('ok', [  z
     .strict(),
 ]);
 
+export const ProjectSaveReceiptSchema = ProjectDocumentSchema.omit({
+  project: true,
+})
+  .extend({
+    fileVersion: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+export const ProjectSaveReceiptProofSchema = ProjectTrackedSaveRequestSchema.extend({
+  nextUpdateToken: z.uuid().optional(),
+}).strict();
+
 // A tracked write already has the exact immutable payload on both sides.
 // Older callers and ordinary saves still exchange a complete document.
 export const ProjectSaveInvokeResponseSchema = z.union([
   z.strictObject({
     ok: z.literal(true),
-    receipt: ProjectDocumentSchema.omit({ project: true }),
-    proof: ProjectTrackedSaveRequestSchema,
+    receipt: ProjectSaveReceiptSchema,
+    proof: ProjectSaveReceiptProofSchema,
   }),
   ProjectOperationResponseSchema,
 ]);

@@ -2,7 +2,17 @@ import { z } from 'zod';
 import type { Dialogue } from './dialogue';
 import type { resolveDialogueVoice } from '../selectors/dialogue-voice';
 
-export const SpeechPerformanceSchema = z.enum(['calm', 'excited', 'angry', 'nervous', 'quiet', 'thought', 'offscreen']);
+export const SpeechPerformanceSchema = z.enum([
+  'calm',
+  'excited',
+  'angry',
+  'nervous',
+  'quiet',
+  'thought',
+  'offscreen',
+  'back-facing',
+  'occluded-mouth',
+]);
 export type SpeechPerformance = z.infer<typeof SpeechPerformanceSchema>;
 
 // Creative cadence for automatic, otherwise unspecified speech. This never
@@ -16,12 +26,19 @@ export const SPEECH_ARRANGEMENT_LABELS: Record<SpeechArrangement, string> = {
 export const SPEECH_PERFORMANCE_LABELS: Record<SpeechPerformance, string> = {
   calm: '平静', excited: '激动', angry: '愤怒训斥', nervous: '心虚解释',
   quiet: '低声吐槽', thought: '内心独白', offscreen: '画外音',
+  'back-facing': '背脸', 'occluded-mouth': '遮嘴',
 };
 
 /** A presentation choice never rewrites a recording, manual speech disable or explicit authored cue. */
 export function isAutomaticSpeechDisabled(line: { autoSpeechDisabled?: boolean; voiceContext?: 'thought'; speechPerformance?: SpeechPerformance }): boolean {
-  return Boolean(line.autoSpeechDisabled || line.voiceContext === 'thought' ||
-    line.speechPerformance === 'thought' || line.speechPerformance === 'offscreen');
+  return Boolean(
+    line.autoSpeechDisabled ||
+    line.voiceContext === 'thought' ||
+    line.speechPerformance === 'thought' ||
+    line.speechPerformance === 'offscreen' ||
+    line.speechPerformance === 'back-facing' ||
+    line.speechPerformance === 'occluded-mouth',
+  );
 }
 
 /** Legacy/default calm retains the existing evaluator cadence and head intensity. */

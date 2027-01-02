@@ -25,7 +25,7 @@ export interface CachedExpressionImage {
 export interface SharedExpressionLoadResult {
   readonly sourceSha256: string;
   readonly images: Readonly<Record<string, CachedExpressionImage>>;
-  readonly mouthPoses: Readonly<Partial<Record<'闭口' | '张口', CachedExpressionImage>>>;
+  readonly mouthPoses: Readonly<Partial<Record<'闭口' | '张口' | '大张口', CachedExpressionImage>>>;
   readonly missing: readonly string[];
 }
 
@@ -265,6 +265,7 @@ export class SharedExpressionLibraryCache {
     const images: Record<string, CachedExpressionImage> = Object.create(null);
     const mouthPoses: Record<string, CachedExpressionImage> = Object.create(null);
     const missing: string[] = [];
+    let best: Fragment[] = [];
     const render = async (target: typeof images, key: string, fragment: Fragment, box: string, width: number, height: number) => {
       options.signal?.throwIfAborted();
       target[key] = await this.rasterizeFragment({
@@ -272,35 +273,88 @@ export class SharedExpressionLibraryCache {
         productionCache: options.productionCache, cacheOwner: options.cacheOwner,
       });
     };
-    for (const name of names) {
-      const symbols = library.displaySource.graphicSymbols;
+    // Probe other animated mouth sources too, without installing unrelated
+    // expressions. Bound extra work in an unfamiliar library.
+    const symbols = library.displaySource.graphicSymbols;
+    // Prefer candidates with several visible keys before spending any SVG
+    // work. Charge actual draws, not symbol position, to the old 8×8 budget.
+    const probes = core ? symbols.filter(s => !names.includes(s.sourceLibraryItemName))
+      .map(s => ({ name: s.sourceLibraryItemName, changes: s.frameSpanIndex.layers.reduce(
+        (n, layer) => layer.visible ? Math.max(n, layer.spans.length) : n, 0) }))
+      .filter(p => p.changes > 1).sort((a, b) => Math.min(3, b.changes) - Math.min(3, a.changes))
+      .map(p => p.name) : [];
+    // Only skip exact duplicate optional timelines. Requested expressions
+    // still need their own binding and nested symbols can depend on context.
+    const sampledTimelines = new Set<string>();
+    let remaining = 64;
+    // Leave room for at least nine alternatives even when the first eight
+    // are layered timelines with eight keys each.
+    const probeLimit = probes.length > 8 ? 7 : 8;
+    for (const name of [...names, ...probes]) {
+      const requested = names.includes(name);
+      if (!requested && (best.length >= 3 || remaining < 2)) break;
       const symbol = symbols.find(s => s.sourceLibraryItemName === name) ??
         symbols.find(s => s.sourceLibraryItemName === expressionSymbols.get(name));
       if (!symbol) { missing.push(name); continue; }
+      if (!requested && !symbol.hasNestedSymbol) {
+        const timeline = symbol.timelineXml.replace(/^([\s]*<DOMTimeline\s+)name="[^"]*"/u, '$1');
+        if (sampledTimelines.has(timeline)) continue;
+        sampledTimelines.add(timeline);
+      }
       const { sourceLibraryItemName, userLabel, frameCount } = symbol;
-      const keys = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans.map(span => span.index) : []);
+      const spans = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans : []);
       const frames: FaceFrame[] = [];
-      const needMouth = core && !mouthPoses['闭口'];
-      const last = keys.reduce((highest, index) => Math.max(highest, index), 0);
-      for (const selectedFrameIndex of new Set(needMouth ? [0, last] : [last])) {
+      const needMouth = core && best.length < 3;
+      const last = spans.reduce((highest, span) => Math.max(highest, span.index), 0);
+      const sample = new Set([last]);
+      if (needMouth) {
+        sample.add(0);
+        const limit = requested ? 8 : Math.min(remaining, probeLimit);
+        // A single brief mouth change can sit between many identical keys.
+        // Distinguish authored contents (not DOMFrame index/duration) first.
+        const seen = new Set<string>();
+        for (const span of spans.sort((a, b) => a.duration - b.duration)) {
+          if (sample.size >= limit) break;
+          const xml = span.sourceFrame.xml;
+          const content = xml.slice(xml.indexOf('>') + 1);
+          if (!seen.has(content)) sample.add(span.index);
+          seen.add(content);
+        }
+        // Repeated simple keys cannot add another mouth shape. Keep additional
+        // temporal samples for layered or nested drawings that can change in place.
+        const timeVarying = symbol.frameSpanIndex.layers.filter(layer => layer.visible).length > 1 ||
+          spans.some(span => span.sourceFrame.xml.includes('DOMSymbolInstance'));
+        if ((requested || timeVarying) && sample.size < limit) {
+          const exposures = [...new Set(spans.map(s => s.index))].sort((a, b) => a - b);
+          for (let i = 0; i < exposures.length && i < limit && sample.size < limit; i++)
+            sample.add(exposures[Math.floor((exposures.length - 1) * i / (Math.min(limit, exposures.length) - 1 || 1))]!);
+        }
+      }
+      for (const selectedFrameIndex of [...sample].sort((a, b) => a - b)) {
+        if (!requested) remaining--;
         options.signal?.throwIfAborted();
         const item = await buildSvgForRenderTarget(library.bytes, {
           kind: 'graphic-symbol', sourceLibraryItemName, userLabel, selectedFrameIndex, frameCount,
           renderTargetId: stableRenderTargetId(library.bytes, ['graphic-symbol', sourceLibraryItemName, userLabel].join('\0')),
           compatibility: ['degraded'],
         }, undefined, library.displaySource);
-        if (item.ok) frames.push(faceFragments(item.svg));
+        frames.push(item.ok ? faceFragments(item.svg) : {});
       }
-      const mouths = frames.flatMap(frame => frame.mouth ? [frame.mouth] : [])
+      const mouths = [...new Map(frames.flatMap(({ mouth }) => mouth ? [[mouth.nodes, mouth] as const] : [])).values()]
         .sort((a, b) => a.bounds.height - b.bounds.height);
-      if (needMouth && mouths.length > 1 && mouths[0]!.nodes !== mouths[1]!.nodes) {
-        const box = viewport(extent(mouths));
-        await render(mouthPoses, '闭口', mouths[0]!, box, 144, 76);
-        await render(mouthPoses, '张口', mouths[1]!, box, 144, 76);
+      // Eye-only changes do not disqualify a single stable mouth.
+      if (needMouth && mouths.length > best.length) best = mouths;
+      if (requested) {
+        const eyes = frames.at(-1)?.eyes;
+        if (eyes) await render(images, name, eyes, viewport(eyes.bounds), 264, 164);
+        else missing.push(name);
       }
-      const eyes = frames.at(-1)?.eyes;
-      if (eyes) await render(images, name, eyes, viewport(eyes.bounds), 264, 164);
-      else missing.push(name);
+    }
+    if (best.length) {
+      const box = viewport(extent(best));
+      await render(mouthPoses, '闭口', best[0]!, box, 144, 76);
+      if (best.length > 1) await render(mouthPoses, '张口', best[Math.floor(best.length / 2)]!, box, 144, 76);
+      if (best.length > 2) await render(mouthPoses, '大张口', best.at(-1)!, box, 144, 76);
     }
     if (core && !mouthPoses['闭口']) missing.push('口型');
     const result: SharedExpressionLoadResult = { sourceSha256: library.sourceSha256, images, mouthPoses, missing };

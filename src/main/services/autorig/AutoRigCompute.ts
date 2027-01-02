@@ -60,6 +60,9 @@ function split(...args: Parameters<typeof splitCharacterImageIntoParts>) {
 const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 export const compute = {
+  async 'fla-bitmap'(...args: Parameters<typeof import('../fla-actor-bitmap').decodeActorBitmap>) {
+    return (await import('../fla-actor-bitmap')).decodeActorBitmap(...args);
+  },
   async 'fla-structure'(...args: Parameters<typeof import('../fla-single-pass-structure').parseActorArchive>) {
     return (await import('../fla-single-pass-structure')).parseActorArchive(...args);
   },

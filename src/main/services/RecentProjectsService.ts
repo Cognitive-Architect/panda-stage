@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   mkdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -9,6 +10,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { hydrateProjectFile } from './project-structure-files';
 import { migrateProject } from '../../domain';
 import {
   ProjectDocumentSchema,
@@ -30,7 +32,7 @@ const STATUS_CACHE_MAX_ENTRIES = 64;
 
 const StoredRecentProjectSchema = RecentProjectEntrySchema.omit({
   status: true,
-});
+}).extend({ upgrade: z.strictObject({ root: z.string(), version: z.hash('sha256') }).optional() });
 
 const RecentProjectsConfigSchema = z
   .object({
@@ -81,11 +83,16 @@ export class RecentProjectsService {
     return this.configurationFilePath;
   }
 
-  async list(): Promise<RecentProjectEntry[]> {
+  async list(scope?: 'known' | { projectId: string; projectRoot: string }): Promise<RecentProjectEntry[]> {
     const config = await this.readConfig();
+    const visible = ({ projectRoot, projectId, projectName, lastOpenedAt }: StoredRecentProject) =>
+      ({ projectRoot, projectId, projectName, lastOpenedAt });
+    if (scope === 'known') return config.entries.map(entry => ({ ...visible(entry), status: 'checking' }));
+    const entries = scope ? config.entries.filter(entry =>
+      entry.projectRoot === scope.projectRoot && entry.projectId === scope.projectId) : config.entries;
     return Promise.all(
-      config.entries.map(async (entry) => ({
-        ...entry,
+      entries.map(async (entry) => ({
+        ...visible(entry),
         status: await this.inspectStatus(entry),
       })),
     );
@@ -115,10 +122,28 @@ export class RecentProjectsService {
     );
   }
 
+  async recordUpgrade(document: ProjectDocument, source: string, version: string): Promise<void> {
+    await this.persistEntry(document.projectRoot, document.project.id, document.project.name,
+      { root: await realpath(source), version });
+  }
+
+  async continuation(document: ProjectDocument): Promise<string | undefined> {
+    if (!document.upgradeSourceVersion) return;
+    const { entries } = await this.readConfig();
+    const physical = await realpath(document.projectRoot);
+    for (const entry of entries) {
+      if (entry.projectId !== document.project.id ||
+          entry.upgrade?.version !== document.upgradeSourceVersion) continue;
+      const source = await realpath(entry.upgrade.root).catch(() => undefined);
+      if (source && this.pathService.same(source, physical)) return entry.projectRoot;
+    }
+  }
+
   private async persistEntry(
     rawProjectRoot: string,
     projectId: string,
     projectName: string,
+    upgrade?: StoredRecentProject['upgrade'],
   ): Promise<void> {
     const config = await this.readConfig();
     const projectRoot = this.pathService.resolve(rawProjectRoot);
@@ -135,17 +160,26 @@ export class RecentProjectsService {
         `The path is already recorded for ${conflict.projectName}; resolve that identity conflict explicitly.`,
       );
     }
+    const prior = config.entries.find(entry => this.pathService.same(entry.projectRoot, projectRoot));
     const entry: StoredRecentProject = StoredRecentProjectSchema.parse({
+      upgrade: upgrade ?? prior?.upgrade,
       projectId,
       projectName,
       projectRoot,
       lastOpenedAt: this.now().toISOString(),
     });
+    const upgradedSources = new Set<StoredRecentProject>();
+    if (upgrade) for (const candidate of config.entries) {
+      if (candidate.projectId !== projectId) continue;
+      const physical = await realpath(candidate.projectRoot).catch(() => candidate.projectRoot);
+      if (this.pathService.same(physical, upgrade.root)) upgradedSources.add(candidate);
+    }
     const entries = [
       entry,
       ...config.entries.filter(
         (candidate) =>
-          this.pathService.comparisonKey(candidate.projectRoot) !== key,
+          this.pathService.comparisonKey(candidate.projectRoot) !== key &&
+          !upgradedSources.has(candidate),
       ),
     ].slice(0, MAX_RECENT_PROJECTS);
     await this.writeConfig({ schemaVersion: 1, entries });
@@ -249,7 +283,7 @@ export class RecentProjectsService {
 
     try {
       const serialized = await readFile(projectFilePath, 'utf8');
-      const project = migrateProject(JSON.parse(serialized));
+      const project = migrateProject(await hydrateProjectFile(entry.projectRoot, JSON.parse(serialized)));
       if (fingerprint && racyClean) {
         this.recordStatusCache(cacheKey, fingerprint, project.id);
       } else {

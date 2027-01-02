@@ -13,7 +13,7 @@ import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTar
 import { Button } from '../../ui/Button';
 import { useCharacterArmTool } from '../canvas/CharacterArmTool';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedUi } from '../timeline/timelineUiStore';
 import { characterBoneDisplayName } from '../characters/characterView';
 import { SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from './CanvasPropertyPreview';
 import { CharacterBodyPoseGallery } from './CharacterBodyPoseGallery';
@@ -45,7 +45,7 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
 function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, embedded = false, onKneePoseArrival }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
-  const { currentTimeMs, characterMotionAutoKey, actionReferenceDraft } = useTimelineUi();
+  const { currentTimeMs, characterMotionAutoKey, actionReferenceDraft } = useTimelineCommittedUi();
   const currentLayerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const selectedInstance = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const selectedItems = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);

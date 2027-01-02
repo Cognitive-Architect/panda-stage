@@ -38,6 +38,8 @@ it('exposes only fixed main-window operations without loading drawing tools', as
   expect(port.calls).not.toHaveProperty(IPC_CHANNELS.HIDDEN_READY);
   expect(port.calls).not.toHaveProperty(IPC_CHANNELS.ASSET_IMPORT_DROPPED);
   expect(port.listen).not.toHaveProperty(IPC_CHANNELS.ARSENAL_ANIMATED_IMAGE);
+  expect(port.listen).not.toHaveProperty(IPC_CHANNELS.ACTOR_STATIC_TEXT);
+  expect(port.calls).not.toHaveProperty(IPC_CHANNELS.ACTOR_STATIC_TEXT);
   expect(port.listen).not.toHaveProperty(IPC_CHANNELS.EDITOR_SERVICES_READY);
   expect(port.calls).not.toHaveProperty(IPC_CHANNELS.EDITOR_SERVICES_READY);
   expect(port).not.toHaveProperty('invoke');

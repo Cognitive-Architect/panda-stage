@@ -426,8 +426,13 @@ function steppedOpening({ line, voice }: FrameDialoguePerformance extends Readon
   const data = line.speechSteps;
   if (!data || line.speechPerformance || line.speechArrangement || line.voiceSplice) return;
   if (!voice) return data.kind === 'temporary' && !line.audioClipId ? (timeMs - line.startMs) % 320 < 160 ? 1 : 0 : undefined;
-  if (data.kind !== 'recording' || voice.asset.sha256 !== data.sha256) return;
   if (voice.clip.muted || voice.clip.volume === 0) return 0;
+  if (data.kind === 'temporary') {
+    return data.reason === 'analysis-unavailable' && data.sha256 === voice.asset.sha256
+      ? (timeMs - voice.clip.startMs) % 320 < 160 ? 1 : 0
+      : undefined;
+  }
+  if (voice.asset.sha256 !== data.sha256) return;
   return Number(data.steps[Math.floor(audioClipSourceTimeMs(voice.clip, timeMs) / 40)] ?? 0);
 }
 

@@ -2,7 +2,7 @@ import { IPC_CHANNELS } from '../channels';
 import {
   AutosaveStopRequestSchema,
   AutosaveShotUpdateRequestSchema,
-  AutosaveTrackRequestSchema,
+  TrackRequestSchema, TrackResponseSchema,
   AutosaveUpdateRequestSchema,
   AutosaveUpdateResponseSchema,
   RecoveryAcknowledgeResponseSchema,
@@ -28,8 +28,8 @@ import type { InvokeContract } from '../invoke-contract';
 export const recoveryInvoke = {
   autosaveTrack: {
     channel: IPC_CHANNELS.AUTOSAVE_TRACK,
-    request: AutosaveTrackRequestSchema,
-    response: RecoveryAcknowledgeResponseSchema,
+    request: TrackRequestSchema,
+    response: TrackResponseSchema,
   },
   autosaveUpdate: {
     channel: IPC_CHANNELS.AUTOSAVE_UPDATE,

@@ -205,6 +205,7 @@ export async function verifyStillRasterImage(sourcePath: string, width: number, 
     if (png) throw new UnsafeImageConversionError('The PNG cannot be decoded for export.');
   }
   const { ffmpegPath } = resolveMediaToolPaths({
+    required: 'ffmpeg',
     isPackaged: Boolean(electron?.app?.isPackaged), resourcesPath: process.resourcesPath ?? '',
   });
   try {
@@ -271,6 +272,7 @@ export async function convertImageToDerivedPng(
     isPackaged = false;
   }
   const { ffmpegPath } = resolveMediaToolPaths({
+    required: 'ffmpeg',
     isPackaged,
     resourcesPath: process.resourcesPath ?? '',
   });

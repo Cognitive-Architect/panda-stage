@@ -282,3 +282,39 @@ it('keeps the full-track encoder when the foreground needs capacity', async () =
     expect((await readdir(root)).sort()).toEqual(['busy.m4a', 'voice.wav', 'whole.m4a']);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 30_000);
+
+it('streams late mono PCM selections beyond the 256 MiB decoded budget without changing gain', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'panda-long-pcm-'));
+  try {
+    const file = path.join(root, 'long.wav'), out = path.join(root, 'take.wav');
+    const { open } = await import('node:fs/promises');
+    const { readWaveMetadata } = await import('../../src/shared/wave-audio-metadata');
+    const dataBytes = 720 * 48000 * 2;
+    const header = Buffer.alloc(44);
+    header.write('RIFF'); header.writeUInt32LE(36 + dataBytes, 4); header.write('WAVEfmt ', 8);
+    header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(48000, 24); header.writeUInt32LE(96000, 28); header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34); header.write('data', 36); header.writeUInt32LE(dataBytes, 40);
+    const offsets = [0, 360_000, 719_900];
+    const handle = await open(file, 'wx');
+    try {
+      await handle.write(header);
+      await handle.truncate(44 + dataBytes);
+      for (const [index, ms] of offsets.entries()) {
+        const click = Buffer.alloc(2);
+        click.writeInt16LE(1024 * (index + 1));
+        await handle.write(click, 0, 2, 44 + ms * 96);
+      }
+    } finally { await handle.close(); }
+    const adapter = new FFmpegAdapter({ ffmpegPath, ffprobePath });
+    const assetId = randomUUID();
+    await adapter.renderObservationSoundtrack({ durationMs: 300, clips: offsets.map((sourceOffsetMs, i) => ({
+      sourcePath: file, sourceOffsetMs, role: 'dialogue' as const, startMs: i * 100, endMs: i * 100 + 100,
+      clipId: randomUUID(), assetId, volume: 1,
+    })) }, out, new AbortController().signal);
+    const wave = await readFile(out), info = readWaveMetadata(wave)!;
+    expect(info.channels).toBe(1);
+    expect(info.dataBytes).toBe(300 * 96);
+    expect(offsets.map((_, i) => wave.readInt16LE(info.dataOffset! + i * 9600))).toEqual([1024, 2048, 3072]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

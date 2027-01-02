@@ -102,10 +102,12 @@ export function CharacterMotionPart({
     };
     window.addEventListener('keydown', escape, true);
     window.addEventListener('blur', interrupt);
+    document.addEventListener('visibilitychange', interrupt);
     window.addEventListener('pointercancel', interrupt, true);
     return () => {
       window.removeEventListener('keydown', escape, true);
       window.removeEventListener('blur', interrupt);
+      document.removeEventListener('visibilitychange', interrupt);
       window.removeEventListener('pointercancel', interrupt, true);
       const g = gesture.current;
       gesture.current = null;

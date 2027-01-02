@@ -28,6 +28,22 @@ export function useCanvasSelectionGeometry(
       setGeometry(null);
       return;
     }
+    const active = node.isDragging() || manipulating.current === node;
+    if (active) {
+      // While actively dragging/transforming, the selection overlay hides itself;
+      // avoid per-pixel React re-renders and re-measure accurately on gesture end.
+      setGeometry((previous) =>
+        previous?.target === target && previous.manipulating
+          ? previous
+          : {
+              target,
+              bounds: previous?.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
+              manipulating: true,
+              rotationHandle: previous?.rotationHandle,
+            },
+      );
+      return;
+    }
     const rect = node.getClientRect({ relativeTo: stage, skipStroke: true, skipShadow: true });
     const transformer = stage.findOne<Konva.Transformer>('.layer-transformer');
     const rotationNode = transformer?.nodes().includes(node)
@@ -35,12 +51,11 @@ export function useCanvasSelectionGeometry(
     const rotationHandle = rotationNode ? stageToScreen(rotationNode.getAbsolutePosition(stage), transform) : undefined;
     const origin = stageToScreen(rect, transform);
     const bounds = { ...origin, width: rect.width * transform.scale, height: rect.height * transform.scale };
-    const active = node.isDragging() || manipulating.current === node;
-    setGeometry(previous => previous?.target === target && previous.manipulating === active &&
+    setGeometry(previous => previous?.target === target && previous.manipulating === false &&
       previous.bounds.x === bounds.x && previous.bounds.y === bounds.y &&
       previous.bounds.width === bounds.width && previous.bounds.height === bounds.height &&
       previous.rotationHandle?.x === rotationHandle?.x && previous.rotationHandle?.y === rotationHandle?.y
-      ? previous : { target, bounds, manipulating: active, rotationHandle });
+      ? previous : { target, bounds, manipulating: false, rotationHandle });
   };
 
   // Geometry can change on any commit. The gesture listeners follow the

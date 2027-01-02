@@ -1,8 +1,9 @@
+import type { RecentRead } from '../recovery/ProjectSessionController';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { Box, MoreHorizontal } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RecentProjectEntry } from '../../../shared/recent-projects-api';
-import { DecorativeIcon } from '../../ui';
+import { DecorativeIcon, useConfirmDialog } from '../../ui';
 
 export type RecentProjectOpenResult =
   | { status: 'opened' }
@@ -14,6 +15,7 @@ export interface RecentProjectsPanelProps {
   onOpenProject: (
     projectRoot: string,
     expectedProjectId: string,
+    read?: RecentRead,
   ) => Promise<RecentProjectOpenResult>;
 }
 
@@ -46,15 +48,18 @@ export function RecentProjectsPanel({
   onOpenProject,
 }: RecentProjectsPanelProps): React.JSX.Element {
   const [entries, setEntries] = useState<RecentProjectEntry[]>([]);
+  const listRef = useRef<HTMLUListElement>(null);
+  const [known, setKnown] = useState<RecentProjectEntry[]>([]);
   const [busyRoot, setBusyRoot] = useState<string | null>(null);
   const [status, setStatus] = useState('正在读取最近项目…');
 
   useEffect(() => {
     let active = true;
-    void window.pandaStage.recentProjects.list().then((response) => {
+    void window.pandaStage.recentProjects.list({ scope: 'known' }).then((response) => {
       if (!active) return;
       if (response.ok) {
         setEntries(response.entries);
+        setKnown(response.entries);
         setStatus(
           response.entries.length === 0
             ? '还没有最近项目。'
@@ -69,10 +74,58 @@ export function RecentProjectsPanel({
     };
   }, [refreshToken]);
 
+  useEffect(() => {
+    if (!listRef.current) return;
+    let active = true;
+    const pending = new Map<Element, RecentProjectEntry>();
+    const verify = (card: Element) => {
+      const entry = pending.get(card);
+      if (!active || !entry) return;
+      pending.delete(card);
+      const { projectId, projectRoot } = entry;
+      void window.pandaStage.recentProjects.list({ scope: { projectId, projectRoot } }).then(result => {
+        const checked = result.ok && result.entries[0];
+        if (!active || !checked || checked.projectId !== projectId || checked.projectRoot !== projectRoot) return;
+        setEntries(current => current.map(item => item === entry ? checked : item));
+      }).catch(() => { /* Explicit open still verifies identity. */ });
+    };
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(records => {
+      for (const { isIntersecting, target } of records) if (isIntersecting) {
+        observer?.unobserve(target);
+        verify(target);
+      }
+    });
+    known.forEach((entry, index) => {
+      const card = listRef.current?.children[index];
+      if (!card || entry.status !== 'checking') return;
+      pending.set(card, entry);
+      if (observer) observer.observe(card);
+      else verify(card);
+    });
+    return () => {
+      active = false;
+      observer?.disconnect();
+    };
+  }, [known]);
+
+  const pendingRead = useRef<AbortController | null>(null);
+  const [reading, setReading] = useState(false);
+  useEffect(() => () => pendingRead.current?.abort(), []);
   const openProject = async (entry: RecentProjectEntry): Promise<void> => {
+    pendingRead.current?.abort();
+    const request = new AbortController();
+    pendingRead.current = request;
+    setReading(true);
     setBusyRoot(entry.projectRoot);
+    const finish = () => {
+      if (pendingRead.current === request) {
+        pendingRead.current = null;
+        setReading(false);
+      }
+    };
     try {
-      const result = await onOpenProject(entry.projectRoot, entry.projectId);
+      const result = await onOpenProject(entry.projectRoot, entry.projectId, { signal: request.signal, finish });
+      if (request.signal.aborted) return;
       if (result.status === 'opened') {
         setStatus(`已打开“${entry.projectName}”。`);
       } else if (result.status === 'blocked') {
@@ -81,10 +134,39 @@ export function RecentProjectsPanel({
         setStatus(`已取消打开“${entry.projectName}”。`);
       }
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '打开项目失败。');
+      if (!request.signal.aborted) setStatus(error instanceof Error ? error.message : '打开项目失败。');
     } finally {
-      setBusyRoot(null);
+      if (!request.signal.aborted) {
+        finish();
+        setBusyRoot(null);
+      }
     }
+  };
+
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const latest = useRef({ entries, refreshToken });
+  useEffect(() => { latest.current = { entries, refreshToken }; }, [entries, refreshToken]);
+  const cleanup = async (entry: RecentProjectEntry) => {
+    setBusyRoot(entry.projectRoot);
+    try {
+      const scope = { projectRoot: entry.projectRoot, expectedProjectId: entry.projectId };
+      let result = await window.pandaStage.recentProjects.cleanup?.(scope);
+      if (result?.plan) {
+        const { count, approval } = result.plan;
+        if (!await requestConfirm({
+          title: '整理“' + entry.projectName + '”的旧结构？',
+          description: '将永久删除 ' + count + ' 个已停用的旧结构文件。工程位置：' + entry.projectRoot,
+          danger: true, confirmLabel: '永久删除',
+        })) { setStatus('已取消整理。'); return; }
+        if (latest.current.refreshToken !== refreshToken || !latest.current.entries.includes(entry)) {
+          setStatus('最近项目已变化，请重新选择。'); return;
+        }
+        result = await window.pandaStage.recentProjects.cleanup?.({ ...scope, approval });
+      }
+      if (result?.removed == null) setStatus(result?.reason ?? '无法核对工程，请重新检查。');
+      else setStatus(result.removed ? `已整理 ${result.removed} 个旧结构文件。` : '未删除旧结构。');
+    } catch { setStatus('整理结果待核对。'); }
+    finally { setBusyRoot(null); }
   };
 
   const removeProject = async (
@@ -167,6 +249,7 @@ export function RecentProjectsPanel({
         </div>
       ) : (
         <ul
+          ref={listRef}
           className="recent-projects-list"
           data-testid="recent-projects-list"
         >
@@ -191,12 +274,12 @@ export function RecentProjectsPanel({
                   <div
                     className="recent-project-launcher-meta"
                     data-testid={
-                      entry.status === 'available'
+                      (entry.status === 'available' || entry.status === 'checking')
                         ? undefined
                         : 'recent-project-status'
                     }
                   >
-                    {entry.status === 'available' ? (
+                    {(entry.status === 'available' || entry.status === 'checking') ? (
                       <>
                         <span
                           className="recent-project-launcher-path recent-project-path"
@@ -231,17 +314,29 @@ export function RecentProjectsPanel({
                   className="recent-projects-actions recent-project-actions"
                   data-testid="recent-projects-actions"
                 >
-                  {entry.status === 'available' ? (
+                  {(entry.status === 'available' || entry.status === 'checking' || entry.status === 'invalid') ? (
                     <button
                       className="task4-hit-target recent-project-action-primary"
                       data-task4-core="recent-open"
-                      disabled={busyRoot !== null}
-                      onClick={() => void openProject(entry)}
+                      disabled={busyRoot !== null && !reading}
+                      onClick={() => {
+                        if (busyRoot === null) void openProject(entry);
+                        else if (pendingRead.current) {
+                          pendingRead.current.abort();
+                          pendingRead.current = null;
+                          if (entry.projectRoot !== busyRoot) void openProject(entry);
+                          else {
+                            setReading(false);
+                            setBusyRoot(null);
+                            setStatus(`已取消打开“${entry.projectName}”。`);
+                          }
+                        }
+                      }}
                       type="button"
                     >
-                      打开
+                      {reading && busyRoot === entry.projectRoot ? '取消打开' : entry.status === 'invalid' ? '查找恢复稿' : '打开'}
                     </button>
-                  ) : entry.status !== 'invalid' ? (
+                  ) : (
                     <button
                       className="task4-hit-target recent-project-action-primary"
                       data-task4-core="recent-relocate"
@@ -251,7 +346,7 @@ export function RecentProjectsPanel({
                     >
                       重新定位
                     </button>
-                  ) : null}
+                  )}
                   <DropdownMenu.Root modal={false}>
                     <DropdownMenu.Trigger asChild>
                       <button
@@ -276,6 +371,10 @@ export function RecentProjectsPanel({
                         <DropdownMenu.Label className="recent-project-maintenance-note">
                           从最近项目移除，不会删除磁盘上的项目。
                         </DropdownMenu.Label>
+                        {entry.status === 'available' && window.pandaStage.recentProjects.cleanup &&
+                          <DropdownMenu.Item disabled={busyRoot !== null} onSelect={() => void cleanup(entry)}>
+                            整理旧结构…
+                          </DropdownMenu.Item>}
                         <DropdownMenu.Item
                           asChild
                           disabled={busyRoot !== null}
@@ -305,6 +404,7 @@ export function RecentProjectsPanel({
       >
         {status}
       </output>
+      {confirmDialog}
     </section>
   );
 }

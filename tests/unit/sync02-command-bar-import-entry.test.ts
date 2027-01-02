@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { renderWorkbenchCommands } from '../helpers/render-workbench-commands';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,6 +37,14 @@ describe('SYNC-02 command bar import entries', () => {
     });
     container.remove();
     onImport.mockClear();
+  });
+
+  it('offers a safe copy directly on recovery write failure without offering to discard edits', () => {
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const markup = renderWorkbenchCommands(snapshot, { recoveryWriteFailed: true, status: '保护失败' });
+    expect(markup).toContain('另存当前副本');
+    expect(markup).not.toContain('重开磁盘稿');
+    expect(renderWorkbenchCommands(snapshot, { status: 'Ready' })).not.toContain('另存当前副本');
   });
 
   it('offers cross-project import from the File menu', async () => {

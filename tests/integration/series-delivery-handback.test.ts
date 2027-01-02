@@ -121,7 +121,10 @@ it('keeps real local film and editable project verification separate for each fr
     const targets = async () => SeriesArtifactInspectionSchema.parse(await service.command({
       kind: 'inspect-artifact', jobId: draft.row.jobId,
     })).handback?.reviewTargets;
+    const reads = vi.spyOn(projects, 'openReadOnly');
     const located = await targets();
+    expect(reads).toHaveBeenCalledWith(expect.any(String), await readFile(draft.projectFile));
+    reads.mockRestore();
     expect(located?.map(item => item.rangeIndex)).toEqual([0, 1, 2]);
     const reopened = { ...await projects.openReadOnly(draft.root), dirty: false };
     expect(located?.map(({ scene }) => resolveSavedSeriesScene(reopened, scene)?.projectTimeMs)).toEqual([0, 1000, 1500]);

@@ -489,11 +489,13 @@ export const ExportEncodedVideoBatchSegmentSchema = z
     codec: z.string().min(1).max(64),
     totalFrames: z.number().int().positive(),
     uniqueFrames: z.number().int().positive(),
-    paintedFrames: z.number().int().positive(),
+    paintedFrames: z.number().int().nonnegative(),
+    carried: z.literal(true).optional(),
     // Optional work from the rejected P-Skip pass; never count it towards
     // the pictures that reached the delivered segment.
     discardedPass: z.strictObject({
-      paintedFrames: z.number().int().positive(), paintMs: z.number().nonnegative(), encodeMs: z.number().nonnegative(),
+      carried: z.literal(true).optional(),
+      paintedFrames: z.number().int().nonnegative(), paintMs: z.number().nonnegative(), encodeMs: z.number().nonnegative(),
     }).optional(),
     chunks: z.instanceof(Uint8Array).refine(
       (b) => b.byteLength > 0 && b.byteLength <= 128 * 1024 * 1024,
@@ -505,6 +507,11 @@ export const ExportEncodedVideoBatchSegmentSchema = z
   })
   .strict()
   .superRefine((seg, context) => {
+    for (const pass of [seg, seg.discardedPass]) {
+      if (pass && (pass.carried ? seg.uniqueFrames !== 1 || pass.paintedFrames !== 0 : !pass.paintedFrames)) {
+        context.addIssue({ code: 'custom', message: 'Only a carried single picture may have zero draws.', path: ['paintedFrames'] });
+      }
+    }
     if (
       seg.chunkSizes.length !== seg.chunkFlags.length ||
       seg.chunkSizes.length !== seg.chunkRepeatCounts.length
@@ -566,6 +573,7 @@ export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
       conversionMs: z.number().nonnegative().optional(),
       backpressureMs: z.number().nonnegative().optional(),
       flushMs: z.number().nonnegative().optional(),
+      encoderStarts: z.number().int().nonnegative().optional(),
       tailWaitMs: z.number().nonnegative().optional(),
       streamedCount: z.number().int().min(1).max(2048).optional(),
       segments: z.array(ExportEncodedVideoBatchSegmentSchema),

@@ -1,3 +1,4 @@
+import { registerPreviewOriginal, releasePreviewOriginal } from '../stage/liveOriginals';
 import { useEffect, useLayoutEffect, useState } from 'react';
 import type { Project } from '../../domain';
 import type { AssetCanvasImageReadResponse, AssetCanvasImageSourceChanges } from '../../shared/asset-canvas-image-api';
@@ -93,6 +94,7 @@ export interface ProductPreviewImageSessionOptions {
 }
 
 interface PreviewImageDescriptor {
+  projectId: string;
   assetId: string;
   key: string;
   sha256: string;
@@ -224,6 +226,7 @@ function describeImages(
         continue;
       }
       descriptors.push({
+        projectId: project.id,
         assetId,
         key: previewImageSourceKey(projectRoot, assetId, videoAsset.sha256),
         sha256: videoAsset.sha256,
@@ -236,6 +239,7 @@ function describeImages(
       continue;
     }
     descriptors.push({
+      projectId: project.id,
       assetId,
       key: previewImageSourceKey(projectRoot, assetId, asset.sha256),
       sha256: asset.sha256,
@@ -396,7 +400,7 @@ export class ProductPreviewImageSession {
       }
       this.entries.delete(key);
       if (entry.status === 'queued') entry.status = 'error';
-      if (entry.url) this.revokeObjectUrl(entry.url);
+      if (entry.url) releasePreviewOriginal(entry.url, this.revokeObjectUrl);
       entry.url = undefined;
       entry.resolve();
     }
@@ -570,6 +574,9 @@ export class ProductPreviewImageSession {
       }
       entry.status = 'ready';
       entry.failureKind = null;
+      if (this.readCanvasImage === defaultReadCanvasImage && response.assetId === descriptor.assetId) {
+        registerPreviewOriginal(objectUrl, projectRoot, descriptor.projectId, descriptor.assetId, descriptor.sha256);
+      }
       entry.url = objectUrl;
       entry.byteLength = Number.isFinite(response.byteLength)
         ? Math.max(0, response.byteLength)
@@ -594,7 +601,7 @@ export class ProductPreviewImageSession {
           this.entries.get(descriptor.key) === entry
         ) {
           this.entries.delete(descriptor.key);
-          if (entry.url) this.revokeObjectUrl(entry.url);
+          if (entry.url) releasePreviewOriginal(entry.url, this.revokeObjectUrl);
           entry.url = undefined;
         }
         this.enforceReadyCacheBudget();
@@ -623,7 +630,7 @@ export class ProductPreviewImageSession {
       const [key, entry] = oldest;
       if (this.entries.get(key) !== entry) continue;
       this.entries.delete(key);
-      if (entry.url) this.revokeObjectUrl(entry.url);
+      if (entry.url) releasePreviewOriginal(entry.url, this.revokeObjectUrl);
       entry.url = undefined;
       entry.status = 'error';
       count -= 1;
@@ -904,7 +911,7 @@ export class ProductPreviewImageSession {
       if (!entry) continue;
       entry.sourceInvalidated = true;
       this.entries.delete(key);
-      if (entry.url) this.revokeObjectUrl(entry.url);
+      if (entry.url) releasePreviewOriginal(entry.url, this.revokeObjectUrl);
       entry.url = undefined;
       entry.resolve();
       invalidated = true;

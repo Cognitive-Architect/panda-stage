@@ -1031,6 +1031,7 @@ export function ShotManager({
             selectedShotId={effectiveSelectedId}
             showHeading={!hideHeading}
             shots={project?.shots ?? []}
+            thumbnailsActive={active && panelVisible && view === 'list'}
           />
         </div>
       )}

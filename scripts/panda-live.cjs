@@ -99,12 +99,13 @@ function streamTransport(descriptor) {
   return {
     get observationWait() { return observationWait; },
     get changeToken() { return changeToken; },
-    send(command, timings, waitForObservationMs, waitForChangeMs) {
+    send(command, timings, waitForObservationMs, waitForChangeMs, continuation) {
       const waitForChange = changeToken && waitForChangeMs ? { since: changeToken, timeoutMs: waitForChangeMs } : undefined;
       const wait = waitForChange?.timeoutMs ?? waitForObservationMs;
       const id = randomUUID();
-      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings, waitForObservationMs, waitForChange }, command });
-      if (Buffer.byteLength(frame) + 1 > 64 * 1024) return Promise.resolve({
+      const frame = JSON.stringify({ protocol: descriptor.protocol, credential: descriptor.credential, stream: { id, timings, waitForObservationMs, waitForChange }, command, continuation });
+      const length = Buffer.byteLength(frame);
+      if (continuation ? (!socket || length > 384 * 1024) : length + 1 > 64 * 1024) return Promise.resolve({
         result: { ok: false, code: 'INVALID_REQUEST', message: 'Request exceeds the local command size limit.' },
       });
       if (active) throw new Error('A stream request is already in flight.');
@@ -123,7 +124,12 @@ function streamTransport(descriptor) {
         active = { id, resolve, reject, timer, trace, sent: false, send() {
           if (!connected && timings) connectMs = performance.now() - started;
           active.sent = true;
-          link.write(frame + '\n');
+          if (continuation) {
+            const packet = Buffer.alloc(length + 4);
+            packet.writeUInt32BE(length);
+            packet.write(frame, 4);
+            link.write(packet);
+          } else link.write(frame + '\n');
         } };
         if (connected) active.send();
       });
@@ -368,7 +374,7 @@ const streamHelp = {
     episodeCompileCreateLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
     episodeCompileEditorLineBytes: LOCAL_PRODUCTION_REQUEST_LIMIT,
     productionStagedScriptBytes: LOCAL_PRODUCTION_REQUEST_LIMIT, productionChunkBytes: 24 * 1024,
-    note: 'Only production.submit, episode.compile create submit or V2 plan/apply may exceed the ordinary line limit. The client chunks the script, creation action or editor sheet, never media bytes. The authenticated wire limit remains 64 KiB.' },
+    note: 'Only production.submit, episode.compile create submit or V2 plan/apply may exceed the ordinary line limit. The client chunks the script, creation action or editor sheet, never media bytes. Ordinary requests remain 64 KiB. Negotiated staging may combine the same chunks in one length-prefixed upload.' },
   parallelReads: { option: 'parallelRead:true', limit: MAX_PARALLEL_STREAM_READS, commands: [...parallelStreamReads],
     ordering: 'Explicit unbound reads may return out of order by request ID. All other requests wait for prior reads and preserve input order.' },
   commands: {
@@ -599,8 +605,7 @@ async function runStream(descriptor, findSessions, input, output, startupTiming)
             const prepared = command.name === 'production.submit' ? prepareProductionSubmission(command)
               : isEpisodeSubmission(command) ? prepareEpisodeCompilation(command) : null;
             try {
-              answer = prepared ? await submitProductionWith((name, value) =>
-                transport.send({ ...value, name }, parsed.timings === true), prepared)
+              answer = prepared ? await submitOverStream(transport, prepared, parsed.timings === true)
                 : await transport.send(command, parsed.timings === true);
             } catch (error) {
               if (retryable) {
@@ -835,7 +840,36 @@ function prepareProductionSubmission(input) {
   return { params: staged, bytes, digest };
 }
 
-async function submitProductionWith(send, { params, bytes, digest, name = 'production.submit' }) {
+async function submitOverStream(transport, prepared, timings) {
+  const send = (name, value, continuation) => transport.send({ ...value, name }, timings, undefined, undefined, continuation);
+  if (!prepared.bytes) return submitProductionWith(send, prepared);
+  // Never move a negotiated capability across connections, even for the same desktop.
+  const info = await send('session.info', {});
+  if (!info.result.ok) return info;
+  const packed = info.result.data.packedStage === 'u32be-v1';
+  try {
+    return await submitProductionWith(send, prepared, packed);
+  } catch (error) {
+    if (!error.sent || !error.wireRequestId) throw error;
+    // Do not replay an interrupted mutation. A transport ACK alone cannot
+    // identify the exact saved content, so retain the original operation ID.
+    const probe = await send('session.info', { wireRequestId: error.wireRequestId }).catch(() => null);
+    const wireReceipt = probe?.result.ok && probe.result.data.sessionId === info.result.data.sessionId
+      ? probe.result.data.wireReceipt : undefined;
+    if (wireReceipt?.admitted === true && wireReceipt.command === 'episode.compile' &&
+        prepared.name === 'episode.compile' && prepared.params.mode === 'create') {
+      const { operationId, sessionId } = prepared.params;
+      const status = await send('episode.compile', { mode: 'create', operationId, sessionId, action: { kind: 'status' } }).catch(() => null);
+      if (status?.result.ok && status.result.data.operationId === operationId &&
+          ['running', 'completed', 'failed', 'cancelled'].includes(status.result.data.status)) return status;
+    }
+    return { timing: error.timing, result: { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
+      wireRequestId: error.wireRequestId, operationId: prepared.params.operationId, wireReceipt,
+      message: 'No delivery receipt. Check the original operation before retrying. Nothing was replayed.' } };
+  }
+}
+
+async function submitProductionWith(send, { params, bytes, digest, name = 'production.submit' }, packed = false) {
   if (!bytes) return send(name, params);
   const episode = name === 'episode.compile';
   const session = episode && params.mode === 'create' ? { sessionId: params.sessionId, purpose: 'episode.compile.create' } : params.session;
@@ -843,11 +877,13 @@ async function submitProductionWith(send, { params, bytes, digest, name = 'produ
   const count = Math.ceil(bytes.length / chunkSize);
   const started = performance.now();
   let stageRequests = 0;
-  for (let index = 0; index < count; index++) {
+  const chunks = Array.from({ length: count }, (_, index) =>
+    bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64'));
+  for (let index = 0; index < (packed ? 1 : count); index++) {
     const answer = await send('production.stage', { session,
       operationId: params.operationId, ...(params.generation ? { generation: params.generation } : {}), index, count, digest,
-      chunk: bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64'),
-    });
+      chunk: chunks[index],
+    }, packed ? chunks.slice(1) : undefined);
     stageRequests++;
     if (!answer.result.ok) return answer;
     if (answer.result.data.status === 'submitted') break;
@@ -859,9 +895,15 @@ async function submitProductionWith(send, { params, bytes, digest, name = 'produ
 }
 
 async function submitProduction(descriptor, params, name = 'production.submit') {
+  const prepared = name === 'episode.compile' ? prepareEpisodeCompilation(params) : prepareProductionSubmission(params);
+  if (prepared.bytes) {
+    const transport = streamTransport(descriptor);
+    try { return (await submitOverStream(transport, prepared)).result; }
+    finally { transport.close(); }
+  }
   const { result } = await submitProductionWith(async (name, value) => ({
     result: await command(descriptor, name, value),
-  }), name === 'episode.compile' ? prepareEpisodeCompilation(params) : prepareProductionSubmission(params));
+  }), prepared);
   return result;
 }
 
@@ -1911,6 +1953,7 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate, produ
 // MCP is only a stdio adapter. Keep grants, project guards and actual command
 // validation in Main; never let a tool select the socket, files or another name.
 const mcpFields = {
+  background: { type: 'boolean' },
   session: { type: 'object' }, expected: { type: ['object', 'null'] }, expectedRevision: { type: 'integer', minimum: 0 },
   action: { type: 'object' }, sheet: { type: 'object' }, target: { type: 'object' }, snapshot: { type: 'object' },
   shotIds: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 12 },
@@ -1922,7 +1965,8 @@ const mcpTools = [
   ['query', 'Read project identity, revision or production context.', 'target', 'snapshot'],
   ['episode.build', 'V2 create: mode=create, sessionId, operationId, action (submit/status/cancel). Preview: mode=plan, session, expectedRevision, sheet. Omit mode only for legacy episode.produce.', '', 'mode sessionId operationId action session expectedRevision sheet'],
   ['episode.patch', 'V2 update sheet. Plan before apply; use the exact active project and revision.', 'mode session expectedRevision sheet'],
-  ['project.open', 'Open an authorized project. Never discard unsaved work.', 'sessionId expected projectRoot'],
+  ['project.open', 'Open an authorized project. Never discard unsaved work. Set background:true only for the initial episode-worker open.', 'sessionId expected projectRoot', 'background'],
+  ['dialogue.update', 'Update one authorized dialogue text at the exact current revision. Does not save.', 'session expectedRevision shotId dialogueId text'],
   ['project.save', 'Save the exact authorized project revision.', 'sessionId expected'],
   ['observe.storyboard', 'Inline PNG contact sheet for selected shotIds at the exact revision.', 'session expectedRevision shotIds', 'frameIndexesByShot qaByShot'],
   ['export.prepare', 'Prepare a local export to an authorized destination.', 'session expectedRevision jobId outputPath target'],
@@ -1999,7 +2043,7 @@ async function runMcp(input, output, select) {
     }
     try {
       const result = name === 'observe.storyboard' ? await runStoryboard(descriptor, args)
-        : prepared ? (await submitProductionWith((name, value) => transport.send({ ...value, name }), prepared)).result
+        : prepared ? (await submitOverStream(transport, prepared)).result
           : (await transport.send(command)).result;
       return { id, result: mcpResult(result) };
     } catch (reason) {

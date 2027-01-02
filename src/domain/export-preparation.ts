@@ -1,4 +1,6 @@
 import { isAutomaticSpeechDisabled, speechPerformanceMotion, speechStepChanges, type SpeechPerformance, type SpeechArrangement } from './models/speechPerformance';
+import type { EditorialSpan } from './selectors/editorialClock';
+import { editorialSourceLimits } from './selectors/editorialTiming';
 import type { ExportAudioGroup } from './selectors/editorialMix';
 import { reachableCompositionShots, resolveCompositionAudioClips } from './composition-playback';
 import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
@@ -682,6 +684,104 @@ function issue(
   };
 }
 
+interface GraphicSelection {
+  scope?: { startMs: number; endMs: number; spans: readonly EditorialSpan[] };
+  outputLayerId?: string;
+}
+
+// Ownership references include parked takes, unused character actions and
+// retained events. Only the evaluator knows which visual a selected Shot uses.
+export function missingGraphicUses(project: Project, animationId: string, selection?: GraphicSelection, instanceId?: string): string[] {
+  return selectedGraphicUses(project, selection, { animationId, instanceId });
+}
+
+function selectedGraphicUses(project: Project, selection: GraphicSelection | undefined,
+  target: { animationId: string; instanceId?: string } | { missingParts: Map<string, Set<string>> }) {
+  const uses = new Set<string>();
+  const scope = selection?.scope;
+  const nested = reachableCompositionShots(project, project.shots, selection?.outputLayerId, true);
+  for (const [index, shot] of [...project.shots, ...nested].entries()) {
+    const span = scope?.spans[index];
+    const { sourceInMs, sourceOutMs } = span && scope
+      ? editorialSourceLimits(span, scope.startMs, scope.endMs) : { sourceInMs: 0, sourceOutMs: shot.durationMs };
+    const times = new Set([sourceInMs, ...shotVisualSampleTimes(shot)]);
+    for (const layer of shot.layers) times.add(layer.startTimeMs ?? 0);
+    for (const dialogue of shot.dialogues) {
+      const voice = resolveDialogueVoice(shot, dialogue, id => project.assets.find(row => row.id === id));
+      times.add((voice ?? dialogue).startMs);
+      times.add((voice ?? dialogue).endMs);
+      if (voice && dialogue.speechSteps?.kind === 'recording')
+        for (const time of speechStepChanges(dialogue, voice)) times.add(time);
+    }
+    for (const time of times) {
+      if (time < sourceInMs || time >= sourceOutMs) continue;
+      const evaluated = projectShotMouth(project, shot, evaluatePreparedShotAtTime(prepareShotCached(project, shot), time));
+      for (const layer of evaluated.layers) {
+        if (!layer.visible || layer.control ||
+            (index < project.shots.length && selection?.outputLayerId && layer.id !== selection.outputLayerId)) continue;
+        const owner = shot.layers.find(row => row.id === layer.id);
+        if (!owner) continue;
+        if ('missingParts' in target) {
+          if (owner.source.kind !== 'character') continue;
+          const characterId = owner.source.characterId;
+          const character = project.characters.find(row => row.id === characterId);
+          if (character?.mode !== 'adaptive-parts') continue;
+          for (const part of resolveLayerVisualParts(project, shot, layer, time, undefined, { collectCandidates: false }).parts) {
+            const source = part.source;
+            if (part.visible === false || source.kind !== 'adaptive-part-fla-graphic' || !source.missingTransform) continue;
+            const locations = target.missingParts.get(source.missingTransform) ?? new Set<string>();
+            const name = character.parts.find(row => row.partId === source.characterPartId)?.displayName;
+            locations.add('镜头“' + shot.name + '” · ' + owner.name + ' · 角色“' + character.name + '” · ' + (name ?? source.characterPartId));
+            target.missingParts.set(source.missingTransform, locations);
+          }
+          continue;
+        }
+        const { animationId, instanceId } = target;
+        if (instanceId && owner.id !== instanceId) continue;
+        const direct = owner.source.kind === 'animation' && owner.source.animationId === animationId;
+        if (direct || layer.characterAction?.animationId === animationId ||
+            owner.particleEmitter?.appearance?.kind === 'graphic' && owner.particleEmitter.appearance.animationId === animationId ||
+            resolveLayerVisualParts(project, shot, layer, time, undefined, { collectCandidates: false }).parts.some(part =>
+              part.visible !== false && 'animationId' in part.source && part.source.animationId === animationId)) {
+          uses.add('镜头“' + shot.name + '” · ' + owner.name);
+        }
+      }
+    }
+  }
+  return [...uses];
+}
+
+export function missingGraphicOverrides(project: Project, selection?: GraphicSelection): { location: string; sha256: string }[] {
+  const issues: { location: string; sha256: string }[] = [];
+  const check = (files: { sha256: string }[] | undefined, animationId: string, layerId?: string) => {
+    if (!files) return;
+    const impacts = missingGraphicUses(project, animationId, selection, layerId);
+    if (impacts.length) for (const file of files) issues.push({ location: impacts.join('、'), sha256: file.sha256 });
+  };
+  for (const animation of project.animations) {
+    if ('missingOverrideFiles' in animation) check(animation.missingOverrideFiles, animation.id);
+  }
+  const shots = [...project.shots, ...reachableCompositionShots(project, project.shots, selection?.outputLayerId, true)];
+  const unresolved = (source?: import('./models/character').CharacterPartVisualSource) =>
+    source?.kind === 'fla-graphic' && source.missingOverrideFiles;
+  if (project.characters.some(actor => actor.mode === 'adaptive-parts' && actor.parts.some(part => unresolved(part.visualSource))) ||
+      shots.some(shot => shot.layers.some(layer => layer.shotMotion?.adaptiveBasis?.parts.some(part => unresolved(part.visualSource)) ||
+        Object.values(layer.characterPartOverrides ?? {}).some(part => unresolved(part.visual?.source))) ||
+        shot.timelineEvents.some(event => event.type === 'character-part-attachment' && event.attachment.kind === 'source' &&
+          unresolved(event.attachment.visual.source)))) {
+    const missingParts = new Map<string, Set<string>>();
+    selectedGraphicUses(project, selection, { missingParts });
+    for (const [sha256, locations] of missingParts) issues.push({ sha256, location: [...locations].join('、') });
+  }
+  for (const shot of shots) {
+    for (const layer of shot.layers) {
+      const source = layer.source;
+      if (source.kind === 'animation') check(layer.missingOverrideFiles, source.animationId, layer.id);
+    }
+  }
+  return issues;
+}
+
 /**
  * DL-04 adds whole-Project Shot sequencing to the formal export slice.
  * Project and reference validation runs before this support check; audio is
@@ -690,7 +790,7 @@ function issue(
 export function evaluateExportPreparationSupport(
   project: Project,
   cameraMode: ExportPreparationCameraMode,
-  options?: { imagesOnly: boolean; workbench?: boolean; audioGroups?: readonly ExportAudioGroup[]; audioOnly?: boolean },
+  options?: GraphicSelection & { imagesOnly: boolean; workbench?: boolean; audioGroups?: readonly ExportAudioGroup[]; audioOnly?: boolean },
 ): ExportPreparationIssue[] {
   const issues: ExportPreparationIssue[] = [];
   if (project.shots.length === 0) {
@@ -724,6 +824,16 @@ export function evaluateExportPreparationSupport(
     );
   }
 
+  if (!options?.audioOnly) {
+    for (const missing of missingGraphicOverrides(project, options))
+      issues.push(issue(missing.location, '缺少元件覆写。', '从有效副本补回 structures/' + missing.sha256 + '.json 后重开工程。'));
+    for (const animation of project.animations) {
+      if (!('missingStructureFile' in animation) || !animation.missingStructureFile) continue;
+      const impacts = missingGraphicUses(project, animation.id, options);
+      if (impacts.length) issues.push(issue(impacts.join('、'), '缺少元件结构：“' + animation.name + '”。',
+        '从有效副本补回 structures/' + animation.missingStructureFile.sha256 + '.json 后重开工程。'));
+    }
+  }
   if (!options?.audioOnly) project.shots.forEach((shot) => {
     const location = '镜头“' + shot.name + '”';
     if (shot.backgroundLayerId === null && !options?.imagesOnly && !options?.workbench) {

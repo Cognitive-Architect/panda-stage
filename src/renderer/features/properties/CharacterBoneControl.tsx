@@ -24,7 +24,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui/Button';
 import { NumericField } from '../../ui/NumericField';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedUi } from '../timeline/timelineUiStore';
 
 interface CharacterBoneControlProps {
   revealSelectedBone?: boolean;
@@ -120,7 +120,7 @@ function CharacterBoneForm(props: CharacterBoneTarget & {
   const layerId = layer?.id;
   const instanceAddress = shotId && layerId ? { shotId, layerId } : undefined;
   const showDefinition = !placed?.hideDefinitionControls;
-  const { currentTimeMs, characterMotionAutoKey } = useTimelineUi();
+  const { currentTimeMs, characterMotionAutoKey } = useTimelineCommittedUi();
   const autoKey = placed?.hideDefinitionControls ? characterMotionAutoKey : undefined;
   const timeMs = shot ? resolveTimelineFrameTime(currentTimeMs, shot.durationMs) : -1;
   const revision = snapshot.revision;

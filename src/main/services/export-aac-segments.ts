@@ -19,7 +19,13 @@ export function planQuietAacCuts(pcm: Float32Array, channels: number) {
   // start so extending the tail doesn't move unrelated voice boundaries.
   const span = 1125 * packet;
   const count = Math.round(pcm.length / channels / span);
-  const fine = count > groups ? planCuts(pcm, channels, count, 0.04, span) : undefined;
+  // Anchor shorter formal episodes too. Four equal fractions move every
+  // boundary on a one-frame extension and waste all three unaffected inputs.
+  const smallSpan = 15 * 48_000;
+  const fine = count > groups ? planCuts(pcm, channels, count, 0.04, span)
+    : pcm.length / channels >= 60 * 48_000
+      ? planCuts(pcm, channels, Math.round(pcm.length / channels / smallSpan), 0.04, smallSpan)
+      : undefined;
   return fine ?? planCuts(pcm, channels, groups, 0.04);
 }
 
@@ -45,7 +51,7 @@ function planCuts(pcm: Float32Array, channels: number, count: number, peak: numb
     // Merge only the neighbours of a newly loud section on the fixed
     // grid. The original four-way split still needs all three seams.
     if (cut !== undefined) cuts.push(cut);
-    else if (count <= groups) return;
+    else if (!peak || frames < 60 * 48_000) return;
   }
   if (cuts.length > 1) return [...cuts, frames];
 }
@@ -389,6 +395,12 @@ export async function trySegmentedSoundtrack(args: readonly string[], durationMs
     intervals.aacSegmentEncodeMs = Math.round(encoded - ready);
     intervals.audioReusedSegments = reusedCount;
     intervals.audioEncodedSegments = encodedCount;
+    // Timeline ranges exclude priming/context. Record the actual accepted pass.
+    for (const [index, track] of tracks.entries()) {
+      if (track.fromCache) continue;
+      intervals['aacRebuiltStartSample' + index] = cuts[index]!;
+      intervals['aacRebuiltEndSample' + index] = cuts[index + 1]!;
+    }
 
     // Keep exact priming header (0 for MediaFoundation WebCodecs, 1 for FFmpeg) and final partial AU.
     const samples = tracks.flatMap(({ bytes, track, skip, tail }) =>

@@ -112,3 +112,13 @@ describe('formal AAC packet boundaries', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 });
+
+it('keeps short-form boundaries packet-aligned across 2,000 samples and absorbs only a loud seam', () => {
+  const pcm = new Float32Array(60 * 48_000 + 2000);
+  const old = planQuietAacCuts(pcm.subarray(0, -2000), 1)!;
+  const current = planQuietAacCuts(pcm, 1)!;
+  expect(current).toEqual([...old.slice(0, -1), pcm.length]);
+  expect(current.length).toBe(5);
+  pcm.fill(0.7, 25 * 48_000, 35 * 48_000);
+  expect(planQuietAacCuts(pcm, 1)).toEqual(current.filter((_, i) => i !== 2));
+});

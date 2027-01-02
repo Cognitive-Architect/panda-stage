@@ -5,6 +5,8 @@ import {
   rename,
   rm,
   symlink,
+  stat,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -748,4 +750,537 @@ describe('formal tracked Project save', () => {
     expect(legacySave).not.toHaveBeenCalled();
     await autosave.stopAll();
   });
+
+  it('reuses the opened formal baseline on first save, skips receiptOnly structuredClone, and avoids post-save full echo via rotated token', async () => {
+    const root = await createRoot();
+    const bootstrap = new ProjectService();
+    const { project: created } = await bootstrap.create(root, { name: 'Open reuse' });
+    const seed = migrateProject(exampleProject);
+    await bootstrap.save(root, {
+      ...seed,
+      id: created.id,
+      shots: [
+        seed.shots[0]!,
+        { ...seed.shots[0]!, id: '50000000-0000-4000-8000-000000000101', name: 'Untouched Shot' },
+      ],
+    }, 0);
+
+    const recovery = new RecoveryService();
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: recovery, coordinator, clock: quietClock() });
+    const fileSystem = new ProjectFileSystemService();
+    const reads = vi.spyOn(fileSystem, 'readProjectFile');
+    const service = new ProjectService({
+      coordinator,
+      fileSystem,
+      getCurrentProjectSnapshot: projectRoot => autosave.borrowValidatedSnapshot(projectRoot),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+      borrowTrackedProjectForSave: request => autosave.borrowTrackedProjectForSave(request),
+      getTrackedUpdateToken: request => autosave.getSavedUpdateToken(request),
+      onProjectSaved: (projectRoot, project, savedRevision, context) => {
+        autosave.markFormalSaved(projectRoot, project, savedRevision!, context?.owner);
+      },
+    });
+
+    const opened = await service.open(root);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    const store = new EditorProjectStore();
+    store.open(root, opened.project);
+    const openInstanceId = store.getProjectInstanceId()!;
+    autosave.track({ ...store.getSnapshot()!, openInstanceId });
+
+    const update = vi.fn(async (request: Parameters<typeof autosave.update>[0]) =>
+      ({ ok: true as const, updateToken: autosave.update(request) }));
+    const updateShots = vi.fn(async (request: AutosaveShotUpdateRequest) =>
+      ({ ok: true as const, updateToken: autosave.updateShots(request) }));
+    const legacySave = vi.fn(responseApi(service).save);
+    const saveTracked = vi.fn(async (request: ProjectTrackedSaveRequest) => {
+      try {
+        const result = await service.saveTracked(request);
+        if (request.receiptOnly) {
+          const { project, nextUpdateToken, ...receipt } = result;
+          return {
+            ok: true as const,
+            receipt,
+            proof: {
+              ...request,
+              projectId: project.id,
+              ...(nextUpdateToken ? { nextUpdateToken } : {}),
+            },
+          };
+        }
+        return { ok: true as const, value: result };
+      } catch (error) {
+        if (!(error instanceof ProjectServiceError)) throw error;
+        return {
+          ok: false as const,
+          error: {
+            code: error.code,
+            message: error.message,
+            projectRoot: error.projectRoot,
+            currentProject: error.currentProject,
+            currentRevision: error.currentRevision,
+          },
+        };
+      }
+    });
+
+    const shell = new EditorShellSession({
+      store,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: { update, updateShots, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() },
+      projectSaveApi: { save: legacySave, saveTracked },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(),
+        clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+
+    // Initial open-instance sync registers baseline token.
+    await shell.syncAutosave(store.getSnapshot());
+    expect(update).toHaveBeenCalledTimes(1);
+
+    const editShot0 = (name: string) => store.editProject(project => ({
+      ...project,
+      shots: [{ ...project.shots[0]!, name }, project.shots[1]!],
+    }));
+
+    // Save #1 after open(): zero extra disk read, zero structuredClone, zero post-save echo.
+    editShot0('Line 1 edited');
+    const cloneSpy = vi.spyOn(globalThis, 'structuredClone');
+    try {
+      const first = await shell.saveCurrentProject();
+      expect(first).toMatchObject({ ok: true, savedRevision: 1, acknowledgement: 'current' });
+      if (!first.ok) throw new Error('Expected save #1 success');
+      expect(first.fileVersion).toBeTruthy();
+      expect(first.nextUpdateToken).toBeTruthy();
+      expect(first.nextUpdateToken).not.toBe(saveTracked.mock.calls[0]![0].updateToken);
+      expect(cloneSpy).not.toHaveBeenCalled();
+    } finally {
+      cloneSpy.mockRestore();
+    }
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot()?.dirty).toBe(false);
+    // React post-save effect calling syncAutosave(cleanSnapshot) must NOT echo full project back to Main.
+    await shell.syncAutosave(store.getSnapshot());
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(updateShots).toHaveBeenCalledTimes(1);
+
+    // Save #2: next edit uses rotated token via updateShots, zero disk read, zero structuredClone, zero echo.
+    editShot0('Line 2 edited');
+    const cloneSpy2 = vi.spyOn(globalThis, 'structuredClone');
+    try {
+      const second = await shell.saveCurrentProject();
+      expect(second).toMatchObject({ ok: true, savedRevision: 2, acknowledgement: 'current' });
+      if (!second.ok) throw new Error('Expected save #2 success');
+      expect(second.fileVersion).toBeTruthy();
+      expect(second.nextUpdateToken).toBeTruthy();
+      expect(cloneSpy2).not.toHaveBeenCalled();
+    } finally {
+      cloneSpy2.mockRestore();
+    }
+    await shell.syncAutosave(store.getSnapshot());
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(updateShots).toHaveBeenCalledTimes(2);
+    expect(legacySave).not.toHaveBeenCalled();
+    expect((await bootstrap.open(root)).project.shots[0]?.name).toBe('Line 2 edited');
+    await autosave.stopAll();
+  });
+
+  it('keeps formal disk baseline when saving a restored draft and matches legacy full save on reopen', async () => {
+    const rootReceipt = await createRoot();
+    const rootLegacy = await createRoot();
+    const bootstrap = new ProjectService();
+    const { project: formal } = await bootstrap.create(rootReceipt, { name: 'Formal' });
+    await new ProjectService({ createId: () => formal.id }).create(rootLegacy, { name: 'Formal' });
+    const recoveredDraft = revision(formal, 1);
+
+    // Receipt path: open formal -> restore dirty draft -> save via receiptOnly.
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), coordinator, clock: quietClock() });
+    const fileSystem = new ProjectFileSystemService();
+    const reads = vi.spyOn(fileSystem, 'readProjectFile');
+    const service = new ProjectService({
+      coordinator,
+      fileSystem,
+      getCurrentProjectSnapshot: projectRoot => autosave.borrowValidatedSnapshot(projectRoot),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+      borrowTrackedProjectForSave: request => autosave.borrowTrackedProjectForSave(request),
+      getTrackedUpdateToken: request => autosave.getSavedUpdateToken(request),
+      onProjectSaved: (projectRoot, project, savedRevision, context) => {
+        autosave.markFormalSaved(projectRoot, project, savedRevision!, context?.owner);
+      },
+    });
+    const opened = await service.open(rootReceipt);
+    const store = new EditorProjectStore();
+    store.open(rootReceipt, opened.project);
+    const openInstanceId = store.getProjectInstanceId()!;
+    autosave.track({ ...store.getSnapshot()!, openInstanceId });
+    store.restore(recoveredDraft);
+    const token = autosave.update({ ...store.getSnapshot()!, openInstanceId });
+    expect(autosave.getSavedProjectForRoot(rootReceipt)).toEqual(opened.project);
+
+    const savedReceipt = await service.saveTracked({
+      projectRoot: rootReceipt,
+      projectId: formal.id,
+      openInstanceId,
+      revision: 1,
+      updateToken: token,
+      receiptOnly: true,
+    });
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(savedReceipt.nextUpdateToken).toBeTruthy();
+
+    // Legacy full save on second copy with identical draft.
+    const legacyOpened = await bootstrap.open(rootLegacy);
+    expect(legacyOpened.project.id).toBe(formal.id);
+    await bootstrap.save(rootLegacy, recoveredDraft, 1);
+
+    const reopenedReceipt = (await bootstrap.open(rootReceipt)).project;
+    const reopenedLegacy = (await bootstrap.open(rootLegacy)).project;
+    expect(reopenedReceipt).toEqual(reopenedLegacy);
+    await autosave.stopAll();
+  });
+
+  it('settles only the saved revision when edits continue in flight and uses rotated token for the next save', async () => {
+    const root = await createRoot();
+    const bootstrap = new ProjectService();
+    const { project: created } = await bootstrap.create(root, { name: 'Concurrent edits' });
+    const seed = migrateProject(exampleProject);
+    await bootstrap.save(root, { ...seed, id: created.id }, 0);
+
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), coordinator, clock: quietClock() });
+    const enteredPostSave = deferred();
+    const releasePostSave = deferred();
+    let pauseFirst = true;
+    const service = new ProjectService({
+      coordinator,
+      getCurrentProjectSnapshot: projectRoot => autosave.borrowValidatedSnapshot(projectRoot),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+      borrowTrackedProjectForSave: request => autosave.borrowTrackedProjectForSave(request),
+      getTrackedUpdateToken: request => autosave.getSavedUpdateToken(request),
+      onProjectSaved: async (projectRoot, project, savedRevision, context) => {
+        autosave.markFormalSaved(projectRoot, project, savedRevision!, context?.owner);
+        if (pauseFirst) {
+          pauseFirst = false;
+          enteredPostSave.resolve();
+          await releasePostSave.promise;
+        }
+      },
+    });
+    const opened = await service.open(root);
+    const store = new EditorProjectStore();
+    store.open(root, opened.project);
+    const openInstanceId = store.getProjectInstanceId()!;
+    autosave.track({ ...store.getSnapshot()!, openInstanceId });
+
+    const update = vi.fn(async (request: Parameters<typeof autosave.update>[0]) =>
+      ({ ok: true as const, updateToken: autosave.update(request) }));
+    const updateShots = vi.fn(async (request: AutosaveShotUpdateRequest) =>
+      ({ ok: true as const, updateToken: autosave.updateShots(request) }));
+    const saveTracked = vi.fn(async (request: ProjectTrackedSaveRequest) => {
+      const result = await service.saveTracked(request);
+      const { project, nextUpdateToken, ...receipt } = result;
+      return {
+        ok: true as const,
+        receipt,
+        proof: { ...request, projectId: project.id, ...(nextUpdateToken ? { nextUpdateToken } : {}) },
+      };
+    });
+
+    const shell = new EditorShellSession({
+      store,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: { update, updateShots, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() },
+      projectSaveApi: { save: vi.fn(), saveTracked },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(),
+        clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+
+    await shell.syncAutosave(store.getSnapshot());
+    const editShot0 = (name: string) => store.editProject(project => ({
+      ...project,
+      shots: [{ ...project.shots[0]!, name }, ...project.shots.slice(1)],
+    }));
+
+    editShot0('Saved Rev 1');
+    const firstSaving = shell.saveCurrentProject();
+    await enteredPostSave.promise;
+    // User continues editing in renderer while rev 1 save receipt is in flight.
+    editShot0('Dirty Rev 2');
+    releasePostSave.resolve();
+    const firstResult = await firstSaving;
+
+    expect(firstResult).toMatchObject({ ok: true, savedRevision: 1, acknowledgement: 'stale' });
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, revision: 2 });
+    expect(store.getSavedProjectSnapshot()?.project.shots[0]?.name).toBe('Saved Rev 1');
+
+    // Next save must use rotated token via updateShots (zero full autosave.update fallback).
+    const secondResult = await shell.saveCurrentProject();
+    expect(secondResult).toMatchObject({ ok: true, savedRevision: 2, acknowledgement: 'current' });
+    expect(store.getSnapshot()).toMatchObject({ dirty: false, revision: 2 });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(updateShots).toHaveBeenCalledTimes(2);
+    expect((await bootstrap.open(root)).project.shots[0]?.name).toBe('Dirty Rev 2');
+    await autosave.stopAll();
+  });
+
+  it('rejects external file replacement after open and ignores a late receipt after same-path reopen', async () => {
+    const root = await createRoot();
+    const other = new ProjectService();
+    const { project } = await other.create(root, { name: 'Initial' });
+
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), coordinator, clock: quietClock() });
+    const fileSystem = new ProjectFileSystemService();
+    const service = new ProjectService({
+      coordinator,
+      fileSystem,
+      getCurrentProjectSnapshot: projectRoot => autosave.borrowValidatedSnapshot(projectRoot),
+      borrowSaveOwner: file => autosave.borrowSaveOwner(file),
+      borrowTrackedProjectForSave: request => autosave.borrowTrackedProjectForSave(request),
+      getTrackedUpdateToken: request => autosave.getSavedUpdateToken(request),
+      onProjectSaved: (projectRoot, saved, savedRevision, context) => {
+        autosave.markFormalSaved(projectRoot, saved, savedRevision!, context?.owner);
+      },
+    });
+
+    const opened = await service.open(root);
+    const store = new EditorProjectStore();
+    store.open(root, opened.project);
+    const firstInstanceId = store.getProjectInstanceId()!;
+    autosave.track({ ...store.getSnapshot()!, openInstanceId: firstInstanceId });
+    store.updateProject(revision(opened.project, 1));
+    const token = autosave.update({ ...store.getSnapshot()!, openInstanceId: firstInstanceId });
+
+    // External replacement after open(): version changed, must re-read and reject without overwriting.
+    await other.save(root, revision(project, 19));
+    await expect(service.saveTracked({
+      projectRoot: root,
+      projectId: project.id,
+      openInstanceId: firstInstanceId,
+      revision: 1,
+      updateToken: token,
+      receiptOnly: true,
+    })).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+    expect((await other.open(root)).project.name).toBe('Revision 19');
+
+    // Late receipt arriving after same-path close/reopen must not mark new instance clean.
+    const lateReply = deferred();
+    let capturedProof: ProjectTrackedSaveRequest | undefined;
+    const shell = new EditorShellSession({
+      store,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: {
+        update: vi.fn(async request => ({ ok: true as const, updateToken: autosave.update(request) })),
+        onError: vi.fn(() => vi.fn()),
+      },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() },
+      projectSaveApi: {
+        save: vi.fn(),
+        saveTracked: vi.fn(async request => {
+          capturedProof = request;
+          await lateReply.promise;
+          return {
+            ok: true as const,
+            receipt: {
+              projectRoot: root,
+              projectFilePath: path.join(root, 'project.json'),
+              migrated: false,
+              sourceVersion: opened.sourceVersion,
+              fileVersion: '1/1/1/1/1',
+            },
+            proof: { ...request, nextUpdateToken: crypto.randomUUID() },
+          };
+        }),
+      },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(),
+        clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+
+    await shell.syncAutosave(store.getSnapshot());
+    const inFlight = shell.saveCurrentProject();
+    // Reopen same path -> new openInstanceId & fresh dirty edit.
+    const reopenedDoc = await service.open(root);
+    await autosave.stop(root);
+    store.open(root, reopenedDoc.project);
+    const secondInstanceId = store.getProjectInstanceId()!;
+    expect(secondInstanceId).not.toBe(firstInstanceId);
+    autosave.track({ ...store.getSnapshot()!, openInstanceId: secondInstanceId });
+    store.updateProject(revision(reopenedDoc.project, 2));
+    await shell.syncAutosave(store.getSnapshot());
+
+    lateReply.resolve();
+    const lateResult = await inFlight;
+    expect(capturedProof?.openInstanceId).toBe(firstInstanceId);
+    expect(lateResult).toMatchObject({ ok: true, acknowledgement: 'stale' });
+    expect(store.getProjectInstanceId()).toBe(secondInstanceId);
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'Revision 2' } });
+    await autosave.stopAll();
+  });
 });
+
+it('preserves an equal-length external edit during full-snapshot save on close', async () => {
+  const root = await createRoot();
+  const bootstrap = new ProjectService({ structureFiles: true });
+  const { project } = await bootstrap.create(root, { name: 'Initial' });
+  const fileSystem = new ProjectFileSystemService({
+    async beforeAtomicReplace({ targetPath }) {
+      const text = await readFile(targetPath, 'utf8');
+      await writeFile(targetPath, text.replace('Initial', 'Outside'));
+      vi.spyOn(fileSystem, 'matchesProjectVersion').mockReturnValue(true);
+    },
+  });
+  vi.spyOn(fileSystem, 'projectJournal').mockResolvedValue(undefined);
+  const service = new ProjectService({ fileSystem, structureFiles: true });
+  await expect(service.save(root, { ...project, name: 'Closing' }, 1))
+    .rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+  expect((await bootstrap.openReadOnly(root)).project.name).toBe('Outside');
+});
+
+it.each(['latest', 'external A', 'external B', 'same stamp', 'first stamp', 'next stamp', 'after install', 'unknown', 'reopen'])(
+  'freezes explicitly queued saves while continuing to edit (%s)', async mode => {
+    const root = await createRoot();
+    const bootstrap = new ProjectService();
+    const { project } = await bootstrap.create(root, { name: 'Initial' });
+    const coordinator = new ProjectOperationCoordinator();
+    const autosave = new AutosaveService({ recoveryService: new RecoveryService(), coordinator, clock: quietClock() });
+    const entered = deferred(), resume = deferred();
+    const installed: number[] = [];
+    let writing = 0;
+    let syncedMtime: bigint | undefined;
+    const fileSystem = new ProjectFileSystemService({
+      async beforeAtomicReplace({ targetPath, temporaryPath }) {
+        if (++writing === 1) {
+          entered.resolve();
+          await resume.promise;
+        }
+        if (mode === 'after install' && writing === 2) syncedMtime = (await stat(temporaryPath, { bigint: true })).mtimeNs;
+        if ((writing === 2 && mode === 'same stamp') || (writing === 1 && mode === 'first stamp') ||
+            (writing === 3 && mode === 'next stamp')) {
+          const bytes = await readFile(targetPath, 'utf8');
+          const external = bytes.replace(/"name":\s*"(Initial|A|B)"/, (value, name: string) =>
+            value.replace(name, name === 'Initial' ? 'Outside' : 'X'));
+          expect(external).not.toBe(bytes);
+          await writeFile(targetPath, external);
+          vi.spyOn(fileSystem, 'matchesProjectVersion').mockReturnValue(true);
+        }
+        if ((writing === 1 && mode === 'external A') || (writing === 2 && mode === 'external B')) {
+          await writeFile(targetPath, JSON.stringify({ ...project, name: 'External' }));
+        }
+      },
+    });
+    if (mode === 'after install') {
+      let journal = 'original';
+      vi.spyOn(fileSystem, 'projectJournal').mockImplementation(async (folder, target) => {
+        const file = target ?? fileSystem.projectFilePath(folder);
+        const text = await readFile(file, 'utf8');
+        if (!target && writing === 2 && /"name":\s*"B"/.test(text)) {
+          const before = await stat(file);
+          await writeFile(file, text.replace(/"name":\s*"B"/, value => value.replace('B', 'X')));
+          await utimes(file, before.atime, before.mtime);
+          // Simulate the original metadata tuple despite the in-place write.
+          const version = fileSystem.projectFileVersion.bind(fileSystem);
+          const pinned = await version(folder);
+          vi.spyOn(fileSystem, 'projectFileVersion').mockImplementation(async (root, inode) => {
+            const live = await version(root, inode);
+            if (!live || live !== pinned) return live;
+            return live.split('/').map((field, i) => i === 3 ?
+              String(syncedMtime) : field).join('/');
+          });
+          vi.spyOn(fileSystem, 'matchesProjectVersion').mockReturnValue(true);
+          journal = 'outside';
+        }
+        return journal;
+      });
+    }
+    if (mode.endsWith('stamp')) vi.spyOn(fileSystem, 'projectJournal').mockResolvedValue(undefined);
+    if (mode === 'unknown') {
+      const version = fileSystem.projectFileVersion.bind(fileSystem);
+      vi.spyOn(fileSystem, 'projectFileVersion').mockImplementation((folder, inode) =>
+        inode === undefined ? version(folder) : Promise.resolve(undefined));
+    }
+    const service = new ProjectService({
+      coordinator, fileSystem,
+      getCurrentProjectSnapshot: folder => autosave.borrowValidatedSnapshot(folder),
+      borrowSaveOwner: folder => autosave.borrowSaveOwner(folder),
+      borrowTrackedProjectForSave: proof => autosave.borrowTrackedProjectForSave(proof),
+      onProjectSaved(folder, value, rev, context) {
+        installed.push(rev!);
+        autosave.markFormalSaved(folder, value, rev!, context?.owner);
+      },
+    });
+    const store = new EditorProjectStore();
+    store.open(root, (await service.open(root)).project);
+    const openInstanceId = store.getProjectInstanceId()!;
+    autosave.track({ ...store.getSnapshot()!, openInstanceId });
+    const sent = [deferred(), deferred(), deferred(), deferred()];
+    const shell = new EditorShellSession({
+      store,
+      sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
+      autosaveApi: { update: async request => ({ ok: true, updateToken: autosave.update(request) }), onError: vi.fn() },
+      recoveryApi: { restore: vi.fn(), ignore: vi.fn() },
+      projectSaveApi: { save: vi.fn(), saveTracked: async proof => {
+        const pending = service.saveTracked(proof);
+        sent[proof.revision - 1]!.resolve();
+        const { project: saved, nextUpdateToken, ...receipt } = await pending;
+        return { ok: true, receipt, proof: { ...proof, projectId: saved.id, nextUpdateToken } };
+      } },
+      createController: () => ({
+        getSnapshot: () => ({ trackedProjectRoot: root, recoveryCandidate: null }),
+        switchProject: vi.fn(), switchRecentProject: vi.fn(), closeProject: vi.fn(), clearRecoveryCandidate: vi.fn(), dispose: vi.fn(),
+      }),
+    });
+    try {
+      const edit = (name: string) => store.editProject(value => ({ ...value, name }));
+      edit('A');
+      const first = shell.saveCurrentProject().catch(error => error);
+      await entered.promise;
+      edit('Superseded');
+      const skipped = shell.saveCurrentProject().catch(error => error);
+      await sent[1]!.promise;
+      edit('B');
+      const last = shell.saveCurrentProject().catch(error => error);
+      edit('C');
+      await shell.syncAutosave(store.getSnapshot());
+      await sent[2]!.promise;
+      await expect(service.saveTracked({ projectId: project.id, projectRoot: root, revision: 3, openInstanceId,
+        updateToken: crypto.randomUUID(), receiptOnly: true })).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+      if (mode === 'reopen') {
+        await autosave.stop(root);
+        autosave.track({ projectRoot: root, project, revision: 0, openInstanceId: openInstanceId + 1, dirty: false });
+      }
+      resume.resolve();
+      const [a, replaced, b] = await Promise.all([first, skipped, last]);
+      expect(replaced).toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+      expect(a).toMatchObject(mode === 'first stamp' || mode === 'external A' || mode === 'reopen'
+        ? { code: 'PROJECT_SAVE_STALE_REVISION' } : { savedRevision: 1, acknowledgement: 'stale' });
+      const retry = mode === 'next stamp' || mode === 'after install';
+      const both = mode === 'latest' || retry;
+      expect(b).toMatchObject(both ? { savedRevision: 3, acknowledgement: 'stale' }
+        : { code: 'PROJECT_SAVE_STALE_REVISION' });
+      if (retry)
+        await expect(shell.saveCurrentProject()).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+      expect(installed).toEqual(both ? [1, 3] : mode === 'external B' || mode === 'same stamp' || mode === 'unknown' ? [1] : []);
+      expect((await bootstrap.openReadOnly(root)).project.name).toBe(mode === 'latest' ? 'B'
+        : mode === 'first stamp' ? 'Outside' : retry ? 'X' : mode === 'reopen' ? 'Initial' : mode === 'unknown' ? 'A' : mode === 'same stamp' ? 'X' : 'External');
+      expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'C' } });
+      edit('Still editable');
+    } finally {
+      resume.resolve();
+      await autosave.stopAll();
+    }
+  },
+);

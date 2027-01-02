@@ -6,12 +6,13 @@ import type { ExportEncodeVideoBatchRequest } from '../../src/shared/export-type
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-function fixture(failure?: string) {
+function fixture(failure?: string, failAt = 1) {
   const attempts: Array<[number, string]> = [];
   vi.stubGlobal('VideoFrame', class {});
   vi.stubGlobal('VideoEncoder', { isConfigSupported: async () => ({ supported: true }) });
   vi.stubGlobal('Worker', class {
     onmessage?: (ev: { data: unknown }) => void;
+    onerror?: (ev: { message: string }) => void;
     config!: DirectBatchWorkerEncoderConfig;
     terminate() {}
     postMessage(msg: DirectBatchWorkerInMessage) {
@@ -24,7 +25,11 @@ function fixture(failure?: string) {
       const { segmentIndex } = msg.segment;
       const { hardwareAcceleration, hardwareAccelerated, codec } = this.config;
       attempts.push([segmentIndex, hardwareAcceleration]);
-      if (failure && hardwareAccelerated && segmentIndex === 1) {
+      if (failure && hardwareAccelerated && segmentIndex === failAt) {
+        if (failure === 'worker-error') {
+          setTimeout(() => this.onerror?.({ message: 'worker lost' }), 0);
+          return;
+        }
         setTimeout(() => emit({ type: 'segment-failed', segmentIndex, fallbackReason: failure, error: failure }), 0);
       } else {
         queueMicrotask(() => emit({ type: 'segment-done', segmentIndex, hardwareAccelerated, codec,
@@ -54,6 +59,16 @@ describe('direct encoder handoff', () => {
     expect(received).toEqual([0, 1]);
     expect(attempts).toEqual([[0, 'prefer-hardware'], [1, 'prefer-hardware'], [1, 'prefer-software']]);
     expect(result).toMatchObject({ ok: true, streamedCount: 2, paintMs: 2, encodeMs: 40 });
+  });
+
+  it.each([0, 1, 2])('repairs a lost hardware worker from GOP %i without redispatching accepted frames', async failAt => {
+    const { coordinator, request, attempts } = fixture('worker-error', failAt);
+    const result = await coordinator.encodeBatch({ ...request, maxWorkers: 1,
+      segments: [0, 1, 2].map(segmentIndex => ({ segmentIndex, frames: [] })) });
+    expect(result).toMatchObject({ ok: true, segments: [0, 1, 2].map(segmentIndex =>
+      ({ segmentIndex, hardwareAccelerated: segmentIndex < failAt })) });
+    expect(attempts).toEqual([...Array.from({ length: failAt + 1 }, (_, i) => [i, 'prefer-hardware']),
+      ...[0, 1, 2].slice(failAt).map(i => [i, 'prefer-software'])]);
   });
 
   it('keeps buffered segments and the frozen media on a continuation retry', async () => {
@@ -105,5 +120,200 @@ describe('direct encoder handoff', () => {
     });
     expect(attempts).toHaveLength(2);
     expect(failures).not.toHaveBeenCalled();
+  });
+});
+
+describe('DirectBatchCoordinator sha256 media diff & pool preservation (#2740)', () => {
+  function mediaFixture() {
+    const workerInits: Array<{ workerId: number; jobId: string; retainIds?: readonly string[]; mediaIds: string[] }> = [];
+    let nextWorkerId = 0;
+    vi.stubGlobal('VideoFrame', class {});
+    vi.stubGlobal('OffscreenCanvas', class {});
+    vi.stubGlobal('VideoEncoder', { isConfigSupported: async () => ({ supported: true }) });
+    vi.stubGlobal('Worker', class {
+      readonly id = nextWorkerId++;
+      onmessage?: (ev: { data: unknown }) => void;
+      config: DirectBatchWorkerEncoderConfig | null = null;
+      terminate() {}
+      postMessage(msg: DirectBatchWorkerInMessage) {
+        const emit = (data: object) => this.onmessage?.({ data: { jobId: msg.jobId, ...data } });
+        if (msg.type === 'init') {
+          this.config = msg.encoderConfig;
+          workerInits.push({
+            workerId: this.id,
+            jobId: msg.jobId,
+            retainIds: msg.retainIds,
+            mediaIds: msg.media.map(m => m.assetId),
+          });
+          queueMicrotask(() => emit({ type: 'ready' }));
+          return;
+        }
+        if (msg.type === 'encode-segment') {
+          const { segmentIndex } = msg.segment;
+          const { hardwareAccelerated, codec } = this.config!;
+          queueMicrotask(() => emit({
+            type: 'segment-done',
+            segmentIndex,
+            hardwareAccelerated,
+            codec,
+            totalFrames: 24,
+            paintedFrames: 2,
+            uniqueFrames: 2,
+            chunkSizes: [6, 6],
+            paintMs: 1,
+            encodeMs: 10,
+            conversionMs: 1,
+            backpressureMs: 0,
+            flushMs: 1,
+          }));
+          return;
+        }
+        if (msg.type === 'encode-png-chunk') {
+          queueMicrotask(() => emit({
+            type: 'png-chunk-done',
+            chunkId: msg.chunkId,
+            paintedFrames: msg.frames.length,
+            paintMs: 1,
+            encodeMs: 1,
+            frameIndices: msg.frames.map(f => f.frameIndex),
+            frameUniqueMap: msg.frames.map(() => 0),
+            uniquePngs: new Uint8Array([137, 80, 78, 71]),
+            uniquePngSizes: [4],
+          }));
+        }
+      }
+    });
+    const renderSettings = {
+      width: 320,
+      height: 180,
+      fps: 24 as const,
+      fit: 'fit' as const,
+      format: 'mp4' as const,
+      quality: 'standard' as const,
+      audio: false,
+      transparent: false,
+    };
+    const project = { id: 'proj-1', shots: [] } as unknown as NonNullable<ExportEncodeVideoBatchRequest['project']>;
+    return { coordinator: new DirectBatchCoordinator(), workerInits, renderSettings, project };
+  }
+
+  it('detects in-place buffer mutations via sha256 instead of aliasing raw bytes and retains truly unchanged assets', async () => {
+    const { coordinator, workerInits, renderSettings, project } = mediaFixture();
+    const stableBytes = new Uint8Array([10, 20, 30, 40]);
+    const mutableBytes = new Uint8Array([1, 2, 3, 4]);
+    const res1 = await coordinator.encodeBatch({
+      jobId: 'job-1',
+      requestId: 'req-1',
+      project,
+      cameraMode: 'static',
+      renderSettings,
+      bitrateKbps: 4000,
+      maxWorkers: 1,
+      media: [
+        { assetId: 'asset-stable', mimeType: 'image/png', bytes: stableBytes },
+        { assetId: 'asset-mutable', mimeType: 'image/png', bytes: mutableBytes },
+      ],
+      segments: [{ segmentIndex: 0, frames: [] }],
+    });
+    expect(res1.ok).toBe(true);
+
+    // Mutate mutableBytes in-place at identical length: sha256 digest must detect change!
+    mutableBytes[0] = 99;
+    const res2 = await coordinator.encodeBatch({
+      jobId: 'job-2',
+      requestId: 'req-2',
+      project,
+      cameraMode: 'static',
+      renderSettings,
+      bitrateKbps: 4000,
+      maxWorkers: 1,
+      media: [
+        { assetId: 'asset-stable', mimeType: 'image/png', bytes: new Uint8Array([10, 20, 30, 40]) },
+        { assetId: 'asset-mutable', mimeType: 'image/png', bytes: mutableBytes },
+      ],
+      segments: [{ segmentIndex: 0, frames: [] }],
+    });
+    expect(res2.ok).toBe(true);
+    expect(workerInits).toHaveLength(2);
+    expect(workerInits[1]).toEqual({
+      workerId: 0,
+      jobId: 'job-2',
+      retainIds: ['asset-stable'],
+      mediaIds: ['asset-mutable'],
+    });
+  });
+
+  it('preserves untouched video pool workers across a 1-worker PNG observation and across cancelled PNG batches', async () => {
+    const { coordinator, workerInits, renderSettings, project } = mediaFixture();
+    const asset = { assetId: 'asset-a', mimeType: 'image/png' as const, bytes: new Uint8Array([7, 8, 9, 10]) };
+
+    // Warm 2 video workers
+    const v1 = await coordinator.encodeBatch({
+      jobId: 'video-1',
+      requestId: 'vreq-1',
+      project,
+      cameraMode: 'static',
+      renderSettings,
+      bitrateKbps: 4000,
+      maxWorkers: 2,
+      media: [asset],
+      segments: [{ segmentIndex: 0, frames: [] }, { segmentIndex: 1, frames: [] }],
+    });
+    expect(v1.ok).toBe(true);
+
+    // Cancelled PNG observation must not wipe the warm video pool at all
+    coordinator.cancel('obs-cancelled');
+    const cancelledObs = await coordinator.encodePngBatch({
+      jobId: 'obs-cancelled',
+      requestId: 'oreq-0',
+      project,
+      cameraMode: 'static',
+      renderSettings,
+      media: [asset],
+      frames: [{ frameIndex: 0, shotId: 's1', timeMs: 0, shotLocalTimeMs: 0 }],
+    });
+    expect(cancelledObs.ok).toBe(false);
+
+    // 1-frame PNG observation uses ONLY worker 0; worker 1 remains untouched in videoPool
+    const obs = await coordinator.encodePngBatch({
+      jobId: 'obs-1',
+      requestId: 'oreq-1',
+      project,
+      cameraMode: 'static',
+      renderSettings,
+      media: [{ assetId: 'obs-asset', mimeType: 'image/png', bytes: new Uint8Array([5, 6]) }],
+      frames: [{ frameIndex: 0, shotId: 's1', timeMs: 0, shotLocalTimeMs: 0 }],
+    });
+    expect(obs.ok).toBe(true);
+
+    // Next video retake across 2 workers:
+    // - worker 0 (used by PNG observation) MUST receive full media (no retainIds!)
+    // - worker 1 (untouched by PNG observation) retains asset-a via retainIds!
+    workerInits.length = 0;
+    const v2 = await coordinator.encodeBatch({
+      jobId: 'video-2',
+      requestId: 'vreq-2',
+      project,
+      cameraMode: 'static',
+      renderSettings,
+      bitrateKbps: 4000,
+      maxWorkers: 2,
+      media: [{ assetId: 'asset-a', mimeType: 'image/png', bytes: new Uint8Array([7, 8, 9, 10]) }],
+      segments: [{ segmentIndex: 0, frames: [] }, { segmentIndex: 1, frames: [] }],
+    });
+    expect(v2.ok).toBe(true);
+    const byWorker = new Map(workerInits.map(entry => [entry.workerId, entry]));
+    expect(byWorker.get(0)).toEqual({
+      workerId: 0,
+      jobId: 'video-2',
+      retainIds: undefined,
+      mediaIds: ['asset-a'],
+    });
+    expect(byWorker.get(1)).toEqual({
+      workerId: 1,
+      jobId: 'video-2',
+      retainIds: ['asset-a'],
+      mediaIds: [],
+    });
   });
 });

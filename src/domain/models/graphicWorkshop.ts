@@ -26,6 +26,7 @@ export const GraphicWorkshopRequestSchema = z.strictObject({
   reason: z.string().trim().min(1).max(500).optional(),
 });
 const drawing = z.strictObject({
+  missingOverrideFiles: LayerSchema.shape.missingOverrideFiles,
   flaGraphicHiddenLayers: LayerSchema.shape.flaGraphicHiddenLayers,
   flaGraphicInstanceShapeOverrides: LayerSchema.shape.flaGraphicInstanceShapeOverrides,
   flaGraphicInstanceTransformOverrides: LayerSchema.shape.flaGraphicInstanceTransformOverrides,

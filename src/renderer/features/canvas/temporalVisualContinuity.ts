@@ -127,9 +127,11 @@ function resolveVisual(
   evaluated: EvaluatedLayer,
   timeMs = 0,
   isImageUnavailable?: (assetId: string) => boolean,
+  playbackActive = false,
 ): LayerVisualParts | null {
   try {
-    return resolveLayerVisualParts(project, shot, evaluated, timeMs, isImageUnavailable);
+    return resolveLayerVisualParts(project, shot, evaluated, timeMs, isImageUnavailable,
+      playbackActive ? { collectCandidates: false } : undefined);
   } catch {
     // Invalid/missing Project references are represented by the existing
     // Canvas missing state. They must not produce a half visual.
@@ -254,6 +256,7 @@ export function resolveEditorTemporalAssetResolution(
   readyAssetSourceKeys?: ReadonlyMap<string, string>,
   missingAssetIds: ReadonlySet<string> = new Set(),
   readyResourceKeys?: ReadonlySet<string>,
+  playbackActive = false,
 ): EditorTemporalAssetResolution {
   const lastValidVisuals = new Map<string, EditorTemporalVisual>();
   const visualsByLayer = new Map<string, LayerVisualParts | null>();
@@ -273,6 +276,8 @@ export function resolveEditorTemporalAssetResolution(
       shot,
       layer,
       evaluatedShot.timeMs,
+      undefined,
+      playbackActive,
     );
     if (!layer.visible && currentVisual?.kind === 'fla-graphic') {
       // An authored visibility gap takes effect without decoding the hidden pose.
@@ -321,6 +326,7 @@ export function resolveEditorTemporalAssetResolution(
         fallbackLayer,
         evaluatedShot.timeMs,
         (assetId) => missingAssetIds.has(assetId),
+        playbackActive,
       );
       if (expressionFailed && fallbackVisual) requiredVisual = fallbackVisual;
       if (

@@ -5,7 +5,7 @@ import { detectedSilences } from './ffmpeg-silence';
 import type { ReviewWork } from '../../shared/export-review';
 import { inspectDeliveryAudioWindow, processDelivery } from './delivery-review';
 import type { DeliveryAudioWindow } from '../../shared/series-delivery-api';
-import { availableParallelism, tmpdir } from 'node:os';
+import { availableParallelism, freemem, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -30,13 +30,24 @@ import {
   encodeStereoPcm16Wav,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
-import { ByteBoundedLru, IncrementalAudioMixCache, type DecodedStereoClip } from './audio-incremental-mix';
+import {
+  ByteBoundedLru,
+  IncrementalAudioMixCache,
+  type AudioDecodeOptions,
+  type DecodedStereoClip,
+  type DialogueVoiceAnalysis,
+  type DialogueVoiceAnalysisOptions,
+} from './audio-incremental-mix';
 import { HashService } from './HashService';
 import { probeMp3Bytes } from './mp3-header';
 import {
   decodeWavMouthPosePcm,
   detectWavSilences,
 } from './wav-audio-analysis';
+import {
+  dialogueAnalysisCacheKey,
+  dialogueEnergy,
+} from './analyze-mouth-pose-pcm';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -229,6 +240,7 @@ export interface MuxAudioMixResult {
 }
 
 export interface FFmpegAdapterOptions {
+  packaged?: boolean;
   ffmpegPath?: string;
   ffprobePath?: string;
   runner?: ProcessRunner;
@@ -405,6 +417,113 @@ export function coalesceChangedSegmentRanges(
   return merged;
 }
 
+export interface BatchDialogueAudioItem {
+  readonly id: string;
+  readonly sourcePath: string;
+  readonly sha256: string;
+  readonly expectedDurationMs?: number;
+  readonly options?: DialogueVoiceAnalysisOptions;
+  readonly assertCurrent: () => void;
+}
+
+export type BatchDialogueAudioFailureReason =
+  | 'decode-failed'
+  | 'truncated-output'
+  | 'tool-missing'
+  | 'disk-error';
+
+export interface BatchDialogueAudioFailure {
+  readonly id: string;
+  readonly reason: BatchDialogueAudioFailureReason;
+  readonly message: string;
+}
+
+export interface BatchDialogueAudioResult {
+  readonly results: ReadonlyMap<string, DialogueVoiceAnalysis>;
+  readonly failed: ReadonlyMap<string, BatchDialogueAudioFailure>;
+  readonly ffmpegSpawns: number;
+  readonly tempBytesWritten: number;
+  readonly abortedReason?: 'tool-missing' | 'disk-error';
+}
+
+const MAX_BATCH_AUDIO_INPUTS = 64;
+const MAX_BATCH_AUDIO_CMD_CHARS = 24_000;
+const DISK_ERROR_CODES = new Set(['ENOSPC', 'EIO', 'EROFS', 'EDQUOT']);
+const TOOL_MISSING_CODES = new Set(['ENOENT', 'EACCES', 'EPERM']);
+const DISK_STDERR_PATTERN = /no space left on device|disk full|i\/o error|read-only file system|input\/output error/iu;
+
+function classifyBatchDecodeFatalError(error: unknown, stderr = ''): 'tool-missing' | 'disk-error' | null {
+  if (error instanceof FFmpegAdapterError) {
+    if (error.code === 'EXECUTABLE_NOT_FOUND') return 'tool-missing';
+    if (error.cause) {
+      const causeFatal = classifyBatchDecodeFatalError(error.cause);
+      if (causeFatal) return causeFatal;
+    }
+  }
+  const code = error && typeof error === 'object' && 'code' in error
+    ? String((error as { code?: unknown }).code ?? '')
+    : '';
+  if (TOOL_MISSING_CODES.has(code)) return 'tool-missing';
+  if (DISK_ERROR_CODES.has(code)) return 'disk-error';
+  if (stderr && DISK_STDERR_PATTERN.test(stderr)) return 'disk-error';
+  return null;
+}
+
+async function isDecodedClipTruncated(decodedMs: number, work: {
+  sourcePath: string; expectedDurationMs?: number; options: DialogueVoiceAnalysisOptions;
+}, signal?: AbortSignal): Promise<boolean> {
+  const expected = work.expectedDurationMs;
+  if (!expected || !Number.isFinite(expected) || decodedMs + 1 >= expected) return false;
+  if (path.extname(work.sourcePath).toLowerCase() !== '.mp3') return true;
+  // A container can include encoder padding. Only discount padding verified in this file.
+  const info = probeMp3Bytes(await readFile(work.sourcePath, { signal }));
+  if (!info?.gaplessSamples) return true;
+  const rate = work.options.playbackRate ?? 1;
+  const offset = work.options.sourceOffsetMs ?? 0;
+  const containerMs = (info.durationSeconds * 1000 - offset) / rate;
+  if (expected > containerMs + 1) return true;
+  const audibleMs = (info.gaplessSamples * 1000 / info.sampleRate - offset) / rate;
+  // atempo works in short overlapping windows and may end partway through one.
+  const tolerance = work.options.preservePitch && rate !== 1 ? 20 : 1;
+  return decodedMs + tolerance < Math.min(expected, audibleMs);
+}
+
+export function validPictureRows(rows: string[], frames: number) {
+  if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|SHA256:[\da-f]{64}$/iu.test(rows[frames]!) ||
+    !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|SHA256:[\da-f]{64}$/iu.test(row))) return;
+  return rows;
+}
+
+/** Only closed, independently inspected GOPs qualify. Verify the global
+ * clock before removing absolute positions from the proof of each GOP. */
+export function segmentDecodeKeys({ starts, rows }: DecodedMp4Segments): string[] | undefined {
+  const frames = rows.length - 1;
+  if (frames < 1 || !validPictureRows(rows, frames) || starts[0] !== 0 ||
+      starts.some((start, i) => !Number.isSafeInteger(start) || start >= frames || start <= (starts[i - 1] ?? -1))) return;
+  const delay = Number(rows[0]!.split('|')[2]);
+  if (!Number.isSafeInteger(delay) || delay > 0 || delay < -16_000) return;
+  const keys: string[] = [];
+  for (const [index, from] of starts.entries()) {
+    const end = starts[index + 1] ?? frames;
+    const hash = createHash('sha256').update(JSON.stringify([rows[frames], end - from, delay]));
+    // B-frames may be decoded before earlier presentation slots. Require
+    // a bijection over this closed GOP's slots and bind each relative PTS
+    // to the corresponding decode-order payload; never sort the rows.
+    const presentations = new Uint8Array(end - from);
+    for (let i = from; i < end; i++) {
+      const [, pts, dts, duration, size, flags, digest] = rows[i]!.split('|');
+      const presentation = Number(pts) / 1000 - from;
+      if (!Number.isSafeInteger(presentation) || presentation < 0 || presentation >= presentations.length ||
+          presentations[presentation] || Number(dts) !== i * 1000 + delay || duration !== '1000' ||
+          !(Number(size) > 0) || (i === from && (presentation !== 0 || !flags?.startsWith('K')))) return;
+      presentations[presentation] = 1;
+      hash.update(JSON.stringify([i - from, presentation, size, flags, digest]));
+    }
+    keys.push(hash.digest('hex'));
+  }
+  return keys;
+}
+
 export class FFmpegAdapter {
   processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
     return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
@@ -428,7 +547,10 @@ export class FFmpegAdapter {
     hasAac: boolean;
   };
 
+  private readonly packaged: boolean;
+
   constructor(options: FFmpegAdapterOptions = {}) {
+    this.packaged = Boolean(options.packaged);
     this.ffmpegPath = executableFromEnvironment(
       options.ffmpegPath,
       'PANDA_STAGE_FFMPEG_PATH',
@@ -442,6 +564,7 @@ export class FFmpegAdapter {
     this.customRunner = Boolean(options.runner);
     this.runner = options.runner ?? new NodeProcessRunner();
     this.incrementalAudioCache = new IncrementalAudioMixCache({
+      allowInProcessWav: !this.customRunner,
       decodeNonWavToStereo48k: async (sourcePath, opts, signal) =>
         (await this.decodeAudioClipsToStereo48k([sourcePath], opts, signal))?.[0] ?? null,
     });
@@ -462,8 +585,426 @@ export class FFmpegAdapter {
     this.encodedAudio.clear();
   }
 
-  prepareDialogueAudio(source: string, sha256: string, assertCurrent: () => void, signal?: AbortSignal) {
-    return this.incrementalAudioCache.prepareVoice(source, sha256, assertCurrent, signal);
+  prepareDialogueAudio(
+    source: string,
+    sha256: string,
+    assertCurrent: () => void,
+    signal?: AbortSignal,
+    options?: DialogueVoiceAnalysisOptions,
+  ) {
+    return this.incrementalAudioCache.analyzeDialogueVoice(source, sha256, assertCurrent, options, signal);
+  }
+
+  /**
+   * Batched dialogue audio decode & energy analysis (#2747):
+   * - Serves cached hits & supported PCM WAVs with 0 FFmpeg spawns.
+   * - Deduplicates identical (sha256, trim, rate, preservePitch) lines.
+   * - Groups compatible non-WAV clips into a single batched FFmpeg decode (1 spawn for 50 clean MP3s).
+   * - Verifies output identity, order, and non-truncation; isolates corrupt inputs via binary split.
+   * - Stops splitting immediately on tool-missing, disk error, or AbortSignal and cleans all temp files.
+   */
+  async prepareDialogueAudioBatch(
+    items: readonly BatchDialogueAudioItem[],
+    signal?: AbortSignal,
+    tempRootDir?: string,
+  ): Promise<BatchDialogueAudioResult> {
+    signal?.throwIfAborted();
+    const results = new Map<string, DialogueVoiceAnalysis>();
+    const failed = new Map<string, BatchDialogueAudioFailure>();
+    let ffmpegSpawns = 0;
+    let tempBytesWritten = 0;
+    let abortedReason: 'tool-missing' | 'disk-error' | undefined;
+
+    if (items.length === 0) {
+      return { results, failed, ffmpegSpawns, tempBytesWritten };
+    }
+
+    type UniqueWorkItem = {
+      readonly cacheKey: string;
+      readonly sourcePath: string;
+      readonly sha256: string;
+      readonly expectedDurationMs?: number;
+      readonly options: DialogueVoiceAnalysisOptions;
+      readonly decodeOptions: AudioDecodeOptions;
+      readonly isNormalFull: boolean;
+      readonly members: BatchDialogueAudioItem[];
+    };
+
+    const uniqueByKey = new Map<string, UniqueWorkItem>();
+    for (const item of items) {
+      const opts = item.options ?? {};
+      const rate = opts.playbackRate ?? 1;
+      const hasTrim = (opts.sourceOffsetMs ?? 0) > 0 || opts.sourceDurationMs !== undefined;
+      const cacheKey = dialogueAnalysisCacheKey({
+        sha256: item.sha256,
+        sourceOffsetMs: opts.sourceOffsetMs,
+        sourceDurationMs: opts.sourceDurationMs,
+        durationMs: opts.durationMs,
+        playbackRate: opts.playbackRate,
+        preservePitch: opts.preservePitch,
+      });
+      const groupKey = JSON.stringify([cacheKey, item.expectedDurationMs ?? opts.durationMs]);
+      const existing = uniqueByKey.get(groupKey);
+      if (existing) {
+        existing.members.push(item);
+        continue;
+      }
+      uniqueByKey.set(groupKey, {
+        cacheKey,
+        sourcePath: item.sourcePath,
+        sha256: item.sha256,
+        expectedDurationMs: item.expectedDurationMs ?? opts.durationMs,
+        options: opts,
+        decodeOptions: {
+          playbackRate: rate,
+          preservePitch: Boolean(opts.preservePitch),
+          ...(opts.sourceOffsetMs !== undefined ? { sourceOffsetMs: opts.sourceOffsetMs } : {}),
+          ...(opts.sourceDurationMs !== undefined ? { sourceDurationMs: opts.sourceDurationMs } : {}),
+        },
+        isNormalFull: rate === 1 && !hasTrim && !opts.preservePitch,
+        members: [item],
+      });
+    }
+
+    const assertAllCurrent = (work: UniqueWorkItem) => {
+      for (const member of work.members) member.assertCurrent();
+    };
+    const recordFailure = (work: UniqueWorkItem, reason: BatchDialogueAudioFailureReason, message: string) => {
+      for (const member of work.members) {
+        failed.set(member.id, { id: member.id, reason, message });
+      }
+    };
+    const recordSuccess = (work: UniqueWorkItem, analysis: DialogueVoiceAnalysis) => {
+      for (const member of work.members) {
+        results.set(member.id, {
+          ...analysis,
+          levels: analysis.levels.map((sample) => ({ ...sample })),
+        });
+      }
+    };
+
+    const pendingDecode: UniqueWorkItem[] = [];
+    for (const work of uniqueByKey.values()) {
+      signal?.throwIfAborted();
+      assertAllCurrent(work);
+      // 1. Reuse existing analysis cache hit
+      const cached = this.incrementalAudioCache.getCachedDialogueAnalysis(work.cacheKey);
+      if (cached && !await isDecodedClipTruncated(cached.durationMs, work, signal)) {
+        recordSuccess(work, { ...cached, source: 'cache' });
+        continue;
+      }
+      // 2. Reuse existing decoded 48kHz stereo clip for normal-speed full clips
+      if (work.isNormalFull) {
+        const cachedClip = await this.incrementalAudioCache.getCachedNormalVoiceClip(work.sha256);
+        signal?.throwIfAborted();
+        assertAllCurrent(work);
+        if (cachedClip && !await isDecodedClipTruncated(cachedClip.frameCount * 1000 / cachedClip.sampleRate, work, signal)) {
+          const clipDurationMs = (cachedClip.frameCount / cachedClip.sampleRate) * 1000;
+          const targetDurationMs = work.options.durationMs !== undefined && work.options.durationMs > 0
+            ? Math.min(clipDurationMs, work.options.durationMs)
+            : clipDurationMs;
+          const levels = dialogueEnergy(cachedClip, targetDurationMs);
+          if (levels.length > 0) {
+            const entry = { sampleRate: cachedClip.sampleRate, durationMs: targetDurationMs, levels };
+            await this.incrementalAudioCache.storeDialogueAnalysis(work.cacheKey, entry);
+            recordSuccess(work, { ...entry, source: 'cache' });
+            continue;
+          }
+        }
+      }
+      // 3. In-process native WAV analysis (0 FFmpeg spawns)
+      const nativeWav = await this.incrementalAudioCache.tryAnalyzeNativeWav(
+        work.sourcePath,
+        work.sha256,
+        () => assertAllCurrent(work),
+        work.options,
+        signal,
+      );
+      if (nativeWav) {
+        recordSuccess(work, nativeWav);
+        continue;
+      }
+      // 4. Preflight readability so known-missing / empty files are isolated before batching
+      try {
+        const statInfo = await lstat(work.sourcePath);
+        if (!statInfo.isFile() || statInfo.size <= 0 || statInfo.size > 128 * 1024 ** 2) {
+          recordFailure(work, 'decode-failed', 'Audio input is missing, empty, or exceeds decode limit.');
+          continue;
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        recordFailure(work, 'decode-failed', 'Audio input could not be read.');
+        continue;
+      }
+      if (!Number.isFinite(work.decodeOptions.playbackRate) || work.decodeOptions.playbackRate <= 0) {
+        recordFailure(work, 'decode-failed', 'Invalid audio playback rate.');
+        continue;
+      }
+      pendingDecode.push(work);
+    }
+
+    // Group remaining misses by compatible FFmpeg decode filter parameters
+    const groups = new Map<string, { opts: AudioDecodeOptions; items: UniqueWorkItem[] }>();
+    for (const work of pendingDecode) {
+      const o = work.decodeOptions;
+      const gKey = JSON.stringify([
+        o.sourceOffsetMs ?? null,
+        o.sourceDurationMs ?? null,
+        o.playbackRate,
+        o.preservePitch,
+        Boolean(o.reverse),
+      ]);
+      const bucket = groups.get(gKey);
+      if (bucket) bucket.items.push(work);
+      else groups.set(gKey, { opts: o, items: [work] });
+    }
+
+    const decodeFilterArgs = (opts: AudioDecodeOptions): string => {
+      const filters: string[] = [];
+      if (opts.sourceOffsetMs !== undefined || opts.sourceDurationMs !== undefined) {
+        const startSec = this.seconds(opts.sourceOffsetMs ?? 0);
+        const durPart = opts.sourceDurationMs !== undefined
+          ? `:duration=${this.seconds(Math.max(0, opts.sourceDurationMs))}`
+          : '';
+        filters.push(`atrim=start=${startSec}${durPart}`, 'asetpts=PTS-STARTPTS');
+      }
+      if (opts.reverse) {
+        filters.push('areverse', 'asetpts=PTS-STARTPTS');
+      }
+      if (opts.playbackRate !== 1) {
+        if (opts.preservePitch) {
+          filters.push('aresample=48000');
+          let remaining = opts.playbackRate;
+          while (remaining > 2.0) {
+            filters.push('atempo=2.0');
+            remaining /= 2.0;
+          }
+          while (remaining < 0.5) {
+            filters.push('atempo=0.5');
+            remaining /= 0.5;
+          }
+          if (Math.abs(remaining - 1) > 1e-6) {
+            filters.push(`atempo=${remaining.toFixed(6)}`);
+          }
+        } else {
+          filters.push('aresample=48000', `asetrate=${Math.round(48_000 * opts.playbackRate)}`);
+        }
+      }
+      filters.push('aresample=48000');
+      return filters.join(',');
+    };
+
+    const runChunkWithIsolation = async (
+      chunk: UniqueWorkItem[],
+      opts: AudioDecodeOptions,
+      filterChain: string,
+    ): Promise<void> => {
+      signal?.throwIfAborted();
+      if (abortedReason || chunk.length === 0) return;
+      for (const work of chunk) assertAllCurrent(work);
+
+      let dir: string | undefined;
+      try {
+        dir = await mkdtemp(path.join(tempRootDir ?? tmpdir(), 'panda-adec-'));
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        const fatal = classifyBatchDecodeFatalError(error) ?? 'disk-error';
+        abortedReason = fatal;
+        for (const work of chunk) recordFailure(work, fatal, 'Temporary directory unavailable for batch audio decode.');
+        return;
+      }
+
+      const outFiles = chunk.map((_, i) => path.join(dir!, `${i}.f32`));
+      const args = [
+        '-y', '-v', 'error',
+        ...chunk.flatMap((work) => ['-i', work.sourcePath]),
+        ...outFiles.flatMap((outFile, i) => [
+          ...(outFiles.length > 1 ? ['-map', `${i}:a:0`] : []),
+          '-af', filterChain, '-ar', '48000', '-ac', '2', '-c:a', 'pcm_f32le', '-f', 'f32le', outFile,
+        ]),
+      ];
+
+      let res: ProcessResult;
+      try {
+        ffmpegSpawns += 1;
+        res = await this.runProcess(this.ffmpegPath, args, { signal });
+      } catch (error) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        dir = undefined;
+        if (signal?.aborted) throw error;
+        const fatal = classifyBatchDecodeFatalError(error);
+        if (fatal) {
+          abortedReason = fatal;
+          for (const work of chunk) recordFailure(work, fatal, 'FFmpeg executable or disk error stopped batch decode.');
+          return;
+        }
+        if (chunk.length === 1) {
+          recordFailure(chunk[0]!, 'decode-failed', 'Audio decode process failed.');
+          return;
+        }
+        const mid = Math.floor(chunk.length / 2);
+        await runChunkWithIsolation(chunk.slice(0, mid), opts, filterChain);
+        if (!abortedReason && !signal?.aborted) {
+          await runChunkWithIsolation(chunk.slice(mid), opts, filterChain);
+        }
+        return;
+      }
+
+      try {
+        signal?.throwIfAborted();
+        const stderrFatal = classifyBatchDecodeFatalError(null, res.stderr);
+        if (stderrFatal) {
+          abortedReason = stderrFatal;
+          for (const work of chunk) recordFailure(work, stderrFatal, res.stderr.trim() || 'Disk error during batch decode.');
+          return;
+        }
+        if (res.code !== 0 || (chunk.length > 1 && res.stderr.trim())) {
+          // Clean temp dir BEFORE recursing so temp disk usage stays bounded.
+          await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+          dir = undefined;
+          if (chunk.length === 1) {
+            recordFailure(chunk[0]!, 'decode-failed', res.stderr.trim() || 'FFmpeg audio decode failed.');
+            return;
+          }
+          const mid = Math.floor(chunk.length / 2);
+          await runChunkWithIsolation(chunk.slice(0, mid), opts, filterChain);
+          if (!abortedReason && !signal?.aborted) {
+            await runChunkWithIsolation(chunk.slice(mid), opts, filterChain);
+          }
+          return;
+        }
+
+        // Verify each output strictly in order: existence, non-empty alignment, and non-truncation.
+        const retryItems: UniqueWorkItem[] = [];
+        const rejectOutput = ({ work, reason, message }: { work: UniqueWorkItem; reason: BatchDialogueAudioFailureReason; message: string }) => {
+          if (chunk.length > 1) retryItems.push(work);
+          else recordFailure(work, reason, message);
+        };
+        for (let i = 0; i < chunk.length; i++) {
+          signal?.throwIfAborted();
+          const work = chunk[i]!;
+          const outFile = outFiles[i]!;
+          let clip: DecodedStereoClip;
+          try {
+            const info = await lstat(outFile);
+            if (!info.isFile() || info.size < 8 || info.size > 128 * 1024 ** 2 || info.size % 8 !== 0) {
+              rejectOutput({ work, reason: 'decode-failed', message: 'Decoded audio output is missing or invalid.' });
+              continue;
+            }
+            tempBytesWritten += info.size;
+            const raw = await readFile(outFile, { signal });
+            if (raw.byteLength !== info.size || raw.byteLength < 8 || raw.byteLength % 8 !== 0) {
+              rejectOutput({ work, reason: 'decode-failed', message: 'Decoded audio output is misaligned.' });
+              continue;
+            }
+            const stereo = raw.byteOffset % 4 === 0
+              ? new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4)
+              : new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+            const frameCount = stereo.length / 2;
+            const decodedDurationMs = (frameCount / 48_000) * 1000;
+            if (await isDecodedClipTruncated(decodedDurationMs, work, signal)) {
+              rejectOutput({
+                work,
+                reason: 'truncated-output',
+                message: `Decoded audio output truncated (${Math.round(decodedDurationMs)}ms vs expected ${work.expectedDurationMs}ms).`,
+              });
+              continue;
+            }
+            clip = { sampleRate: 48_000, frameCount, stereo };
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            const fatal = classifyBatchDecodeFatalError(error);
+            if (fatal === 'disk-error') {
+              abortedReason = fatal;
+              for (let j = i; j < chunk.length; j++) {
+                recordFailure(chunk[j]!, fatal, 'Disk read error during batch decode.');
+              }
+              return;
+            }
+            rejectOutput({ work, reason: 'decode-failed', message: 'Failed to read decoded audio output.' });
+            continue;
+          }
+          assertAllCurrent(work);
+          const clipDurationMs = (clip.frameCount / clip.sampleRate) * 1000;
+          const targetDurationMs = work.options.durationMs !== undefined && work.options.durationMs > 0
+            ? Math.min(clipDurationMs, work.options.durationMs)
+            : clipDurationMs;
+          const levels = dialogueEnergy(clip, targetDurationMs);
+          if (levels.length === 0) {
+            recordFailure(work, 'decode-failed', 'Decoded audio energy could not be computed.');
+            continue;
+          }
+          const entry = { sampleRate: clip.sampleRate, durationMs: targetDurationMs, levels };
+          await this.incrementalAudioCache.storeDialogueAnalysis(
+            work.cacheKey,
+            entry,
+            work.isNormalFull ? { sha256: work.sha256, clip: clip } : undefined,
+          );
+          recordSuccess(work, { ...entry, source: 'decoded-48k' });
+        }
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        dir = undefined;
+        // Re-verify any individually truncated/missing items from a multi-file batch in isolation
+        for (const retry of retryItems) {
+          if (abortedReason || signal?.aborted) break;
+          await runChunkWithIsolation([retry], opts, filterChain);
+        }
+      } finally {
+        if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    };
+
+    for (const { opts, items: groupItems } of groups.values()) {
+      if (abortedReason || signal?.aborted) {
+        if (abortedReason) {
+          for (const work of groupItems) {
+            recordFailure(work, abortedReason, 'Batch decode halted due to prior tool or disk error.');
+          }
+        }
+        continue;
+      }
+      const filterChain = decodeFilterArgs(opts);
+      // Split only if needed to respect Windows CreateProcess command-line length (~32k)
+      let currentChunk: UniqueWorkItem[] = [];
+      let currentChars = 64;
+      const chunks: UniqueWorkItem[][] = [];
+      for (const work of groupItems) {
+        const estChars = work.sourcePath.length + filterChain.length + 140;
+        if (
+          currentChunk.length > 0 &&
+          (currentChunk.length >= MAX_BATCH_AUDIO_INPUTS || currentChars + estChars > MAX_BATCH_AUDIO_CMD_CHARS)
+        ) {
+          chunks.push(currentChunk);
+          currentChunk = [];
+          currentChars = 64;
+        }
+        currentChunk.push(work);
+        currentChars += estChars;
+      }
+      if (currentChunk.length > 0) chunks.push(currentChunk);
+
+      for (const chunk of chunks) {
+        if (abortedReason) {
+          for (const work of chunk) {
+            recordFailure(work, abortedReason, 'Batch decode halted due to prior tool or disk error.');
+          }
+          continue;
+        }
+        await runChunkWithIsolation(chunk, opts, filterChain);
+      }
+    }
+
+    signal?.throwIfAborted();
+    if (abortedReason) for (const { id } of items) {
+      if (!results.has(id) && !failed.has(id)) failed.set(id, { id, reason: abortedReason, message: 'Batch halted.' });
+    }
+    return {
+      results,
+      failed,
+      ffmpegSpawns,
+      tempBytesWritten,
+      ...(abortedReason ? { abortedReason } : {}),
+    };
   }
 
   private async decodeAudioClipsToStereo48k(
@@ -829,6 +1370,7 @@ export class FFmpegAdapter {
   async encodePngSequence(
     rawRequest: EncodePngSequenceRequest,
     signal?: AbortSignal,
+    actorGifPixels?: number,
   ): Promise<EncodePngSequenceResult> {
     const request = EncodePngSequenceRequestSchema.parse(rawRequest);
     const framesDirectory = path.resolve(request.framesDirectory);
@@ -852,21 +1394,34 @@ export class FFmpegAdapter {
     }
     const temporaryOutputPath = createTemporaryOutputPath(outputPath);
     const palettePath = gif ? path.join(path.dirname(outputPath), `.panda-stage-palette-${randomUUID()}.png`) : undefined;
-    const args = this.buildEncodeArguments({
-      ...request,
-      framesDirectory,
-      outputPath: temporaryOutputPath,
-      frameCount,
-    }, palettePath);
+    const encode = { ...request, framesDirectory, outputPath: temporaryOutputPath, frameCount };
+    const palette = 'palettegen=reserve_transparent=1' +
+      (request.quality === 'compact' ? ':max_colors=96' : request.quality === 'standard' ? ':max_colors=192' : '');
+    let args = this.buildEncodeArguments(encode, palettePath);
     const startedAt = performance.now();
-    let result: ProcessResult;
+    let result: ProcessResult | undefined;
     try {
-      if (palettePath) {
+      // A global palette buffers the split frames until its last input.
+      // Only the formal actor capture supplies a trusted size. Keep the
+      // disk-backed path for longer clips, low memory or incompatible builds.
+      if (palettePath && actorGifPixels && actorGifPixels > 0 && frameCount <= 256 &&
+          actorGifPixels * frameCount * 4 <= Math.min(64 * 1024 ** 2, freemem() / 16)) {
+        const fused = this.buildEncodeArguments(encode, undefined, palette);
+        const attempt = await this.runProcess(this.ffmpegPath, fused, { signal });
+        if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, fused, attempt.code, attempt.signal, attempt.stderr);
+        if (attempt.code === 0 && (await stat(temporaryOutputPath).catch(() => undefined))?.size) {
+          args = fused;
+          result = attempt;
+        } else {
+          await rm(temporaryOutputPath, { force: true });
+        }
+      }
+      if (palettePath && !result) {
         const paletteArgs = [
           '-n', '-hide_banner', '-loglevel', 'error',
           '-framerate', String(request.fps), '-start_number', '0',
           '-i', path.join(framesDirectory, 'frame_%06d.png'),
-          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1' + (request.quality === 'compact' ? ':max_colors=96' : request.quality === 'standard' ? ':max_colors=192' : ''),
+          '-filter_threads', '1', '-vf', palette,
           '-frames:v', '1', palettePath,
         ];
         const paletteResult = await this.runProcess(this.ffmpegPath, paletteArgs, { signal });
@@ -875,7 +1430,7 @@ export class FFmpegAdapter {
         }
         if (paletteResult.code !== 0) throw this.mapEncodeFailure(paletteArgs, paletteResult);
       }
-      result = await this.runProcess(this.ffmpegPath, args, { signal });
+      result ??= await this.runProcess(this.ffmpegPath, args, { signal });
       if (signal?.aborted) {
         throw this.cancelledError(
           this.ffmpegPath,
@@ -1116,6 +1671,7 @@ export class FFmpegAdapter {
       clip: MuxAudioMixRequest['audioMixPlan']['clips'][number];
       sourcePath: string;
       channels: number;
+      pcmSkipBytes?: number;
     }> = [];
     const audioProbes = new Map<string, AudioProbeResult>();
     // A frozen mix can repeat a WAV many times. Probe each private file once
@@ -1170,7 +1726,17 @@ export class FFmpegAdapter {
           { executable: this.ffprobePath, args: [] },
         );
       }
-      audioInputs.push({ clip, sourcePath, channels: probe.channels });
+      // The stream fallback must not decode the entire prefix of a long
+      // recording just to play a short late selection. Only skip bytes for
+      // a proven 44-byte, uncompressed PCM16 header on the exact mix clock.
+      const seek = !this.customRunner && request.audioMixPlan.clips.length <= 32 &&
+        probe.durationSeconds * 48000 * 8 > 256 * 1024 ** 2 && probe.sampleRate === 48000 &&
+        clip.sourceOffsetMs > 0 && clip.sourceEndMs === undefined && !clip.reverse && !clip.playbackRate &&
+        probe.codecName === 'pcm_s16le' && probe.raw && typeof probe.raw === 'object' &&
+        'canonicalPcmChunks' in probe.raw && probe.raw.canonicalPcmChunks === true &&
+        'dataOffset' in probe.raw && probe.raw.dataOffset === 44;
+      audioInputs.push({ clip, sourcePath, channels: probe.channels,
+        ...(seek ? { pcmSkipBytes: 44 + clip.sourceOffsetMs * 48 * probe.channels * 2 } : {}) });
     }
 
     if (timing) timing.intervals.soundtrackInputsMs = Math.round(performance.now() - inputsStarted);
@@ -1211,7 +1777,7 @@ export class FFmpegAdapter {
         const mixed = hashComplete
           ? await this.incrementalAudioCache
               .mixPlan(plan, {
-                contentKeys, preservePitchDefault: false, signal, isPreview: timing?.isPreview,
+                contentKeys, preservePitchDefault: false, signal, isPreview: timing?.isPreview, localWindows: true,
                 batch: {
                   accepts: file => {
                     const probe = audioProbes.get(path.resolve(file));
@@ -1233,6 +1799,12 @@ export class FFmpegAdapter {
           : null;
         if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
         if (mixed) {
+          if (timing) {
+            timing.intervals.audioReusedWindows = mixed.stats.reusedWindows;
+            timing.intervals.audioRecomputedWindows = mixed.stats.recomputedWindows;
+            timing.intervals.audioDecodedHits = mixed.stats.decodedCacheHits;
+            timing.intervals.audioDecodedMisses = mixed.stats.decodedCacheMisses;
+          }
           const tempPath = createTemporaryOutputPath(outputPath);
           const syntheticResult: ProcessResult = { code: 0, signal: null, stdout: '', stderr: '' };
           try {
@@ -1310,28 +1882,14 @@ export class FFmpegAdapter {
               await waitForFallback();
               // Fast single-stream FFmpeg AAC encode directly from incrementally mixed stereo PCM
               // (bypasses opening N source files and constructing a multi-input filter_complex graph).
-              const pcmTemp = `${tempPath}.f32`;
-              try {
-                await writeFile(
-                  pcmTemp,
-                  new Uint8Array(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength),
-                  { flag: 'wx', signal },
-                );
-                const encRes = await this.runProcess(
-                  this.ffmpegPath,
-                  [
-                    '-y', '-v', 'error',
-                    '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', pcmTemp,
-                    '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
-                    tempPath,
-                  ],
-                  { signal },
-                );
-                if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
-                if (encRes.code === 0) handled = true;
-              } finally {
-                await rm(pcmTemp, { force: true }).catch(() => undefined);
-              }
+              const pcm = Buffer.from(mixed.interleaved.buffer, mixed.interleaved.byteOffset, mixed.interleaved.byteLength);
+              const encRes = await this.runProcess(this.ffmpegPath, [
+                '-y', '-v', 'error',
+                '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', 'pipe:0',
+                '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempPath,
+              ], { signal, input: Readable.from([pcm]) });
+              if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, [], null, 'SIGTERM');
+              if (encRes.code === 0 && !encRes.stderr.trim()) handled = true;
             }
             if (handled) {
               await this.commitTemporaryOutput(tempPath, outputPath, request.overwrite, [], syntheticResult);
@@ -1748,7 +2306,7 @@ export class FFmpegAdapter {
           signal.throwIfAborted();
           const inProcess = buildInProcessMp4PictureTable(bytes, frames);
           if (inProcess) {
-            const valid = this.validPictureRows(inProcess, frames);
+            const valid = validPictureRows(inProcess, frames);
             if (valid) return valid;
           }
         }
@@ -1759,16 +2317,10 @@ export class FFmpegAdapter {
     const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
       '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
       'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',
-      '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
+      '-show_data_hash', 'sha256', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
     signal.throwIfAborted();
     if (result.code !== 0 || result.stderr.trim() || frames < 1) return;
-    return this.validPictureRows(result.stdout.trim().split(/\r?\n/u), frames);
-  }
-
-  private validPictureRows(rows: string[], frames: number) {
-    if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(rows[frames]!) ||
-      !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return;
-    return rows;
+    return validPictureRows(result.stdout.trim().split(/\r?\n/u), frames);
   }
 
   /** Only complete, contradictory tables prove a mismatch. Missing data
@@ -1776,7 +2328,7 @@ export class FFmpegAdapter {
   async matchesMp4Picture(source: string | string[], delivery: string, frames: number, signal: AbortSignal): Promise<boolean | undefined> {
     try {
       const [original, copy] = await Promise.allSettled([
-        typeof source === 'string' ? this.mp4PictureTable(source, frames, signal) : this.validPictureRows(source, frames),
+        typeof source === 'string' ? this.mp4PictureTable(source, frames, signal) : validPictureRows(source, frames),
         this.mp4PictureTable(delivery, frames, signal),
       ]);
       signal.throwIfAborted();
@@ -1793,15 +2345,13 @@ export class FFmpegAdapter {
    * clock passed inspection. Decode every changed group from the actual
    * delivery. Require the exact seek position and all presentation slots. */
   async checkMp4Revision(file: string, frames: number, fps: number, starts: number[],
-    previous: DecodedMp4Segments | undefined, signal: AbortSignal, parallelColdDecode = false):
-    Promise<{ decoded: boolean; candidate?: DecodedMp4Segments; probe?: VideoProbeResult }> {
+    previous: DecodedMp4Segments | string[] | undefined, signal: AbortSignal, parallelColdDecode = false):
+    Promise<{ decoded: boolean; checkedFrames?: number; candidate?: DecodedMp4Segments; probe?: VideoProbeResult }> {
     try {
       // With no prior table we must decode anyway. Keep JSON packet output
       // bounded to short deliveries. Long clips and edits use compact rows.
-      // Moved cuts cannot reuse the previous packet table. Decode and read
-      // the new table together, just like the first short delivery.
-      const comparable = previous && previous.rows.length === frames + 1 &&
-        previous.starts.length === starts.length && starts.every((s, i) => previous.starts[i] === s);
+      const proven = Array.isArray(previous) ? previous : previous && segmentDecodeKeys(previous);
+      const comparable = !!proven?.length;
       let probe: VideoProbeResult | undefined;
       let rows: string[] | undefined;
       if (!comparable && frames > 0 && frames <= Math.min(150, fps * 5)) {
@@ -1826,13 +2376,26 @@ export class FFmpegAdapter {
         return { decoded: false };
       }
       const candidate = { starts, rows };
-      if (probe) return { decoded: true, candidate, probe };
-      if (!comparable || previous.rows.length !== rows.length || previous.rows[frames] !== rows[frames]) {
-        return { decoded: false, candidate };
+      if (probe) return { decoded: true, candidate, probe, checkedFrames: frames };
+      const keys = comparable && segmentDecodeKeys(candidate);
+      if (!keys) return { decoded: false, candidate };
+      // Preserve multiplicity and relative order even when a cut moves.
+      // An inserted duplicate or swapped GOP cannot spend a receipt twice.
+      const positions = new Map<string, number[]>();
+      for (let i = proven.length - 1; i >= 0; i--) {
+        const key = proven[i]!;
+        const indices = positions.get(key) ?? [];
+        indices.push(i);
+        positions.set(key, indices);
       }
+      let cursor = -1;
       const changed = starts.flatMap((from, i) => {
-        const to = starts[i + 1] ?? frames;
-        return rows.slice(from, to).some((row, j) => row !== previous.rows[from + j]) ? [{ from, count: to - from }] : [];
+        const indices = positions.get(keys[i]!);
+        while (indices?.length && indices.at(-1)! <= cursor) indices.pop();
+        const match = indices?.pop();
+        if (match === undefined) return [{ from, count: (starts[i + 1] ?? frames) - from }];
+        cursor = match;
+        return [];
       });
       const ranges = coalesceChangedSegmentRanges(changed);
       // For broad edits a single sequential pass is cheaper than many seeks.
@@ -1879,7 +2442,7 @@ export class FFmpegAdapter {
       }
       signal.throwIfAborted();
       if (!rangeValid) return { decoded: false, candidate };
-      return { decoded: true, candidate };
+      return { decoded: true, candidate, checkedFrames: ranges.reduce((n, range) => n + range.count, 0) };
     } catch {
       signal.throwIfAborted();
       return { decoded: false };
@@ -1896,7 +2459,7 @@ export class FFmpegAdapter {
       .map(p => ['packet', p.pts, p.dts, p.duration, p.size, p.flags, p.data_hash].join('|'));
     rows.push(['stream', video.codec_name, video.codec_tag_string, video.time_base, video.extradata_hash].join('|'));
     delete raw.packets;
-    return this.validPictureRows(rows, frames);
+    return validPictureRows(rows, frames);
   }
 
   async probeVideo(
@@ -1913,7 +2476,7 @@ export class FFmpegAdapter {
       'error',
       ...(includeMp4Packets ? ['-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov',
         '-count_packets', '-show_entries', 'packet=stream_index,pts,dts,duration,size,flags,data_hash:stream:format',
-        '-show_data_hash', 'crc32'] : []),
+        '-show_data_hash', 'sha256'] : []),
       // Only a verified restore or a checked video stream copy can supply a previous count.
       // Still read this file's streams, packet clock and container metadata.
       '-threads:v',
@@ -2062,13 +2625,18 @@ export class FFmpegAdapter {
         const chunkSize = chunkHeader.readUInt32LE(4);
         const contentOffset = offset + 8;
         if (id === 'fmt ' && chunkSize >= 16 && contentOffset + 16 <= fileStat.size) {
-          const fmt = Buffer.alloc(16);
-          if ((await handle.read(fmt, 0, 16, contentOffset)).bytesRead === 16) {
+          const readLen = chunkSize >= 40 && contentOffset + 40 <= fileStat.size ? 40 : 16;
+          const fmt = Buffer.alloc(readLen);
+          if ((await handle.read(fmt, 0, readLen, contentOffset)).bytesRead === readLen) {
             formatCode = fmt.readUInt16LE(0);
             channels = fmt.readUInt16LE(2);
             sampleRate = fmt.readUInt32LE(4);
             blockAlign = fmt.readUInt16LE(12);
             bitsPerSample = fmt.readUInt16LE(14);
+            if (formatCode === 0xfffe && readLen >= 40) {
+              // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID first 2 bytes carry PCM(1) or IEEE Float(3)
+              formatCode = fmt.readUInt16LE(24);
+            }
           }
         } else if (id === 'data') {
           dataBytes += Math.min(chunkSize, Math.max(0, fileStat.size - contentOffset));
@@ -2614,11 +3182,11 @@ export class FFmpegAdapter {
     await validation;
   }
 
-  private webmAlphaVerified = false;
+  private webmAlphaSpeed?: '8' | '6';
 
   /** Verify a real mixed-alpha encode/decode with this FFmpeg executable, not just a container tag. */
   async ensureWebmAlpha(workDirectory: string, signal?: AbortSignal): Promise<void> {
-    if (this.webmAlphaVerified) return;
+    if (this.webmAlphaSpeed) return;
     const outputPath = path.join(workDirectory, `alpha-check-${randomUUID()}.webm`);
     try {
       const size = 16;
@@ -2629,11 +3197,22 @@ export class FFmpegAdapter {
         data[pixel * 4] = 220;
         data[pixel * 4 + 3] = alpha[pixel]!;
       }
-      await this.encodePngStream({ outputPath, fps: 24, frameCount: 1, webmAlpha: true },
-        Readable.from([encodeRgbaPng({ width: size, height: size, data })]), signal);
-      const decoded = await this.verifyWebmAlphaDecode(outputPath, signal);
-      if (decoded !== createHash('md5').update(alpha).digest('hex')) throw new Error('alpha round trip changed pixel values');
-      this.webmAlphaVerified = true;
+      const expected = createHash('md5').update(alpha).digest('hex');
+      const png = encodeRgbaPng({ width: size, height: size, data });
+      // Some newer libvpx realtime speed-8 builds smear a hard alpha edge
+      // by 1–2 levels. Never accept a tolerance: recheck the exact same
+      // pixels at speed 6 and use that setting on subsequent alpha exports.
+      for (const alphaSpeed of ['8', '6'] as const) {
+        await this.encodeVideoStream({ outputPath, fps: 24, frameCount: 1, webmAlpha: true, alphaSpeed },
+          Readable.from([png]), signal);
+        const decoded = await this.verifyWebmAlphaDecode(outputPath, signal);
+        if (decoded === expected) {
+          this.webmAlphaSpeed = alphaSpeed;
+          return;
+        }
+        if (alphaSpeed === '8') await rm(outputPath);
+      }
+      throw new Error('alpha round trip changed pixel values');
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new Error('当前媒体工具无法保留 WebM 的透明通道；可关闭透明输出或改用 PNG 序列。', { cause: error });
@@ -3053,6 +3632,7 @@ export class FFmpegAdapter {
   }
 
   private async encodeVideoStream(request: {
+    alphaSpeed?: '8' | '6';
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true; preset?: 'faster' | 'superfast'; cavlc?: boolean; threads?: number;
   }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number; rgb24?: boolean; pixelFormat?: 'rgba' | 'rgb24' | 'yuv420p' }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
@@ -3078,6 +3658,7 @@ export class FFmpegAdapter {
   }
 
   private buildEncodeArguments(request: {
+    alphaSpeed?: '8' | '6';
     framesDirectory: string;
     outputPath: string;
     fps: number;
@@ -3095,7 +3676,7 @@ export class FFmpegAdapter {
     cavlc?: boolean;
     reordered?: boolean;
     threads?: number;
-  }, palettePath?: string): readonly string[] {
+  }, palettePath?: string, fusedPalette?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const rawPixelFormat = request.rawVideo?.pixelFormat ?? (request.rawVideo?.rgb24 ? 'rgb24' : 'rgba');
     const input = [
@@ -3112,15 +3693,16 @@ export class FFmpegAdapter {
         : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),
     ];
     const output = ['-frames:v', String(request.frameCount), '-an'];
-    if (palettePath) {
+    if (palettePath || fusedPalette) {
       const end = Math.round(request.frameCount * 100 / request.fps);
       const lastFrame = Math.round((request.frameCount - 1) * 100 / request.fps);
       return [
         ...input,
-        '-i', palettePath,
+        ...(palettePath ? ['-i', palettePath] : []),
         '-filter_complex_threads', '1',
         '-filter_complex',
-        '[0:v][1:v]paletteuse=dither=' + (request.quality === 'compact' ? 'bayer' : 'sierra2_4a') + ':alpha_threshold=128',
+        (fusedPalette ? '[0:v]split=2[frames][colors];[colors]' + fusedPalette + '[palette];[frames][palette]' : '[0:v][1:v]') +
+        'paletteuse=dither=' + (request.quality === 'compact' ? 'bayer' : 'sierra2_4a') + ':alpha_threshold=128',
         ...output,
         '-c:v', 'gif',
         '-loop', request.gifLoop === false ? '-1' : '0',
@@ -3144,7 +3726,7 @@ export class FFmpegAdapter {
       webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
       ...(webm ? [
         '-deadline', request.quality === 'high' ? 'good' : 'realtime',
-        '-cpu-used', request.quality === 'high' ? '3' : '8',
+        '-cpu-used', request.quality === 'high' ? '3' : request.webmAlpha ? request.alphaSpeed ?? this.webmAlphaSpeed ?? '8' : '8',
         '-row-mt', '1',
         '-tile-columns', '2',
         '-threads', String(request.threads ?? Math.min(8, Math.max(2, availableParallelism()))),
@@ -3215,6 +3797,7 @@ export class FFmpegAdapter {
       clip: MuxAudioMixRequest['audioMixPlan']['clips'][number];
       sourcePath: string;
       channels: number;
+      pcmSkipBytes?: number;
     }>;
     durationMs: number;
     preserveSilentTail: boolean;
@@ -3237,8 +3820,11 @@ export class FFmpegAdapter {
     // The filter graph still has one branch per clip, in authoring order.
     // Only the reader of the same frozen recording is shared.
     const readers = new Map<string, number>();
-    for (const { sourcePath } of request.audioInputs) {
-      if (request.reuseWaveInputs && readers.has(sourcePath)) continue;
+    const shareReaders = request.reuseWaveInputs && !request.audioInputs.some(input => input.pcmSkipBytes);
+    for (const { sourcePath, pcmSkipBytes, channels } of request.audioInputs) {
+      if (shareReaders && readers.has(sourcePath)) continue;
+      if (pcmSkipBytes) args.push('-f', 's16le', '-ar', '48000', '-ac', String(channels),
+        '-skip_initial_bytes', String(pcmSkipBytes));
       readers.set(sourcePath, readers.size);
       args.push('-i', sourcePath);
     }
@@ -3279,7 +3865,7 @@ export class FFmpegAdapter {
     const stereo = request.exactStereo || (mixChannels === 2 && request.audioInputs.some(input => input.channels === 1))
       ? ',aformat=sample_rates=48000:channel_layouts=stereo' : '';
     const filters = request.audioInputs.map(({ clip }, index) => {
-      const inputIndex = (request.reuseWaveInputs ? readers.get(request.audioInputs[index]!.sourcePath)! : index) + (request.videoPath ? 1 : 0);
+      const inputIndex = (shareReaders ? readers.get(request.audioInputs[index]!.sourcePath)! : index) + (request.videoPath ? 1 : 0);
       const clipDurationMs = clip.endMs - clip.startMs;
       const span = packed?.spans.get(index);
       const delay = span?.delay ?? clip.startMs;
@@ -3342,7 +3928,7 @@ export class FFmpegAdapter {
           + (clip.reverse ? ',areverse,asetpts=PTS-STARTPTS' : '') + rateFilter
           + `,atrim=duration=${this.seconds(clipDurationMs)},${gainExpression},aresample=48000${stereo},${place}`;
       }
-      return `[${inputIndex}:a:0]atrim=start=${this.seconds(clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},${place}`;
+      return `[${inputIndex}:a:0]atrim=start=${this.seconds(request.audioInputs[index]!.pcmSkipBytes ? 0 : clip.sourceOffsetMs)}:duration=${this.seconds(clipDurationMs)},asetpts=PTS-STARTPTS,${gainExpression},aresample=48000${stereo},${place}`;
     });
     const mixedInputs = packed ? packed.lanes.map((lane, i) => {
       const sources = lane.map(index => `[clip_${index}]`).join('');
@@ -3536,6 +4122,13 @@ export class FFmpegAdapter {
       return await this.runner.run(executable, args, options);
     } catch (error) {
       const nodeError = error as NodeJS.ErrnoException;
+      if (this.packaged) {
+        throw new FFmpegAdapterError(
+          nodeError.code === 'ENOENT' ? 'EXECUTABLE_NOT_FOUND' : 'PROCESS_FAILED',
+          `无法启动随包工具 ${path.basename(executable)}，请使用完整安装包修复 Panda Stage 后重试。`,
+          { executable, args, cause: error },
+        );
+      }
       if (nodeError.code === 'ENOENT') {
         throw new FFmpegAdapterError(
           'EXECUTABLE_NOT_FOUND',

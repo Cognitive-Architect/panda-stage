@@ -31,6 +31,7 @@ import {
 } from '../../asset-canvas-image-api';
 import {
   AssetDialogueSilenceRequestSchema,
+  RetakeAudioRequestSchema, RetakeAudioResponseSchema,
   AssetPreviewAudioInfoResponseSchema,
   AssetPreviewAudioReadRequestSchema,
   AssetPreviewAudioReadResponseSchema,
@@ -127,6 +128,11 @@ export const assetsInvoke = {
     channel: IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ,
     request: AssetPreviewAudioReadRequestSchema,
     response: AssetPreviewAudioReadResponseSchema,
+  },
+  prepareRetakeAudio: {
+    channel: IPC_CHANNELS.ASSET_PREVIEW_RETAKE_AUDIO,
+    request: RetakeAudioRequestSchema,
+    response: RetakeAudioResponseSchema,
   },
   getAudioInfo: {
     channel: IPC_CHANNELS.ASSET_PREVIEW_AUDIO_INFO,

@@ -5,6 +5,7 @@ import {
 } from 'electron';
 import {
   AssetImportDroppedRequestSchema,
+  AssetImportProjectRequestSchema,
   type AssetImportCandidate,
   type AssetImportResponse,
 } from '../../shared/asset-import-api';
@@ -30,13 +31,30 @@ export interface AssetImportIpcHandlerDependencies {
   ) => Promise<AssetImportCandidate[] | null>;
 }
 
+const pickerHeader = AssetImportProjectRequestSchema.omit({ project: true });
+function parsePickerRequest(service: AssetImportService, raw: unknown) {
+  if (!raw || typeof raw !== 'object' || !('project' in raw)) return AssetImportProjectRequestSchema.parse(raw);
+  const { project, ...rest } = raw;
+  const header = pickerHeader.parse(rest);
+  const confirmed = service.confirmedImportBase?.(header.projectRoot, header.baseRevision, project);
+  return { ...header, project: confirmed ?? AssetImportProjectRequestSchema.shape.project.parse(project) };
+}
+
+const importedHeader = assetsInvoke.importDropped.response.options[0].omit({ project: true });
+
 async function executeImport(
   dependencies: AssetImportIpcHandlerDependencies,
   request: ReturnType<typeof AssetImportDroppedRequestSchema.parse>,
 ): Promise<AssetImportResponse> {
   try {
     const operation =
-      await dependencies.assetImportService.importCandidates(request);
+      await dependencies.assetImportService.importParsedCandidates(request);
+    const confirmed = dependencies.assetImportService.confirmedImportProject?.(request.projectRoot, operation);
+    if (confirmed) {
+      const { project, ...header } = operation;
+      if (project.id === confirmed.id)
+        return { ...importedHeader.parse({ ...header, ok: true, status: 'completed' }), project: confirmed };
+    }
     // `choose` and `dropped` answer with the same response schema; this helper
     // is shared by both handlers, so it names no single channel contract.
     return assetsInvoke.importDropped.response.parse({
@@ -178,7 +196,7 @@ export function registerAssetImportIpcHandlers(
         assetsInvoke.choose.channel,
       );
       const projectRequest =
-        assetsInvoke.choose.request.parse(rawRequest);
+        parsePickerRequest(dependencies.assetImportService, rawRequest);
       const candidates = await dependencies.selectAssetCandidates(window);
       if (!candidates || candidates.length === 0) {
         return assetsInvoke.choose.response.parse({
@@ -188,10 +206,12 @@ export function registerAssetImportIpcHandlers(
       }
       return executeImport(
         dependencies,
-        AssetImportDroppedRequestSchema.parse({
+        {
           ...projectRequest,
-          candidates: candidates.map(candidate => ({ ...candidate, referenceRange: projectRequest.referenceRange })),
-        }),
+          candidates: AssetImportDroppedRequestSchema.shape.candidates.parse(
+            candidates.map(candidate => ({ ...candidate, referenceRange: projectRequest.referenceRange })),
+          ),
+        },
       );
     },
   );

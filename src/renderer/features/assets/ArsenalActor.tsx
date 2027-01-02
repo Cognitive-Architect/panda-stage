@@ -4,14 +4,15 @@ import type { ArsenalActorWorkScope, ArsenalProfile, FlaLibraryCandidate, FlaLib
 import { Button, IconButton } from '../../ui';
 import type { Invoke } from './FlaPictureGrid';
 import { trialCandidateIdentity } from './arsenalDrag';
-import { ArsenalActorWork } from './ArsenalActorWork';
+import { ArsenalActorWork, type ApprovedActorCheck } from './ArsenalActorWork';
 import { ArsenalActorTrials } from './ArsenalActorTrials';
 import { useArsenalMotion } from './useArsenalMotion';
 import './arsenal-actor.css';
 
 type Cover = Extract<FlaLibraryResult, { kind: 'motion' }>;
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
-export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, onPick, onClose, draggable, workScope }: {
+export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, onPick, onClose, draggable, workScope, approvedActorCheck }: {
+  approvedActorCheck?: ApprovedActorCheck;
   workScope?: ArsenalActorWorkScope;
   draggable?: boolean; anchor: FlaLibraryCandidate; selected?: FlaLibraryCandidate; preview?: Preview; busy: boolean;
   invoke: Invoke; query: string; onPick(item: FlaLibraryCandidate): void; onClose(): void;
@@ -118,7 +119,7 @@ export function ArsenalActor({ anchor, selected, preview, busy, invoke, query, o
         (selected ?? anchor).archiveEntry, (selected ?? anchor).libraryItemName])} candidate={selected ?? anchor} invoke={invoke} busy={busy} />
       {workScope ? <ArsenalActorWork key={JSON.stringify([workScope, (selected ?? anchor).relativePath, (selected ?? anchor).sourceVersion,
         (selected ?? anchor).archiveEntry, (selected ?? anchor).libraryItemName])} candidate={selected ?? anchor}
-        scope={workScope} preview={preview?.code === (selected ?? anchor).code ? preview : undefined} invoke={invoke} busy={busy} />
+        scope={workScope} approvedActorCheck={approvedActorCheck} preview={preview?.code === (selected ?? anchor).code ? preview : undefined} invoke={invoke} busy={busy} />
         : <p>保存当前作品后可建立独立角色映射。</p>}
 
     </div>}

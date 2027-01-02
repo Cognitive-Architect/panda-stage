@@ -168,7 +168,7 @@ export function latestRecoveryReturnAddress(projectRoot: string, project: Projec
   storage: ReturnAddressStorage): RecoveryEditingContext | undefined {
   const record = readReturnAddresses(storage).find(row => row.projectRoot === projectRoot && row.projectId === project.id);
   const context = record?.context;
-  if (!record || record.savedAtMs < recoverySavedAtMs || !context ||
+  if (!record || record.savedAtMs < recoverySavedAtMs || !context?.shotId ||
       !project.shots.some(shot => shot.id === context.shotId) ||
       stagePickEditingScope(project, context.shotId).key !== context.scopeKey) return undefined;
   return context;

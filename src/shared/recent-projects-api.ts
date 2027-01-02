@@ -4,6 +4,7 @@ import { ProjectDocumentSchema } from './project-api';
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 
 export const RecentProjectStatusSchema = z.enum([
+  'checking',
   'available',
   'missing',
   'mismatched',
@@ -36,7 +37,9 @@ export const RecentProjectsErrorSchema = z
   })
   .strict();
 
-export const RecentProjectsListRequestSchema = z.object({}).strict();
+export const RecentProjectsListRequestSchema = z.strictObject({
+  scope: z.union([z.literal('known'), z.strictObject({ projectId: z.uuid(), projectRoot: FileSystemPathSchema })]).optional(),
+});
 
 export const RecentProjectsRemoveRequestSchema = z
   .object({
@@ -51,7 +54,8 @@ export const RecentProjectsOpenRequestSchema = z
   .object({
     projectRoot: FileSystemPathSchema,
     expectedProjectId: z.uuid(),
-    mode: z.literal('read-only').optional(),
+    mode: z.enum(['read-only', 'verify-copy']).optional(),
+    read: z.strictObject({ id: z.uuid(), cancel: z.literal(true).optional() }).optional(),
   })
   .strict();
 

@@ -1,3 +1,4 @@
+import { screeningRange } from '../../src/renderer/shell/productPreviewModel';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { migrateProject } from '../../src/domain';
@@ -39,9 +40,13 @@ describe('Workbench command ownership', () => {
     expect(bar).toContain('onSelect={onPreview} data-testid="quick-action-preview"');
     expect(preview).toContain('autoPlay = false');
     expect(preview).toContain("initialRange = 'shot'");
-    expect(source('src/renderer/shell/EditorShell.tsx')).toMatch(
-      /initialRange=\{productPreviewDraft \? draftPreviewRange\.current : ["']shot["']\}/u,
-    );
+    const shell = source('src/renderer/shell/EditorShell.tsx');
+    expect(shell).toContain('onPreview={openProductPreview}');
+    expect(shell).toContain('initialRange={productPreviewDraft ? draftPreviewRange.current : screeningRange(productPreviewSessionId, returnScreening.current)}');
+    expect(screeningRange(1, null)).toBe('shot');
+    expect(screeningRange(2, { sessionId: 2, shotId: project.shots[0]!.id })).toBe('shot');
+    expect(screeningRange(2, { sessionId: 2 })).toBe('project');
+    expect(screeningRange(3, { sessionId: 2 })).toBe('shot');
     expect(preview).toContain('durationMs: projectDurationMs(project)');
   });
 });

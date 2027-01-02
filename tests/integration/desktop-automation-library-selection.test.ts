@@ -1,9 +1,10 @@
+import { AssetFolderRelinkService } from '../../src/main/services/AssetFolderRelinkService';
 import { EventEmitter } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow, IpcMain } from 'electron';
@@ -2395,6 +2396,8 @@ it('binds one inspected actor explicitly to two distinct saved works, resolves n
         mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'character', keywords: [] }] };
       project = new CharacterService().create(project, { name: role, expressions: [{ name: '本作造型', assetId }] });
       project = { ...project, voiceProfiles: project.voiceProfiles.map(profile => ({ ...profile, name: voice })) };
+      if (name === '甲作品') project = new CharacterService().create(project,
+        { name: '另一个演员', expressions: [{ name: '另一个造型', assetId }] });
       await service.save(projectRoot, project, 1);
       const saved = (await service.openReadOnly(projectRoot)).project;
       return { root: projectRoot, project: saved, revision: 1, openInstanceId: 1, dirty: false,
@@ -2413,7 +2416,7 @@ it('binds one inspected actor explicitly to two distinct saved works, resolves n
     const read = async () => FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work', anchor, scope: scope() } }));
     const bind = async (characterId: string) => browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope: scope(), characterId, ...selection } });
     active = a;
-    expect(await read()).toMatchObject({ kind: 'actor-work', projectName: '甲作品', roles: [{ name: '受伤角色', voices: [{ name: '甲剧声线' }] }] });
+    expect(await read()).toMatchObject({ kind: 'actor-work', projectName: '甲作品', roles: [{ name: '受伤角色', voices: [{ name: '甲剧声线' }] }, { name: '另一个演员' }] });
     await expect(bind(b.project.characters[0]!.id)).rejects.toThrow();
     active = { ...a, project: { ...a.project, name: 'same-ID unsaved substitute' } };
     await expect(bind(a.project.characters[0]!.id)).rejects.toThrow();
@@ -2446,8 +2449,91 @@ it('binds one inspected actor explicitly to two distinct saved works, resolves n
     active = { ...a, openInstanceId: 3 };
     expect(await read()).toMatchObject({ mapping: { status: 'current', role: { name: '受伤角色', voices: [{ name: '甲剧声线' }] } } });
     expect(await shelf.run(dir, { type: 'actor-work', anchor, scope: scope() }, 'agent')).toMatchObject({ mapping: { status: 'current' } });
+    const moved = await realpath(dir);
+    const folder = path.join(moved, 'relocated');
+    await mkdir(folder);
+    const destination = path.join(folder, 'renamed.fla');
+    await rename(path.join(dir, relativePath), destination);
+    const relink = new AssetFolderRelinkService(service, () => active ?? null, undefined, shelf.actorBindings);
+    const plan = await relink.plan(scope(), folder);
+    if (!plan.ok || !plan.rows[0]?.actorSource || !plan.rows[0].candidates[0]) throw Error('No verified actor');
+    const row = plan.rows[0]!;
+    const choice = { assetId: row.assetId, candidateId: row.candidates[0]!.id };
+    expect(await relink.apply({ ...scope(), token: plan.token, choices: [choice] })).toMatchObject({ rows: [{ status: 'restored' }] });
+    const movedVersion = selectedVersions.selectedSourceVersion(await lstat(destination, { bigint: true }));
+    const movedRead = () => shelf.run(folder, { type: 'actor-work', anchor: {
+      ...anchor, relativePath: 'renamed.fla', sourceVersion: movedVersion }, scope: scope() }, 'director');
+    expect(await movedRead()).toMatchObject({ mapping: { status: 'current', characterId: a.project.characters[0]!.id } });
+    active = b;
+    expect(await movedRead()).not.toHaveProperty('mapping');
+    active = { ...a, openInstanceId: 3 };
+    const changedFolder = path.join(moved, 'changed');
+    await mkdir(changedFolder);
+    const changedFile = path.join(changedFolder, path.basename(relativePath));
+    await writeFile(changedFile, await twoActors());
+    const changedAnchor = { ...anchor, relativePath: path.basename(relativePath),
+      sourceVersion: selectedVersions.selectedSourceVersion(await lstat(changedFile, { bigint: true })) };
+    const changedReport = await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work', anchor: changedAnchor, scope: scope() } });
+    if (changedReport?.kind !== 'actor-work' || !changedReport.mapping) throw Error('Missing candidate prior mapping');
+    expect(changedReport).toMatchObject({ relocatedMapping: true, mapping: { status: 'needs-recheck', characterId: a.project.characters[0]!.id } });
+    const changedPreview = await browser.read(changedFolder, { kind: 'inspect', ...changedAnchor });
+    if (changedPreview?.kind !== 'preview') throw Error('Missing changed archive preview');
+    const changedUpdate = await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work-bind', anchor: changedAnchor,
+      scope: scope(), characterId: a.project.characters[0]!.id, replaceMapping: changedReport.mapping.id,
+      jobId: changedPreview.jobId, previewId: changedPreview.previewId } });
+    if (changedUpdate?.kind !== 'actor-work' || !changedUpdate.mapping || !changedUpdate.undoMapping) throw Error('Missing changed archive reversal');
+    expect(changedUpdate).not.toHaveProperty('relocatedMapping');
+    expect(await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work-detach', anchor: changedAnchor,
+      scope: scope(), id: changedUpdate.mapping.id, undoUpdate: changedUpdate.undoMapping } })).toMatchObject({
+      relocatedMapping: true, mapping: { status: 'needs-recheck', id: changedReport.mapping.id } });
+    // The director can also choose a different actor without consuming the old link.
+    const separate = await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work-bind', anchor: changedAnchor,
+      scope: scope(), characterId: a.project.characters[1]!.id, jobId: changedPreview.jobId, previewId: changedPreview.previewId } });
+    if (separate?.kind !== 'actor-work' || !separate.mapping) throw Error('Missing separate mapping');
+    expect(separate.mapping.id).not.toBe(changedReport.mapping.id);
+    shelf.close();
+    expect(await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work', anchor: changedAnchor,
+      scope: scope() } })).toMatchObject({ mapping: { status: 'current', characterId: a.project.characters[1]!.id } });
+    expect(await read()).toMatchObject({ mapping: { id: changedReport.mapping.id, characterId: a.project.characters[0]!.id } });
+    await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work-detach', anchor: changedAnchor,
+      scope: scope(), id: separate.mapping.id } });
     await writeFile(path.join(dir, relativePath), await twoActors());
     expect(await read()).toMatchObject({ mapping: { status: 'needs-recheck' } });
+    // A changed source needs a new, selected preview; preserve the exact
+    // previous mapping for one deliberate reversal.
+    const version = selectedVersions.selectedSourceVersion(await lstat(path.join(dir, relativePath), { bigint: true }));
+    const next = { ...anchor, sourceVersion: version };
+    const before = await read();
+    if (before.kind !== 'actor-work' || !before.mapping) throw Error('Missing original association');
+    const change = { type: 'actor-work-bind' as const, anchor: next, scope: scope(), characterId: a.project.characters[0]!.id,
+      replaceMapping: before.mapping.id };
+    await expect(browser.read(dir, { kind: 'shelf', action: { ...change, ...selection } })).rejects.toThrow();
+    const revised = await browser.read(dir, { kind: 'inspect', ...next });
+    if (revised?.kind !== 'preview') throw Error('No new inspection');
+    const swapped = await browser.read(dir, { kind: 'shelf', action: { ...change, jobId: revised.jobId, previewId: revised.previewId } });
+    if (swapped?.kind !== 'actor-work' || !swapped.mapping || !swapped.undoMapping) throw Error('Missing reversal');
+    expect(swapped.mapping.status).toBe('current');
+    expect(swapped.mapping.sourceDigest).not.toBe(before.mapping.sourceDigest);
+    const reversed = await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-detach', anchor: next,
+      scope: scope(), id: swapped.mapping.id, undoUpdate: swapped.undoMapping } });
+    expect(reversed).toMatchObject({ mapping: { sourceDigest: before.mapping.sourceDigest, status: 'needs-recheck' } });
+    const replacement = await browser.read(dir, { kind: 'shelf', action: { ...change, jobId: revised.jobId, previewId: revised.previewId } });
+    if (replacement?.kind !== 'actor-work' || !replacement.mapping || !replacement.undoMapping) throw Error('Missing second reversal');
+    await utimes(path.join(dir, relativePath), new Date(), new Date(Date.now() + 10_000));
+    const refreshPlan = await relink.plan(scope(), dir);
+    if (!refreshPlan.ok) throw Error('Unable to refresh version');
+    const refreshRow = refreshPlan.rows.find(row => row.actorSource && row.candidates.some(candidate => candidate.label === relativePath));
+    const refreshCandidate = refreshRow?.candidates.find(candidate => candidate.label === relativePath);
+    if (!refreshRow || !refreshCandidate) throw Error('Missing exact refresh');
+    expect(await relink.apply({ ...scope(), token: refreshPlan.token, choices: [{ assetId: refreshRow.assetId, candidateId: refreshCandidate.id }] }))
+      .toMatchObject({ rows: [{ status: 'restored' }] });
+    const refreshedAnchor = { ...anchor, sourceVersion: selectedVersions.selectedSourceVersion(await lstat(path.join(dir, relativePath), { bigint: true })) };
+    const refreshed = await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work', anchor: refreshedAnchor, scope: scope() } });
+    if (refreshed?.kind !== 'actor-work' || !refreshed.mapping) throw Error('Missing refreshed mapping');
+    expect(refreshed.mapping.status).toBe('current');
+    expect(refreshed).not.toHaveProperty('undoMapping');
+    await expect(browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-detach', anchor: refreshedAnchor,
+      scope: scope(), id: refreshed.mapping.id, undoUpdate: replacement.undoMapping } })).rejects.toThrow();
     // A packaged FLA member is a single pinned archive container, unlike
     // expanded XFL. Explicit selection pins the member, not a filename guess.
     const packed = new JSZip().file('member.fla', await twoActors());

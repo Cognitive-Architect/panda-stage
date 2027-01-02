@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { pinOwnedDirectory } from '../services/owned-directory';
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import path from 'node:path';
 import { type BrowserWindow } from 'electron';
 import {
@@ -17,6 +20,7 @@ import { createIpcRegistrar } from './registration';
 
 interface RecoveryIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
+  knownProjectId?: (root: string) => Promise<string | undefined>;
   projectService: ProjectService;
   recoveryService: RecoveryService;
   autosaveService: AutosaveService;
@@ -58,6 +62,21 @@ export function registerRecoveryIpcHandlers(
   dependencies: RecoveryIpcHandlerDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  const readFormal = async (root: string) => {
+    const document = await dependencies.projectService.openReadOnly(root);
+    dependencies.recoveryService.assertTrialOwner?.(root, document.upgradeSourceVersion);
+    return document;
+  };
+  let damaged: { token: string; candidate: NonNullable<Awaited<ReturnType<RecoveryService['detectDamaged']>>>; check: () => void } | undefined;
+  const readDamaged = async (root: string, error: unknown) => {
+    if (!(error instanceof ProjectServiceError) || error.code !== 'INVALID_JSON' ||
+        dependencies.autosaveService.getProjectSnapshotIdentity?.(root)) throw error;
+    const id = await dependencies.knownProjectId?.(root);
+    if (!id) throw error;
+    const candidate = await dependencies.recoveryService.detectDamaged(root, id).catch(() => null);
+    if (!candidate) throw error;
+    return candidate;
+  };
   const runExclusive = <T>(
     projectRoot: string,
     operation: () => Promise<T>,
@@ -75,7 +94,55 @@ export function registerRecoveryIpcHandlers(
         recoveryInvoke.autosaveTrack.channel,
       );
       const request = recoveryInvoke.autosaveTrack.request.parse(rawRequest);
+      if ('reconnect' in request) {
+        return recoveryInvoke.autosaveTrack.response.parse({
+          ok: true, reconnected: dependencies.autosaveService.reconnectEditor(request.acceptedToken),
+        });
+      }
       try {
+        if ('openToken' in request) {
+          return await runExclusive(request.projectRoot, async () => {
+            if (request.resume) {
+              dependencies.autosaveService.resumeDamaged(request);
+              dependencies.onProjectContextChanged?.();
+              return recoveryInvoke.autosaveTrack.response.parse({ ok: true });
+            }
+            if (request.cancel) {
+              dependencies.autosaveService.cancelOpened(request);
+              return recoveryInvoke.autosaveTrack.response.parse({ ok: true });
+            }
+            if (damaged && request.openToken === damaged.token) {
+              const { candidate, check } = damaged;
+              damaged = undefined;
+              check();
+              const root = request.projectRoot;
+              if (candidate.projectRoot !== root || candidate.projectId !== request.projectId)
+                throw Error('恢复目标不匹配。');
+              const fresh = await readFormal(root).then(() => null, error => readDamaged(root, error));
+              check();
+              if (!fresh || !sameSerializedValue(candidate, fresh)) throw Error('恢复文件已变化，请重新检测。');
+              const updateToken = dependencies.autosaveService.trackOpened(root, candidate.project, request.openInstanceId, request.openToken, true);
+              dependencies.onProjectContextChanged?.();
+              return recoveryInvoke.autosaveTrack.response.parse({ ok: true, opened: {
+                candidate: null, updateToken, openInstanceId: request.openInstanceId,
+              } });
+            }
+            const { project, check } = dependencies.projectService.claimOpened(request);
+            let unreadableOnly = 0;
+            const candidate = await dependencies.recoveryService.detectOpened(request.projectRoot, project, {
+              onUnreadableOnly: count => { unreadableOnly = count; },
+            });
+            check();
+            dependencies.onProjectContextChanged?.();
+            const updateToken = dependencies.autosaveService.trackOpened(request.projectRoot, project, request.openInstanceId, request.openToken);
+            if (candidate && !candidate.staleAgainstFormal) {
+              dependencies.autosaveService.recordKnownPendingHistoricalFile(request.projectRoot, candidate.recoveryFilePath);
+            }
+            return recoveryInvoke.autosaveTrack.response.parse({ ok: true, opened: {
+              candidate, updateToken, openInstanceId: request.openInstanceId, ...(unreadableOnly && { unreadableOnly }),
+            } });
+          });
+        }
         const document = await dependencies.projectService.open(
           request.projectRoot,
         );
@@ -222,9 +289,18 @@ export function registerRecoveryIpcHandlers(
       );
       const request = recoveryInvoke.detect.request.parse(rawRequest);
       try {
-        const document = await dependencies.projectService.open(
-          request.projectRoot,
-        );
+        const document = await readFormal(request.projectRoot).catch(async error => {
+          if (!(error instanceof ProjectServiceError) || error.code !== 'INVALID_JSON') throw error;
+          const check = pinOwnedDirectory(request.projectRoot);
+          const candidate = await readDamaged(request.projectRoot, error);
+          check();
+          const token = randomUUID();
+          damaged = { token, candidate, check };
+          return { recovery: { ...candidate, damagedOpenToken: token } };
+        });
+        if ('recovery' in document)
+          return recoveryInvoke.detect.response.parse({ ok: true, candidate: document.recovery });
+        let unreadableOnly = 0;
         const candidate = await runExclusive(request.projectRoot, async () => {
           const sessionWritten =
             dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(
@@ -234,26 +310,13 @@ export function registerRecoveryIpcHandlers(
             dependencies.autosaveService.getKnownPendingHistoricalFileNames?.(
               request.projectRoot,
             );
-          const hasOptions =
-            (sessionWritten && sessionWritten.size > 0) ||
-            (knownPending && knownPending.size > 0);
-          const found = hasOptions
-            ? await dependencies.recoveryService.detectLatest(
-                request.projectRoot,
-                document.project,
-                {
-                  ...(sessionWritten && sessionWritten.size > 0
-                    ? { excludeFileNames: sessionWritten }
-                    : {}),
-                  ...(knownPending && knownPending.size > 0
-                    ? { knownPendingFileNames: knownPending }
-                    : {}),
-                },
-              )
-            : await dependencies.recoveryService.detectLatest(
-                request.projectRoot,
-                document.project,
-              );
+          const found = await dependencies.recoveryService.detectLatest(
+            request.projectRoot, document.project, {
+              ...(sessionWritten?.size ? { excludeFileNames: sessionWritten } : {}),
+              ...(knownPending?.size ? { knownPendingFileNames: knownPending } : {}),
+              onUnreadableOnly: count => { unreadableOnly = count; },
+            },
+          );
           if (found && !found.staleAgainstFormal) {
             dependencies.autosaveService.recordKnownPendingHistoricalFile?.(
               request.projectRoot,
@@ -262,7 +325,7 @@ export function registerRecoveryIpcHandlers(
           }
           return found;
         });
-        return recoveryInvoke.detect.response.parse({ ok: true, candidate });
+        return recoveryInvoke.detect.response.parse({ ok: true, candidate, ...(unreadableOnly && { unreadableOnly }) });
       } catch (error) {
         return recoveryInvoke.detect.response.parse({
           ok: false,
@@ -288,7 +351,7 @@ export function registerRecoveryIpcHandlers(
       try {
         const parsed = recoveryInvoke.restore.request.parse(rawRequest);
         projectRoot = parsed.projectRoot;
-        const document = await dependencies.projectService.open(
+        const document = await readFormal(
           parsed.projectRoot,
         );
         const candidate = await runExclusive(parsed.projectRoot, () =>
@@ -337,7 +400,7 @@ export function registerRecoveryIpcHandlers(
           dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
         const expectedProjectId = trackedSnapshot
           ? trackedSnapshot.project.id
-          : (await dependencies.projectService.open(parsed.projectRoot))
+          : (await readFormal(parsed.projectRoot))
               .project.id;
         await dependencies.recoveryService.ignore(
           parsed.projectRoot,
@@ -377,7 +440,7 @@ export function registerRecoveryIpcHandlers(
           dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
         const expectedProjectId = trackedSnapshot
           ? trackedSnapshot.project.id
-          : (await dependencies.projectService.open(parsed.projectRoot))
+          : (await readFormal(parsed.projectRoot))
               .project.id;
         const receipt = await runExclusive(parsed.projectRoot, async () => {
           if (dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(parsed.projectRoot)?.has(path.basename(parsed.recoveryFilePath))) {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import type { VideoExtractSource } from '../../domain/models/asset';
 import { ANIMATION_MAX_FRAMES } from '../../domain/models/animation';
 import { inspectGenesisAsset } from './genesis-asset-health';
@@ -31,6 +32,7 @@ import {
   AssetImportFileSystemService,
   type AssetCopyFileIdentity,
 } from './AssetImportFileSystemService';
+import type { OwnedImageProofs } from './owned-image-proofs';
 import { HashService } from './HashService';
 import { matchesSelectedSource, selectedSourceVersion, splitSelectedSourceVersion, SelectedSourceChangedError } from './selected-source-version';
 import {
@@ -79,6 +81,9 @@ export interface AssetImportServiceOptions {
   ) => AssetImportRevisionSnapshot | null;
   fileSystem?: AssetImportFileSystemService;
   hashService?: HashService;
+  imageProofs?: OwnedImageProofs;
+  /** Main only: snapshots borrowed from AutosaveService, not renderer input. */
+  trustedSnapshots?: boolean;
   /** Main-only: consume a private, already synced input, never a user's original. */
   transferPrepared?: (source: string, target: string, sha256: string) => Promise<boolean>;
   /** Private episode assembly: map staging files to exact source spellings, never persisted. */
@@ -178,6 +183,8 @@ export class AssetImportService {
   private readonly preparedSources?: AssetImportServiceOptions['preparedSources'];
   private readonly preparedIds = new Map<string, string>();
   private readonly hashService: HashService;
+  private readonly imageProofs?: OwnedImageProofs;
+  private readonly trustedSnapshots: boolean;
   private readonly inspectionService: MediaInspectionService;
   private readonly audioProbe: AudioMetadataProbe | undefined;
   private readonly knownAudioDurationMs?: AssetImportServiceOptions['knownAudioDurationMs'];
@@ -194,6 +201,8 @@ export class AssetImportService {
       options.fileSystem ?? new AssetImportFileSystemService();
     this.transferPrepared = options.transferPrepared;
     this.preparedSources = options.preparedSources;
+    this.imageProofs = options.imageProofs;
+    this.trustedSnapshots = options.trustedSnapshots === true;
     this.hashService = options.hashService ?? new HashService();
     this.inspectionService =
       options.inspectionService ?? new MediaInspectionService();
@@ -203,6 +212,21 @@ export class AssetImportService {
     this.faults = options.faults ?? {};
     this.createId = options.createId ?? randomUUID;
     this.now = options.now ?? (() => new Date());
+  }
+
+  /** The formal owner may have moved on while the save was settling.
+   * Only reuse the exact already validated revision for the Main reply. */
+  confirmedImportProject(root: string, result: AssetImportOperation): Project | undefined {
+    if (!this.trustedSnapshots || !result.projectChanged) return;
+    const current = this.getCurrentProjectSnapshot(root);
+    if (current && current.revision === result.savedRevision &&
+        sameSerializedValue(current.project, result.project)) return current.project;
+  }
+
+  confirmedImportBase(root: string, revision: number, raw: unknown): Project | undefined {
+    if (!this.trustedSnapshots) return;
+    const current = this.getCurrentProjectSnapshot(root);
+    if (current && current.revision === revision && sameSerializedValue(current.project, raw)) return current.project;
   }
 
   async importCandidates(
@@ -226,6 +250,16 @@ export class AssetImportService {
       );
     }
 
+    return this.importParsedCandidates(request, completion, expectedOpenInstanceId);
+  }
+
+  /** Main-only continuation. The IPC handler has already parsed the complete
+   * request; other callers enter through importCandidates above. */
+  async importParsedCandidates(
+    request: AssetImportDroppedRequest,
+    completion?: AssetImportCompletion,
+    expectedOpenInstanceId?: number,
+  ): Promise<AssetImportOperation> {
     try {
       return await this.projectService.transact(
         request.projectRoot,
@@ -279,7 +313,7 @@ export class AssetImportService {
             }, error);
           };
           try {
-            const requestProject = ProjectSchema.parse(request.project);
+            const requestProject = request.project; // Validated once by the request schema above.
             if (diskProject.id !== requestProject.id) {
               throw new AssetImportServiceError(
                 'ASSET_IMPORT_PROJECT_MISMATCH',
@@ -328,7 +362,7 @@ export class AssetImportService {
                 : completion ? baseProject.assets.filter(asset => asset.kind === 'image' &&
                     (!asset.sha256 || completion.imageHashes.has(asset.sha256)) && !installed?.has(asset.id))
                 : baseProject.assets,
-              scopedImageIdentity ? baseProject.id : undefined,
+              baseProject.id, scopedImageIdentity ? baseProject.id : undefined,
             );
             const occupiedNames = new Set(
               (completion ? [...diskProject.assets, ...baseProject.assets] : baseProject.assets).map((asset) =>
@@ -589,9 +623,10 @@ export class AssetImportService {
                   targetPath,
                   inspected.mimeType,
                 );
-                const copiedHash =
-                  await this.hashService.hashFile(targetPath);
-                if (copiedHash.hex !== sha256) {
+                const copiedHash = copiedMedia.kind === 'image' && this.imageProofs
+                  ? await this.imageProofs.verify(baseProject.id, targetPath, sha256, this.hashService, false)
+                  : (await this.hashService.hashFile(targetPath)).hex;
+                if (copiedHash !== sha256) {
                   throw new Error('Copied content differs from the captured import source.');
                 }
                 if (copiedMedia.kind === 'video') {
@@ -689,13 +724,14 @@ export class AssetImportService {
               }
               return asset;
             });
-            const withAssets = ProjectSchema.parse({
+            const withAssets = {
               ...baseProject,
               assets: [...baseProject.assets.map(asset => repaired.get(asset.id) ?? asset), ...importedAssets, ...aliases],
               updatedAt: this.now().toISOString(),
-            });
+            };
+            // transaction.save validates the final project before publishing.
             const nextProject = completion
-              ? ProjectSchema.parse(await completion.apply(withAssets, results))
+              ? ProjectSchema.parse(await completion.apply(ProjectSchema.parse(withAssets), results))
               : withAssets;
             const savedRevision = request.baseRevision + 1;
             const savedResult = (project: Project) => {
@@ -820,7 +856,7 @@ export class AssetImportService {
     }
     const current = async () => {
       try {
-        return await realpath(candidate.sourcePath) === canonicalPath &&
+        return (candidate.sourcePath === canonicalPath || await realpath(candidate.sourcePath) === canonicalPath) &&
           await matchesSelectedSource(canonicalPath, version);
       } catch { return false; }
     };
@@ -863,7 +899,7 @@ export class AssetImportService {
         `Main has no active revision for ${projectRoot}. Reopen the project and retry the import.`,
       );
     }
-    const project = ProjectSchema.parse(snapshot.project);
+    const project = this.trustedSnapshots ? snapshot.project : ProjectSchema.parse(snapshot.project);
     if (!Number.isInteger(snapshot.revision) || snapshot.revision < 0) {
       throw new AssetImportServiceError(
         'ASSET_IMPORT_PROJECT_INVALID',
@@ -911,6 +947,7 @@ export class AssetImportService {
   private createExistingDuplicateLookup(
     projectRoot: string,
     assets: Asset[],
+    projectId: string,
     sourceProjectId?: string,
   ): {
     find(candidateSha256: string, duplicateKey: string): Promise<Asset | undefined>;
@@ -944,7 +981,9 @@ export class AssetImportService {
     const indexAssetOnDisk = async (asset: Asset): Promise<void> => {
       const assetPath = path.resolve(projectRoot, asset.relativePath);
       try {
-        const sha256 = (await this.hashService.hashFile(assetPath)).hex;
+        const sha256 = asset.kind === 'image' && asset.sha256 && this.imageProofs
+          ? await this.imageProofs.verify(projectId, assetPath, asset.sha256, this.hashService, true)
+          : (await this.hashService.hashFile(assetPath)).hex;
         // Video timing (including the selected window) is pinned to the verified bytes.
         // Changed or missing copies must not reuse that timing or masquerade as duplicates.
         if (asset.kind === 'video' && asset.sha256 !== sha256) return;

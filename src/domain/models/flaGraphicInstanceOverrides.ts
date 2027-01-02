@@ -15,6 +15,15 @@ import {
   type FlaGraphicStructureNode,
 } from './flaGraphicStructure';
 
+// Missing edits remain attached to their original owner through history,
+// recovery, copies and unrelated saves. No paths are accepted here.
+export function missingOverrides<const T extends readonly [string, ...string[]]>(...types: T) {
+  return z.array(z.strictObject({
+    type: z.enum(types), version: z.literal(1), length: z.int().positive().max(128 * 1024 * 1024),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  })).min(1).max(types.length).refine(items => new Set(items.map(row => row.type)).size === items.length).optional();
+}
+
 const FrameOrdinalKeySchema = z.string().regex(/^(0|[1-9]\d*)$/u);
 const NodePathKeySchema = z.string().min(3).max(FLA_GRAPHIC_STRUCTURE_MAX_DEPTH * 1_004 + 2);
 

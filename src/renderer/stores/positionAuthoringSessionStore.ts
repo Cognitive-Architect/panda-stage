@@ -476,6 +476,11 @@ export class PositionAuthoringSessionStore {
       this.commitContext!.editorChangeCount += 1;
       return;
     }
+    const live = this.dependencies.editorStore.getSnapshot();
+    if (live && this.dependencies.editorStore === editorProjectStore && editorProjectStore.history.preservesDraft(live.project)) {
+      this.active.baselineSnapshot = live;
+      return;
+    }
     this.invalidate();
   };
 

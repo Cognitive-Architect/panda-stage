@@ -39,6 +39,8 @@ export function nextAvailableShotName(
 
 export interface ShotListProps {
   disabled?: boolean;
+  /** False when the Shots tab or host panel is hidden, suppressing thumbnail work. */
+  thumbnailsActive?: boolean;
   project?: Project | null;
   projectRoot?: string;
   selectedShotId: string | null;
@@ -80,6 +82,7 @@ export interface ShotListProps {
 
 export function ShotList({
   disabled = false,
+  thumbnailsActive = true,
   project,
   projectRoot,
   selectedShotId,
@@ -203,6 +206,7 @@ export function ShotList({
               project={project}
               projectRoot={projectRoot}
               shot={shot}
+              thumbnailActive={thumbnailsActive}
               objectCommands={objectCommandsFor(shot, index)}
             />
           ))}

@@ -321,9 +321,10 @@ export type ArsenalActorWorkScope = z.infer<typeof ArsenalActorWorkScopeSchema>;
 const ActorWorkRole = z.strictObject({ id: z.uuid(), name: z.string(), voiceCount: z.int().nonnegative(), voices: z.array(z.strictObject({
   id: z.uuid(), name: z.string(),
 })).max(24) });
-const ActorWorkReport = z.strictObject({ kind: z.literal('actor-work'), projectId: z.uuid(), projectName: z.string(), supportsBinding: z.boolean(),
+const ActorWorkReport = z.strictObject({ kind: z.literal('actor-work'), selectedSourceDigest: z.hash('sha256').optional(), projectId: z.uuid(), projectName: z.string(), supportsBinding: z.boolean(),
   handoffs: z.array(BundleLinkSummary).optional(),
   roles: z.array(ActorWorkRole).max(48), next: z.int().nonnegative().nullable(),
+  undoMapping: z.uuid().optional(), relocatedMapping: z.literal(true).optional(),
   mapping: z.strictObject({ id: z.uuid(), characterId: z.uuid(), role: ActorWorkRole.optional(), sourceVersion: FileIdentity.sourceVersion, sourceDigest: z.hash('sha256'),
     status: z.enum(['current','needs-recheck','missing-role']) }).optional(),
 });
@@ -422,8 +423,8 @@ export const ArsenalShelfActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('save-filter'), group: ShelfGroup, query: FilterText.min(1) }),
   z.strictObject({ type: z.literal('remove-filter'), id: z.uuid() }),
   z.strictObject({ type: z.literal('actor-work'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, offset: z.int().nonnegative().optional() }),
-  z.strictObject({ type: z.literal('actor-work-bind'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, characterId: z.uuid(), ...Selection }),
-  z.strictObject({ type: z.literal('actor-work-detach'), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, id: z.uuid() }),
+  z.strictObject({ type: z.literal('actor-work-bind'), replaceMapping: z.uuid().optional(), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, characterId: z.uuid(), ...Selection }),
+  z.strictObject({ type: z.literal('actor-work-detach'), undoUpdate: z.uuid().optional(), anchor: ActorTrialIdentity, scope: ArsenalActorWorkScopeSchema, id: z.uuid() }),
   z.strictObject({ type: z.literal('actor-trials'), anchor: ActorTrialIdentity, offset: z.int().nonnegative().optional() }),
   z.strictObject({ type: z.literal('actor-trial-feedback'), anchor: ActorTrialIdentity, id: z.uuid(), note: z.string().trim().min(1).max(400) }),
   z.strictObject({ type: z.literal('actor-impact'), ids: z.array(z.uuid()).min(1).max(48), includeHistory: z.boolean().optional() }),

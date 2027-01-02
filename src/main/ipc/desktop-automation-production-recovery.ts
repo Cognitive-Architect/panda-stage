@@ -93,6 +93,7 @@ const rejectedPreparation = z.strictObject({
   gaps: z.strictObject({
     omittedDetails: z.int().positive().optional(),
     requirements: z.array(EpisodeRequirementGapSchema).optional(), shotIssues: z.array(EpisodeShotGapSchema).optional(),
+    pendingMouthAnalysis: z.array(z.int().positive()).optional(),
     missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string().max(64)),
     unverifiedAuthorizationRefs: z.array(z.int().min(1).max(128)).max(128).optional(),
     pendingDeliveryChecks: z.array(z.int().min(1).max(32)).max(32).optional(),
@@ -100,10 +101,16 @@ const rejectedPreparation = z.strictObject({
   }),
 });
 export type RejectedPreparation = z.infer<typeof rejectedPreparation>;
+const actorDraft = z.strictObject({ index: z.int().nonnegative(), id: z.uuid(), digest: z.hash('sha256'), publicationMs: z.int().nonnegative().optional() });
+export type ActorDraft = z.infer<typeof actorDraft>;
+const partialEpisode = z.strictObject({ id: z.uuid(), digest: z.hash('sha256') });
+export type PartialEpisode = z.infer<typeof partialEpisode>;
 const episodeCompileCheckpointSchema = z.strictObject({
   version: z.literal(1), operationId: z.uuid(), hash: z.string().regex(/^[0-9a-f]{64}$/u),
   destination: z.string().min(1), projectId: z.uuid().optional(),
   kind: z.enum(['compile', 'legacy']).optional(), legacyRetryable: z.literal(true).optional(),
+  partialEpisode: partialEpisode.optional(),
+  actorDrafts: z.array(actorDraft).max(MAX_EPISODE_PREPARATION_ITEMS).optional(),
   cancelled: z.literal(true).optional(),
   rejected: rejectedPreparation.optional(),
 });
@@ -114,7 +121,7 @@ export interface EpisodeCompileRecoveryStore {
   bindProject(operationId: string, hash: string, destination: string, projectId: string, kind?: 'compile' | 'legacy'): Promise<void>;
   markCancelled(operationId: string, hash: string, destination: string): Promise<void>;
   retainRejected(operationId: string, hash: string, destination: string, rejected: RejectedPreparation): Promise<void>;
-  setLegacyRetryable(operationId: string, hash: string, destination: string, retryable: boolean): Promise<void>;
+  setLegacyRetryable(operationId: string, hash: string, destination: string, retryable: boolean, actorDrafts?: ActorDraft[], partialEpisode?: PartialEpisode): Promise<void>;
 }
 
 export function createProductionRecoveryStore(userData: string) {
@@ -188,13 +195,13 @@ export function createProductionRecoveryStore(userData: string) {
           maxBytes, label: 'Episode compile checkpoint' });
       });
     },
-    setLegacyRetryable: (operationId, hash, destination, retryable) => {
+    setLegacyRetryable: (operationId, hash, destination, retryable, actorDrafts, partialEpisode) => {
       const targetPath = compileFile(operationId);
       return productionCheckpointOperations.runExclusive(checkpointKey(targetPath), async () => {
         const prior = await readBoundedJsonFile(targetPath, maxBytes, episodeCompileCheckpointSchema, 'Episode compile checkpoint');
         if (!prior || prior.kind !== 'legacy' || prior.operationId !== operationId || prior.hash !== hash || prior.destination !== destination)
           throw Error('Episode production checkpoint identity mismatch.');
-        const record = episodeCompileCheckpointSchema.parse({ ...prior, legacyRetryable: retryable ? true : undefined });
+        const record = episodeCompileCheckpointSchema.parse({ ...prior, ...(actorDrafts && { actorDrafts }), ...(partialEpisode && { partialEpisode }), legacyRetryable: retryable ? true : undefined });
         await writeDurableJsonFile(record, { targetPath, temporaryPath: targetPath + '.' + randomUUID() + '.tmp',
           maxBytes, label: 'Episode compile checkpoint' });
       });

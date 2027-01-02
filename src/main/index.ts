@@ -48,9 +48,11 @@ import { startVisualReuse } from './services/visual-reuse-startup';
 import { FileSystemService } from './services/FileSystemService';
 import { FormalOutputNameSeriesService } from './services/FormalOutputNameSeriesService';
 import { FFmpegAdapter } from './services/FFmpegAdapter';
+import { createActorTextPainter } from './services/actor-static-text';
 import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
+import { createEpisodeEditorCommands } from './ipc/desktop-automation-worker';
 import { prepareEpisodeSession, registerAssetScheme, type StartingEditor } from './windows/start-editor';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
@@ -62,6 +64,7 @@ import { createDirectorReviewStore } from './ipc/desktop-automation-director';
 import { registerRecoveryIpcHandlers } from './ipc/register-recovery-ipc-handlers';
 import { AutosaveService } from './services/AutosaveService';
 import { RecoveryService } from './services/RecoveryService';
+import { RecoveryFileSystemService } from './services/RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './services/ProjectOperationCoordinator';
 import { PathService } from './services/PathService';
 import { RecentProjectsService } from './services/RecentProjectsService';
@@ -76,6 +79,8 @@ import {
   promptRendererSyncFailureAction,
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
+import { configureStructureProofs } from './services/project-structure-cleanup';
+import { OwnedImageProofs } from './services/owned-image-proofs';
 import { AssetImportService } from './services/AssetImportService';
 import { createFlaSymbolBrowser } from './ipc/fla-symbol-browser';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
@@ -146,9 +151,14 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 let quitting = false;
+const arsenalForeground = new ArsenalForegroundActivity();
 const hiddenWindowManager = new HiddenWindowManager({
   formalReuseIdleMs: 10 * 60_000,
-  canKeepRetake: () => freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
+  canKeepRetake: () =>
+    !quitting &&
+    process.env.PANDA_STAGE_EXPORT_RETAKE_REUSE !== '0' &&
+    arsenalForeground.foregroundWork() !== 'playback' &&
+    freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
 });
 const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.
@@ -163,7 +173,6 @@ let exportPreparationService: ExportPreparationService | null = null;
 let productionQueue: ExportQueue | undefined;
 let releaseQueueProfile: (() => void) | undefined;
 let idleRendering: IdleRenderService | undefined;
-const arsenalForeground = new ArsenalForegroundActivity();
 function recordForegroundInteraction() {
   idleRendering?.activity();
   arsenalForeground.activity();
@@ -312,6 +321,17 @@ async function createApplicationWindows(): Promise<void> {
 
 function bindEditorWindow(window: BrowserWindow, painted = false): void {
   mainWindow = window;
+  // A renderer crash is not an instruction to close a Project or stop jobs.
+  // Reload at most once without a successful load, never during explicit quit.
+  let reloading = false;
+  window.webContents.on('render-process-gone', (_event, details) => {
+    if (quitting || mainWindow !== window || window.isDestroyed() || reloading ||
+        !['crashed', 'killed', 'oom', 'abnormal-exit'].includes(details.reason)) return;
+    reloading = true;
+    autosaveService?.disconnectEditor();
+    window.webContents.once('did-finish-load', () => { reloading = false; });
+    window.webContents.reload();
+  });
   const warm = () => {
     if (mainWindow !== window || quitting) return;
     arsenalForeground.activity();
@@ -422,6 +442,7 @@ async function initialize(): Promise<void> {
       ? `${process.resourcesPath}-missing-gate-fixture`
       : process.resourcesPath;
   const mediaTools = resolveMediaToolPaths({
+    required: process.env.PANDA_STAGE_GATE_A === '1' ? 'all' : 'on-demand',
     isPackaged: app.isPackaged,
     resourcesPath,
   });
@@ -438,6 +459,7 @@ async function initialize(): Promise<void> {
     return;
   }
   const ffmpegAdapter = new FFmpegAdapter({
+    packaged: app.isPackaged,
     ffmpegPath: mediaTools.ffmpegPath,
     ffprobePath: mediaTools.ffprobePath,
   });
@@ -460,6 +482,7 @@ async function initialize(): Promise<void> {
   try {
     productionCache = new ProductionCacheManager({ rootDir: path.join(app.getPath('userData'), 'production-cache') });
   } catch { /* unavailable local cache */ }
+  configureStructureProofs(productionCache, safeStorage);
   if (productionCache) {
     ffmpegAdapter.setPersistentAudioStores(createProductionAudioStores(productionCache));
   }
@@ -608,7 +631,8 @@ async function initialize(): Promise<void> {
       return true;
     },
   });
-  const recoveryService = new RecoveryService();
+  const recoveryFiles = new RecoveryFileSystemService({}, path.join(app.getPath('userData'), 'project-trials'));
+  const recoveryService = new RecoveryService({ fileSystem: recoveryFiles });
   const pathService = new PathService();
   const recentProjectsService = new RecentProjectsService({
     configurationFilePath: path.join(
@@ -643,6 +667,8 @@ async function initialize(): Promise<void> {
   });
   const performances = createDirectorReviewStore(app.getPath('userData'));
   projectService = new ProjectService({
+    structureFiles: true,
+    onTrialOpen: (root, version) => recoveryFiles.trackTrial(root, version),
     castNewSeriesEpisode: (document, template, recognizedDefault) => castApprovedTrials(document, template, projectService!, resourceLibrary.library, recognizedDefault),
     coordinator: projectOperationCoordinator,
     pathService,
@@ -651,6 +677,8 @@ async function initialize(): Promise<void> {
     canRestorePortableDependency: () => autosaveService?.trackedProjectCount() === 0,
     borrowTrackedProjectForSave: (request) =>
       autosaveService?.borrowTrackedProjectForSave(request) ?? null,
+    getTrackedUpdateToken: (request) =>
+      autosaveService?.getSavedUpdateToken(request),
     borrowSaveOwner: root => autosaveService?.borrowSaveOwner(root) ?? null,
     onProjectOpened: async (projectRoot, project) => {
       await flaAssetCommitService?.recoverProjectArtifacts(projectRoot, project);
@@ -667,6 +695,7 @@ async function initialize(): Promise<void> {
         const settled = autosaveService?.getSettledRecoveryFileNames(
           editorRoot,
           source,
+          revision,
         );
         if (settled) {
           if (settled.size > 0) {
@@ -674,7 +703,7 @@ async function initialize(): Promise<void> {
             const protectedNames = await recoveryService.cleanupAfterFormalSave(
               context?.owner?.directory?.root ?? projectRoot,
               project.id,
-              { onlyFileNames: settled },
+              { onlyFileNames: settled, formalProject: project },
             );
             if (!ownsSave()) return;
             autosaveService?.markRecoverySettled(editorRoot, new Set([...settled].filter(name => !protectedNames.has(name))));
@@ -684,6 +713,7 @@ async function initialize(): Promise<void> {
           await recoveryService.cleanupAfterFormalSave(
             projectRoot,
             project.id,
+            { formalProject: project },
           );
         }
       } catch (error) {
@@ -725,6 +755,7 @@ async function initialize(): Promise<void> {
     readLiveOpeningSnapshot: root => autosaveService?.borrowValidatedSnapshot(root) ?? null,
   });
   let desktopExportJobs: ReturnType<typeof createDesktopExportJobs> | undefined;
+  let productionSettled: (() => boolean) | undefined;
   removeProjectIpcHandlers = registerProjectIpcHandlers({
     seriesContinuity,
     seriesProduction,
@@ -741,8 +772,12 @@ async function initialize(): Promise<void> {
       autosaveService.track(snapshot);
       return unsavedCloseController.requestSwitch(snapshot, choice);
     },
-    onProjectAccessed: (document) =>
-      recentProjectsService.recordEntry(document),
+    onProjectAccessed: async document => {
+      const continuation = await recentProjectsService.continuation(document);
+      if (continuation) document.upgradeDestination = continuation;
+      else await recentProjectsService.recordEntry(document);
+    },
+    onUpgradePublished: (document, source, version) => recentProjectsService.recordUpgrade(document, source, version),
     onRecentProjectError: (error) => {
       console.error('Recent project update failed.', error);
     },
@@ -944,6 +979,7 @@ async function initialize(): Promise<void> {
       },
     });
   removeRecoveryIpcHandlers = registerRecoveryIpcHandlers({
+    knownProjectId: async root => (await recentProjectsService.list('known')).find(row => row.projectRoot === root)?.projectId,
     getMainWindow: () => mainWindow,
     projectService,
     recoveryService,
@@ -958,6 +994,11 @@ async function initialize(): Promise<void> {
     },
   });
   removeRecentProjectsIpcHandlers = registerRecentProjectsIpcHandlers({
+    maintenanceIdle: (root, id) => Boolean(!quitting && productionSettled?.() && productionQueue?.canCollectStructures(id) &&
+      autosaveService && !autosaveService.trackedProjectCount() && !autosaveService.editorOwns(root) &&
+      projectOperationCoordinator.queuedProjectCount() <= 1 && !seriesProduction.hasActiveWorkers() &&
+      desktopExportJobs && !desktopExportJobs.hasOutstandingExport() && !frameObservationJobs?.hasActiveCapture() &&
+      recoveryFiles.recoveryDirectory(root) === path.join(root, 'recovery')),
     getMainWindow: () => mainWindow,
     projectService,
     recentProjectsService,
@@ -966,6 +1007,8 @@ async function initialize(): Promise<void> {
   });
   const assetProjectService = projectService;
   const assetImportService = new AssetImportService({
+    trustedSnapshots: true,
+    imageProofs: productionCache && new OwnedImageProofs(productionCache, safeStorage),
     projectService,
     audioProbe: ffmpegAdapter,
     videoProbe: ffmpegAdapter,
@@ -1141,7 +1184,7 @@ async function initialize(): Promise<void> {
   const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
     genesisScript, genesisVisual, genesisCompletion,
-    folderRelink: new AssetFolderRelinkService(projectService, genesisOptions.getSnapshot, publishCanvasImageSourceChanges),
+    folderRelink: new AssetFolderRelinkService(projectService, genesisOptions.getSnapshot, publishCanvasImageSourceChanges, libraryShelf.actorBindings),
     chooseRelinkFolder: async window => {
       const selection = await dialog.showOpenDialog(window, { title: '选择搬移后的素材目录', buttonLabel: '检查此目录', properties: ['openDirectory'] });
       return selection.canceled ? null : selection.filePaths[0] ?? null;
@@ -1276,9 +1319,9 @@ async function initialize(): Promise<void> {
   // V2-R1 Static Snapshot (Issue #287).  The render session reuses the
   // existing FLA inspection session to obtain source bytes (same
   // sessionId), and delegates rasterization to a sandboxed window.
-  const flaSessionSourceLookup = {
+  const sourceLookupFor = (imports: FlaImportService) => ({
     getSource: (sessionId: string) => {
-      const session = flaImportService.getSession(sessionId);
+      const session = imports.getSession(sessionId);
       if (!session) return null;
       const { sourceBytes } = session;
       const { basename, sha256 } = session.ir.source;
@@ -1295,14 +1338,16 @@ async function initialize(): Promise<void> {
         hydrateMedia: session.hydrateMedia,
       };
     },
-  };
+  });
+  const flaSessionSourceLookup = sourceLookupFor(flaImportService);
   const flaRasterizer = createResvgFlaRasterizer({ fallback: flaSnapshotWindowManager });
   const flaSnapshotSession = new FlaStaticSnapshotRenderSession({
     rasterizer: flaRasterizer,
     sourceLookup: flaSessionSourceLookup,
   });
   flaSnapshotRenderSession = flaSnapshotSession;
-  flaPartPreviewService = new FlaPartPreviewService({
+  const paintActorText = createActorTextPainter(() => mainWindow?.webContents);
+  flaPartPreviewService = new FlaPartPreviewService({ paintActorText,
     flaImportService,
     renderSession: flaSnapshotSession,
     rasterizer: flaRasterizer,
@@ -1573,11 +1618,35 @@ async function initialize(): Promise<void> {
       projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
     let footReferenceModel: LocalOnnxRuntimeService | undefined;
-    episodeProduction = new EpisodeProductionService({ flaImportService,
-      partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
+    // Native pose work is independent; only text/filter fallbacks share the single browser window.
+    let actorBrowser = Promise.resolve();
+    episodeProduction = new EpisodeProductionService({ flaImportService, structureFiles: true,
+      createActorSession: () => {
+        const imports = flaImportService.forkActorSession();
+        let created = 0;
+        const rasterizer = createResvgFlaRasterizer({ fallback: {
+          get snapshotWindowsCreated() { return created; },
+          rasterize(input) {
+            const frame = actorBrowser.then(async () => {
+              const before = flaSnapshotWindowManager.snapshotWindowsCreated;
+              try { return await flaSnapshotWindowManager.rasterize(input); }
+              finally { created += flaSnapshotWindowManager.snapshotWindowsCreated - before; }
+            });
+            actorBrowser = frame.then(() => undefined, () => undefined);
+            return frame;
+          },
+          cancel: id => flaSnapshotWindowManager.cancel(id),
+        } });
+        const renderSession = new FlaStaticSnapshotRenderSession({ rasterizer, sourceLookup: sourceLookupFor(imports) });
+        const preview = new FlaPartPreviewService({ paintActorText, flaImportService: imports, renderSession, rasterizer, wallTimeMs: 110000 });
+        return { flaImportService: imports, partPreviewService: preview, rasterizer,
+          close() { preview.close(); renderSession.close(); imports.close(); } };
+      },
+      partPreviewService: new FlaPartPreviewService({ paintActorText, flaImportService, renderSession: flaSnapshotSession,
         rasterizer: flaRasterizer, wallTimeMs: 110000 }),
       rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache });
     automation = startDesktopAutomation({
+      registerMaintenanceCheck: check => { productionSettled = check; },
       libraryDirectoryIndex, libraryVisualSearch, libraryShelf,
       libraryKnowledge: { directory: arsenalStorage.knowledgeDirectory, assertDirectory: arsenalStorage.assertKnowledgeDirectory,
         readQueue: arsenalStorage.readKnowledgeQueue, queueOwner: arsenalStorage.queueOwner },
@@ -1594,6 +1663,10 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       libraryVideo: libraryMedia,
       localDialogueRecognition,
+      episodeEditor: createEpisodeEditorCommands({
+        projects: projectService, autosave: autosaveService!, recovery: recoveryService,
+        available: () => episodeWorker && !mainWindow && !openingSession && !quitting,
+      }),
       ensureEpisodeSession: async () => {
         if (openingSession) return openingSession;
         if (!episodeWorker || mainWindow || quitting) return;

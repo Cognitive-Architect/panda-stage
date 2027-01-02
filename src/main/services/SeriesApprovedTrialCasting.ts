@@ -4,7 +4,7 @@ import type { ProjectService } from './ProjectService';
 import type { LocalResourceLibraryService } from './LocalResourceLibraryService';
 import { ProjectResourceImportService } from './ProjectResourceImportService';
 
-/** Single-episode creation can select a newly recognized trial, without
+/** Single-episode creation can select a newly recognized assembly, without
  * upgrading an old installed actor, modifying a template, or affecting a
  * queued batch. Reuse the verified library import transaction on the new
  * unopened project and preserve the old definition for retained content. */
@@ -32,12 +32,16 @@ export async function castApprovedTrials(document: ProjectDocument, template: Pr
     if (!entry || entry.kind !== 'character' || entry.definitionId !== actor.importProvenance!.sourceDefinitionId)
       throw Error('模板绑定的角色库条目不可核对，请选择冻结模板版本。');
     if (entry.retired) continue;
-    const available = await library.resolveVersion(directory, entry.id);
-    if (available.version.id === link.versionId || available.version.review !== 'approved' || !available.version.trial) continue;
+    // A full reviewed actor and a selected-parts trial share the same
+    // package seal. A newer ordinary release is not director approval.
     const oldIndex = entry.versions.findIndex(row => row.id === link.versionId);
-    const newIndex = entry.versions.findIndex(row => row.id === available.version.id);
     if (oldIndex < 0) throw Error('模板角色的原库版本已不可核对，请选择冻结模板版本。');
-    if (newIndex <= oldIndex) continue;
+    const approved = entry.versions.slice(oldIndex + 1).filter(row => row.review === 'approved').at(-1);
+    if (!approved) continue;
+    const available = await library.resolveVersion(directory, entry.id, approved.id);
+    if (available.entry.retired || available.characterId !== entry.definitionId ||
+        available.version.review !== 'approved' || available.version.reviewedDigest !== approved.reviewedDigest)
+      throw Error('认可角色版本已变化，请重新选角。');
     if (link.localOverrideSlots?.length || Object.keys(link.pendingSlots ?? {}).length)
       throw Error('模板角色含本地选件或待恢复历史，请显式选角或冻结模板版本。');
     const selected = await resources.selectSourceProject(scope(),

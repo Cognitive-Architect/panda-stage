@@ -413,6 +413,16 @@ export async function runDirectWebCodecsBatch(options: {
   readonly verifyRoute: () => boolean;
   readonly onProgress?: (completedFrames: number, painted?: number, workers?: number) => void;
 }): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
+  const task = options.productionCache?.beginSegmentTask();
+  try {
+    return await runSegmentTask(options, task);
+  } finally {
+    await task?.finish().catch(() => undefined);
+  }
+}
+
+async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch>[0],
+  task: ReturnType<ProductionCacheManager['beginSegmentTask']> | undefined): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
   const {
     jobId,
     idle = false,
@@ -460,6 +470,8 @@ export async function runDirectWebCodecsBatch(options: {
     allowCrossEpisodeReuse: false, recomputeCostMs: plan.count * (plan.priority ? 50 : 15),
     isPreview: Boolean(input.candidate.scope && input.candidate.scope.kind !== 'project'),
   });
+  const receipt = shared && task ? input.segmentReceipt : undefined;
+  const completed = await receipt?.load().catch(() => undefined);
   const segmentLimit = shared ? Math.max(1, shared.budgetBytes) : SEGMENT_CACHE_BYTES;
   let sharedWriteBytes = cachePlan ? Math.max(0, cachePlan.writes * SEGMENT_CACHE_BYTES) : segmentLimit;
   // Prediction accounting uses a different namespace from legacy numbered slots.
@@ -496,6 +508,12 @@ export async function runDirectWebCodecsBatch(options: {
       continue;
     }
     seenKeys.set(plan.cacheKey, plan.segmentIndex);
+    if (completed && shared && task && !shared.indexed(descriptor(plan).key, cacheOwner!)) {
+      signal.throwIfAborted();
+      const record = descriptor(plan);
+      const digest = completed[hash(record)];
+      if (digest) await task.recover(record, digest).catch(() => false);
+    }
     if (shared?.indexed(descriptor(plan).key, cacheOwner!)) {
       slotAssignments.push({ plan, hit: true, slot: sharedSlot(plan.cacheKey), sharedHit: true });
       continue;
@@ -593,7 +611,7 @@ export async function runDirectWebCodecsBatch(options: {
           restoredBytes = bytes;
         };
         if (item.sharedHit && shared) {
-          const hit = await shared.get(descriptor(item.plan)).catch(() => undefined);
+          const hit = await task!.get(descriptor(item.plan)).catch(() => undefined);
           if (!hit?.hit || signal.aborted) return;
           try { inspect(hit.bytes); } catch { return; }
           digest = hit.record.contentSha256;
@@ -709,7 +727,7 @@ export async function runDirectWebCodecsBatch(options: {
   let saveAndRetainMs = 0;
   let saveOverlapMs = 0;
   let queueWaitMs = 0;
-  let conversionMs = 0, backpressureMs = 0, flushMs = 0;
+  let conversionMs = 0, backpressureMs = 0, flushMs = 0, encoderStarts = 0;
   let batchTailWaitMs = 0;
   const fallbackSegments: Array<{
     readonly segmentIndex: number;
@@ -737,19 +755,47 @@ export async function runDirectWebCodecsBatch(options: {
     const activeDispatchIntervals: Array<{ start: number; end: number }> = [];
     const activeSaveIntervals: Array<{ start: number; end: number }> = [];
 
+    const complete = (plan: DirectBatchSegmentPlan, slotIndex: number, digest?: string) => {
+      const row = rows[plan.segmentIndex]!;
+      row.retention = digest ? 'retained-written' : 'write-failed';
+      if (digest) options.verifiedSlot?.({
+        shotId: plan.shotId, key: plan.cacheKey, digest,
+        frames: plan.count, fromFrame: plan.from, slot: shared ? sharedSlot(plan.cacheKey) : slotIndex,
+      }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
+      if (digest && idle && !signal.aborted && verifyRoute()) {
+        onRetainedIdleSegment?.({
+          shotId: plan.shotId, fromFrame: plan.from,
+          endFrameExclusive: plan.from + plan.count, source: 'retained',
+        });
+      }
+    };
+    const pendingReceipts: Array<{ plan: DirectBatchSegmentPlan; digest?: string }> = [];
+    const commitSegments = async () => {
+      if (!shared || !task) return;
+      const saved = await task.checkpoint().then(() => true, () => false);
+      for (const item of pendingReceipts.splice(0)) complete(item.plan, -1, saved ? item.digest : undefined);
+    };
     const buffered: Array<{
       descriptor: ReturnType<typeof descriptor>; payload: Uint8Array;
-      stage: () => Promise<void>; complete: (digest?: string) => void;
+      stage: () => Promise<void>; plan: DirectBatchSegmentPlan;
     }> = [];
     let bufferedBytes = 0;
     const flushShared = () => {
       if (!shared || !buffered.length) return;
       const group = buffered.splice(0);
       enqueueSaveTask(bufferedBytes, async () => {
-        for (const item of group) await item.stage();
-        signal.throwIfAborted();
-        const written = await shared.putMany(group).catch(() => []);
-        for (const [i, item] of group.entries()) item.complete(written[i]?.contentSha256);
+        // These independent MP4s already passed inspection. Cancellation
+        // stops staging the movie but must not discard completed segments.
+        // Record expected bytes before rename; missing or partial writes
+        // cannot pass recovery and the normal MP4 checks still run on hits.
+        if (receipt) await receipt.append(Object.fromEntries(group.map(item =>
+          [hash(item.descriptor), createHash('sha256').update(item.payload).digest('hex')]))).catch(() => undefined);
+        const written = await task!.putMany(group).catch(() => []);
+        for (const [i, item] of group.entries()) pendingReceipts.push({ plan: item.plan, digest: written[i]?.contentSha256 });
+        for (const item of group) {
+          if (signal.aborted) break;
+          await item.stage();
+        }
       });
       bufferedBytes = 0;
     };
@@ -795,6 +841,9 @@ export async function runDirectWebCodecsBatch(options: {
       pendingSaveTasks.push({ promise: run, bytes });
     };
 
+    // Never call a serial renderer from its own streaming callback. Defer
+    // an incompatible GOP until the batch returns, then try one local repair.
+    const incompatible = new Set<number>();
     const stageSegment = async (seg: ExportEncodedVideoBatchSegment, workers: number): Promise<string | undefined> => {
       const item = slotAssignments[seg.segmentIndex];
       if (!item || item.plan.count !== seg.totalFrames) return 'missing-batch-segment';
@@ -825,6 +874,7 @@ export async function runDirectWebCodecsBatch(options: {
         keyFrames: [0],
       });
       if (signature && signature !== segSig) {
+        discardedPaintedFrames += seg.paintedFrames + (seg.discardedPass?.paintedFrames ?? 0);
         return 'segment-avcc-mismatch';
       }
       signature ??= segSig;
@@ -839,8 +889,6 @@ export async function runDirectWebCodecsBatch(options: {
       uniqueFrames += seg.uniqueFrames;
       pskipFrames += seg.totalFrames - seg.chunkSizes.length;
       completedFrames += item.plan.count;
-      onProgress?.(completedFrames, paintedFrames, workers);
-
       renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
       const row = rows[item.plan.segmentIndex]!;
       row.bytes = segMp4.byteLength;
@@ -859,43 +907,39 @@ export async function runDirectWebCodecsBatch(options: {
         const slotIndex = item.slot;
         const plan = item.plan;
         const stage = async () => {
-          if (!needsDiskStaging) return;
-          signal.throwIfAborted();
+          if (!needsDiskStaging || signal.aborted) return;
           await writeFile(segPath, segMp4);
           writtenSegmentPaths.add(segPath);
         };
-        const complete = (digest?: string) => {
-          row.retention = digest ? 'retained-written' : 'write-failed';
-          if (digest) options.verifiedSlot?.({
-            shotId: plan.shotId, key: plan.cacheKey, digest,
-            frames: plan.count, fromFrame: plan.from, slot: shared ? sharedSlot(plan.cacheKey) : slotIndex,
-          }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
-          if (digest && idle && !signal.aborted && verifyRoute()) {
-            onRetainedIdleSegment?.({
-              shotId: plan.shotId, fromFrame: plan.from,
-              endFrameExclusive: plan.from + plan.count, source: 'retained',
-            });
-          }
-        };
         if (shouldRetain && shared) {
-          buffered.push({ descriptor: descriptor(plan), payload: segMp4, stage, complete });
+          buffered.push({ descriptor: descriptor(plan), payload: segMp4, stage, plan });
           bufferedBytes += segMp4.byteLength;
           if (idle || buffered.length >= 4 || pendingSaveBytes + bufferedBytes >= maxPendingSaveBytes) flushShared();
         } else {
           enqueueSaveTask(segMp4.byteLength, async () => {
+            if (signal.aborted) return;
             await stage();
             if (!shouldRetain || !privateCache) return;
             const slotDir = path.join(privateCache, String(slotIndex));
-            if (!await ownedFolder(slotDir)) return complete();
+            if (!await ownedFolder(slotDir)) return complete(plan, slotIndex);
             const checkpoint = new EncodedExportCheckpoint(slotDir, plan.cacheKey, SEGMENT_CACHE_BYTES, cacheOwner, plan.priority);
-            complete(await checkpoint.retainBytes(segMp4, signal).catch(() => false) ? checkpoint.verifiedDigest : undefined);
+            complete(plan, slotIndex, await checkpoint.retainBytes(segMp4, signal).catch(() => false) ? checkpoint.verifiedDigest : undefined);
           });
         }
+      }
+      onProgress?.(completedFrames, paintedFrames, workers);
+    };
+
+    const checkpointBeforePause = async () => {
+      if (shared && options.shouldYield?.()) {
+        await drainPendingSaves();
+        await commitSegments();
       }
     };
 
     const encodeNext = async (batchStart: number, end: number) => {
       signal.throwIfAborted();
+      if (shared && beforeBatch) await checkpointBeforePause();
       const yieldPromise = beforeBatch?.();
       if (yieldPromise) await yieldPromise;
       signal.throwIfAborted();
@@ -927,6 +971,11 @@ export async function runDirectWebCodecsBatch(options: {
           if (!verifyRoute()) { failure = 'route-changed'; return; }
           if (pendingSaveError !== undefined) throw pendingSaveError;
           failure = await stageSegment(segment, cap ?? maxWorkers ?? 1);
+          if (failure === 'segment-avcc-mismatch' && options.renderFallbackSegment) {
+            incompatible.add(segment.segmentIndex);
+            failure = undefined;
+            yielding = true;
+          }
           streamed.add(segment.segmentIndex);
           if (pendingSaveBytes >= maxPendingSaveBytes) await waitForSaveBudget(1);
           if (mode === 'balanced' && balancedLimit > 2 && freemem() < 4 * 1024 ** 3) {
@@ -1050,6 +1099,7 @@ export async function runDirectWebCodecsBatch(options: {
         conversionMs += batchResult.conversionMs ?? 0;
         backpressureMs += batchResult.backpressureMs ?? 0;
         flushMs += batchResult.flushMs ?? 0;
+        encoderStarts += batchResult.encoderStarts ?? 0;
         batchTailWaitMs += batchResult.tailWaitMs ?? 0;
 
         const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
@@ -1057,7 +1107,7 @@ export async function runDirectWebCodecsBatch(options: {
           (batchResult.unsupportedSegments ?? []).map((u) => [u.segmentIndex, u.reason]),
         );
         for (const spec of sliceSpecs) {
-          if (streamed.has(spec.segmentIndex)) continue;
+          if (streamed.has(spec.segmentIndex) && !incompatible.has(spec.segmentIndex)) continue;
           signal.throwIfAborted();
           let seg = byIndex.get(spec.segmentIndex);
           const item = slotAssignments[spec.segmentIndex];
@@ -1066,13 +1116,26 @@ export async function runDirectWebCodecsBatch(options: {
             await cleanupWrittenSegments();
             return { status: 'fallback', reason: 'missing-batch-segment' };
           }
-          const unsupportedReason = unsupportedByIndex.get(spec.segmentIndex);
+          if (seg) {
+            const reason = await stageSegment(seg, batchResult.workerCount);
+            if (!reason) continue;
+            if (reason !== 'segment-avcc-mismatch' || !options.renderFallbackSegment) {
+              await drainPendingSaves();
+              await cleanupWrittenSegments();
+              return { status: 'fallback', reason };
+            }
+            incompatible.add(spec.segmentIndex);
+            seg = undefined;
+          }
+          const unsupportedReason = incompatible.has(spec.segmentIndex)
+            ? 'segment-avcc-mismatch' : unsupportedByIndex.get(spec.segmentIndex);
           if (!seg && unsupportedReason) {
             if (!options.renderFallbackSegment) {
               await drainPendingSaves();
               await cleanupWrittenSegments();
               return { status: 'fallback', reason: unsupportedReason };
             }
+            if (shared && beforeBatch) await checkpointBeforePause();
             await beforeBatch?.();
             signal.throwIfAborted();
             if (!verifyRoute()) {
@@ -1088,7 +1151,8 @@ export async function runDirectWebCodecsBatch(options: {
               signal,
             );
             fallbackMs += performance.now() - fallbackStarted;
-            if (!fallbackSeg) {
+            signal.throwIfAborted();
+            if (!fallbackSeg || fallbackSeg.segmentIndex !== spec.segmentIndex || !verifyRoute()) {
               await drainPendingSaves();
               await cleanupWrittenSegments();
               return { status: 'fallback', reason: unsupportedReason };
@@ -1116,6 +1180,7 @@ export async function runDirectWebCodecsBatch(options: {
         }
       }
       await drainPendingSaves();
+      await commitSegments();
       // Compute how much background save/retain time overlapped with worker batch dispatches.
       for (const saveSpan of activeSaveIntervals) {
         let overlapForSpan = 0;
@@ -1233,6 +1298,7 @@ export async function runDirectWebCodecsBatch(options: {
       directWorkerConversionSumMs: Math.round(conversionMs),
       directWorkerBackpressureSumMs: Math.round(backpressureMs),
       directWorkerSubmitSumMs: Math.round(Math.max(0, encodeMs - flushMs)),
+      directWorkerEncoderStarts: encoderStarts,
       directWorkerFlushSumMs: Math.round(flushMs),
       directWorkerEncodeSumMs: Math.round(encodeMs),
       directDiscardedPaintSumMs: Math.round(discardedPaintMs),
@@ -1348,6 +1414,7 @@ export async function runDirectPngSequenceBatch(options: {
     signal?: AbortSignal,
   ) => Promise<ExportEncodePngBatchResult>;
   readonly writeFrame: (fileName: string, bytes: Uint8Array) => Promise<void>;
+  readonly verifyFrame?: (fileName: string, digest: string) => Promise<boolean>;
   readonly cleanupFrame?: (fileName: string) => Promise<void>;
   readonly observationPngs?: ReadonlyMap<number, Uint8Array>;
   readonly onObservationPng?: (frameIndex: number, bytes: Uint8Array) => void;
@@ -1365,7 +1432,12 @@ export async function runDirectPngSequenceBatch(options: {
 > {
   const startedAt = performance.now();
   const { frames, signal, encodeDirectPngBatch, writeFrame, cleanupFrame, onProgress } = options;
-  const CHUNK_SIZE = 128;
+  const rawBytes = options.renderSettings.width * options.renderSettings.height * 4;
+  const CHUNK_SIZE = Math.max(1, Math.min(128, Math.floor(Math.min(512 * 1024 ** 2, freemem() / 4) / rawBytes)));
+  const receipts = new Map<string, string>();
+  const digests = new WeakMap<Uint8Array, string>();
+  let retried = false;
+  let pending = frames;
   const WRITE_CONCURRENCY = 16;
   let completed = 0;
   let paintedFrames = 0;
@@ -1378,9 +1450,9 @@ export async function runDirectPngSequenceBatch(options: {
   };
 
   try {
-    for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
+    for (let start = 0; start < pending.length; start += CHUNK_SIZE) {
       signal.throwIfAborted();
-      const slice = frames.slice(start, start + CHUNK_SIZE);
+      const slice = pending.slice(start, start + CHUNK_SIZE);
       // Full hits were already published by the observer. Only the missing
       // original indices go to the worker; rollback still covers every file.
       const cached = options.observationPngs;
@@ -1419,21 +1491,49 @@ export async function runDirectPngSequenceBatch(options: {
 
       // Concurrent bounded file writes reusing deduplicated PNG buffers.
       let cursor = 0;
+      let failed = false;
       const writers = Array.from({ length: Math.min(WRITE_CONCURRENCY, slice.length) }, async () => {
-        while (true) {
+        while (!failed) {
           signal.throwIfAborted();
           const idx = cursor++;
           if (idx >= slice.length) break;
           const entry = slice[idx]!;
           const bytes = cached?.get(entry.frameIndex) ?? unpacked.frameToPng.get(entry.frameIndex);
           if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
-          await writeFrame(entry.fileName, bytes);
+          try { await writeFrame(entry.fileName, bytes); }
+          catch (error) { failed = true; throw error; }
+          if (options.verifyFrame) {
+            const digest = digests.get(bytes) ?? createHash('sha256').update(bytes).digest('hex');
+            digests.set(bytes, digest);
+            receipts.set(entry.fileName, digest);
+          }
           writtenFiles.push(entry.fileName);
           options.onObservationPng?.(entry.frameIndex, bytes);
           completed++;
         }
       });
-      await Promise.all(writers);
+      const results = await Promise.allSettled(writers);
+      signal.throwIfAborted();
+      const failure = results.find(item => item.status === 'rejected');
+      if (failure) {
+        if (!failed || retried || !options.verifyFrame || !cleanupFrame) throw failure.reason;
+        retried = true;
+        // Recovery stays inside this invocation and the private staging folder.
+        // Drain first, then check only files we actually finished writing.
+        const missingFrames = [];
+        for (const frame of frames) {
+          signal.throwIfAborted();
+          const digest = receipts.get(frame.fileName);
+          if (digest && await options.verifyFrame(frame.fileName, digest)) continue;
+          if (digest) {
+            await cleanupFrame(frame.fileName);
+            completed--;
+          }
+          missingFrames.push(frame);
+        }
+        pending = missingFrames;
+        start = -CHUNK_SIZE;
+      }
       onProgress?.(completed);
     }
   } catch (error) {

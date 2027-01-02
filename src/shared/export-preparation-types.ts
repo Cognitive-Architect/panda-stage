@@ -209,6 +209,13 @@ export const ExportPreparationSelectOutputResponseSchema = z.discriminatedUnion(
   ],
 );
 
+export const ReviewPinRequest = z.strictObject({
+  dialogueSilence: DialogueSilenceSchema.optional(),
+  projectRoot: FileSystemPathSchema, projectId: ProjectIdSchema, openInstanceId: OpenInstanceIdSchema,
+  revision: RevisionSchema, shotId: ProjectIdSchema.optional(), cameraMode: ExportPreparationCameraModeSchema,
+});
+export const ReviewPinResponse = z.uuid().nullable();
+
 export const ExportPreparationRequestSchema = z
   .object({
     selectionId: z.uuid(),
@@ -224,6 +231,7 @@ export const ExportPreparationRequestSchema = z
     gifLoop: z.boolean().optional(),
     scope: ExportScopeSchema.optional(),
     output: ExportOutputConfigurationSchema.optional(),
+    reviewPin: z.uuid().optional(),
     checkProduction: z.boolean().optional(),
     composition: CompositionExportSelectionSchema.optional(),
     actorDelivery: ActorDeliverySegmentSchema.optional(),

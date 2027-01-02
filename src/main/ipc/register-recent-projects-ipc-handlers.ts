@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   type BrowserWindow,
 } from 'electron';
@@ -17,9 +18,11 @@ import {
   RecentProjectsServiceError,
 } from '../services/RecentProjectsService';
 import { assertChannelTrustedSender } from './trusted-sender';
+import { cleanClosedStructures, CleanupBlocked } from '../services/project-structure-cleanup';
 import { createIpcRegistrar } from './registration';
 
 export interface RecentProjectsIpcHandlerDependencies {
+  maintenanceIdle?: (root: string, id: string) => boolean;
   getMainWindow: () => BrowserWindow | null;
   projectService: ProjectService;
   recentProjectsService: RecentProjectsService;
@@ -57,6 +60,7 @@ export function registerRecentProjectsIpcHandlers(
   dependencies: RecentProjectsIpcHandlerDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  let pendingRead: { id: string } | undefined;
 
   ipc.handle(
     recentProjectsInvoke.list,
@@ -66,11 +70,11 @@ export function registerRecentProjectsIpcHandlers(
         dependencies.getMainWindow(),
         recentProjectsInvoke.list.channel,
       );
-      recentProjectsInvoke.list.request.parse(rawRequest);
+      const { scope } = recentProjectsInvoke.list.request.parse(rawRequest);
       try {
         return recentProjectsInvoke.list.response.parse({
           ok: true,
-          entries: await dependencies.recentProjectsService.list(),
+          entries: await dependencies.recentProjectsService.list(scope),
         } satisfies RecentProjectsListResponse);
       } catch (error) {
         return recentProjectsInvoke.list.response.parse({
@@ -90,12 +94,25 @@ export function registerRecentProjectsIpcHandlers(
         recentProjectsInvoke.open.channel,
       );
       const request = recentProjectsInvoke.open.request.parse(rawRequest);
+      const ticket = request.read;
+      const check = () => {
+        if (ticket && ticket !== pendingRead) throw new Error('已取消打开工程。');
+      };
       try {
+        if (ticket?.cancel) {
+          if (pendingRead?.id === ticket.id) pendingRead = undefined;
+          throw new Error('已取消打开工程。');
+        }
+        if (!request.mode) pendingRead = ticket;
         // A saved-scene lookup must not run recovery hooks or record a recent
         // open before its exact persisted model has been approved by the caller.
-        const document = request.mode === 'read-only'
-          ? await dependencies.projectService.openReadOnly(request.projectRoot)
-          : await dependencies.projectService.open(request.projectRoot);
+        const document = request.mode === 'verify-copy'
+          ? await dependencies.projectService.openProtectedCopy(request.projectRoot, request.expectedProjectId)
+          : request.mode === 'read-only'
+            ? await dependencies.projectService.openReadOnly(request.projectRoot)
+            : ticket ? await dependencies.projectService.open(request.projectRoot, check)
+              : await dependencies.projectService.open(request.projectRoot);
+        check();
         if (document.project.id !== request.expectedProjectId) {
           throw new RecentProjectsServiceError(
             'RECENT_PROJECT_MISMATCH',
@@ -103,22 +120,24 @@ export function registerRecentProjectsIpcHandlers(
             'The project at this path no longer matches the recent-project record.',
           );
         }
-        if (request.mode !== 'read-only') {
+        if (!request.mode) {
           if (typeof dependencies.recentProjectsService.recordEntry === 'function') {
             await dependencies.recentProjectsService.recordEntry(document);
           } else {
             await dependencies.recentProjectsService.record(document);
           }
         }
-        return recentProjectsInvoke.open.response.parse({
-          ok: true,
-          document,
-        } satisfies RecentProjectsOpenResponse);
+        check();
+        const offered = request.mode ? undefined : dependencies.projectService.offerOpened?.(document);
+        if (offered && offered !== document && offered.openToken) return { ok: true, document: offered } satisfies RecentProjectsOpenResponse;
+        return recentProjectsInvoke.open.response.parse({ ok: true, document } satisfies RecentProjectsOpenResponse);
       } catch (error) {
         return recentProjectsInvoke.open.response.parse({
           ok: false,
           error: errorResponse(error, request.projectRoot),
         } satisfies RecentProjectsOpenResponse);
+      } finally {
+        if (pendingRead === ticket) pendingRead = undefined;
       }
     },
   );
@@ -186,6 +205,37 @@ export function registerRecentProjectsIpcHandlers(
       }
     },
   );
+
+  const cleanup = recentProjectsInvoke.cleanup;
+  let pending: { approval: string; fingerprint: string; window: BrowserWindow } | undefined;
+  ipc.handle(cleanup, async (event, raw: unknown) => {
+    const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), cleanup.channel);
+    const { projectRoot, expectedProjectId, approval } = cleanup.request.parse(raw);
+    const plan = pending;
+    pending = undefined;
+    const changed = { removed: null, reason: '工程或可整理内容已变化，请重新检查。' };
+    if (approval && (approval !== plan?.approval || plan.window !== window)) return changed;
+    try {
+      const known = await dependencies.recentProjectsService.list({ projectRoot, projectId: expectedProjectId });
+      if (!known.some(row => row.status === 'available' && row.projectRoot === projectRoot && row.projectId === expectedProjectId))
+        return changed;
+      let preview: { count: number; approval: string } | undefined;
+      const removed = await cleanClosedStructures(dependencies.projectService, projectRoot, expectedProjectId,
+        () => window === dependencies.getMainWindow() && !window.isDestroyed() &&
+          dependencies.maintenanceIdle?.(projectRoot, expectedProjectId) === true,
+        async (count, fingerprint) => {
+          if (approval) return fingerprint === plan?.fingerprint;
+          preview = { count, approval: randomUUID() };
+          pending = { approval: preview.approval, fingerprint, window };
+          return false;
+        });
+      if (approval && !removed) return changed;
+      return cleanup.response.parse({ removed, plan: preview });
+    } catch (error) {
+      return { removed: null, reason: error instanceof CleanupBlocked ? error.message :
+        '无法核对工程文件或整理结果，请检查目录和读写权限。' };
+    }
+  });
 
   return () => {
     ipc.dispose();

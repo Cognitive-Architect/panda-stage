@@ -45,6 +45,7 @@ function queueReceipt(item: QueueJob, command: JobControl, cancellation?: 'accep
   const concise = command.name === 'job.status' && (command.receiptMode === 'brief' || command.receiptMode === 'diagnostic');
   const data = concise ? { jobId, projectId, revision, reason, state, completedFrames, totalFrames, queuePaused, storageError } : item;
   return { ok: true, data: { ...data, jobType: 'queue', status: state, phase, nextActions, queueActions,
+    ...(reason === 'VISUAL_ENGINE_CHANGED' && { recovery: 'Keep the frozen submission. Ask the director before export.queue retry with acceptVisualChange: true; the new engine may alter acting, colour or effects.' }),
     ...(resubmit && { recovery: 'Check source and target, then submit export.enqueue with a new jobId.' }),
     ...(batchId && { batchId, recovery: retryDelivery
       ? 'Resolve the preparation failure, then use series.delivery retry-item with the same batchId and jobId.'

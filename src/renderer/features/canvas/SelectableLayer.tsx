@@ -314,11 +314,13 @@ export function InteractiveSelectableLayer(props: SelectableLayerProps): React.J
       if (event.key === 'Escape') cancelActiveGesture();
     };
     window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', cancel);
     window.addEventListener('pointercancel', cancel, true);
     window.addEventListener('lostpointercapture', cancel, true);
     window.addEventListener('keydown', escape, true);
     listenersCleanup.current = () => {
       window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', cancel);
       window.removeEventListener('pointercancel', cancel, true);
       window.removeEventListener('lostpointercapture', cancel, true);
       window.removeEventListener('keydown', escape, true);

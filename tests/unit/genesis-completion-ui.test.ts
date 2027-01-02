@@ -95,6 +95,18 @@ it('defaults to exact matching copies, while allowing source changes and cancell
   await act(async () => { bg.value = ''; bg.dispatchEvent(new Event('change', { bubbles: true })); });
   await click('确认重连所选素材');
   expect(applyFolderRelink).toHaveBeenCalledWith(expect.objectContaining({ token, choices: [{ assetId: IDS.assetChar, candidateId: third }] }));
+  applyFolderRelink.mockClear();
+  await click('选目录自动接回同版原件');
+  expect(element.textContent).toContain('同名不同内容');
+  expect(applyFolderRelink).not.toHaveBeenCalled();
+  await click('取消重连');
+  const exact = await planFolderRelink();
+  exact.rows[0]!.sameNameConflicts = 0;
+  planFolderRelink.mockResolvedValueOnce(exact);
+  await click('选目录自动接回同版原件');
+  expect(applyFolderRelink).toHaveBeenCalledWith(expect.objectContaining({ token, choices: [
+    { assetId: IDS.assetBg, candidateId: first }, { assetId: IDS.assetChar, candidateId: second },
+  ] }));
   expect(editorProjectStore.getSnapshot()).toBe(snapshot);
 });
 

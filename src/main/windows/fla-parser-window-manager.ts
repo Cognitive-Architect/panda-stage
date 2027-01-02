@@ -60,6 +60,8 @@ function operationError(code: FlaImportErrorCode, message: string): FlaParserOpe
 }
 
 export class FlaParserWindowManager {
+  private createdCount = 0;
+  get parserWindowsCreated() { return this.createdCount; }
   private readonly timing: FlaParserWindowManagerTiming;
   private readonly windowFactory: FlaParserWindowFactory;
   private window: BrowserWindow | null = null;
@@ -300,6 +302,7 @@ export class FlaParserWindowManager {
         partition: `fla-parser-${randomUUID()}`,
       },
     });
+    this.createdCount++;
     this.window = window;
     this.ready = false;
     const developmentUrl = process.env.VITE_DEV_SERVER_URL;

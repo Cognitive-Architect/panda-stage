@@ -14,7 +14,7 @@ import type { projectResourceImportInvoke } from './invoke/project-resource-impo
 import type { autorigInvoke } from './invoke/autorig';
 import type { AssetCanvasImageSourceChanges } from '../asset-canvas-image-api';
 import type { AssetImportProjectRequest, AssetImportResponse } from '../asset-import-api';
-import type { AutosaveTrackRequest, AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
+import type { AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
 import type { ProjectTrackedSaveRequest } from '../project-api';
 import type { ExportJobUpdate } from '../export-types';
 import type {
@@ -78,6 +78,7 @@ export interface PandaStageBridge {
     saveTracked(request: ProjectTrackedSaveRequest): Promise<ContractResponse<typeof projectInvoke.save>>;
     saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
     saveCopy: ContractInvoke<typeof projectInvoke.saveCopy>;
+    cancelUpgrade: ContractInvoke<typeof projectInvoke.cancelUpgrade>;
     inspectTemplate: ContractInvoke<typeof projectInvoke.inspectTemplate>;
     seriesPerformance: ContractInvoke<typeof projectInvoke.seriesPerformance>;
     seriesProduction: ContractInvoke<typeof projectInvoke.seriesProduction>;
@@ -118,6 +119,7 @@ export interface PandaStageBridge {
     /** Fire-and-forget: the channel answers with nothing. */
     cancelMouthPoseAnalysis(requestId: string): Promise<void>;
     analyzeDialogueSilence: ContractInvoke<typeof assetsInvoke.analyzeDialogueSilence>;
+    prepareRetakeAudio?: ContractInvoke<typeof assetsInvoke.prepareRetakeAudio>;
     getAudioInfo: ContractInvoke<typeof assetsInvoke.getAudioInfo>;
   };
   readonly projectResourceImport: {
@@ -132,13 +134,14 @@ export interface PandaStageBridge {
     applyAppearance: ContractInvoke<typeof projectResourceImportInvoke.applyAppearance>;
   };
   readonly recentProjects: {
-    list(): Promise<ContractResponse<typeof recentProjectsInvoke.list>>;
+    list(request?: Parameters<ContractInvoke<typeof recentProjectsInvoke.list>>[0]): Promise<ContractResponse<typeof recentProjectsInvoke.list>>;
     open: ContractInvoke<typeof recentProjectsInvoke.open>;
     remove: ContractInvoke<typeof recentProjectsInvoke.remove>;
     relocate: ContractInvoke<typeof recentProjectsInvoke.relocate>;
+    cleanup?: ContractInvoke<typeof recentProjectsInvoke.cleanup>;
   };
   readonly autosave: {
-    track(request: AutosaveTrackRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveTrack>>;
+    track: ContractInvoke<typeof recoveryInvoke.autosaveTrack>;
     update(request: AutosaveUpdateRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveUpdate>>;
     updateShots: ContractInvoke<typeof recoveryInvoke.autosaveUpdateShots>;
     stop(projectRoot: string): Promise<ContractResponse<typeof recoveryInvoke.autosaveStop>>;
@@ -166,6 +169,7 @@ export interface PandaStageBridge {
     resources: ContractInvoke<typeof exportPreparationInvoke.resources>;
     queue: ContractInvoke<typeof exportPreparationInvoke.queue>;
     seriesDelivery: ContractInvoke<typeof exportPreparationInvoke.seriesDelivery>;
+    pinReview: ContractInvoke<typeof exportPreparationInvoke.pinReview>;
     probe: ContractInvoke<typeof exportPreparationInvoke.probe>;
     selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;
     /**

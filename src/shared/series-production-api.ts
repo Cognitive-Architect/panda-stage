@@ -164,6 +164,12 @@ const SeriesTemplateUpgradePreview = z.strictObject({
       original: SlotVersionEvidence.optional(), proposed: SlotVersionEvidence.optional(),
     })).max(128) })).max(12),
 });
+export const EpisodeUpgradeResultSchema = z.discriminatedUnion('state', [
+  z.strictObject({ state: z.enum(['published', 'reused']), sourceVersion: ManifestDigest, destination: Location }),
+  z.strictObject({ state: z.literal('blocked'), message: z.string().max(1000), destination: Location.optional(),
+    sourceVersion: ManifestDigest.optional() }),
+]);
+
 export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   SeriesQuotaBatchActionSchema,
   z.strictObject({ kind: z.literal('plan'), value: SeriesBatchSubmissionSchema.safeExtend({
@@ -175,6 +181,8 @@ export const SeriesBatchActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('plan-existing'), batchId: z.uuid(), brief: SeriesProductionBriefSchema }),
   z.strictObject({ kind: z.literal('submit'), value: SeriesBatchSubmissionSchema }),
   z.strictObject({ kind: z.literal('status'), batchId: z.uuid() }),
+  z.strictObject({ kind: z.literal('upgrade-projects'), batchId: z.uuid(),
+    episodeIds: z.array(z.uuid()).min(1).max(12).refine(ids => new Set(ids).size === ids.length) }),
   z.strictObject({ kind: z.literal('preview-template-upgrade'), ...SeriesTemplateUpgrade.shape }),
   z.strictObject({ kind: z.literal('apply-template-upgrade'), ...SeriesTemplateUpgrade.shape, token: ManifestDigest }),
   z.strictObject({ kind: z.literal('copy-template-scene'), ...TemplateSceneSelection.shape, candidateName: ProjectNameSchema }),
@@ -202,6 +210,7 @@ export const SeriesPinnedMediaUnverifiedSchema = z.strictObject({
   count: z.number().int().positive(), paths: z.array(z.string().max(500)).max(16),
 });
 const EpisodeResult = z.strictObject({
+  projectUpgrade: EpisodeUpgradeResultSchema.optional(),
   name: z.string(), episodeId: z.uuid(), productionOrder: z.number().int(), storyStart: z.number().int(), storyEnd: z.number().int(),
   operationId: z.uuid(), templateVersionId: z.uuid().optional(), state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   productionPolicy: SeriesEpisodeProductionPolicySchema.optional(),

@@ -1,3 +1,5 @@
+import { visibleStageHits } from '../../src/renderer/features/canvas/visibleStagePick';
+import { buildEditorStageRenderModel } from '../../src/domain/selectors/stageRenderModel';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import {
@@ -894,5 +896,48 @@ it('returns occurrence-scoped static info when object query omits timeMs and dis
     expect(placeEdit?.reason).toContain('屏幕空间');
   } finally {
     editorProjectStore.clear();
+  }
+});
+
+
+it('checks local alpha in paint order using the shown mirrored parent pose and keeps the occluded object', () => {
+  const scene = buildOverlappingScene();
+  const shot = scene.project.shots[0]!;
+  const evaluated = evaluateShotAtTime(shot, scene.tTarget, scene.project);
+  const layers = buildEditorStageRenderModel(scene.project, shot, evaluated).layers
+    .filter(item => item.layer.id === scene.bagBackId || item.layer.id === scene.handId);
+  const view = { width: 1920, height: 1080 };
+  const world = evaluatedLayerWorldMatrix(layers[0]!.evaluated);
+  const point = projectPoint(world, { x: 24, y: 0 });
+  const sampled: number[] = [];
+  const hits = visibleStageHits(layers, point, view, (part, uv) => {
+    sampled.push(uv.x);
+    return part.ownerLayerId !== scene.handId;
+  });
+  expect(hits).toEqual([{ layerId: scene.bagBackId }]);
+  expect(sampled[0]).toBeLessThan(0.5);
+  expect(sampled[1]).toBeCloseTo(0.6);
+  expect(visibleStageHits(layers, point, view, () => true)).toEqual([
+    { layerId: scene.handId }, { layerId: scene.bagBackId },
+  ]);
+});
+
+it('defers composition crop, ordered and temporal visual passes to compatibility picking', () => {
+  const project = buildProject();
+  const item = buildEditorStageRenderModel(project, project.shots[0]!).layers[1]!;
+  const view = { width: 1920, height: 1080 };
+  const point = { x: item.render.x, y: item.render.y };
+  expect(visibleStageHits([item], point, view, () => true)).toEqual([{ layerId: item.layer.id }]);
+  for (const complex of [
+    { visual: { compositionCrop: { x: 100, y: 200, width: 40, height: 70 } } },
+    { visual: { explicitCompositionCrop: true } },
+    { visual: { adjustedEffects: [{}] } },
+    { visual: { history: [{}] } },
+    { evaluated: { effectStack: [{}] } },
+    { evaluated: { adjustments: [{}] } },
+  ]) {
+    const layer = { ...item, visual: { ...item.visual, ...complex.visual },
+      evaluated: { ...item.evaluated, ...complex.evaluated } } as typeof item;
+    expect(visibleStageHits([layer], point, view, () => true)).toBeNull();
   }
 });

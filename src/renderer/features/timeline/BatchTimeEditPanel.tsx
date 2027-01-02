@@ -29,7 +29,7 @@ import { selectionStore, timelineTimeSelectionKey, type TimelineTimeSelectionRef
 import { shotStore } from '../../stores/shotStore';
 import { dialogueSpeakerName } from '../dialogue/dialogueSpeaker';
 import { dialoguePerformanceLinkStore } from '../../stores/dialoguePerformanceLinkStore';
-import { useTimelineCurrentTime } from './timelineUiStore';
+import { useTimelineCommittedTime } from './timelineUiStore';
 import { applyMixedTimelineShift, planMixedTimelineShift, previewMiddleBeat, type MixedTimelineShiftPlan, type MiddleBeatSoundWindow } from './timelineMixedShift';
 import { selectRemappedDiscreteKeys } from './dopeSheetEditing';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
@@ -341,7 +341,7 @@ export function BatchTimeEditPanel({
     number | null
   >(null);
   const confirmedGapPlan = useRef<string | null>(null);
-  const playheadTimeMs = useTimelineCurrentTime();
+  const playheadTimeMs = useTimelineCommittedTime();
   const [gapAtMs, setGapAtMs] = useState(playheadTimeMs);
   const gapWasSuspended = useRef(suspended);
   useEffect(() => {

@@ -1,11 +1,32 @@
 import { setImmediate } from 'node:timers/promises';
 import { MOUTH_POSE_SAMPLE_RATE } from '../../shared/mouth-pose-analysis-api';
 import { probeWavBytes, type ParsedWavInfo } from './audio-inprocess-mixer';
+import {
+  DIALOGUE_ENERGY_FRAME_MS,
+  dialogueSilenceThreshold,
+  type DialogueEnergySample,
+  type DialogueEnergySliceOptions,
+} from './analyze-mouth-pose-pcm';
 
 export interface WavSilenceAnalysisResult {
   readonly leadingSilenceEndSeconds: number;
   readonly silenceStartsSeconds: number[];
   readonly silenceEndsSeconds: number[];
+}
+
+export interface WavDialogueAnalysisOptions extends DialogueEnergySliceOptions {
+  /** Optional playback duration cap (used when matching a nominal asset duration without explicit trim). */
+  readonly durationMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface WavDialogueAnalysisResult {
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly codecName: ParsedWavInfo['codecName'];
+  readonly sourceDurationSeconds: number;
+  readonly analyzedDurationMs: number;
+  readonly levels: DialogueEnergySample[];
 }
 
 const DEFAULT_NOISE_DB = -50;
@@ -177,23 +198,25 @@ export async function decodeWavMouthPosePcm(
         mono[i] = dv.getInt16((srcWinStart + i) * 2, true) / 32768;
       }
     } else {
+      const signs = computeChannelPolaritySigns(bytes, dv, info, srcWinStart, winLen);
       const invCh = 1 / channels;
       for (let i = 0; i < winLen; i++) {
         if (i && i % framesPerTurn === 0) await setImmediate(undefined, { signal });
         const base = (srcWinStart + i) * frameStride;
         let sum = 0;
-        for (let ch = 0; ch < channels; ch++) sum += dv.getInt16(base + ch * 2, true);
+        for (let ch = 0; ch < channels; ch++) sum += dv.getInt16(base + ch * 2, true) * signs[ch]!;
         mono[i] = (sum * invCh) / 32768;
       }
     }
   } else {
+    const signs = channels > 1 ? computeChannelPolaritySigns(bytes, dv, info, srcWinStart, winLen) : [1];
     const invCh = 1 / channels;
     for (let i = 0; i < winLen; i++) {
       if (i && i % framesPerTurn === 0) await setImmediate(undefined, { signal });
       const base = (srcWinStart + i) * frameStride;
       let sum = 0;
       for (let ch = 0; ch < channels; ch++) {
-        sum += readNormalizedSample(bytes, dv, codecName, dataOffset, base + ch * bytesPerSample);
+        sum += readNormalizedSample(bytes, dv, codecName, dataOffset, base + ch * bytesPerSample) * signs[ch]!;
       }
       mono[i] = sum * invCh;
     }
@@ -257,4 +280,219 @@ export async function decodeWavMouthPosePcm(
     }
   }
   return out;
+}
+
+/**
+ * Align multi-channel polarities against the highest-energy reference channel
+ * so anti-phase stereo (L = -R) never cancels to digital silence on mono downmix,
+ * while normal in-phase stereo remains bit-for-bit identical (+1 per channel).
+ */
+function computeChannelPolaritySigns(
+  bytes: Uint8Array,
+  dv: DataView,
+  info: ParsedWavInfo,
+  srcWinStart: number,
+  winLen: number,
+): Int8Array {
+  const { channels, codecName, dataOffset, bitsPerSample } = info;
+  const signs = new Int8Array(channels);
+  signs.fill(1);
+  if (channels <= 1 || winLen <= 0) return signs;
+
+  const bytesPerSample = bitsPerSample / 8;
+  const frameStride = channels * bytesPerSample;
+  // Stride across up to ~2048 evenly spaced frames to keep polarity check O(1) microseconds.
+  const step = Math.max(1, Math.floor(winLen / 2048));
+  const energy = new Float64Array(channels);
+  for (let i = 0; i < winLen; i += step) {
+    const base = (srcWinStart + i) * frameStride;
+    for (let ch = 0; ch < channels; ch++) {
+      const s = codecName === 'pcm_s16le'
+        ? dv.getInt16(base + ch * 2, true) / 32768
+        : readNormalizedSample(bytes, dv, codecName, dataOffset, base + ch * bytesPerSample);
+      energy[ch] = energy[ch]! + s * s;
+    }
+  }
+  let refCh = 0;
+  for (let ch = 1; ch < channels; ch++) {
+    if (energy[ch]! > energy[refCh]!) refCh = ch;
+  }
+  if (energy[refCh]! <= 0) return signs;
+
+  const dots = new Float64Array(channels);
+  for (let i = 0; i < winLen; i += step) {
+    const base = (srcWinStart + i) * frameStride;
+    const refVal = codecName === 'pcm_s16le'
+      ? dv.getInt16(base + refCh * 2, true) / 32768
+      : readNormalizedSample(bytes, dv, codecName, dataOffset, base + refCh * bytesPerSample);
+    for (let ch = 0; ch < channels; ch++) {
+      if (ch === refCh) continue;
+      const s = codecName === 'pcm_s16le'
+        ? dv.getInt16(base + ch * 2, true) / 32768
+        : readNormalizedSample(bytes, dv, codecName, dataOffset, base + ch * bytesPerSample);
+      dots[ch] = dots[ch]! + refVal * s;
+    }
+  }
+  for (let ch = 0; ch < channels; ch++) {
+    if (ch !== refCh && dots[ch]! < 0) signs[ch] = -1;
+  }
+  return signs;
+}
+
+/**
+ * In-process native-sample-rate 40 ms per-channel RMS energy/silence/duration analysis
+ * for supported PCM WAVs (22.05 / 44.1 / 48 kHz or any valid sample rate).
+ * Accumulates per-channel squared power (never sums L+R) so anti-phase stereo never cancels,
+ * computes exact window boundaries from audio position to eliminate cumulative drift,
+ * and divides each window by its actual sample count to preserve <40 ms clips and weak tails.
+ */
+export async function analyzeWavDialogueEnergy(
+  bytes: Uint8Array,
+  options: WavDialogueAnalysisOptions = {},
+): Promise<WavDialogueAnalysisResult> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  const info = probeWavBytes(bytes);
+  const { frameCount, channels, sampleRate, codecName, dataOffset, dataBytes } = info;
+  const rate = options.playbackRate ?? 1;
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw new Error('Invalid playbackRate for WAV dialogue energy analysis.');
+  }
+  const sourceOffsetMs = Math.max(0, options.sourceOffsetMs ?? 0);
+  const totalSourceMs = info.durationSeconds * 1000;
+  const availableSourceMs = Math.max(0, totalSourceMs - sourceOffsetMs);
+  const trimmedSourceMs = options.sourceDurationMs !== undefined
+    ? Math.min(availableSourceMs, Math.max(0, options.sourceDurationMs))
+    : availableSourceMs;
+  const capMs = options.durationMs !== undefined && Number.isFinite(options.durationMs) && options.durationMs > 0
+    ? options.durationMs : Infinity;
+  const effectiveSourceMs = Math.min(trimmedSourceMs, capMs * rate);
+  // Avoid rounding the cap up through a multiply/divide round trip at non-integer rates.
+  const analyzedDurationMs = Math.min(capMs, trimmedSourceMs / rate);
+  if (frameCount <= 0 || analyzedDurationMs <= 0) {
+    return {
+      sampleRate,
+      channels,
+      codecName,
+      sourceDurationSeconds: info.durationSeconds,
+      analyzedDurationMs: 0,
+      levels: [],
+    };
+  }
+
+  const sliceStartFrame = Math.min(frameCount, Math.max(0, Math.round((sourceOffsetMs * sampleRate) / 1000)));
+  let sliceEndFrame = Math.min(
+    frameCount,
+    Math.max(sliceStartFrame, Math.round(((sourceOffsetMs + effectiveSourceMs) * sampleRate) / 1000)),
+  );
+  if (sliceEndFrame === sliceStartFrame && sliceStartFrame < frameCount) {
+    sliceEndFrame = sliceStartFrame + 1;
+  }
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + dataOffset, dataBytes);
+  const bytesPerSample = info.bitsPerSample / 8;
+  const frameStride = channels * bytesPerSample;
+  const framesPerTurn = Math.max(1, Math.floor(SAMPLES_PER_TURN / channels));
+  const windowCount = Math.ceil(analyzedDurationMs / DIALOGUE_ENERGY_FRAME_MS);
+  const levels: DialogueEnergySample[] = new Array(windowCount);
+  let peak = 0;
+  let processedFrames = 0;
+  const inv32768Sq = 1 / (32768 * 32768);
+
+  for (let w = 0; w < windowCount; w++) {
+    const timeMs = w * DIALOGUE_ENERGY_FRAME_MS;
+    const srcStartMs = sourceOffsetMs + timeMs * rate;
+    const srcEndMs = Math.min(
+      sourceOffsetMs + effectiveSourceMs,
+      sourceOffsetMs + (timeMs + DIALOGUE_ENERGY_FRAME_MS) * rate,
+    );
+    const winStartFrame = Math.min(
+      sliceEndFrame,
+      Math.max(sliceStartFrame, Math.round((srcStartMs * sampleRate) / 1000)),
+    );
+    const winEndFrame = Math.min(
+      sliceEndFrame,
+      Math.max(winStartFrame, Math.round((srcEndMs * sampleRate) / 1000)),
+    );
+    const winFrames = winEndFrame - winStartFrame;
+    let rms = 0;
+    if (winFrames > 0) {
+      let powerSum = 0;
+      if (codecName === 'pcm_s16le' && channels === 1) {
+        for (let f = winStartFrame; f < winEndFrame; f++) {
+          if (processedFrames > 0 && processedFrames % framesPerTurn === 0) {
+            await setImmediate(undefined, { signal });
+          }
+          processedFrames++;
+          const s = dv.getInt16(f * 2, true);
+          powerSum += s * s;
+        }
+        rms = Math.sqrt((powerSum * inv32768Sq) / winFrames);
+      } else if (codecName === 'pcm_s16le' && channels === 2) {
+        for (let f = winStartFrame; f < winEndFrame; f++) {
+          if (processedFrames > 0 && processedFrames % framesPerTurn === 0) {
+            await setImmediate(undefined, { signal });
+          }
+          processedFrames++;
+          const base = f * 4;
+          const sL = dv.getInt16(base, true);
+          const sR = dv.getInt16(base + 2, true);
+          powerSum += sL * sL + sR * sR;
+        }
+        rms = Math.sqrt((powerSum * inv32768Sq) / (winFrames * 2));
+      } else if (codecName === 'pcm_s16le') {
+        for (let f = winStartFrame; f < winEndFrame; f++) {
+          if (processedFrames > 0 && processedFrames % framesPerTurn === 0) {
+            await setImmediate(undefined, { signal });
+          }
+          processedFrames++;
+          const base = f * frameStride;
+          for (let ch = 0; ch < channels; ch++) {
+            const s = dv.getInt16(base + ch * 2, true);
+            powerSum += s * s;
+          }
+        }
+        rms = Math.sqrt((powerSum * inv32768Sq) / (winFrames * channels));
+      } else {
+        for (let f = winStartFrame; f < winEndFrame; f++) {
+          if (processedFrames > 0 && processedFrames % framesPerTurn === 0) {
+            await setImmediate(undefined, { signal });
+          }
+          processedFrames++;
+          const base = f * frameStride;
+          for (let ch = 0; ch < channels; ch++) {
+            const s = readNormalizedSample(bytes, dv, codecName, dataOffset, base + ch * bytesPerSample);
+            powerSum += s * s;
+          }
+        }
+        rms = Math.sqrt(powerSum / (winFrames * channels));
+      }
+      if (!Number.isFinite(rms)) {
+        return {
+          sampleRate,
+          channels,
+          codecName,
+          sourceDurationSeconds: info.durationSeconds,
+          analyzedDurationMs,
+          levels: [],
+        };
+      }
+      if (rms > peak) peak = rms;
+    }
+    levels[w] = { timeMs, level: rms };
+  }
+
+  const silence = dialogueSilenceThreshold(peak);
+  for (let w = 0; w < windowCount; w++) {
+    const sample = levels[w]!;
+    sample.level = sample.level <= silence ? 0 : sample.level / peak;
+  }
+  return {
+    sampleRate,
+    channels,
+    codecName,
+    sourceDurationSeconds: info.durationSeconds,
+    analyzedDurationMs,
+    levels,
+  };
 }

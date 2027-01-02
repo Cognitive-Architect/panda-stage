@@ -12,7 +12,7 @@ import {
   layoutFlaStaticText,
   type FlaStaticTextMeasurer,
 } from '../../../shared/fla-static-text';
-import { createCanvasStaticTextMeasurer } from '../../fla-static-text-canvas';
+import { createCanvasStaticTextMeasurer } from '../../../shared/fla-static-text-canvas';
 import {
   resolveConfiguredAnimationFrameIndex,
   resolveFlaGraphicPreviewTimeline,

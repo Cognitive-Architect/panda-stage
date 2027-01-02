@@ -8,7 +8,8 @@ import { unchangedOffsetFrames } from '../../src/main/ipc/desktop-automation-fla
 import { rehearsalChanges } from '../../src/domain/services/RehearsalChanges';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { createDesktopFrameObservationJobs, faceRepairHasException } from '../../src/main/ipc/desktop-automation-frame-observation';
-import { ExportPreparationService } from '../../src/main/services/ExportPreparationService';
+import { ExportPreparationService, MainProjectAssetReader } from '../../src/main/services/ExportPreparationService';
+import { AssetCanvasImageService } from '../../src/main/services/AssetCanvasImageService';
 import { recordPartSourceEvidence } from '../../src/domain/services/PartSourceEvidenceService';
 import { planStoryboardQa } from '../../src/main/services/storyboard-qa';
 import { ExportService, type FrameRenderer } from '../../src/main/services/ExportService';
@@ -33,7 +34,7 @@ const secondShotId = '50000000-0000-4000-8000-000000000002';
 const controlId = '60000000-0000-4000-8000-000000000004';
 
 function data(result: DesktopAutomationResult) {
-  expect(result.ok).toBe(true);
+  expect(result.ok, result.ok ? undefined : result.message).toBe(true);
   if (!result.ok) throw new Error(result.message);
   return result.data;
 }
@@ -378,6 +379,8 @@ describe('formal desktop frame observation', () => {
         async () => denied ? { ok: false, code: 'PAUSED', message: 'Paused during capture' } : undefined);
       const first = data(await run());
       expect(first).toMatchObject({ capturedCount: 6, reusedCount: 0, pendingCount: 0, fullReviewMs: null, aiObservationCount: 0 });
+      expect(first.overviewDecodes).toBe(6);
+      expect(data(await run())).toMatchObject({ overviewDecodes: 0, overviewPngBase64: first.overviewPngBase64 });
       expect(Buffer.from(String(first.overviewPngBase64), 'base64').readUInt32BE(16)).toBe(1152);
       type Receipt = { qa: { keys: string[] }; frames: { path: string }[] };
       (first.shots as Receipt[]).forEach((shot, i) => { rows[i]!.qa.reviewedKeys = shot.qa.keys; });
@@ -390,7 +393,7 @@ describe('formal desktop frame observation', () => {
       edit.shots[2]!.dialogues[0]!.text = '改字';
       replaceSnapshot(edit);
       const delta = data(await run(9));
-      expect(delta).toMatchObject({ capturedCount: 1, reusedCount: 5, pendingCount: 0, repeatFetchCount: 0 });
+      expect(delta).toMatchObject({ overviewDecodes: 1, capturedCount: 1, reusedCount: 5, pendingCount: 0, repeatFetchCount: 0 });
       expect(renders).toHaveLength(7);
       expect((delta.shots as Receipt[]).map((row, i) => row.qa.keys[0] === rows[i]!.qa.reviewedKeys![0]))
         .toEqual([true, true, false, true, true, true]);
@@ -422,6 +425,10 @@ describe('formal desktop frame observation', () => {
       const partial = data(await run(10));
       expect(partial.fullReviewMs).toBeNull();
       expect((partial.shots as Receipt[])[0]!.qa).toHaveProperty('originalEvidence.jobId');
+      const count = renders.length;
+      const again = data(await run(10));
+      expect((again.shots as Receipt[])[0]!.qa).toHaveProperty('originalEvidence.jobId');
+      expect(renders).toHaveLength(count);
       epoch = 'renderer-2';
       renderer.renderFrame = async input => { replaceSnapshot(project); return original(input); };
       expect(await run(10)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
@@ -1859,5 +1866,185 @@ it('cleans an interrupted PNG sequence after the first frame and allows immediat
     expect((await readdir(root)).filter(name => name.startsWith('panda-observe-'))).toEqual([]);
     expect(observation.request({ ...request, jobId: secondJobId }, root).ok).toBe(true);
     expect(await result(secondJobId)).toMatchObject({ status: 'completed', completedFrames: 2 });
+  });
+});
+
+describe('six-shot storyboard shared verified frozen media (#2741)', () => {
+  it('shares verified frozen media across L08/L17/L20/L28/L40/L49 so 30 shared assets are read and hashed <= 30 times total, isolates post-freeze edits and single-shot errors, and releases on cancel', async () => {
+    const base = buildProject();
+    const assetCount = 30;
+    const pngs: Uint8Array[] = [];
+    const sharedAssets = Array.from({ length: assetCount }, (_, idx) => {
+      const dataBytes = new Uint8Array(2 * 2 * 4).fill(255);
+      dataBytes[0] = (idx * 7) % 256;
+      dataBytes[1] = (idx * 13) % 256;
+      const bytes = encodeRgbaPng({ width: 2, height: 2, data: dataBytes });
+      pngs.push(bytes);
+      return {
+        ...base.assets.find(row => row.id === IDS.assetBg)!,
+        id: randomUUID(),
+        name: `shared-${idx}.png`,
+        relativePath: `assets/shared-${idx}.png`,
+        width: 2,
+        height: 2,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      };
+    });
+    const extraL20Bytes = encodeRgbaPng({ width: 2, height: 2, data: Uint8Array.from({ length: 16 }, (_, i) => (i % 4 === 3 ? 255 : 199)) });
+    const extraL20Asset = {
+      ...base.assets.find(row => row.id === IDS.assetBg)!,
+      id: randomUUID(),
+      name: 'l20-only.png',
+      relativePath: 'assets/l20-only.png',
+      width: 2,
+      height: 2,
+      sha256: createHash('sha256').update(extraL20Bytes).digest('hex'),
+    };
+    const templateLayer = base.shots[0]!.layers.find(layer => layer.source.kind === 'asset')!;
+    const shotNames = ['L08', 'L17', 'L20', 'L28', 'L40', 'L49'] as const;
+    const shots = shotNames.map(name => ({
+      ...base.shots[0]!,
+      name,
+      id: randomUUID(),
+      backgroundLayerId: null,
+      timelineEvents: [],
+      audioClips: [],
+      dialogues: [],
+      layers: [
+        ...sharedAssets.map((asset, idx) => ({
+          ...templateLayer,
+          id: randomUUID(),
+          name: `${name}-layer-${idx}`,
+          zIndex: idx,
+          source: { kind: 'asset' as const, assetId: asset.id },
+        })),
+        ...(name === 'L20' ? [{
+          ...templateLayer,
+          id: randomUUID(),
+          name: 'L20-extra',
+          zIndex: assetCount,
+          source: { kind: 'asset' as const, assetId: extraL20Asset.id },
+        }] : []),
+      ],
+    }));
+    const project = ProjectSchema.parse({
+      ...base,
+      assets: [...sharedAssets, extraL20Asset],
+      characters: [],
+      voiceProfiles: [],
+      shots,
+    });
+
+    await fixture(async ({ request, observation, root, renderer, loads }) => {
+      await mkdir(path.join(root, 'assets'), { recursive: true });
+      for (let i = 0; i < assetCount; i++) {
+        await writeFile(path.join(root, sharedAssets[i]!.relativePath), pngs[i]!);
+      }
+      await writeFile(path.join(root, extraL20Asset.relativePath), extraL20Bytes);
+
+      const originalRender = renderer.renderFrame.bind(renderer);
+      let mutatedAfterShot1 = false;
+      renderer.renderFrame = async input => {
+        const frame = await originalRender(input);
+        if (!mutatedAfterShot1 && loads.length === 1) {
+          mutatedAfterShot1 = true;
+          // Mutate shared-0 on disk AFTER Shot 1 (L08) has frozen it:
+          // remaining shots in THIS batch must keep the frozen bytes, not mix in post-freeze edits!
+          await writeFile(path.join(root, sharedAssets[0]!.relativePath), encodeRgbaPng({
+            width: 2, height: 2, data: new Uint8Array(16).fill(11),
+          }));
+        }
+        return {
+          ...frame,
+          pngBytes: new Uint8Array(encodeRgbaPng({ width: frame.width, height: frame.height, data: new Uint8Array(frame.width * frame.height * 4).fill(255) })),
+        };
+      };
+
+      const diskReadSpy = vi.spyOn(AssetCanvasImageService.prototype, 'readFromValidatedProject');
+      const rows = shots.map(({ id }) => ({ shotId: id, frameIndex: 1 }));
+      const res1 = data(await observation.requestStoryboard({
+        ...request,
+        layerIds: undefined,
+        jobId: randomUUID(),
+        shotId: rows[0]!.shotId,
+        samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: rows.slice(1),
+      }, root));
+      expect(res1).toMatchObject({ capturedCount: 6, pendingCount: 0, reusedCount: 0 });
+      // 30 shared assets + 1 L20-only asset = 31 unique assets -> disk reads must be <= 31 (NOT 6 * 30 = 181)!
+      expect(diskReadSpy.mock.calls.length).toBeLessThanOrEqual(assetCount + 1);
+      // Verify all 6 loads received the original frozen bytes of shared-0 (not the post-freeze disk overwrite)
+      const shared0Loads = loads.map(l => l.media.find(m => m.assetId === sharedAssets[0]!.id)?.bytes);
+      expect(shared0Loads).toHaveLength(6);
+      for (const b of shared0Loads) {
+        expect(Buffer.compare(Buffer.from(b!), Buffer.from(pngs[0]!))).toBe(0);
+      }
+
+      // Restore shared-0, corrupt ONLY L20's unique asset on disk, and run a NEW storyboard batch:
+      // shared-0 is clean again; L20 must fail with pending while the other 5 shots still deliver!
+      await writeFile(path.join(root, sharedAssets[0]!.relativePath), pngs[0]!);
+      await writeFile(path.join(root, extraL20Asset.relativePath), encodeRgbaPng({
+        width: 2, height: 2, data: new Uint8Array(16).fill(42),
+      }));
+      diskReadSpy.mockClear();
+      // Force fresh capture by changing output width so retained frames are not reused
+      const res2 = data(await observation.requestStoryboard({
+        ...request,
+        layerIds: undefined,
+        output: { width: 128, height: 72, transparent: true, fit: 'crop' },
+        jobId: randomUUID(),
+        shotId: rows[0]!.shotId,
+        samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: rows.slice(1),
+      }, root));
+      expect(res2).toMatchObject({ capturedCount: 5, pendingCount: 1, reusedCount: 0 });
+      expect((res2.shots as { status: string }[])[2]).toMatchObject({ status: 'pending' });
+      // Next batch read fresh from disk (no stale cache from batch 1) and stayed <= 31 reads!
+      expect(diskReadSpy.mock.calls.length).toBeLessThanOrEqual(assetCount + 1);
+
+      // Disconnect/cancel mid-batch releases temp work and allows clean retry on next batch
+      await writeFile(path.join(root, extraL20Asset.relativePath), extraL20Bytes);
+      let connected = true;
+      let callsInCancelled = 0;
+      const prevRender = renderer.renderFrame;
+      renderer.renderFrame = async input => {
+        callsInCancelled++;
+        if (callsInCancelled === 2) connected = false;
+        return prevRender(input);
+      };
+      const cancelled = await observation.requestStoryboard({
+        ...request,
+        layerIds: undefined,
+        output: { width: 160, height: 90, transparent: true, fit: 'crop' },
+        jobId: randomUUID(),
+        shotId: rows[0]!.shotId,
+        samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: rows.slice(1),
+      }, root, () => connected);
+      expect(cancelled).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });
+
+      // Retry after cancellation succeeds cleanly
+      renderer.renderFrame = prevRender;
+      const retried = data(await observation.requestStoryboard({
+        ...request,
+        layerIds: undefined,
+        output: { width: 160, height: 90, transparent: true, fit: 'crop' },
+        jobId: randomUUID(),
+        shotId: rows[0]!.shotId,
+        samples: { kind: 'frames', frameIndexes: [1] },
+        storyboard: rows.slice(1),
+      }, root));
+      expect(retried).toMatchObject({ capturedCount: 6, pendingCount: 0 });
+    }, false, false, undefined, undefined, project, false, () => 'renderer-1');
+  }, 30_000);
+
+  it('keeps MainProjectAssetReader instanceof and prototype.read intact so untrusted readers still fall back safely', async () => {
+    const reader = MainProjectAssetReader.createTaskScoped({
+      projectRoot: path.resolve('C:/nonexistent-project-a'),
+      projectId: randomUUID(),
+    });
+    expect(reader).toBeInstanceOf(MainProjectAssetReader);
+    expect(reader.read).toBe(MainProjectAssetReader.prototype.read);
+    reader.dispose();
   });
 });

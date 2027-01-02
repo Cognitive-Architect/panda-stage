@@ -1,3 +1,4 @@
+import { compositeEditorialCanvases } from './editorial-transition-canvas';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { prepareShotCamera } from '../domain/shot-camera';
 import { resolveExportFrameAuthoringTime } from '../domain/timeline/frame-grid';
@@ -27,7 +28,7 @@ import {
   buildStageRenderModel,
   type StageAssetUrlMap,
 } from '../shared/stage/render-model';
-import { canDirectPaintModel } from '../renderer/stage/direct-painter/canDirectPaint';
+import { canDirectPaintModel, resolveDirectMasks } from '../renderer/stage/direct-painter/canDirectPaint';
 import { DirectStagePainter } from '../renderer/stage/direct-painter/DirectStagePainter';
 import { evaluateFormalExportFrame } from './evaluateExportShotAtTime';
 
@@ -54,7 +55,7 @@ export interface DirectFormalPaintResult {
  * unsupported feature (coverage masks, effect stacks, transitions, FLA graphics).
  */
 export class DirectFormalSession {
-  private readonly painter = new DirectStagePainter();
+  private readonly painter = new DirectStagePainter(true);
   private canvas: HTMLCanvasElement | null = null;
   private request: ExportLoadFormalRequest | null = null;
   private assetUrls: StageAssetUrlMap = {};
@@ -135,13 +136,78 @@ export class DirectFormalSession {
     const evalStart = performance.now();
     const project = request.project;
     const position = mapProjectTime(project, frame.timeMs);
-    const shot = position.shot;
-    if (!shot || position.transition) return null;
+    if (!position.shot) return null;
+    const current = this.prepareSide(request, frame, position.shot,
+      frame.shotLocalTimeMs ?? position.shotLocalTimeMs, position.occurrenceId, false);
+    if (!current) return null;
+    const { model, options } = current;
+    const { directOutput, captionArea, defaultAnchorY } = options;
+    const transition = position.transition;
+    // Composition (especially a wipe) belongs in author space. Keep cropped,
+    // letterboxed or resampled transitions on the existing composition path.
+    if (transition && directOutput && (directOutput.scale !== 1 || directOutput.fill ||
+        directOutput.x || directOutput.y || directOutput.width !== model.width ||
+        directOutput.height !== model.height)) return null;
+    const prior = transition && this.prepareSide(request, frame, transition.outgoingShot,
+      transition.outgoingTimeMs, transition.outgoingOccurrenceId, true);
+    if (transition && !prior) return null;
+    const overlay = transition && sequenceSubtitleCaptions(project, frame.timeMs, 'overlay');
+    const evaluationMs = performance.now() - evalStart;
 
+    await this.mediaReady;
+    if (request !== this.request) return null;
+    // Verify every needed image bitmap is present in the resident pool.
+    for (const layer of prior ? [...model.layers, ...prior.model.layers] : model.layers) {
+      if (!layer.render.visible) continue;
+      if (layer.visual?.flaGraphic) {
+        if (!layer.visual.flaGraphic.resourceAssetIds.every((id) => this.painter.hasAsset(id))) {
+          return null;
+        }
+        continue;
+      }
+      for (const part of layer.parts) {
+        if (part.render.visible && !this.painter.hasPartAssets(part)) {
+          return null;
+        }
+      }
+    }
+    await this.ensureFontsReady(options.captions, captionArea);
+    if (prior) await this.ensureFontsReady(prior.options.captions, captionArea);
+    if (overlay?.length) await this.ensureFontsReady(overlay, captionArea);
+    if (request !== this.request) return null;
+
+    const outWidth = directOutput?.width ?? model.width;
+    const outHeight = directOutput?.height ?? model.height;
+    if (!this.canvas) {
+      this.canvas = document.createElement('canvas');
+    }
+    if (this.canvas.width !== outWidth || this.canvas.height !== outHeight) {
+      this.canvas.width = outWidth;
+      this.canvas.height = outHeight;
+    }
+
+    const drawStart = performance.now();
+    this.painter.paintFrame(this.canvas, model, options);
+    let canvas = this.canvas;
+    if (transition && prior) {
+      const outgoing = document.createElement('canvas');
+      this.painter.paintFrame(outgoing, prior.model, prior.options);
+      const subtitle = overlay?.length ? document.createElement('canvas') : undefined;
+      if (subtitle) this.painter.paintFrame(subtitle, { ...model, layers: [] }, {
+        captions: overlay, captionArea, defaultAnchorY,
+      });
+      canvas = compositeEditorialCanvases(outgoing, canvas, transition, subtitle);
+    }
+    const primaryDrawMs = performance.now() - drawStart;
+    return { canvas, evaluationMs, primaryDrawMs };
+  }
+
+  private prepareSide(request: ExportLoadFormalRequest, frame: ExportRenderFrameRequest, shot: Shot,
+    sampleTimeMs: number, occurrenceId: string | undefined, outgoing: boolean) {
+    const project = request.project;
     const shotInfo = this.getShotCache(shot);
-    if (shotInfo.hasMaskTargets) return null;
+    if (shotInfo.hasMaskTargets && request.outputLayerId) return null;
 
-    const sampleTimeMs = frame.shotLocalTimeMs ?? position.shotLocalTimeMs;
     const { evaluatedShot } = evaluateFormalExportFrame(
       project,
       shot,
@@ -149,8 +215,8 @@ export class DirectFormalSession {
       shotInfo.cues,
       request.dialogueSilence,
       request.outputLayerId,
-      frame.compositionSampleTimeMs,
-      position.occurrenceId,
+      outgoing ? undefined : frame.compositionSampleTimeMs,
+      occurrenceId,
     );
     const cameraTimeMs = shotInfo.authoringClock
       ? resolveExportFrameAuthoringTime(evaluatedShot.timeMs, shot.durationMs)
@@ -185,8 +251,8 @@ export class DirectFormalSession {
     );
 
     const directOutput = request.renderSettings && computeDirectViewport(model.width, model.height, request.renderSettings);
+    if (shotInfo.hasMaskTargets) resolveDirectMasks(model, camera, project.assets);
     const check = canDirectPaintModel(model, {
-      hasTransition: Boolean(position.transition),
       hasCoverageMasks: shotInfo.hasMaskTargets,
       hasOcclusionSplits,
       hasExplicitBackground: Boolean(directOutput?.fill),
@@ -194,7 +260,7 @@ export class DirectFormalSession {
     if (!check.supported) return null;
 
     // Resolve captions (editorial sequence vs shot dialogue).
-    const editorial = sequenceSubtitleCaptions(project, frame.timeMs);
+    const editorial = sequenceSubtitleCaptions(project, frame.timeMs, outgoing ? 'outgoing' : 'incoming');
     const activeSequence = project.activeEditorialSequenceId
       ? project.editorialSequences?.find((s) => s.id === project.activeEditorialSequenceId)
       : undefined;
@@ -206,7 +272,7 @@ export class DirectFormalSession {
 
     let captions: ActiveSubtitleCaption[] | undefined;
     if (editorial !== undefined) {
-      // Non-transition captions are laid out in author space, including portrait crops.
+      // Per-side captions are laid out in author space, including portrait crops.
       captions = [...editorial];
     } else {
       captions = resolveActiveSubtitleCaptions(
@@ -218,51 +284,8 @@ export class DirectFormalSession {
       );
     }
 
-    const evaluationMs = performance.now() - evalStart;
-
-    await this.mediaReady;
-    if (request !== this.request) return null;
-    // Verify every needed image bitmap is present in the resident pool.
-    for (const layer of model.layers) {
-      if (!layer.render.visible) continue;
-      if (layer.visual?.flaGraphic) {
-        if (!layer.visual.flaGraphic.resourceAssetIds.every((id) => this.painter.hasAsset(id))) {
-          return null;
-        }
-        continue;
-      }
-      for (const part of layer.parts) {
-        if (part.render.visible && !this.painter.hasPartAssets(part)) {
-          return null;
-        }
-      }
-    }
-    await this.ensureFontsReady(captions, captionArea);
-    if (request !== this.request) return null;
-
-    const outWidth = directOutput?.width ?? model.width;
-    const outHeight = directOutput?.height ?? model.height;
-    if (!this.canvas) {
-      this.canvas = document.createElement('canvas');
-    }
-    if (this.canvas.width !== outWidth || this.canvas.height !== outHeight) {
-      this.canvas.width = outWidth;
-      this.canvas.height = outHeight;
-    }
-
-    const drawStart = performance.now();
-    this.painter.paintFrame(this.canvas, model, {
-      camera,
-      solidClear: Boolean(request.solidClear),
-      occlusionSplit,
-      directOutput,
-      captions,
-      captionArea,
-      defaultAnchorY,
-    });
-    const primaryDrawMs = performance.now() - drawStart;
-
-    return { canvas: this.canvas, evaluationMs, primaryDrawMs };
+    return { model, options: { camera, solidClear: Boolean(request.solidClear), occlusionSplit,
+      directOutput, captions, captionArea, defaultAnchorY } };
   }
 
   reset(): void {

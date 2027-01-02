@@ -102,6 +102,8 @@ export interface StageRenderLayer extends EvaluatedLayer {
 }
 
 export interface StageRenderModel {
+  /** Resolved in camera space for this exact frame; mask layers themselves are not painted. */
+  coverageClips?: import('../../domain/selectors/coverageMaskGeometry').CoverageMaskClipMap['clips'];
   width: number;
   height: number;
   shotId: string;
@@ -341,12 +343,44 @@ const bitmapSceneParts = new WeakMap<LayerVisualPart, {
   readonly parts: StageRenderPart[];
 }>();
 
+function canReusePrecomputedVisual(
+  visual: LayerVisualParts,
+  assetUrls: StageAssetUrlMap,
+  failedImageAssetIds?: ReadonlySet<string>,
+): boolean {
+  if (failedImageAssetIds && failedImageAssetIds.size > 0) {
+    for (const { assetId } of visual.resources.required) {
+      if (failedImageAssetIds.has(assetId)) return false;
+    }
+    if (visual.activeFace && failedImageAssetIds.has(visual.activeFace.assetId)) return false;
+    if (visual.activeFace?.mouthResourceAssetIds?.some((id) => failedImageAssetIds.has(id))) return false;
+  }
+  for (const { assetId } of visual.resources.required) {
+    if (!assetUrls[assetId]) return false;
+  }
+  for (const part of visual.parts) {
+    if (
+      part.assetId &&
+      !part.flaGraphic &&
+      !parseFlaVideoFrameAssetKey(part.assetId) &&
+      !assetUrls[part.assetId]
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function buildFormalStageRenderModel(
   project: FormalProject,
   evaluatedShot: EvaluatedShot,
   assetUrls: StageAssetUrlMap,
   failedImageAssetIds?: ReadonlySet<string>,
-  options?: { collectCandidates?: boolean; camera?: CameraView },
+  options?: {
+    collectCandidates?: boolean;
+    camera?: CameraView;
+    precomputedVisuals?: ReadonlyMap<string, LayerVisualParts>;
+  },
 ): StageRenderModel {
   const shot = evaluatedShot[evaluatedTakeSource] ?? findShotById(project.shots, evaluatedShot.shotId);
   if (!shot) {
@@ -360,14 +394,18 @@ function buildFormalStageRenderModel(
     .filter((layer) => !layer.control && resolveLayerCameraTransform(layer, options?.camera, project.width, project.height) !== null)
     .sort(compareCameraDrawingLayers);
   const layers = drawingLayers.map((layer) => {
-    const visual = resolveLayerVisualParts(
-      project,
-      shot,
-      layer,
-      evaluatedShot.timeMs,
-      (assetId) => !assetUrls[assetId] || (failedImageAssetIds?.has(assetId) ?? false),
-      options,
-    );
+    const precomputed = options?.precomputedVisuals?.get(layer.id);
+    const visual =
+      precomputed && canReusePrecomputedVisual(precomputed, assetUrls, failedImageAssetIds)
+        ? precomputed
+        : resolveLayerVisualParts(
+            project,
+            shot,
+            layer,
+            evaluatedShot.timeMs,
+            (assetId) => !assetUrls[assetId] || (failedImageAssetIds?.has(assetId) ?? false),
+            options,
+          );
     const primaryPart = visual.parts[0];
     if (!primaryPart && visual.kind === 'composition') return null;
     if (!primaryPart) {
@@ -520,7 +558,11 @@ export function buildStageRenderModel(
   evaluatedShot: EvaluatedShot,
   assetUrls: StageAssetUrlMap,
   failedImageAssetIds?: ReadonlySet<string>,
-  options?: { collectCandidates?: boolean; camera?: CameraView },
+  options?: {
+    collectCandidates?: boolean;
+    camera?: CameraView;
+    precomputedVisuals?: ReadonlyMap<string, LayerVisualParts>;
+  },
 ): StageRenderModel {
   if (!project.shots.some((shot) => shot.id === evaluatedShot.shotId)) {
     throw new StageAssetError(

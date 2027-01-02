@@ -22,6 +22,8 @@ export type EditorProjectSaveResult =
       value: Extract<ProjectOperationResponse, { ok: true }>['value'];
       savedRevision: number;
       acknowledgement: SaveAcknowledgement;
+      fileVersion?: string;
+      nextUpdateToken?: string;
     }
   | {
       ok: false;
@@ -61,8 +63,8 @@ export async function saveCurrentProject(
   api: ProjectSaveApi,
   store: EditorProjectStore,
   acknowledged?: AutosaveAcknowledgedBaseline | null,
+  snapshot = store.getSnapshot(),
 ): Promise<EditorProjectSaveResult> {
-  const snapshot = store.getSnapshot();
   if (!snapshot) throw new Error('No project is open.');
   if (!snapshot.dirty) throw new Error('The current project is clean.');
   const savedRevision = snapshot.revision;
@@ -90,20 +92,30 @@ export async function saveCurrentProject(
       savedRevision,
     };
   }
+  let fileVersion: string | undefined;
+  let nextUpdateToken: string | undefined;
+  let value: Extract<ProjectOperationResponse, { ok: true }>['value'];
   if ('receipt' in response) {
-    const { proof } = response;
+    const { proof, receipt } = response;
     if (acknowledged?.snapshot !== snapshot || proof.projectRoot !== snapshot.projectRoot ||
         proof.openInstanceId !== instanceId || proof.revision !== savedRevision ||
         proof.projectId !== snapshot.project.id || proof.updateToken !== acknowledged.token) {
       throw new Error('保存回执与请求的工程版本不符。');
     }
+    const { fileVersion: receiptVersion, ...documentMeta } = receipt;
+    fileVersion = receiptVersion;
+    nextUpdateToken = proof.nextUpdateToken;
+    value = { ...documentMeta, project: snapshot.project };
+  } else {
+    value = response.value;
   }
-  const value = 'receipt' in response ? { ...response.receipt, project: snapshot.project } : response.value;
   return {
     ok: true,
     value,
     savedRevision,
     acknowledgement: store.getProjectInstanceId() === instanceId
       ? store.markSaved(value.project, savedRevision) : 'stale',
+    ...(fileVersion ? { fileVersion } : {}),
+    ...(nextUpdateToken ? { nextUpdateToken } : {}),
   };
 }

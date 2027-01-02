@@ -1,3 +1,4 @@
+import { isGeometricParticleAppearance } from '../../../domain/models/particleEmitter';
 import {
   compareCameraDrawingLayers,
   resolveLayerCameraTransform,
@@ -18,6 +19,7 @@ import type {
   StageRenderModel,
   StageRenderPart,
 } from '../../../shared/stage/render-model';
+import { buildStageHistoryGroups } from '../../../shared/stage/render-model';
 import { canDirectPaintModel } from '../../stage/direct-painter/canDirectPaint';
 import type { DirectPaintFrameOptions } from '../../stage/direct-painter/DirectStagePainter';
 import { canvasImageForSource, canvasImageResourceKey } from './canvasImageResources';
@@ -185,19 +187,6 @@ export function buildEditorDirectStagePlan(
     ) {
       continue;
     }
-    if (visual.history && visual.history.length > 0) {
-      return { supported: false, reason: 'history-groups' };
-    }
-    if (evaluated.effectStack && evaluated.effectStack.length > 0) {
-      return { supported: false, reason: 'effect-stack' };
-    }
-    if (visual.adjustedEffects && visual.adjustedEffects.length > 0) {
-      return { supported: false, reason: 'adjusted-effects' };
-    }
-    if (evaluated.adjustments && evaluated.adjustments.length > 0) {
-      return { supported: false, reason: 'adjustments' };
-    }
-
     const layerSourceKeys = input.visualSourceKeysByLayer?.get(layer.id);
     if (visual.flaGraphic) {
       if (evaluated.pinWarp) {
@@ -212,10 +201,7 @@ export function buildEditorDirectStagePlan(
     for (const part of visual.parts) {
       if (part.visible === false) continue;
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
-      if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
-      if (part.compositionClips && part.compositionClips.length > 0) {
-        return { supported: false, reason: 'composition-clips' };
-      }
+      if (part.particleBatch?.textureIds?.length) return { supported: false, reason: 'particle-sequence' };
 
       if (part.flaGraphic) {
         if (evaluated.pinWarp || part.bitmapSkin) {
@@ -232,7 +218,7 @@ export function buildEditorDirectStagePlan(
       const geometryOnly = graphic?.structureFrame && (!part.assetId ||
         (graphic.frameAssetId === part.assetId && !graphic.resourceAssetIds.includes(part.assetId)));
       if (!part.assetId || geometryOnly) {
-        if (!part.flaGraphic && !geometryOnly) return { supported: false, reason: 'missing-asset-id' };
+        if (!part.flaGraphic && !geometryOnly && !isGeometricParticleAppearance(part.particleBatch?.appearance)) return { supported: false, reason: 'missing-asset-id' };
         const characterPartId =
           'characterPartId' in part.source ? part.source.characterPartId : undefined;
         const syntheticAsset: RenderModelAsset = {
@@ -251,6 +237,7 @@ export function buildEditorDirectStagePlan(
           drawOrder: part.drawOrder,
           asset: syntheticAsset,
           sourceUrl: '',
+          particleBatch: part.particleBatch, compositionClips: part.compositionClips,
           flaGraphic: part.flaGraphic,
           render: buildLocalPartRender(part, true),
         });
@@ -289,6 +276,7 @@ export function buildEditorDirectStagePlan(
         drawOrder: part.drawOrder,
         asset: partAsset,
         sourceUrl: sha256 ?? borrowedAssetKey,
+        particleBatch: part.particleBatch, compositionClips: part.compositionClips,
         ...(part.flaGraphic ? { flaGraphic: part.flaGraphic } : {}),
         ...(part.bitmapSkin ? { bitmapSkin: part.bitmapSkin } : {}),
         render: isBackgroundPart ? render : buildLocalPartRender(part, true),
@@ -306,7 +294,21 @@ export function buildEditorDirectStagePlan(
       height: visual.flaGraphic?.canvas.height ?? render.height,
     };
     const primarySourceUrl = parts[0]?.sourceUrl ?? layer.id;
+    // Pin historical samples to this layer's already-decoded version, not
+    // whichever image happens to be under the raw asset ID in another layer.
+    const historyGroups = visual.history?.length
+      ? buildStageHistoryGroups(input.project, visual).map(group => ({
+          ...group,
+          parts: group.parts.map(part => {
+            const source = layerSourceKeys?.get(part.asset.id);
+            const key = source ? canvasImageResourceKey(part.asset.id, source) : part.asset.id;
+            const current = parts.find(row => row.asset.id === key);
+            return current ? { ...part, asset: current.asset, sourceUrl: current.sourceUrl } : part;
+          }),
+        }))
+      : undefined;
     renderLayers.push({
+      historyGroups,
       ...evaluated,
       ...(layer.visualEffects ? { visualEffects: layer.visualEffects } : {}),
       asset: primaryAsset,
@@ -326,7 +328,7 @@ export function buildEditorDirectStagePlan(
   };
   const check = canDirectPaintModel(model, {
     hasCoverageMasks: false,
-    hasOcclusionSplits: false,
+    hasOcclusionSplits: input.hasOcclusionSplits,
     hasExplicitBackground: false,
   });
   if (!check.supported) {

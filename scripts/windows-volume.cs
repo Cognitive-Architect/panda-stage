@@ -102,6 +102,30 @@ public static class PandaVolume {
     }
   }
 
+  [DllImport("kernel32.dll")]
+  private static extern bool DeviceIoControl(SafeFileHandle file, uint code, IntPtr input, uint inputSize,
+    [Out] byte[] buffer, uint size, out uint returned, IntPtr overlapped);
+
+  // A metadata tuple alone is insufficient after an in-place overwrite.
+  // Use a local fixed NTFS file with a nonzero per-file change journal record.
+  private static string ImageVersion(string file) {
+    if (Read(Path.GetDirectoryName(file)) != "Fixed|NTFS") return "";
+    const uint genericRead = 0x80000000, shareRead = 1, openExisting = 3, openReparsePoint = 0x00200000;
+    using (var handle = CreateFile(file, genericRead, shareRead, IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero)) {
+      FileInfoByHandle info;
+      if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info) || info.links != 1 ||
+          (info.attributes & 0x441410) != 0 || info.volume == 0 || (info.indexHigh | info.indexLow) == 0) return "";
+      // FSCTL_READ_FILE_USN_DATA, USN_RECORD_V2 only. Fail closed on unknown layouts.
+      var record = new byte[4096];
+      uint count;
+      if (!DeviceIoControl(handle, 0x000900eb, IntPtr.Zero, 0, record, (uint)record.Length, out count, IntPtr.Zero) ||
+          count < 60 || BitConverter.ToUInt16(record, 4) != 2 || BitConverter.ToInt64(record, 24) <= 0) return "";
+      return Number(0, info.volume) + ":" + Number(info.indexHigh, info.indexLow) + ":" +
+        Number(info.sizeHigh, info.sizeLow) + ":" + Number((uint)info.created.dwHighDateTime, (uint)info.created.dwLowDateTime) +
+        ":" + BitConverter.ToInt64(record, 24).ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+  }
+
   public static string ReadFonts() {
     var asm = Assembly.Load("System.Drawing, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a");
     var ifcType = asm.GetType("System.Drawing.Text.InstalledFontCollection", true);
@@ -179,6 +203,9 @@ public static class PandaVolume {
         } else if (line.StartsWith("ATTR ", StringComparison.Ordinal)) {
           string file = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(5)));
           Console.Out.WriteLine("OK " + ToB64(ReadAttributes(file)));
+        } else if (line.StartsWith("IMGVER ", StringComparison.Ordinal)) {
+          string file = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(7)));
+          Console.Out.WriteLine("OK " + ToB64(ImageVersion(file)));
         } else if (line == "FONT_REG") {
           Console.Out.WriteLine("OK " + ToB64(ReadSubtitleRegistry()));
         } else if (line == "FONTS") {

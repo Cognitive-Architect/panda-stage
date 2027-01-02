@@ -484,7 +484,10 @@ describe('FlaCharacterImportFlow real multi-pose interaction (#1983 / #2032)', (
 
       // Stale response guard: start 抬手 (deferred), switch to 侧身 (resolves immediately), then resolve stale 抬手.
       holdNextForTarget = entries[2]!.target.renderTargetId;
+      const previous = document.querySelector<HTMLImageElement>('[data-testid="fla-character-import-reassembled"]')!.src;
       await act(async () => btnFor('抬手').click());
+      expect(document.querySelector<HTMLImageElement>('img[alt="上一个姿势（正在加载新姿势）"]')?.src).toBe(previous);
+      expect(document.body.querySelector('[data-testid="fla-character-import-parts-panel"]')).toBeNull();
       await act(async () => btnFor('侧身').click());
       await vi.waitFor(() => {
         expect(btnFor('侧身').getAttribute('aria-pressed')).toBe('true');

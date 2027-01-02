@@ -897,7 +897,7 @@ const cameraEditStepFor = <T extends z.ZodType>(targetId: T) => z.strictObject({
       .omit({ timeMs: true, dialogueAnchorId: true }).partial() }),
     z.strictObject({ kind: z.literal('key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('key.remove'), timeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('coverage.inspect'), legacyMode: z.enum(['static', 'speaker-focus']).optional() }),
+    z.strictObject({ kind: z.literal('coverage.inspect'), output: ExportOutputConfigurationSchema.optional(), legacyMode: z.enum(['static', 'speaker-focus']).optional() }),
     z.strictObject({ kind: z.literal('preset.plan'), motion: CameraMotionPresetSchema }),
     z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema.extend({
       startTargetLayerId: targetId.optional(), targetLayerId: targetId.optional(),
@@ -1624,9 +1624,15 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     inspectionSessionId: z.uuid(), soundId: FlaSoundImportRequestSchema.shape.soundId }),
   z.strictObject({ name: z.literal('episode.retake'), ...Scene, expectedRevision: TimeMsSchema,
     mode: z.enum(['plan', 'apply']),
+    inspectBatch: z.boolean().optional(),
+    auditionDialogueId: z.uuid().optional(),
+    comparisonEventId: z.uuid().optional(),
+    selectedDialogueIds: z.array(z.uuid()).min(1).max(50).optional(),
+    confirmManualMouthCollisions: z.array(z.strictObject({ dialogueId: z.uuid(), eventId: z.uuid() })).max(500).optional(),
     lines: z.array(z.strictObject({
       shotId: z.uuid(), dialogueId: z.uuid(), expectedText: z.string(), expectedAssetId: z.uuid(),
       text: z.string().trim().min(1).max(8000), assetId: z.uuid(), allowExtend: z.boolean().optional(),
+      pausePolicy: z.enum(['borrow', 'tighten']).optional(),
       target: z.discriminatedUnion('kind', [
         z.strictObject({ kind: z.literal('occurrence'), sequenceId: z.uuid(), occurrenceId: z.uuid(), takeId: z.uuid().nullable() }),
         z.strictObject({ kind: z.literal('shared') }),
@@ -1780,7 +1786,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   cameraEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('project.create'), ...LifecycleGuard, parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
-  z.strictObject({ name: z.literal('project.open'), ...LifecycleGuard, projectRoot: ProjectPathSchema }),
+  z.strictObject({ name: z.literal('project.open'), ...LifecycleGuard, projectRoot: ProjectPathSchema, background: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('project.close'), ...LifecycleGuard }),
   z.strictObject({ name: z.literal('project.save'), sessionId: LifecycleGuard.sessionId, expected: LifecycleGuard.expected }),
   ShotCreateSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),
@@ -2086,7 +2092,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     ]) }),
   layerTemporalEditStep.extend(GuardedScene),
   layerKeyframeStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
-  DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
+  DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend({ ...CompatEditScene, correctionOf: z.uuid().optional() }),
   z.strictObject({ name: z.literal('recipe.ensemble.exchange.capture'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: NameSchema, input: EnsembleExchangeCaptureSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.plan'), ...EnsembleExtractSelection }),
@@ -2255,7 +2261,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
 const ExportRequestShape = { ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(), outputPath: ProjectPathSchema,
   cameraMode: ExportPreparationCameraModeSchema.optional() };
 const DesktopSaveAsCommandSchema = z.strictObject({ name: z.literal('project.save-as'), ...Scene, expectedRevision: TimeMsSchema, jobId: z.uuid(),
-  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), sourceOperationId: z.uuid().optional(),
+  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, sealPackage: z.literal(true).optional(), splitManifest: z.literal(true).optional(), recoveryCopy: z.literal(true).optional(), sourceOperationId: z.uuid().optional(),
   // Absent preserves the ordinary/legacy full copy. An explicit empty set excludes all local notes.
   handoffNoteIds: z.array(z.uuid()).max(4096).refine(ids => new Set(ids).size === ids.length).optional() });
 const JobIdentity = { jobId: z.uuid(), jobType: z.enum(['export', 'queue', 'observation']).optional() };
@@ -2493,15 +2499,15 @@ export const DesktopProductionFeedbackDraftSchema = z.strictObject({
 
 // Shared local portable-copy actions; the GUI below narrows the same native contract.
 const PortableReceiveSchema = z.strictObject({ kind: z.literal('receive'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
-  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, allowMissing: z.literal(true).optional() });
+  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, allowMissing: z.boolean().optional() });
 export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetOffset: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('read'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
       byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() }),
-    z.strictObject({ kind: z.literal('read-asset'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetId: z.uuid(),
+    z.strictObject({ kind: z.literal('read-asset'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetId: z.union([z.uuid(), z.hash('sha256')]),
       byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() }),
     z.strictObject({ kind: z.literal('restore-dependency'), projectRoot: ProjectPathSchema, projectId: z.uuid(), sha256: z.hash('sha256'),
-      assetId: z.uuid(), assetFile: ProjectPathSchema }),
+      assetId: z.union([z.uuid(), z.hash('sha256')]), assetFile: ProjectPathSchema }),
     z.strictObject({ kind: z.literal('claim-unit'), projectRoot: ProjectPathSchema, projectId: z.uuid(), sha256: z.hash('sha256'),
       sourceOperationId: z.uuid(), sourceUnitId: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u), authorize: z.literal('claim-unstarted-unit') }),
     PortableReceiveSchema,
@@ -2682,6 +2688,8 @@ export const DesktopFlaSequenceManifestSchema = FlaLibrarySequenceManifestSchema
 export type DesktopFlaSequenceManifest = z.infer<typeof DesktopFlaSequenceManifestSchema>;
 
 export const DesktopAutomationRendererRequestSchema = z.object({
+  workbenchTurn: z.literal(true).optional(),
+  correctionTarget: z.uuid().optional(),
   requestId: z.uuid(),
   sessionId: z.uuid(),
   appVersion: z.string(),

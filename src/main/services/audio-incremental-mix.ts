@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
+import path from 'node:path';
 import type { ExportAudioMixPlan } from '../../shared/audio-mix-types';
 import {
   decodeWavToStereoFloat32,
@@ -7,6 +8,13 @@ import {
   probeWavBytes,
   type MixedStereoPcm,
 } from './audio-inprocess-mixer';
+import {
+  dialogueAnalysisCacheKey,
+  dialogueEnergy,
+  type DialogueEnergySample,
+  type DialogueEnergySliceOptions,
+} from './analyze-mouth-pose-pcm';
+import { analyzeWavDialogueEnergy } from './wav-audio-analysis';
 
 type ExportAudioMixPlanClip = ExportAudioMixPlan['clips'][number];
 
@@ -67,11 +75,26 @@ export interface IncrementalAudioMixCacheOptions {
   readonly windowMs?: number;
   readonly maxClipCacheBytes?: number;
   readonly maxWindowCacheBytes?: number;
+  readonly allowInProcessWav?: boolean;
   readonly decodeNonWavToStereo48k?: NonWavAudioDecoder;
   readonly persistentClips?: PersistentAudioClipStore;
 }
 
+export interface DialogueVoiceAnalysisOptions extends DialogueEnergySliceOptions {
+  readonly durationMs?: number;
+}
+
+export interface DialogueVoiceAnalysis {
+  readonly sampleRate: number;
+  readonly durationMs: number;
+  readonly levels: DialogueEnergySample[];
+  readonly source: 'wav-native' | 'decoded-48k' | 'cache';
+  /** Present only when a 48 kHz stereo clip was decoded on the compatible path. */
+  readonly clip?: DecodedStereoClip;
+}
+
 export interface MixPlanIncrementallyOptions {
+  readonly localWindows?: boolean;
   readonly isPreview?: boolean;
   /** Optional content-hash map keyed by `clip.sourcePath` (e.g., frozen SHA-256). */
   readonly contentKeys?: ReadonlyMap<string, string>;
@@ -139,6 +162,7 @@ function windowClipDescriptor(
     clampedEndMs - windowStartMs,
     clip.sourceOffsetMs,
     effectiveSourceEndMs,
+    ...(rate !== 1 ? [clip.sourceEndMs ?? (clip.endMs - clip.startMs) * rate + clip.sourceOffsetMs] : []),
     clip.volume,
     clipGainEnvelopeToWindow(clip.gainEnvelope, clip.startMs, windowStartMs, clampedEndMs),
     rate,
@@ -243,6 +267,27 @@ export function analyzeAudioMixImpact(
   };
 }
 
+// A connected group must keep all overlaps in the original authoring order.
+// A gap needs no samples: the destination is already silent. Keep fixed windows
+// on very dense mixes to bound the number of clip-list scans.
+function planMixRanges(plan: ExportAudioMixPlan, duration: number, width: number, local: boolean) {
+  const ranges: { startMs: number; endMs: number }[] = [];
+  if (local) {
+    for (const { startMs, endMs } of [...plan.clips].sort((a, b) => a.startMs - b.startMs)) {
+      const last = ranges.at(-1);
+      if (last && startMs < last.endMs) last.endMs = Math.max(last.endMs, endMs);
+      else ranges.push({ startMs, endMs });
+      if (ranges.length > 256) {
+        ranges.length = 0;
+        break;
+      }
+    }
+  }
+  if (!ranges.length) ranges.push({ startMs: 0, endMs: duration });
+  return ranges.flatMap(({ startMs, endMs }) => Array.from({ length: Math.ceil((endMs - startMs) / width) },
+    (_, i) => ({ startMs: startMs + i * width, endMs: Math.min(endMs, startMs + (i + 1) * width) })));
+}
+
 export class ByteBoundedLru<V> {
   private readonly map = new Map<string, { value: V; bytes: number }>();
   private totalBytes = 0;
@@ -293,10 +338,15 @@ export class ByteBoundedLru<V> {
  * Mixing per window guarantees sample-exact continuity across continuous BGM, fades, and trailing SFX
  * while recomputing only windows touched by an edit (e.g., 1-2 windows for 3-line replacement).
  */
+const NON_WAV_AUDIO_EXTS = new Set(['.mp3', '.m4a', '.aac', '.ogg', '.opus', '.flac']);
+const MAX_DIALOGUE_ANALYSIS_CACHE_ENTRIES = 512;
+
 export class IncrementalAudioMixCache {
   private readonly windowMs: number;
   private readonly clipCache: ByteBoundedLru<DecodedStereoClip>;
   private readonly windowCache: ByteBoundedLru<Float32Array>;
+  private readonly analysisCache = new Map<string, Omit<DialogueVoiceAnalysis, 'source' | 'clip'>>();
+  private readonly allowInProcessWav: boolean;
   private readonly decodeNonWav?: NonWavAudioDecoder;
   private persistentClips?: PersistentAudioClipStore;
 
@@ -304,6 +354,7 @@ export class IncrementalAudioMixCache {
     this.windowMs = Math.max(1_000, Math.round(options.windowMs ?? DEFAULT_WINDOW_MS));
     this.clipCache = new ByteBoundedLru(options.maxClipCacheBytes ?? DEFAULT_MAX_CLIP_CACHE_BYTES);
     this.windowCache = new ByteBoundedLru(options.maxWindowCacheBytes ?? DEFAULT_MAX_WINDOW_CACHE_BYTES);
+    this.allowInProcessWav = options.allowInProcessWav ?? true;
     this.decodeNonWav = options.decodeNonWavToStereo48k;
     this.persistentClips = options.persistentClips;
   }
@@ -315,6 +366,107 @@ export class IncrementalAudioMixCache {
   clear(): void {
     this.clipCache.clear();
     this.windowCache.clear();
+    this.analysisCache.clear();
+  }
+
+  private setAnalysisCache(key: string, entry: Omit<DialogueVoiceAnalysis, 'source' | 'clip'>): void {
+    this.analysisCache.delete(key);
+    this.analysisCache.set(key, entry);
+    while (this.analysisCache.size > MAX_DIALOGUE_ANALYSIS_CACHE_ENTRIES) {
+      const oldest = this.analysisCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.analysisCache.delete(oldest);
+    }
+  }
+
+  getCachedDialogueAnalysis(key: string): Omit<DialogueVoiceAnalysis, 'source' | 'clip'> | undefined {
+    const cached = this.analysisCache.get(key);
+    if (!cached) return undefined;
+    this.analysisCache.delete(key);
+    this.analysisCache.set(key, cached);
+    return {
+      ...cached,
+      levels: cached.levels.map((item) => ({ ...item })),
+    };
+  }
+
+  async getCachedNormalVoiceClip(sha256: string): Promise<DecodedStereoClip | null> {
+    const key = normalClipKey(sha256, false);
+    const ram = this.clipCache.get(key);
+    if (ram) return ram;
+    const persisted = await this.persistentClips?.get(key).catch(() => null);
+    if (persisted) {
+      this.clipCache.set(key, persisted, persisted.stereo.byteLength);
+      return persisted;
+    }
+    return null;
+  }
+
+  async storeDialogueAnalysis(
+    key: string,
+    entry: Omit<DialogueVoiceAnalysis, 'source' | 'clip'>,
+    normalClip?: { readonly sha256: string; readonly clip: DecodedStereoClip },
+  ): Promise<void> {
+    this.setAnalysisCache(key, {
+      ...entry,
+      levels: entry.levels.map((item) => ({ ...item })),
+    });
+    if (normalClip) {
+      const clipKey = normalClipKey(normalClip.sha256, false);
+      this.clipCache.set(clipKey, normalClip.clip, normalClip.clip.stereo.byteLength);
+      await this.persistentClips?.set(clipKey, normalClip.clip).catch(() => undefined);
+    }
+  }
+
+  async tryAnalyzeNativeWav(
+    source: string,
+    sha256: string,
+    assertCurrent: () => void,
+    options: DialogueVoiceAnalysisOptions = {},
+    signal?: AbortSignal,
+  ): Promise<DialogueVoiceAnalysis | null> {
+    if (!this.allowInProcessWav || NON_WAV_AUDIO_EXTS.has(path.extname(source).toLowerCase())) {
+      return null;
+    }
+    signal?.throwIfAborted();
+    let raw: Buffer | null = null;
+    try {
+      const input = await lstat(source);
+      if (input.isFile() && input.size <= DEFAULT_MAX_CLIP_CACHE_BYTES) {
+        raw = await readFile(source, { signal });
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+    assertCurrent();
+    if (!raw) return null;
+    let analyzed: Awaited<ReturnType<typeof analyzeWavDialogueEnergy>> | null = null;
+    try {
+      analyzed = await analyzeWavDialogueEnergy(raw, { ...options, signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+    assertCurrent();
+    if (!analyzed || analyzed.levels.length === 0) return null;
+    const key = dialogueAnalysisCacheKey({
+      sha256,
+      sourceOffsetMs: options.sourceOffsetMs,
+      sourceDurationMs: options.sourceDurationMs,
+      durationMs: options.durationMs,
+      playbackRate: options.playbackRate,
+      preservePitch: options.preservePitch,
+    });
+    const entry = {
+      sampleRate: analyzed.sampleRate,
+      durationMs: analyzed.analyzedDurationMs,
+      levels: analyzed.levels,
+    };
+    this.setAnalysisCache(key, entry);
+    return {
+      ...entry,
+      levels: entry.levels.map((item) => ({ ...item })),
+      source: 'wav-native',
+    };
   }
 
   get bytesUsed(): number {
@@ -327,7 +479,8 @@ export class IncrementalAudioMixCache {
     signal?: AbortSignal,
   ): Promise<DecodedStereoClip | null> {
     signal?.throwIfAborted();
-    if (opts.playbackRate === 1) {
+    const hasTrim = (opts.sourceOffsetMs ?? 0) > 0 || opts.sourceDurationMs !== undefined || Boolean(opts.reverse);
+    if (this.allowInProcessWav && opts.playbackRate === 1 && !hasTrim) {
       try {
         const input = await lstat(sourcePath);
         if (!input.isFile() || input.size > DEFAULT_MAX_CLIP_CACHE_BYTES) return null;
@@ -345,6 +498,112 @@ export class IncrementalAudioMixCache {
 
     if (!this.decodeNonWav) return null;
     return this.decodeNonWav(sourcePath, opts, signal);
+  }
+
+  /**
+   * Analyze dialogue energy/silence/duration directly at native sample rate for supported PCM WAVs
+   * without spawning FFmpeg or polluting the 48 kHz formal mix cache.
+   * Non-WAV or unsupported WAV encodings fall back to the compatible 48 kHz decode path.
+   * Cached analysis is shared strictly by (content sha256, trim offset/duration, playback rate, pitch).
+   */
+  async analyzeDialogueVoice(
+    source: string,
+    sha256: string,
+    assertCurrent: () => void,
+    options: DialogueVoiceAnalysisOptions = {},
+    signal?: AbortSignal,
+  ): Promise<DialogueVoiceAnalysis | null> {
+    signal?.throwIfAborted();
+    const key = dialogueAnalysisCacheKey({
+      sha256,
+      sourceOffsetMs: options.sourceOffsetMs,
+      sourceDurationMs: options.sourceDurationMs,
+      durationMs: options.durationMs,
+      playbackRate: options.playbackRate,
+      preservePitch: options.preservePitch,
+    });
+    const cached = this.analysisCache.get(key);
+    assertCurrent();
+    if (cached) {
+      this.analysisCache.delete(key);
+      this.analysisCache.set(key, cached);
+      return {
+        ...cached,
+        levels: cached.levels.map((item) => ({ ...item })),
+        source: 'cache',
+      };
+    }
+
+    if (this.allowInProcessWav && !NON_WAV_AUDIO_EXTS.has(path.extname(source).toLowerCase())) {
+      let raw: Buffer | null = null;
+      try {
+        const input = await lstat(source);
+        if (input.isFile() && input.size <= DEFAULT_MAX_CLIP_CACHE_BYTES) {
+          raw = await readFile(source, { signal });
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+      }
+      assertCurrent();
+      if (raw) {
+        let analyzed: Awaited<ReturnType<typeof analyzeWavDialogueEnergy>> | null = null;
+        try {
+          analyzed = await analyzeWavDialogueEnergy(raw, { ...options, signal });
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          // Unsupported WAV encoding or non-WAV payload — fall back to compatible path.
+        }
+        assertCurrent();
+        if (analyzed && analyzed.levels.length > 0) {
+          const entry = {
+            sampleRate: analyzed.sampleRate,
+            durationMs: analyzed.analyzedDurationMs,
+            levels: analyzed.levels,
+          };
+          this.setAnalysisCache(key, entry);
+          return {
+            ...entry,
+            levels: entry.levels.map((item) => ({ ...item })),
+            source: 'wav-native',
+          };
+        }
+      }
+    }
+
+    const rate = options.playbackRate ?? 1;
+    const hasTrim = (options.sourceOffsetMs ?? 0) > 0 || options.sourceDurationMs !== undefined;
+    const clip = rate === 1 && !hasTrim && !options.preservePitch
+      ? await this.prepareVoice(source, sha256, assertCurrent, signal)
+      : await this.decodeClip(
+          source,
+          {
+            playbackRate: rate,
+            preservePitch: Boolean(options.preservePitch),
+            sourceOffsetMs: options.sourceOffsetMs,
+            sourceDurationMs: options.sourceDurationMs,
+          },
+          signal,
+        );
+    assertCurrent();
+    if (!clip) return null;
+    const clipDurationMs = (clip.frameCount / clip.sampleRate) * 1000;
+    const targetDurationMs = options.durationMs !== undefined && options.durationMs > 0
+      ? Math.min(clipDurationMs, options.durationMs)
+      : clipDurationMs;
+    const levels = dialogueEnergy(clip, targetDurationMs);
+    if (levels.length === 0) return null;
+    const entry = {
+      sampleRate: clip.sampleRate,
+      durationMs: targetDurationMs,
+      levels,
+    };
+    this.setAnalysisCache(key, entry);
+    return {
+      ...entry,
+      levels: entry.levels.map((item) => ({ ...item })),
+      source: 'decoded-48k',
+      clip,
+    };
   }
 
   /** Prime the normal-speed production mix entry after rechecking
@@ -396,14 +655,14 @@ export class IncrementalAudioMixCache {
       };
     }
 
-    const totalWindows = Math.ceil(mixDurationMs / this.windowMs);
+    const ranges = planMixRanges(plan, mixDurationMs, this.windowMs, !!options.localWindows);
+    const totalWindows = ranges.length;
     const windowKeys: string[] = [];
     const missedWindows: number[] = [];
     let reusedWindows = 0;
 
     for (let w = 0; w < totalWindows; w++) {
-      const startMs = w * this.windowMs;
-      const endMs = Math.min(mixDurationMs, startMs + this.windowMs);
+      const { startMs, endMs } = ranges[w]!;
       const startFrame = Math.round(startMs * (TARGET_SAMPLE_RATE / 1000));
       const endFrame = Math.min(totalFrames, Math.round(endMs * (TARGET_SAMPLE_RATE / 1000)));
       const expectedSamples = (endFrame - startFrame) * 2;
@@ -456,8 +715,7 @@ export class IncrementalAudioMixCache {
       };
 
       for (const w of missedWindows) {
-        const startMs = w * this.windowMs;
-        const endMs = Math.min(mixDurationMs, startMs + this.windowMs);
+        const { startMs, endMs } = ranges[w]!;
         for (const clip of plan.clips) {
           if (clip.endMs <= startMs || clip.startMs >= endMs) continue;
           const { key, decodeOptions } = clipDecodeSpecFor(clip);
@@ -557,8 +815,7 @@ export class IncrementalAudioMixCache {
 
       for (const w of missedWindows) {
         signal?.throwIfAborted();
-        const winStartMs = w * this.windowMs;
-        const winEndMs = Math.min(mixDurationMs, winStartMs + this.windowMs);
+        const { startMs: winStartMs, endMs: winEndMs } = ranges[w]!;
         const winStartFrame = Math.round(winStartMs * (TARGET_SAMPLE_RATE / 1000));
         const winEndFrame = Math.min(totalFrames, Math.round(winEndMs * (TARGET_SAMPLE_RATE / 1000)));
         const winFrames = winEndFrame - winStartFrame;

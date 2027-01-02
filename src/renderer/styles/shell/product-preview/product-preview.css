@@ -250,3 +250,8 @@
   color: var(--ui-color-text-secondary);
 }
 
+
+/* Exact positioning cannot present the last decoded pose as the selected frame. */
+.product-preview-overlay[data-preview-playing='false'] .stage-renderer[data-stage-display-ready='false'] {
+  visibility: hidden;
+}

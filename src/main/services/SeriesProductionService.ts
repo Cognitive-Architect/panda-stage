@@ -38,7 +38,7 @@ import { selectedSourceVersion } from './selected-source-version';
 import type { Asset } from '../../domain/models/asset';
 import { PROJECT_ROOT_EXTENSION } from '../../shared/project-api';
 import { SeriesBatchContinueSchema, SeriesBatchSubmissionSchema, SeriesEpisodeProductionInputSchema, SeriesScriptInputSchema, SeriesCutGapSchema, SeriesProductionPlanSchema, SeriesProductionBriefSchema, SeriesProductionPresetSchema, SeriesPinnedMediaUnverifiedSchema, PortableEpisodeCheckPacketSchema,
-  SceneComparisonSchema, TemplateSceneTargetSchema, type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
+  EpisodeUpgradeResultSchema, SceneComparisonSchema, TemplateSceneTargetSchema, type SeriesBatchAction, type SeriesBatchReceipt, type SeriesCutReview, type SeriesEpisodeTakeover } from '../../shared/series-production-api';
 import { AssetImportSaveUncertain, AssetImportService, type AssetImportRevisionSnapshot, type AssetImportServiceOptions } from './AssetImportService';
 import { GenesisScriptService } from './GenesisScriptService';
 import { PROJECT_FILE_NAME } from './ProjectFileSystemService';
@@ -64,6 +64,7 @@ const Work = z.strictObject({ operationId: z.uuid(), fingerprint: z.string(), in
   changedRecordings: z.array(z.uuid()).optional() });
 const TemplatePin = z.strictObject({ templateRoot: z.string(), templateVersionId: z.uuid(), templateSignature: z.string(), templateVersion: z.number().int().positive().optional() });
 const Receipt = z.strictObject({
+  projectUpgrade: EpisodeUpgradeResultSchema.optional(),
   ...SeriesEpisodeProductionInputSchema.shape, templatePin: TemplatePin.optional(),
   state: z.enum(['pending', 'running', 'uncertain', 'partial', 'completed', 'failed']),
   attempt: Work,
@@ -123,7 +124,8 @@ const publicReceipt = (journal: Journal) => {
     ...(journal.sceneComparisons?.length ? { sceneComparisons: journal.sceneComparisons.map(proof => SceneComparisonSchema.strip().parse(proof)) } : {}),
     ...(journal.sceneImports?.length ? { pendingTemplateSceneImports: journal.sceneImports.map(({ operationId, episodeId, destination, kind }) => ({ operationId, episodeId, destination, kind })) } : {}),
     ...(quota ? { quota: displaySeriesQuota(quota) } : {}), episodes: episodeOrder(journal).map(row => ({
-      ...episodeReceiptIdentity(row), templateVersionId: templatePin(journal, row).templateVersionId, operationId: row.attempt.operationId, state: row.state,
+      ...episodeReceiptIdentity(row), ...(row.projectUpgrade && { projectUpgrade: row.projectUpgrade }),
+      templateVersionId: templatePin(journal, row).templateVersionId, operationId: row.attempt.operationId, state: row.state,
       ...(row.pinnedMediaUnverified ? { pinnedMediaUnverified: row.pinnedMediaUnverified } : {}),
       projectUpdatedAt: row.projectUpdatedAt, sourceId: row.sourceId, resultingShotIds: row.resultingShotIds,
       notices: row.uncertainty ? [...row.notices ?? [], row.uncertainty] : row.notices,
@@ -553,6 +555,8 @@ type OriginalDelivery = Pick<SeriesDeliveryService, 'inspectOriginalForEpisode'>
 
 /** Runs the existing two-phase Genesis planner on each independent native Project. The active editor is never switched. */
 export class SeriesProductionService {
+  hasActiveWorkers() { return this.workers.size > 0; }
+
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly workers = new Map<string, Promise<void>>();
   // Only the current worker owns a batch journal while an episode is running.
@@ -653,6 +657,8 @@ export class SeriesProductionService {
       // never starts/retries work by itself.
       return this.lockBatch(action.batchId, async () => this.setUrgentEpisode(await this.require(action.batchId), action.episodeId));
     }
+    if (action.kind === 'upgrade-projects') return this.lockBatch(action.batchId, async () =>
+      this.upgradeProjects(await this.require(action.batchId), action.episodeIds));
     if (action.kind === 'preview-template-upgrade')
       return this.previewTemplateUpgrade(await this.require(action.batchId), action);
     if (action.kind === 'check-template-scene-import') return this.lockBatch(action.batchId, async () => {
@@ -1207,6 +1213,8 @@ export class SeriesProductionService {
     const root = row.projectRoot;
     if (this.editorOwns(root)) throw new Error('请先保存并关闭原分集。');
     const base = await this.projects.openReadOnly(root);
+    if (action.kind === 'adopt-template-scene' && base.upgradeSourceVersion)
+      throw new Error('请先升级所选旧分集，再在新版中采用场景。');
     if (base.project.id !== row.projectId || digest(base.project) !== action.expectedSavedDigest ||
         base.project.seriesTemplate?.spec.versionId !== templatePin(journal, row).templateVersionId ||
         base.project.seriesTemplate.episode?.episodeId !== action.episodeId ||
@@ -1228,7 +1236,7 @@ export class SeriesProductionService {
     if (row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot))
       throw new Error('原分集目录已变化。');
     const file = path.join(root, PROJECT_FILE_NAME), originalBytes = readFileSync(file);
-    if (digest((await this.projects.openReadOnly(root)).project) !== action.expectedSavedDigest) throw new Error('原保存版本已变化。');
+    if (digest((await this.projects.openReadOnly(root, originalBytes)).project) !== action.expectedSavedDigest) throw new Error('原保存版本已变化。');
     const project = base.project;
     if (action.kind === 'adopt-template-scene' && target.resourceKind) {
       const proof = journal.sceneComparisons?.find(p => p.candidateProjectId === action.candidateProjectId &&
@@ -1286,7 +1294,7 @@ export class SeriesProductionService {
     const templateRoot = await productionRoot(action.templateRoot);
     const templateFile = path.join(templateRoot, PROJECT_FILE_NAME);
     const templateBytes = readFileSync(templateFile);
-    const template = await this.projects.readSeriesTemplate(action.templateRoot);
+    const template = await this.projects.readSeriesTemplate(templateRoot, templateBytes);
     if (digest(template) !== action.expectedTargetSignature)
       throw new Error('新版模板内容已变化，请重新预览。');
     const kind = target.resourceKind === 'actor' ? 'character' : target.resourceKind === 'voice' ? 'audio' : 'image';
@@ -1327,7 +1335,7 @@ export class SeriesProductionService {
     if ((await verifyPinnedEpisodeAssets(root, localAssets)).length ||
         (await verifyPinnedEpisodeAssets(templateRoot, approved)).length)
       throw new Error('选定素材无法核对。');
-    const local = new ProjectService({ coordinator: this.coordinator });
+    const local = this.projects.seriesWriter(this.coordinator);
     const assertSource = () => {
       if (this.editorOwns(root) || canonicalPathKeySync(root) !== portablePathKey(canonicalRoot) || !readFileSync(file).equals(originalBytes))
         throw new Error('原分集在复制期间变化，未确认候选。');
@@ -1513,6 +1521,71 @@ export class SeriesProductionService {
     if (next.planning) next.planning.commonSlots = [];
     await this.write(next);
     Object.assign(journal, next);
+    return publicReceipt(journal);
+  }
+
+  /** Retain the original production owner. Upgrade is an explicit, separate decision per episode. */
+  private async upgradeProjects(journal: Journal, episodeIds: string[]): Promise<SeriesBatchReceipt> {
+    const selected = new Set(episodeIds);
+    const rows = journal.episodes.filter(row => selected.has(row.episode.episodeId));
+    if (!selected.size || rows.length !== selected.size || new Set(rows.map(row => row.episode.episodeId)).size !== rows.length)
+      throw new Error('只可选择当前批次的分集。');
+    for (const row of rows) {
+      const root = row.projectRoot;
+      const prior = row.projectUpgrade;
+      try {
+        if (!root || !row.projectId || !row.savedManifest || !row.canonicalRootSignature ||
+            !['completed', 'partial'].includes(row.state) || journal.sceneImports?.some(intent => intent.episodeId === row.episode.episodeId))
+          throw new Error('请先核对本集正式保存结果。');
+        const canonical = await productionRoot(root);
+        const check = () => {
+          if (canonicalPathKeySync(root) !== canonical || digest(canonical) !== row.canonicalRootSignature)
+            throw new Error('分集原稿位置已变化，请核对。');
+          if (this.editorOwns(root) || this.editorOwns(canonical)) throw new Error('请先保存并关闭此分集。');
+        };
+        check();
+        const source = await this.projects.openReadOnly(root, undefined, true);
+        const template = source.project.seriesTemplate;
+        if (source.project.id !== row.projectId || template?.kind !== 'episode' ||
+            template.episode?.episodeId !== row.episode.episodeId || template.episode.operationId !== row.episode.operationId ||
+            template.spec.versionId !== templatePin(journal, row).templateVersionId ||
+            row.savedManifest !== digest(source.project) || !source.upgradeSourceVersion ||
+            prior?.sourceVersion && source.upgradeSourceVersion !== prior.sourceVersion)
+          throw new Error('原稿版本或身份已变化，或已是新格式，请重新核对。');
+        // A killed writer may leave a reserved directory but no published manifest.
+        // Never reclaim unknown files. Use a deterministic sibling; after success
+        // keep using its exact receipt even if the interrupted directory disappears.
+        const actualSource = await realpath(root);
+        check();
+        const base = path.basename(actualSource, path.extname(actualSource)) + '-新版';
+        let projectName = base;
+        for (let attempt = 1; ; attempt++) {
+          const candidate = path.join(path.dirname(actualSource), projectName + PROJECT_ROOT_EXTENSION);
+          if (prior?.destination) {
+            if (portablePathKey(candidate) === portablePathKey(prior.destination)) break;
+          } else {
+            const probe = (file: string) => lstat(file).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT') throw error;
+            });
+            const directory = await probe(candidate);
+            if (!directory?.isDirectory() || directory.isSymbolicLink() ||
+                await probe(path.join(candidate, 'project.json'))) break;
+          }
+          if (attempt >= 32) throw new Error('请核对已占用的分集升级目录。');
+          projectName = base + '-' + (attempt + 1);
+        }
+        const result = await this.projects.upgradeProject({ projectRoot: root, project: source.project, projectName,
+          upgradeSourceVersion: source.upgradeSourceVersion }, check);
+        check();
+        row.projectUpgrade = { state: result.reused ? 'reused' : 'published', destination: result.document.projectRoot,
+          sourceVersion: source.upgradeSourceVersion };
+      } catch (error) {
+        row.projectUpgrade = { state: 'blocked', message: message(error),
+          destination: prior?.destination, sourceVersion: prior?.sourceVersion };
+      }
+      // Persist each result independently. Lost acknowledgements reconcile through the exact upgrade witness.
+      await this.write(journal);
+    }
     return publicReceipt(journal);
   }
 
@@ -1850,7 +1923,9 @@ export class SeriesProductionService {
       });
       if (existing) {
         if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error('目标不是安全的分集工程目录。');
-        project = (await this.projects.openReadOnly(root)).project;
+        const opened = await this.projects.openReadOnly(root);
+        if (opened.upgradeSourceVersion) throw new Error('请先升级所选旧分集，不能从后台覆盖原稿。');
+        project = opened.project;
         // Another batch can reuse this episode operation ID. Before the first
         // receipt, only our exact pre-publication snapshot proves ownership.
         const owned = row.projectId ? project.id === row.projectId : row.priorSignature === digest(project);
@@ -1916,6 +1991,7 @@ export class SeriesProductionService {
         await this.write(journal);
         return;
       }
+      row.projectUpgrade = undefined;
       row.projectRoot = root;
       row.projectId = project.id;
       row.projectUpdatedAt = project.updatedAt;
@@ -1936,9 +2012,9 @@ export class SeriesProductionService {
       let active: AssetImportRevisionSnapshot = { project, revision: 0, openInstanceId: 1 };
       const snapshot = (candidate: string) => candidate === root && !this.editorOwns(root) &&
         (active.revision > 0 || readFileSync(projectFile).equals(originalBytes)) ? active : null;
-      const local = new ProjectService({ coordinator: this.coordinator, onProjectSaved: (_root, saved, revision) => {
+      const local = this.projects.seriesWriter(this.coordinator, (_root, saved, revision) => {
         formal = saved; active = { ...active, project: saved, revision: revision ?? active.revision + 1 };
-      } });
+      });
       const importer = new AssetImportService({ projectService: local, getCurrentProjectSnapshot: snapshot });
       const changedAtSave: string[] = [];
       const scripts = new GenesisScriptService({ projects: local, importer, getSnapshot: snapshot, getSavedProject: () => formal,

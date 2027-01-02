@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useState } from 'react';
 import type { DirectorReceipt } from '../../shared/desktop-automation-director-api';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
-import { timelineUiStore, useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { scenePreviewStore, useScenePreview } from '../stores/scenePreviewStore';
 import { Button, DecorativeIcon, IconButton } from '../ui';
@@ -23,7 +23,7 @@ interface Props {
 export function SavedPerformanceComparison({ instanceId, shotId, revision, reviewId, receipt, pending, action, onConfirm }: Props) {
   const [showOld, setShowOld] = useState(true);
   const active = useScenePreview();
-  const playhead = useTimelineCurrentTime();
+  const playhead = useTimelineCommittedTime();
   const take = useMemo(() => {
     const current = editorProjectStore.getSnapshot();
     if (!receipt?.savedPerformance || receipt.id !== reviewId || receipt.shotIds[0] !== shotId ||

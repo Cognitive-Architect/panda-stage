@@ -21,7 +21,7 @@ import {
 } from '../../stores/depthPreviewStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 import './inspector-layer-details.css';
 
 const SLIDER_RESOLUTION = 1_000;
@@ -54,7 +54,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
   snapshot: EditorProjectSnapshot;
 }): React.JSX.Element {
   const docked = useContext(InspectorNumericFields);
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const depthPreview = useDepthPreview();
   const [error, setError] = useState('');
   const sessionRef = useRef<DepthPreviewHandle | null>(null);
@@ -104,22 +104,30 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
     };
   }, [layer.id, shot.id, snapshot.revision, currentTimeMs]);
 
-  const isContextCurrent = (): boolean =>
-    editorProjectStore.getSnapshot() === snapshot &&
-    shotStore.getCurrentShotId() === shot.id &&
-    timelineUiStore.getSnapshot().currentTimeMs === currentTimeMs;
+  const isContextCurrent = (): boolean => {
+    const liveUi = timelineUiStore.getSnapshot();
+    return (
+      editorProjectStore.getSnapshot() === snapshot &&
+      shotStore.getCurrentShotId() === shot.id &&
+      (liveUi.currentTimeMs === currentTimeMs || liveUi.playbackActive)
+    );
+  };
 
   const commitDepth = (depth: number | undefined, label = '设置图层深度'): void => {
     if (!isContextCurrent()) return;
+    const liveTimeMs = timelineUiStore.getCurrentTime();
     const next = applyScopedLayerDepthEdit(
       snapshot.project,
       shot.id,
       layer.id,
-      currentTimeMs,
+      liveTimeMs,
       depth,
     );
     if (next !== snapshot.project) {
       editorProjectStore.updateProject(next, label);
+      if (timelineUiStore.getSnapshot().playbackActive) {
+        timelineUiStore.commitVisibleTime();
+      }
     }
     setError('');
   };

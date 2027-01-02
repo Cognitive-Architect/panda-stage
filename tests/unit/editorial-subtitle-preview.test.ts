@@ -8,7 +8,7 @@ import { ProductPreviewOverlay } from '../../src/renderer/shell/ProductPreviewOv
 import type { AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
 import { buildProject, IDS } from './domain/testProject';
 
-it.each([950, 1050])('retains only the sequence subtitle at %i ms with a missing mouth and while holding that picture', async initialTimeMs => {
+it.each([950, 1050])('retains only the sequence subtitle at %i ms with a missing mouth and clears it on a seek to a missing shot', async initialTimeMs => {
   const base = new ShotService().create(buildProject(), { name: '前镜', durationMs: 1000 });
   const [listener, speaker] = base.shots;
   const sequenceId = crypto.randomUUID();
@@ -57,6 +57,6 @@ it.each([950, 1050])('retains only the sequence subtitle at %i ms with a missing
   expect(mount.querySelector('[data-testid="product-preview-mouth-degraded-warning"]')).toBeTruthy();
   expect(subtitles()).toEqual(['作品字幕']);
   await act(async () => mount.querySelector<HTMLButtonElement>('button[aria-label="首帧"]')!.click());
-  expect(mount.querySelector('[data-preview-visual-state]')?.getAttribute('data-preview-visual-state')).toBe('holding');
-  expect(subtitles()).toEqual(['作品字幕']);
+  expect(mount.querySelector('[data-preview-visual-state]')?.getAttribute('data-preview-visual-state')).toBe('loading');
+  expect(subtitles()).toEqual([]);
 });

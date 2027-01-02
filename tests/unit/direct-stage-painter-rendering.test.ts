@@ -287,7 +287,7 @@ it.each([[640, 640, 641], [640, 641, 640], [640, 640.0004, 641]])(
     });
     if (!retry) expect(result).not.toHaveProperty('discardedPass');
     const final = submitted.slice(-3);
-    expect(final.map(frame => frame.timestamp)).toEqual([0, 41_667, 83_333]);
+    expect(final.map(frame => frame.timestamp)).toEqual(retry ? [83_333, 125_000, 166_667] : [0, 41_667, 83_333]);
     expect(final[0]!.mark === final[1]!.mark).toBe(first === second);
     expect(final[0]!.mark === final[2]!.mark).toBe(first === third);
     expect(final[1]!.mark === final[2]!.mark).toBe(second === third);
@@ -368,9 +368,9 @@ it('retains only acknowledged, byte-identical PNG media on the same worker', asy
     }
   });
   const project = buildProject(), pool = new DirectBatchCoordinator();
-  const bytes = new Uint8Array([1]);
-  const capture = () => pool.encodePngBatch({
-    requestId: crypto.randomUUID(), jobId: crypto.randomUUID(), project, cameraMode: 'static',
+  let bytes = new Uint8Array([1]);
+  const capture = (jobId = crypto.randomUUID()) => pool.encodePngBatch({
+    requestId: crypto.randomUUID(), jobId, project, cameraMode: 'static',
     renderSettings: { width: 128, height: 128, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
     media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes }],
     frames: [{ frameIndex: 0, timeMs: 0, shotId: project.shots[0]!.id, shotLocalTimeMs: 0 }],
@@ -384,6 +384,15 @@ it('retains only acknowledged, byte-identical PNG media on the same worker', asy
     await capture();
     expect(inits).toEqual([{ sent: [1], kept: [] }, { sent: [], kept: [IDS.assetBg] },
       { sent: [2], kept: [] }, { sent: [2], kept: [] }]);
+    const job = crypto.randomUUID();
+    bytes = new Uint8Array(8 * 1024 * 1024 + 1);
+    await capture(job);
+    await capture(job);
+    bytes[bytes.length - 1] = 3;
+    await capture(job);
+    await capture();
+    expect(inits.slice(4)).toEqual([{ sent: [0], kept: [] }, { sent: [], kept: [IDS.assetBg] },
+      { sent: [0], kept: [] }, { sent: [0], kept: [] }]);
   } finally { pool.dispose(); }
 });
 
@@ -664,12 +673,13 @@ it('retries an incompatible encoded hold as ordinary CFR within that GOP, withou
     encode(frame: { timestamp: number }, options: { keyFrame: boolean }) {
       this.timestamps.push(frame.timestamp);
       const description = new Uint8Array(avcC);
-      if (changeDecoderConfig && this.timestamps.length > 1) {
+      if (changeDecoderConfig && !options.keyFrame) {
         description[3] = 31; description[11] = 31;
       }
       this.callbacks.output({ timestamp: frame.timestamp, byteLength: fakeIdr.length,
         type: options.keyFrame ? 'key' : 'delta', copyTo: (dest: Uint8Array) => dest.set(fakeIdr),
-      } as unknown as EncodedVideoChunk, { decoderConfig: { codec: 'avc1', description } });
+      } as unknown as EncodedVideoChunk, this.timestamps.length === 1 || changeDecoderConfig
+        ? { decoderConfig: { codec: 'avc1', description } } : undefined);
     }
     async flush() {}
     close() { this.state = 'closed'; }
@@ -695,15 +705,57 @@ it('retries an incompatible encoded hold as ordinary CFR within that GOP, withou
   expect(long).toMatchObject({ type: 'segment-done', totalFrames: 5, pskipSupported: false,
     backpressureMs: expect.any(Number), conversionMs: expect.any(Number), flushMs: expect.any(Number),
     chunkRepeatCounts: [1, 1, 1, 1, 1], paintedFrames: 1, discardedPass: { paintedFrames: 1 } });
-  expect(submitted).toEqual([[0], [0, 41667, 83333, 125000, 166667]]);
+  expect(submitted).toEqual([[0, 41667, 83333, 125000, 166667, 208333]]);
+  expect(long).toMatchObject({ encoderStarts: 1 });
   const short = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 1, frames: frames(4) } });
-  expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, pskipSupported: true, chunkRepeatCounts: [4], paintedFrames: 1 });
+  expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, pskipSupported: true, chunkRepeatCounts: [4], paintedFrames: 0, carried: true });
   expect(short).not.toHaveProperty('discardedPass');
-  expect(submitted.at(-1)).toEqual([0]);
+  expect(submitted).toEqual([[0, 41667, 83333, 125000, 166667, 208333, 250000]]);
+  expect(short).toMatchObject({ encoderStarts: 0, avcC });
 
   // Even an ordinary CFR retry is unsafe when later access units advertise
   // a different decoder configuration; don't publish a mixed-description GOP.
   changeDecoderConfig = true;
   expect(await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 2, frames: frames(5) } }))
     .toMatchObject({ type: 'segment-failed', fallbackReason: 'decoder-config-changed' });
+});
+
+
+it('keeps an exclusive dialogue surface and repaints both old and new hand positions under foreground art', () => {
+  const { model, assetId } = singleImageModel();
+  const base = model.layers[0]!;
+  const painter = new DirectStagePainter(true);
+  painter.setAssetBitmap(assetId, bitmap() as unknown as ImageBitmap);
+  const { canvas, ctx } = frameTarget();
+  const rect = vi.fn();
+  let matrix = { a: 1, d: 1, b: 0, c: 0, e: 0, f: 0 };
+  const stack: typeof matrix[] = [];
+  Object.assign(ctx, { rect, getTransform: () => matrix,
+    setTransform: (a: number,b: number,c: number,d: number,e: number,f: number) => { matrix = {a,b,c,d,e,f}; },
+    save: () => stack.push({ ...matrix }), restore: () => { matrix = stack.pop()!; },
+    translate: (x: number,y: number) => { matrix.e += x * matrix.a; matrix.f += y * matrix.d; },
+    scale: (x: number,y: number) => { matrix.a *= x; matrix.d *= y; } });
+  const actor = { ...base, render: { ...base.render, x: 400, y: 50, rotationDeg: 0, opacity: 1, scaleX: -1, scaleY: 1 },
+    parts: [0, 20, 40, 60, 80].map((x, i) => ({ ...base.parts[0]!, id: String(i), characterPartId: String(i),
+      render: { ...base.parts[0]!.render, width: 20, height: 20, x, y: 0, offsetX: 0, offsetY: 0,
+        scaleX: 1, scaleY: 1, rotationDeg: 0 } })) };
+  const shot = { ...model, layers: [actor] };
+  painter.paintFrame(canvas, shot);
+  actor.parts[2]!.render.x = 70;
+  painter.paintFrame(canvas, shot);
+  expect(rect).toHaveBeenCalledWith(308, 48, 54, 24);
+  const reset = vi.fn();
+  Object.defineProperty(canvas, 'width', { get: () => model.width, set: reset });
+  actor.parts[2]!.render.x = 85;
+  ctx.drawImage.mockImplementationOnce(() => { throw new Error('decode failed'); });
+  expect(() => painter.paintFrame(canvas, shot)).toThrow('decode failed');
+  expect(reset).toHaveBeenCalledWith(model.width);
+  rect.mockClear();
+  painter.paintFrame(canvas, shot);
+  expect(rect).not.toHaveBeenCalled();
+  rect.mockClear();
+  painter.setAssetBitmap(assetId, bitmap() as unknown as ImageBitmap);
+  painter.paintFrame(canvas, shot);
+  expect(rect).not.toHaveBeenCalled();
+  painter.dispose();
 });

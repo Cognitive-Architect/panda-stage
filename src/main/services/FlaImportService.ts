@@ -1,5 +1,6 @@
+import { libraryItemKey, makeSymbolAliasIndex, resolveSymbolAlias } from '../../shared/fla-xfl-symbol-aliases';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -29,7 +30,7 @@ import {
 } from '../../shared/fla-performance-profile';
 import type { FlaAssetCommitSession } from './FlaAssetCommitService';
 import { readFlaEmbeddedVideo } from './fla-native-video';
-import { SelectedSourceAccessDenied } from './selected-source-version';
+import { matchesSelectedSource, SelectedSourceAccessDenied } from './selected-source-version';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import {
   FlaPreflightError,
@@ -63,6 +64,7 @@ type InspectionSession = Extract<FlaInspectionResponse, { ok: true }> & {
   hydratedBytes: number;
   hydratedPixels: number;
   activeOperationId?: string;
+  bitmapWorker?: AbortController;
 };
 
 function bitmapSourceKey(media: FlaInspectionIR['media'][number]): string {
@@ -102,8 +104,17 @@ function operationErrorResponse(
 }
 
 export class FlaImportService {
+  private createdCount = 0;
+  get parserWindowsCreated() { return this.createdCount; }
+  private browserRequests = 0;
+  get parserWindowRequests() { return this.browserRequests; }
+
   private readonly parserWindowManager: FlaParserWindowManager;
   private readonly defaultSinglePassStructure: boolean;
+  // Each episode actor owns one token across its private basis attempts.
+  private readonly actorReads = new WeakMap<object, {
+    file: string; version: string; checked: Awaited<ReturnType<typeof preflightFlaWithRecovery>>;
+  }>();
   private readonly sessions = new Map<string, InspectionSession>();
   private readonly sessionReleasedListeners = new Set<(sessionId: string) => void>();
   private active: ActiveInspection | null = null;
@@ -115,6 +126,15 @@ export class FlaImportService {
   ) {
     this.parserWindowManager = parserWindowManager;
     this.defaultSinglePassStructure = options?.singlePassStructure ?? false;
+  }
+
+  private parserOwner?: FlaImportService;
+
+  /** Independent inspections, one Main IPC owner for the compatibility window. */
+  forkActorSession(): FlaImportService {
+    const child = new FlaImportService(this.parserWindowManager, { singlePassStructure: this.defaultSinglePassStructure });
+    child.parserOwner = this.parserOwner ?? this;
+    return child;
   }
 
   private async inspectActor(preflight: FlaPreflightResult, roots: readonly string[] | undefined, signal: AbortSignal) {
@@ -137,7 +157,7 @@ export class FlaImportService {
 
   async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
     scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void,
-    inspectOptions?: { readonly singlePassStructure?: boolean; readonly actorSymbols?: readonly string[];
+    inspectOptions?: { readonly basisAttempts?: object; readonly singlePassStructure?: boolean; readonly actorSymbols?: readonly string[]; readonly optionalBasisOnly?: boolean;
       readonly onSample?: (stage: 'read' | 'preflight' | 'parse', rssBytes: number) => void }): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
@@ -149,14 +169,28 @@ export class FlaImportService {
     let trace: FlaInspectionTrace | undefined;
     this.active = active;
     try {
-      const sourceReadStartedAt = startFlaProfile();
-      const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion, assertSourceAccess);
-      inspectOptions?.onSample?.('read', process.memoryUsage.rss());
-      finishFlaProfile('fla.source.file-read', sourceReadStartedAt, {
-        requestId,
-        byteLength: source.bytes.byteLength,
-      });
-      const checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope);
+      const batch = !scope && !expectedSourceVersion && inspectOptions?.actorSymbols?.length
+        ? inspectOptions.basisAttempts : undefined;
+      const prior = batch && this.actorReads.get(batch);
+      let checked: Awaited<ReturnType<typeof preflightFlaWithRecovery>>;
+      if (prior) {
+        try { assertSourceAccess?.(sourcePath, true); } catch (error) { throw new SelectedSourceAccessDenied(error); }
+        if (await realpath(sourcePath) !== prior.file || !await matchesSelectedSource(prior.file, prior.version))
+          return errorResponse('SOURCE_CHANGED', 'The selected FLA changed.');
+        try {
+          assertSourceAccess?.(sourcePath, false);
+          if (sourcePath !== prior.file) assertSourceAccess?.(prior.file, false);
+        } catch (error) { throw new SelectedSourceAccessDenied(error); }
+        checked = prior.checked;
+      } else {
+        const sourceReadStartedAt = startFlaProfile();
+        const source = await readFlaSourceBytes(sourcePath, abortController.signal, expectedSourceVersion, assertSourceAccess);
+        inspectOptions?.onSample?.('read', process.memoryUsage.rss());
+        finishFlaProfile('fla.source.file-read', sourceReadStartedAt, { requestId, byteLength: source.bytes.byteLength });
+        checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope, inspectOptions?.actorSymbols);
+        if (batch && checked.ok && source.fileVersion)
+          this.actorReads.set(batch, { file: await realpath(source.sourcePath), version: source.fileVersion, checked });
+      }
       trace = checked.trace;
       if (!checked.ok) return errorResponse(checked.error.code, checked.error.message, checked);
       const { preflight } = checked;
@@ -182,8 +216,15 @@ export class FlaImportService {
       if (useSinglePass) {
         try {
           active.stage = 'parser';
-          const parsed = await this.runParser(() =>
-            this.inspectActor(preflight, inspectOptions?.actorSymbols, abortController.signal));
+          let symbols = inspectOptions?.actorSymbols;
+          if (symbols && inspectOptions?.optionalBasisOnly && preflight.actorXml) {
+            const aliases = makeSymbolAliasIndex(preflight.entries.filter(entry => entry.isXml && /^LIBRARY\//iu.test(entry.name))
+              .map(({ name }) => ({ sourceLibraryItemName: libraryItemKey(name), userLabel: preflight.actorXml!.labels.get(name) ?? libraryItemKey(name) })));
+            symbols = symbols.filter(symbol => resolveSymbolAlias(aliases, symbol)).slice(0, 4);
+            if (!symbols.length) return errorResponse('UNSUPPORTED_FEATURE_PRESENT', '没有可用的装配姿势。', { trace });
+          }
+          const inspect = () => this.inspectActor(preflight, symbols, abortController.signal);
+          const parsed = await (this.parserOwner ? inspect() : this.runParser(inspect));
           ir = parsed.ir;
           actorSource = parsed.actorSource;
           inspectOptions?.onSample?.('parse', parsed.rssBytes);
@@ -202,6 +243,7 @@ export class FlaImportService {
             throw new FlaParserOperationError('USER_CANCELLED', 'FLA inspection was cancelled');
           }
           active.stage = 'parser';
+          this.browserRequests++;
           return this.parserWindowManager.inspect(request);
         });
         inspectOptions?.onSample?.('parse', process.memoryUsage.rss());
@@ -374,8 +416,15 @@ export class FlaImportService {
 
   // The existing parser window accepts one operation at a time.
   private runParser<T>(start: () => Promise<T>): Promise<T> {
-    const result = this.parserTail.then(start);
-    this.parserTail = result.then(() => undefined, () => undefined);
+    // Count actual creations inside the shared queue, excluding work by
+    // concurrent actors. Ready-window requests do not count as cold boots.
+    const owner = this.parserOwner ?? this;
+    const result = owner.parserTail.then(async () => {
+      const before = this.parserWindowManager.parserWindowsCreated;
+      try { return await start(); }
+      finally { if (before !== undefined) this.createdCount += this.parserWindowManager.parserWindowsCreated - before; }
+    });
+    owner.parserTail = result.then(() => undefined, () => undefined);
     return result;
   }
 
@@ -421,7 +470,28 @@ export class FlaImportService {
         other.id !== mediaId && other.sourceReference.split('/').at(-1) === leaf,
       );
       result = this.runSessionParser(session, async (operationId) => {
-        const media = await this.parserWindowManager.hydrate({
+        let decoded: FlaBitmapMedia | undefined;
+        const ref = bitmap.bitmapDataReference;
+        if (session.actorSource && ref && [ref, bitmap.sourceReference, bitmap.name].every(value =>
+          !value.includes('\0') && !value.startsWith('/') && !/^[a-z]:/iu.test(value) &&
+          !value.includes('\\') && !value.split('/').some(segment => segment === '..' || segment === '.'))) {
+          const member = session.archiveEntries.find(item => item.name === 'bin/' + ref);
+          if (member && member.compressedSize <= FLA_IMPORT_LIMITS.maxSingleEntryBytes) {
+            const bytes = Uint8Array.from(session.workerSource.bytes.subarray(member.dataOffset, member.dataOffset + member.compressedSize));
+            session.bitmapWorker = new AbortController();
+            try {
+              decoded = await runAutoRigTask('fla-bitmap', [bytes, { ...member, dataOffset: 0 }, bitmap], {
+                transferList: [bytes.buffer],
+                signal: AbortSignal.any([session.bitmapWorker.signal, AbortSignal.timeout(FLA_IMPORT_LIMITS.parserWallTimeMs)]),
+              });
+            } finally {
+              delete session.bitmapWorker;
+            }
+            this.assertSessionCurrent(session);
+          }
+        }
+        if (!decoded) this.browserRequests++;
+        const media = decoded ? FlaBitmapMediaIRSchema.parse(decoded) : await this.parserWindowManager.hydrate({
           sessionId: operationId,
           mode: 'hydrate-raster',
           source: session.workerSource,
@@ -462,6 +532,7 @@ export class FlaImportService {
   }
 
   private async decodeCompatibility(source: InspectionSession['workerSource'], sessionId: string, inspectionId = sessionId) {
+    this.browserRequests++;
     const decoded = await this.parserWindowManager.inspect({ sessionId, mode: 'raster-compatibility', source }, inspectionId);
     if (decoded.source.sha256 !== source.sha256 || decoded.source.byteLength !== source.byteLength ||
         decoded.source.basename !== source.basename) {
@@ -518,6 +589,7 @@ export class FlaImportService {
     const session = this.sessions.get(sessionId);
     if (!session || !this.sessions.delete(sessionId)) return;
     this.parserWindowManager.cancel(session.activeOperationId ?? sessionId);
+    session.bitmapWorker?.abort();
     session.hydratedMedia.clear();
     delete session.mediaLoad;
     for (const listener of [...this.sessionReleasedListeners]) {
@@ -555,6 +627,6 @@ export class FlaImportService {
     this.active = null;
     for (const sessionId of [...this.sessions.keys()]) this.releaseSession(sessionId);
     this.sessionReleasedListeners.clear();
-    this.parserWindowManager.close();
+    if (!this.parserOwner) this.parserWindowManager.close();
   }
 }

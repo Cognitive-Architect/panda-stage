@@ -4,6 +4,9 @@ import {
   buildLocalEffectsCacheKey,
   type DirectPaintModelCheck,
 } from '../../src/renderer/stage/direct-painter/canDirectPaint';
+import { orderedEffectDefaults } from '../../src/domain/models/layerEffectStack';
+import { DirectEffectsResourcePool } from '../../src/renderer/stage/direct-painter/effectsDirectCanvas';
+import { buildDirectFrameSignature } from '../../src/renderer/stage/direct-painter/frameSignature';
 import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
@@ -53,6 +56,120 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
       settings: { kind: 'shadow', x: 4, y: 4, radius: 6, color: '#000000', opacity: 0.5 },
     } as never];
     expect(canDirectPaintModel(withStack).supported).toBe(false);
+  });
+
+  it('clips the target before applying its transform and invalidates a moving mask', () => {
+    const { model } = buildSampleModel();
+    const layer = model.layers[1]!;
+    const painter = new DirectStagePainter();
+    const clip = vi.fn();
+    const noop = () => {};
+    const ctx = { save: noop, restore: noop, clearRect: noop, drawImage: noop, setTransform: noop,
+      rotate: noop, translate: noop, transform: noop, scale: noop, clip };
+    vi.stubGlobal('Path2D', class { constructor(public path: string) {} });
+    try {
+      const target = { getContext: () => ctx } as unknown as HTMLCanvasElement;
+      const frame = (d: string) => ({ ...model, layers: [layer], coverageClips: new Map([[layer.id,
+        { maskLayerId: 'mask', fillRule: 'evenodd' as const, paths: [{ d }], empty: !d, issues: [] }]]) });
+      const visible = frame('M0 0L10 0L0 10Z');
+      const hidden = frame('');
+      expect(canDirectPaintModel(visible, { hasCoverageMasks: true }).supported).toBe(true);
+      expect(buildDirectFrameSignature(visible, null, [])).not.toBe(buildDirectFrameSignature(hidden, null, []));
+      painter.paintFrame(target, visible);
+      painter.paintFrame(target, hidden);
+      expect(clip.mock.calls).toEqual([[{ path: 'M0 0L10 0L0 10Z' }, 'evenodd'], [{ path: '' }, 'evenodd']]);
+    } finally {
+      painter.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keys ordered effects by evaluated order and samples lower artwork on each blended draw', () => {
+    const { model } = buildSampleModel();
+    const owner = model.layers.find(l => !l.render.isBackground)!;
+    const stack = ['outline', 'shadow', 'grade', 'glow'].map(id => ({
+      id, settings: orderedEffectDefaults[id as keyof typeof orderedEffectDefaults],
+    }));
+    owner.effectStack = stack;
+    expect(canDirectPaintModel(model).supported).toBe(true);
+    const huge = { ...owner, visual: { ...owner.visual!, combinedLocalBounds: { x: 0, y: 0, width: 4096, height: 1 } } };
+    expect(canDirectPaintModel({ ...model, layers: [huge] }).supported).toBe(false);
+    const prior = buildDirectFrameSignature(model, null, []);
+    const local = buildLocalEffectsCacheKey(owner, null);
+    owner.effectStack = [...stack].reverse();
+    expect(buildDirectFrameSignature(model, null, [])).not.toBe(prior);
+    expect(buildLocalEffectsCacheKey(owner, null)).not.toBe(local);
+    const pool = new DirectEffectsResourcePool();
+    const draw = vi.fn();
+    const noop = () => {};
+    const context = { save: noop, restore: noop, translate: noop, setTransform: noop,
+      clearRect: noop, drawImage: draw, putImageData: noop,
+      getImageData: () => ({ data: new Uint8ClampedArray([255, 255, 255, 255]), width: 1, height: 1 }) };
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(public width: number, public height: number) {}
+      getContext() { return context; }
+    });
+    try {
+      const destination = { canvas: {}, getTransform: () => ({ translate: () => ({ inverse: () => ({ a: 1 }) }) }) };
+      const paint = () => pool.renderAndCacheLocal('same owner', { x: 0, y: 0, width: 1, height: 1 }, undefined,
+        noop, 1, [{ id: 'blend', settings: orderedEffectDefaults.blend }], destination as unknown as CanvasRenderingContext2D);
+      expect(paint()).not.toBe(paint());
+      expect(draw.mock.calls).toEqual([[destination.canvas, 0, 0], [destination.canvas, 0, 0]]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('applies each nested ancestor clip only to its own instance and keys the parent matrix', () => {
+    const { model } = buildSampleModel();
+    const layer = model.layers.find(l => !l.render.isBackground && !l.visual?.headGroup)!;
+    const original = layer.parts[0]!;
+    const clip = { maskLayerId: 'parent', fillRule: 'evenodd' as const, paths: [{ d: 'M0 0L5 0L0 5Z' }],
+      empty: false, issues: [] };
+    const matrix = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 10 };
+    layer.parts = [{ ...original, compositionClips: [{ clip, matrix }, { clip, matrix: { ...matrix, a: -1 } }] },
+      { ...original, id: 'other', render: { ...original.render, scaleX: -1 } }];
+    const frame = { ...model, layers: [layer] };
+    const painter = new DirectStagePainter();
+    painter.setAssetBitmap(original.asset.id, {} as ImageBitmap);
+    const stack: number[] = [];
+    const counts: number[] = [];
+    let depth = 0;
+    const noop = () => {};
+    const ctx = { save: () => stack.push(depth), restore: () => { depth = stack.pop()!; }, clearRect: noop,
+      drawImage: () => counts.push(depth), setTransform: noop, rotate: noop, translate: noop,
+      transform: noop, scale: noop, clip: () => depth++ };
+    vi.stubGlobal('Path2D', class { addPath() {} });
+    try {
+      expect(canDirectPaintModel(frame).supported).toBe(true);
+      const key = buildLocalEffectsCacheKey(layer, null);
+      const sig = buildDirectFrameSignature(frame, null, []);
+      matrix.tx = 13;
+      expect(buildLocalEffectsCacheKey(layer, null)).not.toBe(key);
+      expect(buildDirectFrameSignature(frame, null, [])).not.toBe(sig);
+      painter.paintFrame({ getContext: () => ctx } as unknown as HTMLCanvasElement, frame);
+      expect(counts).toEqual([2, 0]);
+    } finally { painter.dispose(); vi.unstubAllGlobals(); }
+  });
+
+  it('renders geometric particles without a bitmap and invalidates when only a sprite moves', () => {
+    const { model } = buildSampleModel();
+    const owner = model.layers.find(l => !l.render.isBackground)!;
+    const sprite = { id: 1, x: 1, y: 2, lifetimeMs: 400, birthMs: 0, ageMs: 10, scale: 1, opacity: 1 };
+    owner.parts = [{ ...owner.parts[0]!, particleBatch: { frameKey: 'same', sprites: [sprite],
+      appearance: { kind: 'square', color: '#abcdef' } } }];
+    const frame = { ...model, layers: [owner] };
+    const painter = new DirectStagePainter();
+    expect(canDirectPaintModel(frame).supported).toBe(true);
+    expect(painter.hasPartAssets(owner.parts[0]!)).toBe(true);
+    const signature = buildDirectFrameSignature(frame, null, []);
+    sprite.x++;
+    expect(buildDirectFrameSignature(frame, null, [])).not.toBe(signature);
+    const fillRect = vi.fn();
+    const noop = () => {};
+    const ctx = { save: noop, restore: noop, clearRect: noop, fillRect, setTransform: noop, rotate: noop,
+      translate: noop, transform: noop, scale: noop };
+    painter.paintFrame({ getContext: () => ctx } as unknown as HTMLCanvasElement, frame);
+    expect(fillRect).toHaveBeenCalledOnce();
+    painter.dispose();
   });
 
   it('decouples local visual-effect cache keys from outer transform, opacity, and camera motion', () => {
@@ -182,5 +299,33 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
     expect(calls.some((c) => c.op === 'drawImage' && c.args[0] === imgA)).toBe(true);
 
     painter.dispose();
+  });
+
+  it('rebuilds a projected local composite for push-in and reuses the precise hold', () => {
+    const { model } = buildSampleModel();
+    const layer = model.layers.find(l => !l.render.isBackground && l.parts.length)!;
+    const first = layer.parts[0]!;
+    layer.parts = [first, { ...first, id: 'second' }];
+    layer.render.opacity = 0.75;
+    const painter = new DirectStagePainter();
+    painter.setAssetBitmap(first.asset.id, {} as ImageBitmap);
+    const allocated: number[] = [];
+    const noop = () => {};
+    let scale = 1;
+    const ctx = { save: noop, restore: noop, clearRect: noop, drawImage: noop, setTransform: noop, scale: noop,
+      rotate: noop, translate: noop, transform: noop, getTransform: () => ({ a: 0, b: scale, c: scale, d: 0 }) };
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(public width: number, public height: number) { allocated.push(width); }
+      getContext() { return ctx; }
+    });
+    try {
+      const target = { getContext: () => ctx } as unknown as OffscreenCanvas;
+      for (scale of [1, 1.02, 1.02, 1]) painter.paintFrame(target, { ...model, layers: [layer] });
+      expect(allocated).toHaveLength(2);
+      expect(allocated[1]).toBe(Math.ceil(allocated[0]! * 1.25));
+    } finally {
+      painter.dispose();
+      vi.unstubAllGlobals();
+    }
   });
 });

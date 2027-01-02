@@ -24,8 +24,12 @@ interface WorkbenchCommandBarProps {
   exportBusy: boolean;
   exportOpen: boolean;
   saveState: ProjectSaveState;
+  savingRevision?: number | null;
+  saveConflict?: boolean;
+  onReopenDisk?(): void;
   saveFailureFeedbackDismissed?: boolean;
   status: string;
+  recoveryWriteFailed?: boolean;
   onDismissStatus?(): void;
   onShotChange(id: string): void;
   onNew(): void;
@@ -81,7 +85,7 @@ function WorkbenchPlayheadReadout(): React.JSX.Element {
 
 export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
-  exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
+  exportBusy, exportOpen, saveState, savingRevision, saveConflict, recoveryWriteFailed, onReopenDisk, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onSaveCopy, onProjectHandoff, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
   onExportSettings, onExportQueue, onOpenPerformanceNotes, onCanvasView, onRehearsal, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
@@ -89,7 +93,8 @@ export function WorkbenchCommandBar({
   const lightPlayback = useSyncExternalStore(canvasViewportStore.subscribe, canvasViewportStore.getLightPlayback,
     canvasViewportStore.getLightPlayback);
   const navigationDisabled = blocked || navigationBlocked;
-  const saveDisabled = blocked || saveState === 'saving' || !snapshot.dirty;
+  const saveDisabled = blocked || !snapshot.dirty ||
+    (saveState === 'saving' && (savingRevision == null || savingRevision >= snapshot.revision));
   const previewDisabled = blocked || !shotId;
   const playbackDisabled = previewDisabled || !playbackAvailable;
   const playing = playbackStatus === 'playing';
@@ -97,9 +102,9 @@ export function WorkbenchCommandBar({
   const playbackLabel = preparing ? '取消播放' : playing ? '暂停' : '播放';
   const settingsDisabled = blocked || exportBusy;
   const {
-    history, undo, redo, repeatLast, lastRepeatable, status: historyStatus, error: historyError, clearError: clearHistoryError,
+    history, undoOrigin, redoOrigin, undo, redo, repeatLast, lastRepeatable, status: historyStatus, error: historyError, clearError: clearHistoryError,
   } = useHistoryCommands(blocked);
-  const saveTitle = saveState === 'saving' ? '保存中' : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
+  const saveTitle = saveState === 'saving' ? (saveDisabled ? '保存中' : '保存当前修订') : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
   const exportLabel = exportBusy || exportOpen ? '显示导出任务' : ({
     mp4: '导出视频', webm: '导出 WebM', gif: '导出 GIF',
     'png-sequence': '导出 PNG 序列', 'sprite-sheet': '导出精灵图',
@@ -197,9 +202,9 @@ export function WorkbenchCommandBar({
     </div>
     <div className="workbench-command-row">
       <div className="workbench-command-history" data-testid="history-controls" data-undo-count={history.undoCount} data-redo-count={history.redoCount}>
-        <IconButton variant="secondary" aria-label="撤销" title={history.nextUndoLabel ? '撤销 · ' + history.nextUndoLabel : '撤销'}
+        <IconButton variant="secondary" aria-label="撤销" title={history.nextUndoLabel ? '撤销 · ' + history.nextUndoLabel + '（' + undoOrigin + '）' : '撤销'}
           icon={<DecorativeIcon icon={Undo2} />} disabled={blocked || history.undoCount === 0} onClick={undo} />
-        <IconButton variant="secondary" aria-label="重做" title={history.nextRedoLabel ? '重做 · ' + history.nextRedoLabel : '重做'}
+        <IconButton variant="secondary" aria-label="重做" title={history.nextRedoLabel ? '重做 · ' + history.nextRedoLabel + '（' + redoOrigin + '）' : '重做'}
           icon={<DecorativeIcon icon={Redo2} />} disabled={blocked || history.redoCount === 0} onClick={redo} />
         <output className="workbench-history-status" aria-live="polite" data-testid="history-status">{historyStatus}</output>
       </div>
@@ -224,10 +229,12 @@ export function WorkbenchCommandBar({
         </Button>
       </div>
     </div>
-    {feedbackVisible ? <div className="workbench-command-feedback" data-testid="editor-action-feedback">
+    {saveConflict || feedbackVisible ? <div className="workbench-command-feedback" data-testid="editor-action-feedback">
       <output data-testid="editor-action-status" role="status">
         {feedback || '保存失败，请重试。'}
       </output>
+      {(saveConflict || (recoveryWriteFailed && !historyError)) && <Button variant="secondary" disabled={blocked} onClick={onSaveCopy}>另存当前副本</Button>}
+      {saveConflict && onReopenDisk && <Button variant="secondary" disabled={navigationDisabled} onClick={onReopenDisk}>重开磁盘稿</Button>}
       {onDismissStatus || historyError ? <IconButton
         aria-label="关闭提示"
         className="workbench-feedback-dismiss"

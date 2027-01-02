@@ -272,3 +272,30 @@ it('feeds one verified voice decode to silence, emphasis and the first full mix;
   expect(mixed?.interleaved).toEqual(stereo);
   expect(decode).toHaveBeenCalledTimes(2);
 });
+
+it('moves independent local mixes by one frame without moving the continuous music bed', async () => {
+  const pcm = sineStereo(6, 154);
+  const decode = vi.fn(async () => ({ sampleRate: 48_000 as const, frameCount: pcm.length / 2, stereo: pcm }));
+  const cache = new IncrementalAudioMixCache({ decodeNonWavToStereo48k: decode });
+  const base = { clipId: CLIP_ID_1, assetId: ASSET_A1, sourcePath: 'voice.mp3', role: 'dialogue' as const,
+    startMs: 0, endMs: 500, sourceOffsetMs: 0, volume: 1 };
+  const plan = (shift: number): ExportAudioMixPlan => ({
+    durationMs: 5000, preserveSilentTail: true,
+    clips: [base, { ...base, clipId: CLIP_ID_2, startMs: 1000 + shift, endMs: 1800 + shift },
+      { ...base, role: 'sfx', clipId: CLIP_ID_3, startMs: 1100 + shift, endMs: 1500 + shift }],
+  });
+  const local = { localWindows: true };
+  const before = await cache.mixPlan(plan(0), local);
+  const shifted = plan(1000 / 24);
+  const after = await cache.mixPlan(shifted, local);
+  expect(after?.stats.reusedWindows).toBe(2);
+  expect(after?.stats.decodedCacheMisses).toBe(0);
+  expect(after?.interleaved[(48000 + 2000 + 1) * 2]).toBe(before?.interleaved[(48000 + 1) * 2]);
+  shifted.clips.push({ ...base, role: 'bgm', clipId: CLIP_ID_4, endMs: 5000, volume: 0.5,
+    gainEnvelope: [{ timeMs: 0, gain: 1 }, { timeMs: 1000, gain: 0.5 }, { timeMs: 2100, gain: 1 }] });
+  const bed = await cache.mixPlan(shifted, local);
+  const fresh = await new IncrementalAudioMixCache({ decodeNonWavToStereo48k: decode }).mixPlan(shifted);
+  expect(bed?.stats.reusedWindows).toBe(0);
+  expect(Buffer.from(bed!.interleaved.buffer as ArrayBuffer).equals(Buffer.from(fresh!.interleaved.buffer as ArrayBuffer))).toBe(true);
+  expect((await cache.mixPlan(plan(0), local))?.stats.reusedWindows).toBe(2);
+});

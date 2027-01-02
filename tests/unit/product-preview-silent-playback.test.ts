@@ -20,12 +20,15 @@ const fixture = () => {
   });
 };
 
-it.each(['suppressed', 'layer', 'ordinary-cancelled', 'ordinary'] as const)('starts real preview transport only when preparation permits: %s', async mode => {
+it.each(['suppressed', 'layer', 'ordinary-cancelled', 'ordinary', 'cut', 'cut-seek'] as const)('starts real preview transport only when preparation permits: %s', async mode => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('pandaStage', { assets: { readCanvasImage: vi.fn(async ({ assetId }: { assetId: string }) =>
     ({ ok: true, status: 'ready', assetId, mimeType: 'image/png', width: 1, height: 1, byteLength: 1, bytes: new Uint8Array([1]) })),
     readAudio: vi.fn() } });
+  const delayed: HTMLImageElement[] = [];
+  let delayDecode = false;
   vi.spyOn(HTMLImageElement.prototype, 'src', 'set').mockImplementation(function (this: HTMLImageElement) {
+    if (delayDecode) { delayed.push(this); return; }
     queueMicrotask(() => this.dispatchEvent(new Event('load')));
   });
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => new Proxy({
@@ -41,14 +44,22 @@ it.each(['suppressed', 'layer', 'ordinary-cancelled', 'ordinary'] as const)('sta
     const pending = [...frames]; frames.clear();
     for (const [, callback] of pending) callback(now);
   }); };
-  const prepare = vi.spyOn(ProductPreviewAudioTransport.prototype, 'prepareForPlayback').mockResolvedValue(mode === 'ordinary'
+  const prepare = vi.spyOn(ProductPreviewAudioTransport.prototype, 'prepareForPlayback').mockResolvedValue(mode === 'ordinary' || mode.startsWith('cut')
     ? { ready: true, reason: 'ready', waitedMs: 0 } : { ready: false, reason: 'cancelled', waitedMs: 0 });
   const sync = vi.spyOn(ProductPreviewAudioTransport.prototype, 'sync');
   const prewarm = vi.spyOn(StageImageResourceSession.prototype, 'prewarm');
   const project = fixture();
+  const cancel = vi.spyOn(ProductPreviewAudioTransport.prototype, 'cancelPlaybackImmediately');
+  if (mode.startsWith('cut')) {
+    const id = crypto.randomUUID();
+    project.activeEditorialSequenceId = id;
+    project.editorialSequences = [{ id, name: '重用', occurrences: [0, 1500].map(sourceInMs => ({
+      id: crypto.randomUUID(), shotId: IDS.shot, sourceInMs, sourceOutMs: sourceInMs + 1000,
+    })) }];
+  }
   const mount = document.createElement('div'); document.body.append(mount);
   const root = createRoot(mount);
-  const props = { projectRoot: '/preview', project, shotId: IDS.shot, initialRange: 'shot' as const, initialTimeMs: 500,
+  const props = { projectRoot: '/preview', project, shotId: IDS.shot, initialRange: mode.startsWith('cut') ? 'project' as const : 'shot' as const, initialTimeMs: 500,
     embedded: true, surfaceActive: true, previewClip: { startMs: 500, endMs: 2500 },
     suppressAudio: mode === 'suppressed', outputLayerId: mode === 'layer' ? IDS.layerChar : undefined,
     autoCameraEnabled: false, onAutoCameraChange: vi.fn(), onHandoffReady: vi.fn(), onClose: vi.fn() };
@@ -71,6 +82,27 @@ it.each(['suppressed', 'layer', 'ordinary-cancelled', 'ordinary'] as const)('sta
     expect(playing()).toBe('true');
     await advanceFrame(80);
     expect(time()).toBeGreaterThan(500);
+    if (mode.startsWith('cut')) {
+      delayDecode = true;
+      cancel.mockClear();
+      await advanceFrame(435);
+      expect(playing()).toBe('false');
+      expect(cancel).toHaveBeenCalled();
+      expect(delayed.length).toBeGreaterThan(0);
+      const boundary = overlay().getAttribute('data-preview-project-time');
+      expect(boundary).toBe('1000');
+      await advanceFrame(400);
+      expect(overlay().getAttribute('data-preview-project-time')).toBe(boundary);
+      if (mode === 'cut-seek') await press('首帧');
+      delayDecode = false;
+      await act(async () => { for (const image of delayed) image.dispatchEvent(new Event('load')); });
+      await advanceFrame();
+      await advanceFrame();
+      expect(playing()).toBe(String(mode === 'cut'));
+      if (mode === 'cut') expect(time()).toBeGreaterThanOrEqual(1500);
+      else expect(time()).toBe(0);
+      return;
+    }
     if (mode === 'ordinary') {
       expect(prepare).toHaveBeenCalledTimes(1);
       expect(sync.mock.calls.some(([input]) => input.playing)).toBe(true);
