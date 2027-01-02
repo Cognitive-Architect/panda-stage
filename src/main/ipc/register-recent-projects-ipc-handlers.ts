@@ -96,18 +96,17 @@ export function registerRecentProjectsIpcHandlers(
       try {
         // A saved-scene lookup must not run recovery hooks or record a recent
         // open before its exact persisted model has been approved by the caller.
-        const document = request.mode
-          ? await dependencies.projectService.openReadOnly(request.projectRoot)
-          : await dependencies.projectService.open(request.projectRoot);
+        const document = request.mode === 'verify-copy'
+          ? await dependencies.projectService.openProtectedCopy(request.projectRoot, request.expectedProjectId)
+          : request.mode === 'read-only'
+            ? await dependencies.projectService.openReadOnly(request.projectRoot)
+            : await dependencies.projectService.open(request.projectRoot);
         if (document.project.id !== request.expectedProjectId) {
           throw new RecentProjectsServiceError(
             'RECENT_PROJECT_MISMATCH',
             request.projectRoot,
             'The project at this path no longer matches the recent-project record.',
           );
-        }
-        if (request.mode === 'verify-copy') {
-          await dependencies.projectService.verifyProtectedAssets(document.projectRoot, document.project);
         }
         if (!request.mode) {
           if (typeof dependencies.recentProjectsService.recordEntry === 'function') {

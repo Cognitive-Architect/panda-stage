@@ -868,7 +868,7 @@ export class EditorShellSession {
     if (separator < 0) throw Error('请手动另存工程副本。');
     const result = await saveCopy({ projectRoot, project, revision, openInstanceId,
       parentDirectory: projectRoot.slice(0, separator + 1),
-      projectName: '冲突保留稿-' + crypto.randomUUID() });
+      protectMedia: true, projectName: '冲突保留稿-' + crypto.randomUUID() });
     if (!result.ok) throw Error(result.error.message);
     check();
     return result.value;

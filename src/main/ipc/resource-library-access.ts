@@ -259,7 +259,9 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
       const index = prior.entry.versions.findIndex(item => item.id === prior.version.id);
       for (const item of prior.entry.versions.slice(index + 1).reverse()) {
         if (item.review !== 'approved') continue;
-        const candidate = await access.library.resolveVersion(directory, link.entryId, item.id);
+        // One unavailable release cannot block an older, independently verified match.
+        const candidate = await access.library.resolveVersion(directory, link.entryId, item.id).catch(() => undefined);
+        if (!candidate) continue;
         const pack = candidate.reviewedProject;
         if (!pack || candidate.version.review !== 'approved') continue;
         // An approved package contains the selected character's dependencies.

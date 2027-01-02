@@ -178,6 +178,11 @@ describe('recent projects IPC handlers', () => {
         projectRoot, expectedProjectId: project.id, mode: 'verify-copy',
       });
       await expect(verify()).resolves.toMatchObject({ ok: true });
+      const legacy = await projectService.saveAsCopy({ projectRoot, parentDirectory: root,
+        projectName: 'Legacy Backup', project: { ...project, assets: [{ ...asset, sha256: undefined }] },
+        protectMedia: true, revision: 1, openInstanceId: 1 }, () => {});
+      expect(legacy.project.assets[0]!.sha256).toBe(sha256);
+      await expect(projectService.openProtectedCopy(legacy.projectRoot, legacy.project.id)).resolves.toBeDefined();
       await writeFile(file, 'replaced');
       await expect(verify()).resolves.toMatchObject({ ok: false });
       await rm(file);

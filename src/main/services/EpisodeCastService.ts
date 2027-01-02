@@ -332,30 +332,27 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     if (!(error instanceof UnsplittableEpisodeBasis)) throw error;
     // For stills the first four poses are alternatives, not required actions.
     // Advance to a fresh batch only when all selected poses proved unsplittable.
+    const retry = async (poses: Record<string, string>) => {
+      const attempt = { ...input, poses, projectRoot: path.join(path.dirname(input.projectRoot), randomUUID() + '.pandastage') };
+      const result = await importPoses(attempt, service, sample);
+      if (result.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
+      input = attempt;
+      return result;
+    };
     let remaining = error.remaining;
     while (remaining) {
-      const attempt = { ...input, poses: remaining,
-        projectRoot: path.join(path.dirname(input.projectRoot), randomUUID() + '.pandastage') };
       try {
-        const result = await importPoses(attempt, service, sample);
-        if (result.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
-        input = attempt;
-        return result;
+        return await retry(remaining);
       } catch (failure) {
         if (failure instanceof Error && failure.message === '没有可用的装配姿势。') break;
         if (!(failure instanceof UnsplittableEpisodeBasis)) throw failure;
-        if (failure.preview.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
+        if (failure.preview.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化', { cause: failure });
         remaining = failure.remaining;
       }
     }
     for (const [alias, symbol] of input.basisCandidates ?? []) {
-      const attempt = { ...input, poses: { ...input.poses, [alias]: symbol },
-        projectRoot: path.join(path.dirname(input.projectRoot), randomUUID() + '.pandastage') };
       try {
-        const result = await importPoses(attempt, service, sample);
-        if (result.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
-        input = attempt;
-        return result;
+        return await retry({ ...input.poses, [alias]: symbol });
       } catch (failure) {
         if (!(failure instanceof UnsplittableEpisodeBasis) &&
             !(failure instanceof Error && failure.message === '缺少姿势：' + symbol)) throw failure;

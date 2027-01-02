@@ -1,3 +1,5 @@
+import { pinOwnedDirectory, type OwnedTreeLedger } from './owned-directory';
+import { selectedSourceVersion } from './selected-source-version';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, linkSync, lstatSync, realpathSync, type BigIntStats } from 'node:fs';
 import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
@@ -315,13 +317,14 @@ export async function readPortableProjectSeal(packagePath: string, expectedSha25
 /** Persist the exact original envelope in the explicitly chosen, newly created
  * copy root. Called inside the native copy transaction; no second copy or
  * caller-selected extra pathname, and no overwrite of an existing file. */
-export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes: Buffer; sha256: string }) {
+export async function publishPortableProjectSeal(copyRoot: string, seal: { bytes: Buffer; sha256: string }, ledger?: OwnedTreeLedger) {
   const canonical = await canonicalDirectory(copyRoot);
   if (digest(seal.bytes) !== seal.sha256 ||
       seal.bytes.length > MAX_PACKAGE_BYTES) throw denied();
   const file = path.join(canonical, PACKAGE_FILENAME);
   const handle = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
+    ledger?.trackFile(file, await handle.stat({ bigint: true }), { digest: seal.sha256, bytes: seal.bytes.length });
     await handle.writeFile(seal.bytes);
     await handle.sync();
   } finally { await handle.close(); }
@@ -352,14 +355,20 @@ const ReceiveReceiptSchema = z.strictObject({
 /** Local receipt and immutable base belong to the native receiving transaction.
  * Neither is a signature, source operation journal, or cross-device consent. */
 export async function retainPortableReceiveReceipt(root: string, recipientProjectId: string, packagePath: string, sha256: string,
-  receiveRequestSha256?: string) {
+  receiveRequestSha256?: string, ledger?: OwnedTreeLedger) {
   const seal = await readVerifiedSeal(packagePath, sha256);
   const canonical = await canonicalDirectory(root);
-  await publishPortableProjectSeal(canonical, seal);
+  await publishPortableProjectSeal(canonical, seal, ledger);
   const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId, receiveRequestSha256,
     originProjectId: seal.originProjectId, sealedProjectId: seal.sealedProjectId, sourceRevision: seal.revision, sha256 });
   const handle = await open(path.join(canonical, RECEIPT_FILENAME), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
-  try { await handle.writeFile(JSON.stringify(receipt)); await handle.sync(); }
+  try {
+    const bytes = Buffer.from(JSON.stringify(receipt));
+    ledger?.trackFile(path.join(canonical, RECEIPT_FILENAME), await handle.stat({ bigint: true }),
+      { digest: digest(bytes), bytes: bytes.length });
+    await handle.writeFile(bytes);
+    await handle.sync();
+  }
   finally { await handle.close(); }
   return receipt;
 }
@@ -497,13 +506,16 @@ export async function inspectPortableManagedPage(root: string, current: Project,
  * original sealed asset and latest saved catalog must still agree. No target
  * filename is supplied by the caller; an existing file is never replaced.
  * The source file may be assembled from verified source chunks offline. */
-async function prepareAssetParent(canonical: string, parts: string[]) {
+async function prepareAssetParent(canonical: string, parts: string[], ledger?: OwnedTreeLedger) {
   let parent = canonical;
   // Validate each existing ancestor before creating the next. Never traverse
   // a redirected asset directory, including on platforms without O_NOFOLLOW.
   for (const part of parts.slice(0, -1)) {
     parent = path.join(parent, part);
-    await mkdir(parent).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; });
+    try {
+      await mkdir(parent);
+      ledger?.trackDirectory(parent, pinOwnedDirectory(parent));
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     const info = await lstat(parent);
     if (!info.isDirectory() || info.isSymbolicLink() || key(await realpath(parent)) !== key(parent)) throw denied();
   }
@@ -512,7 +524,7 @@ async function prepareAssetParent(canonical: string, parts: string[]) {
 
 /** Inspect only paths named by the authenticated manifest. Recheck bytes while copying. */
 export async function portableDelivery(packagePath: string, seal: PortableContent) {
-  const files: ManagedAsset[] = [];
+  const files: ManagedAsset[] = seal.splitManifest ? [] : [...seal.managed.values()];
   const source = path.dirname(packagePath);
   if (seal.splitManifest && seal.managed.size) {
     const read = await createPortableManagedReadCache(source, seal);
@@ -524,19 +536,26 @@ export async function portableDelivery(packagePath: string, seal: PortableConten
     }
   }
   return {
-    missingManagedFiles: seal.managed.size - seal.entries.size - files.length,
-    async copyDetached(destination: string) {
+    missingManagedFiles: seal.managed.size - files.length,
+    async copyMedia(destination: string, ledger: OwnedTreeLedger) {
       if (!files.length) return;
       const root = await canonicalDirectory(source);
       const target = await canonicalDirectory(destination);
       for (const item of files) {
         const parts = portableParts(item.relativePath);
-        await prepareAssetParent(target, parts);
-        const output = await open(path.join(target, ...parts), 'wx');
+        await prepareAssetParent(target, parts, ledger);
+        const file = path.join(target, ...parts);
+        const output = await open(file, 'wx');
         try {
-          const actual = await scanPortableFile(root, parts, item.byteCount, undefined, output);
-          if (actual.sha256 !== item.sha256 || actual.byteCount !== item.byteCount) throw denied();
+          ledger.trackFile(file, await output.stat({ bigint: true }), { digest: item.sha256, bytes: item.byteCount });
+          const embedded = seal.entries.get(item.relativePath);
+          if (embedded) await output.writeFile(embedded);
+          else {
+            const actual = await scanPortableFile(root, parts, item.byteCount, undefined, output);
+            if (actual.sha256 !== item.sha256 || actual.byteCount !== item.byteCount) throw denied();
+          }
         } finally { await output.close(); }
+        ledger.finalizeFile(file, selectedSourceVersion(await lstat(file, { bigint: true })));
       }
     },
   };

@@ -5,9 +5,10 @@ import { localTransitionReceipts } from '../../domain/models/editorialSequence';
 import { imageSourceIdentity } from '../../domain/models/partSourceEvidence';
 import { normalizeSingleSeriesEpisodeOptions, type SeriesSingleEpisodeOptions } from '../../domain/models/seriesTemplate';
 import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../domain/services/SeriesTemplateService';
-import { readFileSync } from 'node:fs';
+import { readFileSync, lstatSync, realpathSync } from 'node:fs';
+import { selectedSourceVersion } from './selected-source-version';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableDelivery, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
@@ -621,6 +622,7 @@ export class ProjectService {
     project: Project;
     revision: number;
     openInstanceId: number;
+    protectMedia?: true;
     handoffNoteIds?: readonly string[];
   }, assertOpenInstance: () => void, verifyCopiedAssets?: (root: string, project: Project) => Promise<void>,
   allowMissingAsset?: (relativePath: string) => boolean): Promise<ProjectDocument> {
@@ -656,6 +658,20 @@ export class ProjectService {
             throw Error('所选交接场记已变化，请重新核对。');
           scopedProject = { ...project, arsenalNotes: notes.length ? notes : undefined };
         }
+        if (request.protectMedia && scopedProject.assets.some(asset => !asset.sha256)) {
+          // Only a live conflict copy can acquire evidence for legacy media.
+          // Historical recovery must keep requiring the original recorded digest.
+          const hasher = new HashService();
+          const assets = [];
+          for (const asset of scopedProject.assets) {
+            if (asset.sha256) assets.push(asset);
+            else {
+              const file = await this.protectedMediaPath(realSource, asset.relativePath);
+              assets.push({ ...asset, sha256: (await hasher.hashFile(file)).hex });
+            }
+          }
+          scopedProject = { ...scopedProject, assets };
+        }
         return await this.writeNewProject(destination, () => this.createCopySnapshot(scopedProject, request.projectName),
           source, { structureFiles: true, requireAllAssets: true, commitGuard: check, allowMissingAsset,
             ...(verifyCopiedAssets && { verifyCopy: (snapshot: Project) => verifyCopiedAssets(destination, snapshot) }) });
@@ -668,20 +684,43 @@ export class ProjectService {
     });
   }
 
-  async verifyProtectedAssets(root: string, project: Project) {
+  private async protectedMediaPath(canonical: string, relative: string) {
+    const file = relative.includes(':') ? null : await resolveProjectAssetPath(canonical, relative);
+    const relation = file && path.relative(canonical, file);
+    if (!file || !relation || path.isAbsolute(relation) || !relation.startsWith('assets' + path.sep))
+      throw new HistoricalAssetError('missing', relative);
+    return file;
+  }
+
+  private async verifyProtectedAssets(root: string, project: Project) {
     const hasher = new HashService();
     const canonical = await realpath(root);
+    const pins = new Map<string, string>();
     for (const asset of project.assets) {
       if (!asset.sha256) throw new HistoricalAssetError('unverified', asset.relativePath);
-      const file = asset.relativePath.includes(':') ? null : await resolveProjectAssetPath(root, asset.relativePath);
-      const relation = file && path.relative(canonical, file);
-      if (!file || !relation || path.isAbsolute(relation) || !relation.startsWith('assets' + path.sep)) {
-        throw new HistoricalAssetError('missing', asset.relativePath);
-      }
-      if ((await hasher.hashFile(file)).hex !== asset.sha256) {
+      const file = await this.protectedMediaPath(canonical, asset.relativePath);
+      const version = selectedSourceVersion(await lstat(file, { bigint: true }));
+      if ((await hasher.hashFile(file)).hex !== asset.sha256)
         throw new HistoricalAssetError('changed', asset.relativePath);
-      }
+      pins.set(file, version);
     }
+    return () => {
+      for (const [file, version] of pins) {
+        if (!this.pathService.same(realpathSync(file), file) ||
+            selectedSourceVersion(lstatSync(file, { bigint: true })) !== version) throw this.diskChanged(root);
+      }
+    };
+  }
+
+  async openProtectedCopy(root: string, expectedId: string) {
+    return this.withSavedSnapshot(root, async document => {
+      if (document.project.id !== expectedId) return document; // Caller reports the identity mismatch.
+      const check = await this.verifyProtectedAssets(document.projectRoot, document.project);
+      const current = await this.openReadOnly(document.projectRoot);
+      if (!areJsonValuesEqual(document.project, current.project)) throw this.diskChanged(root);
+      check();
+      return current;
+    });
   }
 
   /** Explicit frozen recovery authority, never the live editor save-copy or restore path. */
@@ -700,7 +739,7 @@ export class ProjectService {
         const { historicalRecoveryCopyReceipt: receipt, ...project } = document.project;
         if (document.project.id !== request.operationId || receipt?.requestSha256 !== requestSha256 ||
             receipt.projectSha256 !== digest(project)) throw new Error('Original copy result is unknown or changed.');
-        await this.verifyProtectedAssets(destination, document.project);
+        (await this.verifyProtectedAssets(destination, document.project))();
         return document;
       });
     }
@@ -722,14 +761,14 @@ export class ProjectService {
       const historical = await readHistorical();
       const detached = { ...historical };
       delete detached.seriesTemplate;
-      await this.verifyProtectedAssets(source, historical);
+      (await this.verifyProtectedAssets(source, historical))();
       try {
         return await this.writeNewProject(destination, () => {
           const project = this.createCopySnapshot(detached, request.projectName, { id: request.operationId, timestamp: this.now().toISOString() });
           return ProjectSchema.parse({ ...project, historicalRecoveryCopyReceipt: { requestSha256, projectSha256: digest(project) } });
         }, realSource,
         { requireAllAssets: true, commitGuard: () => undefined, verifyCopy: async snapshot => {
-          await this.verifyProtectedAssets(destination, snapshot);
+          (await this.verifyProtectedAssets(destination, snapshot))();
           if (stableReceiptJson(await readHistorical()) !== stableReceiptJson(historical)) throw new Error('Historical source changed before publication.');
         } });
       } catch (error) {
@@ -767,7 +806,7 @@ export class ProjectService {
 
   async receivePortableCopy(request: ReceiveRequest, receiveId?: string) {
     const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
-    const { missingManagedFiles, copyDetached } = await portableDelivery(request.packagePath, sealed);
+    const { missingManagedFiles, copyMedia } = await portableDelivery(request.packagePath, sealed);
     if (missingManagedFiles && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
     const parent = await realpath(request.parentDirectory);
     const destination = this.resolveNewProjectRoot(parent, request.projectName);
@@ -775,20 +814,16 @@ export class ProjectService {
     // that would reintroduce the origin's operation IDs and collision authority.
     const detached = { ...sealed.project };
     delete detached.seriesTemplate;
+    const ledger = new OwnedTreeLedger(destination);
+    const parentUnchanged = pinOwnedDirectory(parent);
     const document = await this.coordinator.runExclusive(destination, () =>
       this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
-        structureFiles: true, requireAllAssets: !missingManagedFiles, commitGuard: () => undefined,
+        structureFiles: true, requireAllAssets: !missingManagedFiles, ledger, writeGuard: parentUnchanged,
+        commitGuard: () => ledger.assertFinalizedFiles(),
         verifyCopy: async snapshot => {
-          for (const [relative, bytes] of sealed.entries) {
-            const file = path.join(destination, ...relative.split('/'));
-            await mkdir(path.dirname(file), { recursive: true });
-            if (!this.pathService.same(await realpath(path.dirname(file)), path.dirname(file)))
-              throw Error('Receiving asset directory was redirected.');
-            await writeFile(file, bytes, { flag: 'wx' });
-          }
-          await copyDetached(destination);
+          await copyMedia(destination, ledger);
           await retainPortableReceiveReceipt(destination, snapshot.id, request.packagePath, request.sha256,
-            receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id));
+            receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id), ledger);
         },
       }));
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,

@@ -284,6 +284,9 @@ export class SharedExpressionLibraryCache {
       .filter(p => p.changes > 1).sort((a, b) => Math.min(3, b.changes) - Math.min(3, a.changes))
       .map(p => p.name) : [];
     let remaining = 64;
+    // Leave room for at least nine alternatives even when the first eight
+    // are layered timelines with eight keys each.
+    const probeLimit = probes.length > 8 ? 7 : 8;
     for (const name of [...names, ...probes]) {
       const requested = names.includes(name);
       if (!requested && (best.length >= 3 || remaining < 2)) break;
@@ -298,7 +301,7 @@ export class SharedExpressionLibraryCache {
       const sample = new Set([last]);
       if (needMouth) {
         sample.add(0);
-        const limit = requested ? 8 : Math.min(remaining, 8);
+        const limit = requested ? 8 : Math.min(remaining, probeLimit);
         // A single brief mouth change can sit between many identical keys.
         // Distinguish authored contents (not DOMFrame index/duration) first.
         const seen = new Set<string>();

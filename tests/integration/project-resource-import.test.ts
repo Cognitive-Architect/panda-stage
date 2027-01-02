@@ -4189,6 +4189,11 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
     kind: 'sync', characterId: character.id, selectedArtwork: { sha256, libraryItemName }, impactScope: { kind: 'episode' },
   }, snapshot);
   expect((await selected('a'.repeat(64), 'Actor/Back')).sync?.availableVersionId).toBe(incoming.version.id);
+  const latest = await library.resolveVersion(folder, old.entry.id, deniedVersion.version.id);
+  const versionFile = path.join(latest.projectRoot, 'project.json');
+  await rename(versionFile, versionFile + '.moved');
+  try { expect((await selected('a'.repeat(64), 'Actor/Back')).sync?.availableVersionId).toBe(incoming.version.id); }
+  finally { await rename(versionFile + '.moved', versionFile); }
   await expect(selected('c'.repeat(64), 'Actor/Back')).rejects.toThrow('所选元件');
   await expect(selected('a'.repeat(64), 'Actor/Front')).rejects.toThrow('所选元件');
   expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);

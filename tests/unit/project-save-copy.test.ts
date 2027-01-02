@@ -740,6 +740,18 @@ it('receives the native split manifest without pretending missing dependencies a
   expect(complete.missingManagedFiles).toBe(0);
   expect((await readFile(join(complete.projectRoot, assets[0]!.relativePath))).equals(large)).toBe(true);
   expect(await readFile(join(complete.projectRoot, assets[1]!.relativePath))).toEqual(small);
+  class InterruptedDelivery extends ProjectFileSystemService {
+    override async createProjectTree(...args: Parameters<ProjectFileSystemService['createProjectTree']>) {
+      await super.createProjectTree(...args);
+      const path = join(args[0], assets[0]!.relativePath);
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, 'independent local file');
+    }
+  }
+  const interrupted = new ProjectService({ fileSystem: new InterruptedDelivery() });
+  await expect(interrupted.receivePortableCopy({ ...request, projectName: 'Interrupted' })).rejects.toThrow();
+  expect(await readFile(join(receiverParent, 'Interrupted.pandastage', assets[0]!.relativePath), 'utf8'))
+    .toBe('independent local file');
   // Authenticated strict command surface, no arbitrary destination parameter.
   const sessionId = randomUUID();
   expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'project.handoff', sessionId,

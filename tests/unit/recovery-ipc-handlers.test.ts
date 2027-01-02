@@ -622,8 +622,9 @@ it('skips bad snapshots and only opens a confirmed recent recovery as unsaved wh
       openInstanceId: owner, project: { name: 'Edited draft' }, dirty: true,
     });
     expect(autosaveService.getSavedProjectForRoot(root)).toBeNull();
-    await autosaveService.tick(root);
-    const [written] = autosaveService.getSessionWrittenRecoveryFileNames(root);
+    const alias = process.platform === 'win32' ? root.toUpperCase() : root;
+    await autosaveService.tick(alias);
+    const [written] = autosaveService.getSessionWrittenRecoveryFileNames(alias);
     const envelope = JSON.parse(await readFile(path.join(root, 'recovery', written!), 'utf8'));
     expect(envelope.project.name).toBe('Edited draft');
     expect(envelope).not.toHaveProperty('baseFormalSha256');

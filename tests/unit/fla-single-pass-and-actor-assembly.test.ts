@@ -362,7 +362,9 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     const alternating = Array.from({ length: 8 }, (_, i) => '<DOMFrame index="' + i +
       '"><elements>' + eyes + nose + (i % 2 ? open : closed) + jaw + '</elements></DOMFrame>').join('');
     for (const name of twins) zip.file('LIBRARY/' + name + '.xml',
-      xml.replace(/<frames>.*?<\/frames>/u, '<frames>' + alternating + '</frames>').replaceAll('Smile', name));
+      xml.replace(/<frames>.*?<\/frames>/u, '<frames>' + alternating + '</frames>')
+        .replace('</layers>', '<DOMLayer name="Held"><frames><DOMFrame index="0" duration="8"><elements>' +
+          eyes + '</elements></DOMFrame></frames></DOMLayer></layers>').replaceAll('Smile', name));
     zip.file('LIBRARY/Other.xml', triple.replaceAll('Smile', 'Other'));
     zip.file('DOMDocument.xml', '<DOMDocument><symbols>' + ['Smile', ...twins, 'Other'].map(
       name => '<Include href="' + name + '.xml"/>').join('') + '</symbols></DOMDocument>');

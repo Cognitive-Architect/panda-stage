@@ -231,6 +231,7 @@ export const ProjectSaveTemplateRequestSchema = ProjectSaveRequestSchema.extend(
 });
 
 export const ProjectSaveCopyRequestSchema = ProjectSaveRequestSchema.extend({
+  protectMedia: z.literal(true).optional(),
   upgradeSourceVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   upgradeOperationId: z.uuid().optional(),
   parentDirectory: FileSystemPathSchema,
