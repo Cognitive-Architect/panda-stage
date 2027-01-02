@@ -30,6 +30,8 @@ export interface AssetImportIpcHandlerDependencies {
   ) => Promise<AssetImportCandidate[] | null>;
 }
 
+const importedHeader = assetsInvoke.importDropped.response.options[0].omit({ project: true });
+
 async function executeImport(
   dependencies: AssetImportIpcHandlerDependencies,
   request: ReturnType<typeof AssetImportDroppedRequestSchema.parse>,
@@ -37,6 +39,12 @@ async function executeImport(
   try {
     const operation =
       await dependencies.assetImportService.importParsedCandidates(request);
+    const confirmed = dependencies.assetImportService.confirmedImportProject?.(request.projectRoot, operation);
+    if (confirmed) {
+      const { project, ...header } = operation;
+      if (project.id === confirmed.id)
+        return { ...importedHeader.parse({ ...header, ok: true, status: 'completed' }), project: confirmed };
+    }
     // `choose` and `dropped` answer with the same response schema; this helper
     // is shared by both handlers, so it names no single channel contract.
     return assetsInvoke.importDropped.response.parse({

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import type { VideoExtractSource } from '../../domain/models/asset';
 import { ANIMATION_MAX_FRAMES } from '../../domain/models/animation';
 import { inspectGenesisAsset } from './genesis-asset-health';
@@ -211,6 +212,15 @@ export class AssetImportService {
     this.faults = options.faults ?? {};
     this.createId = options.createId ?? randomUUID;
     this.now = options.now ?? (() => new Date());
+  }
+
+  /** The formal owner may have moved on while the save was settling.
+   * Only reuse the exact already validated revision for the Main reply. */
+  confirmedImportProject(root: string, result: AssetImportOperation): Project | undefined {
+    if (!this.trustedSnapshots || !result.projectChanged) return;
+    const current = this.getCurrentProjectSnapshot(root);
+    if (current && current.revision === result.savedRevision &&
+        sameSerializedValue(current.project, result.project)) return current.project;
   }
 
   async importCandidates(

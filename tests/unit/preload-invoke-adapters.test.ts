@@ -321,3 +321,35 @@ describe('preload adapters validate a request once per trust boundary', () => {
     projectParse.mockRestore();
   });
 });
+
+it('rechecks a changed or malformed reply and carries a fresh token on an unchanged editor reopen', async () => {
+  const { EditorProjectStore } = await import('../../src/renderer/stores/EditorProjectStore');
+  const { openForEditor } = await import('../../src/renderer/window-contracts');
+  const api = createWindowAPI(preloadMocks.exposed.pandaStagePort as WindowPort);
+  const projectRoot = projectRequest.projectRoot;
+  const doc = { projectRoot, project: validProject, projectFilePath: projectRoot + '/project.json',
+    sourceVersion: validProject.schemaVersion, migrated: false, openToken: crypto.randomUUID() };
+  vi.stubGlobal('window', { pandaStage: api });
+  try {
+    preloadMocks.invoke.mockResolvedValueOnce({ ok: true, value: doc });
+    const opened = await openForEditor(projectRoot);
+    if (!opened.ok) throw Error();
+    const store = new EditorProjectStore();
+    store.open(projectRoot, opened.value.project);
+    const current = store.getSnapshot()!.project;
+    const token = crypto.randomUUID();
+    preloadMocks.invoke.mockResolvedValueOnce({ ok: true, document: { ...doc, project: structuredClone(current), openToken: token } });
+    const second = await api.recentProjects.open({ projectRoot, expectedProjectId: current.id });
+    if (!second.ok) throw Error();
+    expect(second.document.openToken).toBe(token);
+    expect(second.document.project).not.toBe(current);
+    expect(second.document.project).toEqual(current);
+    preloadMocks.invoke.mockResolvedValueOnce({ ok: true, value: { ...doc, project: { ...current, shots: 'invalid' } } });
+    await expect(api.project.open({ projectRoot })).rejects.toThrow();
+    preloadMocks.invoke.mockResolvedValueOnce({ ok: true, value: { ...doc, project: current, openToken: 'invalid' } });
+    await expect(api.project.open({ projectRoot })).rejects.toThrow();
+    preloadMocks.invoke.mockResolvedValueOnce({ ok: true, status: 'cancelled' });
+    await expect(api.assets.choose({ projectRoot, project: current, baseRevision: 0 })).resolves.toEqual({ ok: true, status: 'cancelled' });
+    await expect(api.assets.choose({ projectRoot, project: { ...current, id: 'bad' }, baseRevision: 0 })).rejects.toThrow();
+  } finally { vi.unstubAllGlobals(); }
+});

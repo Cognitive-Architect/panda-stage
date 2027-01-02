@@ -47,8 +47,12 @@ export function withValidatedProjectBatch<T>(
   }
 }
 
+export function isCurrentEditorProject(project: Project): boolean {
+  return owners.get(project)?.(project) === true;
+}
+
 export function readEditBase(project: Project): Project {
-  if (owners.get(project)?.(project) || isValidatedBatchSnapshot(project)) return project;
+  if (isCurrentEditorProject(project) || isValidatedBatchSnapshot(project)) return project;
   return ProjectSchema.parse(project);
 }
 

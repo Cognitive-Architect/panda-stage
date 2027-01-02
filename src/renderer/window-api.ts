@@ -1,7 +1,11 @@
 import { AssetCanvasImageReadResponseSchema } from '../shared/asset-canvas-image-api';
 import { AssetPreviewAudioReadResponseSchema } from '../shared/asset-preview-audio-api';
 import { RetainedRehearsalImageRequestSchema } from '../shared/desktop-automation-rehearsal-api';
-import { ProjectSchema } from '../domain/models/project';
+import { z } from 'zod';
+import { isCurrentEditorProject } from '../domain/editor-project-edit';
+import { sameSerializedValue } from '../shared/json-value-equality';
+import { ProjectDocumentSchema } from '../shared/project-api';
+import { ProjectSchema, type Project } from '../domain/models/project';
 import { AssetCanvasImageSourceChangesSchema, type AssetCanvasImageSourceChanges } from '../shared/asset-canvas-image-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {
@@ -48,6 +52,25 @@ import { bindWindowContracts } from './window-contracts';
 
 export function createWindowAPI(port: WindowPort): PandaStageBridge {
   const { invokeContract, subscribeStrict, subscribeValidated } = bindWindowContracts(port);
+  // A live immutable editor snapshot is the only local witness. A stale
+  // object, a different payload or a first open still runs the full schema.
+  // Do not share mutable project objects between separate open instances.
+  let lastOpen: WeakRef<Project> | undefined;
+  const openedDocument = ProjectDocumentSchema.extend({
+    project: z.union([z.custom<Project>(value => {
+      const prior = lastOpen?.deref();
+      return !!prior && isCurrentEditorProject(prior) && sameSerializedValue(prior, value);
+    }).transform(() => structuredClone(lastOpen!.deref()!)), ProjectSchema]),
+  });
+  const openProject = invokeContract({ ...projectInvoke.open, response: z.discriminatedUnion('ok', [
+    projectInvoke.open.response.options[0].extend({ value: openedDocument }), projectInvoke.open.response.options[1],
+  ]) });
+  const openRecent = invokeContract({ ...recentProjectsInvoke.open, response: z.discriminatedUnion('ok', [
+    recentProjectsInvoke.open.response.options[0].extend({ document: openedDocument }), recentProjectsInvoke.open.response.options[1],
+  ]) });
+  const pickerRequest = AssetImportProjectRequestSchema.extend({
+    project: z.union([z.custom<Project>(value => isCurrentEditorProject(value as Project)), ProjectSchema]),
+  });
   /**
    * The preparation envelope keeps `project` opaque, so the nested `ProjectSchema`
    * check runs once, right after the envelope has been validated, and its parsed
@@ -110,7 +133,11 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       createAt: invokeContract(projectInvoke.createAt),
       seriesPerformance: invokeContract(projectInvoke.seriesPerformance),
       seriesProduction: invokeContract(projectInvoke.seriesProduction),
-      open: invokeContract(projectInvoke.open),
+      open: async request => {
+        const result = await openProject(request);
+        if (result.ok && result.value.openToken) lastOpen = new WeakRef(result.value.project);
+        return result;
+      },
       save: invokeContract(projectInvoke.save),
       saveTracked: invokeContract(projectInvoke.save),
       saveTemplate: invokeContract(projectInvoke.saveTemplate),
@@ -130,7 +157,7 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
       planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
       compareGenesisScript: invokeContract(assetsInvoke.compareGenesisScript),
       commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),
-      choose: invokeContract(assetsInvoke.choose),
+      choose: invokeContract({ ...assetsInvoke.choose, request: pickerRequest }),
       /**
        * The only method that accepts `File` objects: the trusted preload turns
        * them into paths, so a renderer can never submit an arbitrary local path
@@ -178,7 +205,11 @@ export function createWindowAPI(port: WindowPort): PandaStageBridge {
     },
     recentProjects: {
       list: (request = {}) => invokeContract(recentProjectsInvoke.list)(request),
-      open: invokeContract(recentProjectsInvoke.open),
+      open: async request => {
+        const result = await openRecent(request);
+        if (result.ok && result.document.openToken) lastOpen = new WeakRef(result.document.project);
+        return result;
+      },
       remove: invokeContract(recentProjectsInvoke.remove),
       relocate: invokeContract(recentProjectsInvoke.relocate),
       cleanup: invokeContract(recentProjectsInvoke.cleanup),
