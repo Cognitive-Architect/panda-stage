@@ -38,7 +38,9 @@ export const recentProjectsInvoke = {
   },
   cleanup: {
     channel: IPC_CHANNELS.RECENT_PROJECTS_CLEANUP,
-    request: RecentProjectsOpenRequestSchema.omit({ mode: true }),
-    response: z.strictObject({ removed: z.int().nonnegative().nullable() }),
+    request: RecentProjectsOpenRequestSchema.omit({ mode: true }).extend({ approval: z.uuid().optional() }),
+    response: z.strictObject({ removed: z.int().nonnegative().nullable(),
+      plan: z.strictObject({ count: z.int().positive(), approval: z.uuid() }).optional(),
+      reason: z.string().max(200).optional(), }),
   },
 } as const satisfies Record<string, InvokeContract>;

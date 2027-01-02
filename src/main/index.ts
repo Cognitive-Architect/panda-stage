@@ -77,6 +77,7 @@ import {
   promptRendererSyncFailureAction,
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
+import { configureStructureProofs } from './services/project-structure-cleanup';
 import { OwnedImageProofs } from './services/owned-image-proofs';
 import { AssetImportService } from './services/AssetImportService';
 import { createFlaSymbolBrowser } from './ipc/fla-symbol-browser';
@@ -466,6 +467,7 @@ async function initialize(): Promise<void> {
   try {
     productionCache = new ProductionCacheManager({ rootDir: path.join(app.getPath('userData'), 'production-cache') });
   } catch { /* unavailable local cache */ }
+  configureStructureProofs(productionCache, safeStorage);
   if (productionCache) {
     ffmpegAdapter.setPersistentAudioStores(createProductionAudioStores(productionCache));
   }
@@ -981,10 +983,6 @@ async function initialize(): Promise<void> {
       projectOperationCoordinator.queuedProjectCount() <= 1 && !seriesProduction.hasActiveWorkers() &&
       desktopExportJobs && !desktopExportJobs.hasOutstandingExport() && !frameObservationJobs?.hasActiveCapture() &&
       recoveryFiles.recoveryDirectory(root) === path.join(root, 'recovery')),
-    confirmCleanup: async (window, root, count) => (await dialog.showMessageBox(window, {
-      type: 'warning', buttons: ['取消', '整理旧结构'], defaultId: 0, cancelId: 0,
-      message: `永久删除这个工程中已停用的 ${count} 个旧结构文件？`, detail: root,
-    })).response === 1,
     getMainWindow: () => mainWindow,
     projectService,
     recentProjectsService,

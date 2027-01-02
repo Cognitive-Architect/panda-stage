@@ -4,7 +4,8 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import * as source from '../../src/main/services/selected-source-version';
 import { LayerService } from '../../src/domain';
-import { cleanClosedStructures } from '../../src/main/services/project-structure-cleanup';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
+import { cleanClosedStructures, configureStructureProofs } from '../../src/main/services/project-structure-cleanup';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_CIRCLE_PATH } from '../helpers/nativeGraphicProject';
 
@@ -83,4 +84,55 @@ it('collects only witnessed retired structures after closing and settling a proj
       expect(await readFile(replacement)).toEqual(changed);
     } finally { unchanged.mockRestore(); }
   } finally { await rm(parent, { force: true, recursive: true }); }
+});
+
+it('recognizes upgrade and episode receipts and reclaims only witnessed orphans across a cache restart', async () => {
+  const parent = await realpath(await mkdtemp(path.join(os.tmpdir(), 'restart-clean-')));
+  const protection = {
+    isEncryptionAvailable: () => true,
+    encryptStringAsync: async (value: string) => Buffer.from(value),
+    decryptStringAsync: async (value: Buffer) => ({ result: value.toString(), shouldReEncrypt: false }),
+  };
+  const restart = () => configureStructureProofs(new ProductionCacheManager({
+    rootDir: path.join(parent, 'cache'), allowTempDirForTests: true,
+  }), protection);
+  try {
+    restart();
+    const legacy = path.join(parent, 'old.pandastage');
+    const { project, shotId, definitionId } = buildSourceGraphicFixture();
+    const service = new ProjectService({ structureFiles: true });
+    const created = await new ProjectService().create(legacy, { name: '旧稿' });
+    project.id = created.project.id;
+    for (const asset of project.assets) asset.relativePath = 'assets/' + path.basename(asset.relativePath);
+    const a = placeGraphicLayer(project, shotId, definitionId);
+    await writeFile(created.projectFilePath, JSON.stringify(a.project));
+    const trial = await service.openReadOnly(legacy, undefined, true);
+    const upgrade = new ProjectService({ getCurrentProjectSnapshot: () => ({ project: trial.project, revision: 1, openInstanceId: 1 }) });
+    const { document: { projectRoot: root } } = await upgrade.upgradeProject({ editor: { revision: 1, openInstanceId: 1 },
+      projectRoot: legacy, upgradeSourceVersion: trial.upgradeSourceVersion!, project: trial.project,
+    });
+    const moved = new LayerService().updateFlaGraphicInstanceTransform(trial.project, shotId, a.layerId, 0,
+      [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 30, ty: 5 });
+    await service.save(root, moved, 1);
+    await service.save(root, trial.project, 2);
+    restart();
+    const receipt = path.join(root, 'episode-receipt.json');
+    const run = (yes: boolean) => cleanClosedStructures(service, root, project.id, () => true, async count => count === 1 && yes);
+    await writeFile(receipt, '{}');
+    await expect(run(true)).rejects.toThrow('回执');
+    await writeFile(receipt, JSON.stringify({ projectId: project.id, hash: 'd'.repeat(64), shots: [], actors: [] }));
+    const snapshots: string[] = [];
+    await cleanClosedStructures(service, root, project.id, () => true, async (_, snapshot) => {
+      snapshots.push(snapshot); return false;
+    });
+    await writeFile(receipt, JSON.stringify({ projectId: project.id, hash: 'e'.repeat(64), shots: [], actors: [] }));
+    await expect(cleanClosedStructures(service, root, project.id, () => true, async (_, snapshot) =>
+      snapshots.includes(snapshot))).resolves.toBe(0);
+    expect(snapshots).toHaveLength(1);
+    await expect(run(true)).resolves.toBe(1);
+    expect((await service.openReadOnly(root)).project.shots).toEqual(trial.project.shots);
+  } finally {
+    configureStructureProofs(undefined, protection);
+    await rm(parent, { force: true, recursive: true });
+  }
 });

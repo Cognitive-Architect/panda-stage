@@ -30,11 +30,12 @@ const entries = [
 async function mount(
   onOpenProject: (root: string, id: string) => Promise<Record<string, unknown>>,
   list: () => Promise<unknown> = vi.fn(async () => ({ ok: true, entries })),
+  cleanup?: ReturnType<typeof vi.fn>,
 ) {
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.stubGlobal('pandaStage', {
     recentProjects: {
-      list,
+      list, cleanup,
       remove: vi.fn(async () => ({ ok: true, entries: [] })),
       relocate: vi.fn(async () => ({ ok: true, status: 'cancelled' })),
     },
@@ -123,4 +124,29 @@ it('shows known records first and probes only visible cards without waiting for 
   await act(async () => deliver([{ target: cards[0]!, isIntersecting: true }]));
   expect(cards[0]!.getAttribute('data-project-status')).toBe('available');
   expect(cards[1]!.getAttribute('data-project-status')).toBe('checking');
+});
+
+it('opens shared confirmation and applies only the original cleanup plan on acceptance', async () => {
+  const approval = '11111111-1111-4111-8111-111111111112';
+  const cleanup = vi.fn().mockResolvedValue({ removed: 0, plan: { count: 1, approval } });
+  await mount(vi.fn(), undefined, cleanup);
+  const launch = async () => {
+    const trigger = container.querySelector<HTMLButtonElement>('[data-testid="recent-project-more"]')!;
+    await act(async () => { trigger.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter' })); });
+    const item = [...document.querySelectorAll<HTMLElement>('[role=menuitem]')].find(row => row.textContent?.includes('整理旧结构'));
+    await act(async () => { item!.click(); });
+    expect(document.body.textContent).toContain('将永久删除 1 个');
+  };
+  const choose = async (label: string) => {
+    const button = [...document.querySelectorAll('button')].find(row => row.textContent === label)!;
+    await act(async () => { button.click(); });
+  };
+  await launch();
+  await choose('取消');
+  expect(cleanup).toHaveBeenCalledTimes(1);
+  await launch();
+  cleanup.mockResolvedValue({ removed: 1 });
+  await choose('永久删除');
+  expect(cleanup).toHaveBeenLastCalledWith({ approval, projectRoot: entries[0]!.projectRoot, expectedProjectId: entries[0]!.projectId });
+  expect(statusText()).toContain('已整理 1 个');
 });

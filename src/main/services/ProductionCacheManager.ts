@@ -18,6 +18,7 @@ export type ProductionCacheCategory =
   | 'tts-audio'
   | 'assembled-actor'
   | 'image-proof'
+  | 'structure-proof'
   | 'fla-raster';
 
 export interface ProductionCacheDescriptor {
@@ -111,6 +112,7 @@ const CATEGORY_EVICTION_WEIGHT: Record<ProductionCacheCategory, number> = {
   'tts-audio': 3,
   'audio-pcm': 2,
   'image-proof': 1,
+  'structure-proof': 1,
   'fla-raster': 1,
 };
 

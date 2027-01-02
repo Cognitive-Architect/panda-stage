@@ -2,7 +2,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { Box, MoreHorizontal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { RecentProjectEntry } from '../../../shared/recent-projects-api';
-import { DecorativeIcon } from '../../ui';
+import { DecorativeIcon, useConfirmDialog } from '../../ui';
 
 export type RecentProjectOpenResult =
   | { status: 'opened' }
@@ -124,13 +124,27 @@ export function RecentProjectsPanel({
     }
   };
 
+  const { requestConfirm, confirmDialog } = useConfirmDialog();
+  const latest = useRef({ entries, refreshToken });
+  useEffect(() => { latest.current = { entries, refreshToken }; }, [entries, refreshToken]);
   const cleanup = async (entry: RecentProjectEntry) => {
     setBusyRoot(entry.projectRoot);
     try {
-      const result = await window.pandaStage.recentProjects.cleanup?.({
-        projectRoot: entry.projectRoot, expectedProjectId: entry.projectId,
-      });
-      if (result?.removed == null) setStatus('请关闭工程，确认恢复稿和制作任务已处理后再整理。');
+      const scope = { projectRoot: entry.projectRoot, expectedProjectId: entry.projectId };
+      let result = await window.pandaStage.recentProjects.cleanup?.(scope);
+      if (result?.plan) {
+        const { count, approval } = result.plan;
+        if (!await requestConfirm({
+          title: '整理“' + entry.projectName + '”的旧结构？',
+          description: '将永久删除 ' + count + ' 个已停用的旧结构文件。工程位置：' + entry.projectRoot,
+          danger: true, confirmLabel: '永久删除',
+        })) { setStatus('已取消整理。'); return; }
+        if (latest.current.refreshToken !== refreshToken || !latest.current.entries.includes(entry)) {
+          setStatus('最近项目已变化，请重新选择。'); return;
+        }
+        result = await window.pandaStage.recentProjects.cleanup?.({ ...scope, approval });
+      }
+      if (result?.removed == null) setStatus(result?.reason ?? '无法核对工程，请重新检查。');
       else setStatus(result.removed ? `已整理 ${result.removed} 个旧结构文件。` : '未删除旧结构。');
     } catch { setStatus('整理结果待核对。'); }
     finally { setBusyRoot(null); }
@@ -359,6 +373,7 @@ export function RecentProjectsPanel({
       >
         {status}
       </output>
+      {confirmDialog}
     </section>
   );
 }

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { Project } from '../../domain';
 import { pinOwnedDirectory, type OwnedTreeLedger } from './owned-directory';
 import { readPortableFile } from './portable-project-seal';
-import { recordCreatedStructure } from './project-structure-cleanup';
+import { persistStructureProofs, recordCreatedStructure } from './project-structure-cleanup';
 import { matchesSelectedSourceSync, selectedSourceVersion } from './selected-source-version';
 import type { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 
@@ -207,6 +207,7 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
   if (created) ledger?.trackDirectory(directory, checkDirectory);
   const check = () => { guard?.(); checkRoot(); checkDirectory(); };
   const versions = new Map<string, string>();
+  const proofs = [];
   for (const dep of manifest.structureFiles.dependencies) {
     if (!files.has(dep.sha256)) continue;
     const file = path.join(directory, leaf(dep));
@@ -243,9 +244,11 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
     if (installed.ino !== identity.ino || installed.dev !== identity.dev || installed.nlink !== 1n || installed.size !== BigInt(dep.length)) throw fail();
     const version = selectedSourceVersion(installed);
     ledger?.finalizeFile(file, version);
-    recordCreatedStructure(file, project.id, version, checkRoot, checkDirectory);
+    const proof = recordCreatedStructure(file, project.id, version, checkRoot, checkDirectory);
+    if (proof) proofs.push(proof);
     versions.set(file, version);
   }
+  await persistStructureProofs(proofs);
   const verify = () => {
     check();
     for (const [file, version] of versions) if (!matchesSelectedSourceSync(file, version)) throw fail();

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   type BrowserWindow,
 } from 'electron';
@@ -17,12 +18,11 @@ import {
   RecentProjectsServiceError,
 } from '../services/RecentProjectsService';
 import { assertChannelTrustedSender } from './trusted-sender';
-import { cleanClosedStructures } from '../services/project-structure-cleanup';
+import { cleanClosedStructures, CleanupBlocked } from '../services/project-structure-cleanup';
 import { createIpcRegistrar } from './registration';
 
 export interface RecentProjectsIpcHandlerDependencies {
   maintenanceIdle?: (root: string, id: string) => boolean;
-  confirmCleanup?: (window: BrowserWindow, root: string, count: number) => Promise<boolean>;
   getMainWindow: () => BrowserWindow | null;
   projectService: ProjectService;
   recentProjectsService: RecentProjectsService;
@@ -190,19 +190,34 @@ export function registerRecentProjectsIpcHandlers(
   );
 
   const cleanup = recentProjectsInvoke.cleanup;
+  let pending: { approval: string; fingerprint: string; window: BrowserWindow } | undefined;
   ipc.handle(cleanup, async (event, raw: unknown) => {
     const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), cleanup.channel);
-    const { projectRoot, expectedProjectId } = cleanup.request.parse(raw);
+    const { projectRoot, expectedProjectId, approval } = cleanup.request.parse(raw);
+    const plan = pending;
+    pending = undefined;
+    const changed = { removed: null, reason: '工程或可整理内容已变化，请重新检查。' };
+    if (approval && (approval !== plan?.approval || plan.window !== window)) return changed;
     try {
       const known = await dependencies.recentProjectsService.list({ projectRoot, projectId: expectedProjectId });
       if (!known.some(row => row.status === 'available' && row.projectRoot === projectRoot && row.projectId === expectedProjectId))
-        return { removed: null };
+        return changed;
+      let preview: { count: number; approval: string } | undefined;
       const removed = await cleanClosedStructures(dependencies.projectService, projectRoot, expectedProjectId,
         () => window === dependencies.getMainWindow() && !window.isDestroyed() &&
           dependencies.maintenanceIdle?.(projectRoot, expectedProjectId) === true,
-        count => dependencies.confirmCleanup?.(window, projectRoot, count) ?? Promise.resolve(false));
-      return cleanup.response.parse({ removed });
-    } catch { return { removed: null }; }
+        async (count, fingerprint) => {
+          if (approval) return fingerprint === plan?.fingerprint;
+          preview = { count, approval: randomUUID() };
+          pending = { approval: preview.approval, fingerprint, window };
+          return false;
+        });
+      if (approval && !removed) return changed;
+      return cleanup.response.parse({ removed, plan: preview });
+    } catch (error) {
+      return { removed: null, reason: error instanceof CleanupBlocked ? error.message :
+        '无法核对工程文件或整理结果，请检查目录和读写权限。' };
+    }
   });
 
   return () => {
