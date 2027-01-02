@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { libraryItemKey, makeSymbolAliasIndex, resolveSymbolAlias } from '../../shared/fla-xfl-symbol-aliases';
 import JSZip from 'jszip';
 import { queryWindowsFileAvailability } from './windows-volume';
 import { readZipFla } from './fla-library-zip';
@@ -583,20 +584,60 @@ export function preflightFlaBytes(
   };
 }
 
+const actorXmlEntry = (entry: FlaArchiveEntry) =>
+  entry.isXml && /^(?:DOMDocument\.xml$|LIBRARY\/)/iu.test(entry.name);
+
+// Under pressure, keep small shared parts and evict the largest unselected
+// entries for requested roots. Labels only become known during strict checks.
+// A cache preference never authorizes a symbol or changes validation order.
+function actorXmlReservation(entries: readonly FlaArchiveEntry[], symbols: readonly string[], release: (name: string) => void) {
+  const candidates = entries.filter(actorXmlEntry);
+  if (candidates.reduce((n, e) => n + e.uncompressedSize, 0) <= FLA_IMPORT_LIMITS.maxXmlBytes) return;
+  const roots = makeSymbolAliasIndex(symbols.map(name => ({ sourceLibraryItemName: libraryItemKey(name), userLabel: name })));
+  const reserved = new Set<FlaArchiveEntry>();
+  let space: number = FLA_IMPORT_LIMITS.maxXmlBytes;
+  const optional: FlaArchiveEntry[] = [];
+  for (const entry of candidates.sort((a, b) => a.uncompressedSize - b.uncompressedSize)) {
+    if (entry.uncompressedSize > space) break;
+    reserved.add(entry);
+    space -= entry.uncompressedSize;
+    optional.push(entry);
+  }
+  return (entry: FlaArchiveEntry, label: string | undefined) => {
+    const root = entry.name === 'DOMDocument.xml' || resolveSymbolAlias(roots, libraryItemKey(entry.name)) ||
+      (label && resolveSymbolAlias(roots, label));
+    if (!root) return reserved.has(entry);
+    if (reserved.delete(entry)) return true; // Pin a previously reserved slot.
+    while (space < entry.uncompressedSize && optional.length) {
+      const evicted = optional.pop()!;
+      if (!reserved.delete(evicted)) continue;
+      release(evicted.name);
+      space += evicted.uncompressedSize;
+    }
+    if (entry.uncompressedSize > space) return false;
+    space -= entry.uncompressedSize;
+    return true;
+  };
+}
+
 /** A file read or recovered copy is owned by Main. A hover without a path borrows its input. */
 export async function preflightFlaBytesAsync(
   source: FlaSourceBytes | { bytes: Uint8Array; basename: string; sourcePath?: string },
   signal?: AbortSignal,
-  retainActorXml = false,
+  actorSymbols?: readonly string[],
 ): Promise<FlaPreflightResult> {
   checkCancellation(signal);
   checkSourceSize(source.bytes);
   const bytes = source.sourcePath === undefined ? Uint8Array.from(source.bytes) : source.bytes;
   const { entries } = parseZip(bytes, false);
   let containsActionScript = false;
-  const actorXml = retainActorXml ? { text: new Map<string, string>(), labels: new Map<string, string>() } : undefined;
+  const actorXml = actorSymbols?.length ? { text: new Map<string, string>(), labels: new Map<string, string>() } : undefined;
   // Bound the transient clone sent to the worker even for gigabyte-expanded archives.
   let remainingChars: number = FLA_IMPORT_LIMITS.maxXmlBytes;
+  const reserve = actorXml && actorSymbols && actorXmlReservation(entries, actorSymbols, name => {
+    remainingChars += actorXml.text.get(name)?.length ?? 0;
+    actorXml.text.delete(name);
+  });
   let xmlCount = 0;
   for (const entry of entries) {
     if (!entry.isXml) continue;
@@ -607,7 +648,9 @@ export async function preflightFlaBytesAsync(
     const text = await readFlaArchiveEntryTextAsync(bytes, entry);
     checkCancellation(signal);
     containsActionScript = await inspectXmlAsync(text, entry.name, signal, false, actorXml?.labels) || containsActionScript;
-    if (actorXml && text.length <= remainingChars && /^(?:DOMDocument\.xml$|LIBRARY\/)/iu.test(entry.name)) {
+    if (actorXml && actorXmlEntry(entry)) {
+      if (reserve && !reserve(entry, actorXml.labels.get(entry.name))) continue;
+      if (text.length > remainingChars) continue;
       actorXml.text.set(entry.name, text);
       remainingChars -= text.length;
     }

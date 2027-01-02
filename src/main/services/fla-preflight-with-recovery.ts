@@ -32,12 +32,12 @@ function rejected(code: FlaImportErrorCode, message: string, options: { trace: F
 }
 
 /** Always verify the in-memory recovery with the same strict validator. Identity stays with the selected original. */
-export async function preflightFlaWithRecovery(source: FlaSourceBytes, signal: AbortSignal, requestId: string, scope?: 'library', retainActorXml = false) {
+export async function preflightFlaWithRecovery(source: FlaSourceBytes, signal: AbortSignal, requestId: string, scope?: 'library', actorSymbols?: readonly string[]) {
   let trace: FlaInspectionTrace;
   const preflightStartedAt = startFlaProfile();
   let preflight;
   try {
-    preflight = await preflightFlaBytesAsync(source, signal, retainActorXml);
+    preflight = await preflightFlaBytesAsync(source, signal, actorSymbols);
     trace = {
       ...initialTrace(source),
       originalStrictResult: 'pass',
@@ -58,7 +58,7 @@ export async function preflightFlaWithRecovery(source: FlaSourceBytes, signal: A
       };
       preflight = await preflightFlaBytesAsync({
         bytes: library.bytes, basename: source.basename, sourcePath: source.sourcePath,
-      }, signal, retainActorXml);
+      }, signal, actorSymbols);
       trace = { ...trace, ingestMode: 'library-only', recoveryApplied: true, postNormalizationStrictResult: 'pass' };
     } else {
       const classification = classifyForFlaRecovery(source.bytes);
@@ -104,7 +104,7 @@ export async function preflightFlaWithRecovery(source: FlaSourceBytes, signal: A
         // any parser call is allowed.
         preflight = await preflightFlaBytesAsync({
           bytes: normalized.bytes, basename: source.basename, sourcePath: source.sourcePath,
-        }, signal, retainActorXml);
+        }, signal, actorSymbols);
       } catch (postError) {
         if (signal.aborted) throw postError;
         trace = {
