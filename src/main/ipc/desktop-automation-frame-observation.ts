@@ -2609,7 +2609,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         }
         const { scope, inputs, missing, unverified } = await storyboardBasis(root, project, shot, cmd, child.jobId, sources);
         if (!current()) return conflict();
-        const plan = planStoryboardQa(project, { ...child, qa: row.qa }, [time], scope, inputs);
+        const plan = planStoryboardQa(project, { ...child, qa: row.qa }, [time], scope, inputs, missing);
         const target = { ...plan.targets[0]!, slotId: row.shotId,
           visualFingerprint: createHash('sha256').update(JSON.stringify([plan.inputFingerprint, plan.targets[0]!.visualFingerprint,
             cmd.session, missing ? child.jobId : epoch ?? child.jobId])).digest('hex') };

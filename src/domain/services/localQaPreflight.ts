@@ -1,3 +1,4 @@
+import { prepareBackgroundCheck } from '../camera-background-coverage';
 import { sha256 } from '@noble/hashes/sha256';
 import { resolveLayerVisualParts, type LayerVisualPart } from '../selectors/visualParts';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
@@ -12,6 +13,7 @@ import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../
 export type LocalQaIssueCode =
   | ObservationAnomaly['code']
   | 'background-edge-gap'
+  | 'background-edge-unknown'
   | 'dialogue-overlap'
   | 'dialogue-out-of-shot'
   | 'audio-out-of-shot'
@@ -228,6 +230,7 @@ export function runLocalQaPreflight(
   options?: {
     readonly shotIds?: readonly string[];
     readonly maxSamplesPerShot?: number;
+    readonly framing?: { cameraMode?: 'static' | 'speaker-focus'; output?: Parameters<typeof prepareBackgroundCheck>[3] };
     readonly timesByShot?: ReadonlyMap<string, readonly number[]>;
   },
 ): LocalQaPreflightReport {
@@ -355,6 +358,8 @@ export function runLocalQaPreflight(
       });
     };
 
+    const background = shot.backgroundLayerId && options?.framing
+      ? prepareBackgroundCheck(project, shot, options.framing.cameraMode, options.framing.output) : undefined;
     for (const { sample, evaluated, parts } of evaluatedSamples) {
       allSamples.push(sample);
       const frameIssues: Array<{
@@ -391,7 +396,16 @@ export function runLocalQaPreflight(
         }
       }
 
-      if (shot.backgroundLayerId) {
+      if (background && shot.backgroundLayerId) {
+        const result = background.inspect(evaluated);
+        const gap = !!result.outside?.length;
+        if (gap || result.reason || result.translucent) {
+          const code = gap ? 'background-edge-gap' : 'background-edge-unknown';
+          frameIssues.push({ causeKey: [shot.id, code, shot.backgroundLayerId].join('|'), code,
+            severity: gap ? 'warning' : 'info', layerIds: [shot.backgroundLayerId],
+            message: gap ? '当前取景超出背景矩形，请核对画面边缘。' : '复杂或不可见背景，需要核对原图边缘。' });
+        }
+      } else if (shot.backgroundLayerId) {
         const bg = evaluated.layers.find((l) => l.id === shot.backgroundLayerId);
         if (bg && bg.visible && bg.assetId) {
           const asset = project.assets.find((a) => a.id === bg.assetId);

@@ -93,3 +93,24 @@ it('limits mid-pan edge evidence to the delivered crop and its clock', () => {
     .toMatchObject({ firstGap: { timeMs: 16, authoringTimeMs: 16 } });
   expect(risk).toMatchObject({ gapRanges: [{ startFrame: 1, endFrameExclusive: 29 }] });
 });
+
+it('checks the sampled pan against the actual QA crop and scopes director exceptions to its fingerprint', async () => {
+  const { planStoryboardQa } = await import('../../../src/main/services/storyboard-qa');
+  const project = buildProject(), shot = project.shots[0]!;
+  shot.camera = { mode: 'manual', keys: [
+    { timeMs: 0, centerX: 1200, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+  ] };
+  const inspect = (width: number, inputFingerprint?: string, missing = false) => planStoryboardQa(project, {
+    name: 'observe.frames', shotId: shot.id, samples: { kind: 'frames', frameIndexes: [0] },
+    output: { width, height: 1080, fit: 'crop' },
+    qa: inputFingerprint ? { exceptions: [{ id: randomUUID(), directorApproved: true, inputFingerprint,
+      shotId: shot.id, reason: '刻意留边', issueCode: 'background-edge-gap' }] } : {},
+  } as Parameters<typeof planStoryboardQa>[1], [0], String(width), undefined, missing);
+  const wide = inspect(1920);
+  const gaps = (plan: typeof wide) => plan.issues.filter(row => row.code === 'background-edge-gap');
+  expect(gaps(wide)).toHaveLength(1);
+  expect(gaps(inspect(1920, wide.inputFingerprint))[0]?.exceptionId).toBeTruthy();
+  expect(gaps(inspect(2000, wide.inputFingerprint))[0]?.exceptionId).toBeUndefined();
+  expect(gaps(inspect(1920, wide.inputFingerprint, true))[0]?.exceptionId).toBeUndefined();
+  expect(gaps(inspect(720))).toHaveLength(0);
+});
