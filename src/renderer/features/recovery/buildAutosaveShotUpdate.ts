@@ -1,4 +1,4 @@
-import type { Project } from '../../../domain';
+import { recoveryMetadataChanges } from '../../../shared/recovery-metadata';
 import { isSingleShotAppend } from '../../../domain/models/project';
 import { sameShotExceptOffsets } from '../../../shared/export-types';
 import {
@@ -22,10 +22,8 @@ export function buildAutosaveShotUpdate(
   const before = baseline.snapshot;
   if (baseline.instanceId !== openInstanceId || before.projectRoot !== next.projectRoot ||
       before.project.id !== next.project.id || before.revision >= next.revision) return null;
-  const fields = new Set([...Object.keys(before.project), ...Object.keys(next.project)] as (keyof Project)[]);
-  if ([...fields].some(key => key !== 'shots' && key !== 'updatedAt' &&
-      (before.project[key] !== next.project[key] ||
-       Object.hasOwn(before.project, key) !== Object.hasOwn(next.project, key)))) return null;
+  const metadata = recoveryMetadataChanges(before.project, next.project);
+  if (metadata === null) return null;
 
   const beforeShots = before.project.shots;
   const afterShots = next.project.shots;
@@ -53,6 +51,7 @@ export function buildAutosaveShotUpdate(
     revision: next.revision,
     dirty: next.dirty,
     updatedAt: next.project.updatedAt,
+    ...(metadata && { metadata }),
     replacements,
   };
 }

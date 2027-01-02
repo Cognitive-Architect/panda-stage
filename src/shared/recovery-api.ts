@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ProjectDocumentSchema } from './project-api';
 import { ProjectSchema } from '../domain/models/project';
+import { RecoveryMetadataSchema } from './recovery-metadata';
 import { ArsenalNoteSchema } from '../domain/models/arsenalNote';
 import { ShotSchema } from '../domain/models/shot';
 import { IsoDateTimeSchema } from '../domain/models/common';
@@ -123,6 +124,7 @@ export const AutosaveShotUpdateRequestSchema = z.strictObject({
   dirty: z.boolean(),
   updatedAt: IsoDateTimeSchema,
   editingContext: RecoveryEditingContextSchema.optional(),
+  metadata: RecoveryMetadataSchema.optional(),
   replacements: z.array(z.union([z.strictObject({
     index: z.number().int().nonnegative(),
     shotId: z.uuid(),

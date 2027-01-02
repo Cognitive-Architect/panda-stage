@@ -1,3 +1,4 @@
+import { RecoveryMetadataSchema, recoveryMetadataChanges } from '../../shared/recovery-metadata';
 import { z } from 'zod';
 import { PROJECT_SCHEMA_VERSION, migrateProject, type Project } from '../../domain';
 import { IsoDateTimeSchema } from '../../domain/models/common';
@@ -18,7 +19,8 @@ export const RecoveryDeltaCheckpointSchema = RecoveryEnvelopeHeaderSchema.extend
   }),
 });
 
-export const RecoveryShotDeltaSchema = RecoveryEnvelopeHeaderSchema.omit({ schemaVersion: true }).extend({
+export const RECOVERY_METADATA_DELTA_VERSION = 3;
+const ShotDelta = RecoveryEnvelopeHeaderSchema.omit({ schemaVersion: true }).extend({
   schemaVersion: z.literal(RECOVERY_SHOT_DELTA_VERSION),
   projectSchemaVersion: z.number().int().positive(),
   checkpointSha256: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -27,6 +29,11 @@ export const RecoveryShotDeltaSchema = RecoveryEnvelopeHeaderSchema.omit({ schem
   replacements: z.array(z.strictObject({ index: z.number().int().nonnegative(), shot: RawCheckpointShotSchema }))
     .max(AUTOSAVE_MAX_SHOT_REPLACEMENTS),
 });
+
+// Older readers must not silently accept a partial draft without its metadata.
+export const RecoveryShotDeltaSchema = z.discriminatedUnion('schemaVersion', [
+  ShotDelta, ShotDelta.extend({ schemaVersion: z.literal(RECOVERY_METADATA_DELTA_VERSION), metadata: RecoveryMetadataSchema }),
+]);
 
 export type RecoveryShotDelta = z.infer<typeof RecoveryShotDeltaSchema>;
 export type RecoveryHeader = z.infer<typeof RecoveryEnvelopeHeaderSchema>;
@@ -53,9 +60,8 @@ export function encodeRecoveryShotDelta(
   const before = checkpoint.project;
   if (before.id !== next.id || (before.shots.length !== next.shots.length &&
       !isSingleShotAppend(before.shots, next.shots))) return null;
-  const fields = new Set([...Object.keys(before), ...Object.keys(next)] as (keyof Project)[]);
-  if ([...fields].some(key => key !== 'shots' && key !== 'updatedAt' &&
-    (before[key] !== next[key] || Object.hasOwn(before, key) !== Object.hasOwn(next, key)))) return null;
+  const metadata = recoveryMetadataChanges(before, next);
+  if (metadata === null) return null;
 
   const replacements: RecoveryShotDelta['replacements'] = [];
   for (let index = 0; index < next.shots.length; index++) {
@@ -70,7 +76,8 @@ export function encodeRecoveryShotDelta(
 
   const delta = {
     ...header,
-    schemaVersion: RECOVERY_SHOT_DELTA_VERSION,
+    ...(metadata ? { schemaVersion: RECOVERY_METADATA_DELTA_VERSION, metadata } as const :
+      { schemaVersion: RECOVERY_SHOT_DELTA_VERSION } as const),
     projectSchemaVersion: PROJECT_SCHEMA_VERSION,
     checkpointSha256: checkpoint.sha256,
     checkpointNonce,
@@ -102,5 +109,6 @@ export function materializeRecoveryShotDelta(
     seen.add(index);
     shots[index] = shot;
   }
-  return migrateProject({ ...checkpoint.project, shots, updatedAt: delta.updatedAt });
+  return migrateProject({ ...checkpoint.project,
+    ...(delta.schemaVersion === RECOVERY_METADATA_DELTA_VERSION && delta.metadata), shots, updatedAt: delta.updatedAt });
 }

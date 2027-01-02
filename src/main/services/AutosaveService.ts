@@ -1,4 +1,5 @@
 import { areJsonValuesEqual } from '../../shared/json-value-equality';
+import { tryParseProjectEdit } from '../../domain/models/project';
 import { mapShotOffsets } from '../../shared/export-types';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -6,7 +7,6 @@ import path from 'node:path';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
-  tryParseProjectShotEdit,
   type Project,
 } from '../../domain';
 import {
@@ -384,8 +384,8 @@ export class AutosaveService {
         if (count !== edit.offsets.length) throw stale();
       }
     }
-    const project = tryParseProjectShotEdit(session.project, {
-      ...session.project, shots, updatedAt: request.updatedAt,
+    const project = tryParseProjectEdit(session.project, {
+      ...session.project, ...request.metadata, shots, updatedAt: request.updatedAt,
     });
     if (!project) throw stale();
 

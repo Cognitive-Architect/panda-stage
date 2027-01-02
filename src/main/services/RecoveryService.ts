@@ -25,7 +25,7 @@ import {
   RecoveryFileSystemService, recoveryCheckpointDigest, recoveryCheckpointPath,
 } from './RecoveryFileSystemService';
 import {
-  RECOVERY_SHOT_DELTA_VERSION, RecoveryDeltaCheckpointSchema, RecoveryShotDeltaSchema,
+  RECOVERY_METADATA_DELTA_VERSION, RECOVERY_SHOT_DELTA_VERSION, RecoveryDeltaCheckpointSchema, RecoveryShotDeltaSchema,
   encodeRecoveryShotDelta, materializeRecoveryShotDelta,
   type RecoveryCheckpoint, type RecoveryHeader,
 } from './recovery-shot-delta';
@@ -810,7 +810,7 @@ export class RecoveryService {
     }
 
     const record = raw as Record<string, unknown>;
-    if (record.schemaVersion === RECOVERY_SHOT_DELTA_VERSION) {
+    if (record.schemaVersion === RECOVERY_SHOT_DELTA_VERSION || record.schemaVersion === RECOVERY_METADATA_DELTA_VERSION) {
       return this.readShotDelta(projectRoot, recoveryFilePath, record, expectedProjectId);
     }
     if (
