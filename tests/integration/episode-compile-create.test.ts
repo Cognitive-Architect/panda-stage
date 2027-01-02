@@ -19,6 +19,7 @@ import { createProductionRecoveryStore } from '../../src/main/ipc/desktop-automa
 import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { EpisodeProductionService } from '../../src/main/services/EpisodeProductionService';
+import * as scenes from '../../src/domain/scene/sceneInput';
 import * as localSpeech from '../../src/main/services/episode-local-voice';
 import { MediaInspectionService } from '../../src/main/services/MediaInspectionService';
 import { FFmpegAdapter } from '../../src/main/services/FFmpegAdapter';
@@ -1701,6 +1702,7 @@ it('moves only owned episode inputs into assembly and delivery while retaining s
 
 it('fills only authorized missing readings, coalesces repeated speech and shares actual recording analysis', async () => {
   await withCompileRecoveryFixture(async ({ action, submit, settle, wave }) => {
+    const parse = vi.spyOn(scenes, 'parseStructuredSceneBlocks');
     const voiced = Buffer.from(wave);
     for (let i = 44 + 1600; i < 44 + 4800; i += 2) voiced.writeInt16LE((i % 4 ? 1 : -1) * 10000, i);
     const analyze = vi.spyOn(FFmpegAdapter.prototype, 'prepareDialogueAudio');
@@ -1721,6 +1723,8 @@ it('fills only authorized missing readings, coalesces repeated speech and shares
       const result = await settle(id);
       expect(result, JSON.stringify(result)).toMatchObject({ status: 'completed' });
       expect(render).toHaveBeenCalledOnce();
+      const whole = request.sheet.shots.map(shot => shot.script).join('\n---\n');
+      expect(parse.mock.calls.filter(([input]) => input === whole)).toHaveLength(1);
       const receipt = JSON.parse(await readFile(result.receiptPath, 'utf8'));
       expect(receipt.voiceBatch).toMatchObject({ lines: 2, distinct: 1, cacheMisses: 1, completedOrdinals: [2, 3], externalCalls: 0 });
       expect(receipt.audioPreparation).toMatchObject({ analyzedRecordings: 2, lines: [
@@ -1734,7 +1738,7 @@ it('fills only authorized missing readings, coalesces repeated speech and shares
       await submit(stale, { ...request, name: '旧文', voiceBatch: { ...voiceBatch, lines: [{ ...voiceBatch.lines[1]!, text: '旧文' }] } });
       expect(await settle(stale)).toMatchObject({ status: 'failed' });
       expect(render).toHaveBeenCalledOnce();
-    } finally { render.mockRestore(); analyze.mockRestore(); }
+    } finally { parse.mockRestore(); render.mockRestore(); analyze.mockRestore(); }
   });
 });
 

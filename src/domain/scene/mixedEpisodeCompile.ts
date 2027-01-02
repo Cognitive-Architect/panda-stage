@@ -235,10 +235,10 @@ export function mixedEpisodeUpdateOperationId(project: Project, sheet: EpisodeCo
  * Generated WAVs use provisional IDs until the native batch importer verifies
  * them; the final schedule and exact recording versions must still agree. */
 export function stageEpisodeVoices(project: Project, sheet: EpisodeCompileMixedSheet,
-  recordings: Readonly<Record<number, string | null>>) {
+  recordings: Readonly<Record<number, string | null>>, preparedSyntax = parseScriptSceneInput) {
   const raw = sheet.shots.map(row => row.script).join('\n---\n');
   const source = stableReceiptJson(sheet);
-  const input = parseScriptSceneInput(raw);
+  const input = preparedSyntax(raw);
   const scenes = planAutoScenes(project, input.blocks, sceneOverrides(sheet));
   const { parsed, speakerLayer } = resolveStagedSpeakers(project, input, scenes);
   const service = new AutoSubtitleAudioService();
@@ -329,10 +329,11 @@ function sceneOverrides(sheet: EpisodeCompileMixedSheet) {
  * Planned new identities are provisional: do not report random scratch IDs as formal IDs. */
 export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMixedSheet,
   creationAudio?: Readonly<Record<number, string | null>>, speechLevels?: SpeechLevels,
-  streamed?: ReturnType<typeof stageEpisodeVoices>, preparedMedia?: ReadonlyMap<string, string>, acoustic?: AcousticSegments) {
+  streamed?: ReturnType<typeof stageEpisodeVoices>, preparedMedia?: ReadonlyMap<string, string>, acoustic?: AcousticSegments,
+  preparedSyntax = parseScriptSceneInput) {
   const problems: { shotKey?: string; message: string }[] = [];
   const rows = sheet.shots.map(row => {
-    const parsed = parseScriptSceneInput(row.script);
+    const parsed = preparedSyntax(row.script);
     const valid = parsed.blocks.length === 1 && parsed.ok;
     if (!valid) problems.push({ shotKey: row.key, message: parsed.issues.map(issue => issue.message).join('；') ||
       '每条制作单镜头必须只包含一个明确的剧本镜头。' });
@@ -371,6 +372,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   let draftRowNumber = 0;
   const plan = !problems.length ? planScriptPerformance(update ? genesisScriptUpdateCandidateBase(project) : project,
     sheet.shots.map(row => row.script).join('\n---\n'), {
+    preparedSyntax,
     preparedVoices: !update && creationAudio ? streamed?.finish(project, sheet, creationAudio) : undefined,
     bindSpeakerInstances: true, retainScheduledShots: !update, createDraftRowId: () => 'mixed-row-' + ++draftRowNumber,
     speechPace: source?.speechPace,

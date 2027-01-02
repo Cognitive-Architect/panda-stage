@@ -114,6 +114,8 @@ export interface ScriptPerformanceOverrides {
 }
 
 export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
+  /** Submission-local syntax only, never a prior cast, permission or staging result. */
+  readonly preparedSyntax?: (rawInput: string) => ReturnType<typeof parseScriptSceneInput>;
   /** Previous session dialogue draft rows so `draftRowId` stays stable across edits. */
   readonly previousDialogueRows?: readonly StableDialogueDraftRow[];
   readonly previousDialogueRowsAreMapped?: boolean;
@@ -630,7 +632,9 @@ function planScriptPerformanceStyle(
   const beatByOrdinal = new Map((options.direction?.beats ?? []).map(row => [row.ordinal, row]));
   const createId = options.createId ?? (() => crypto.randomUUID());
 
-  const parsedScenes = parseScriptSceneInput(rawInput, {
+  const parsedScenes = !overrides.retainInvalidHeaderDrafts && options.defaultDurationMs === undefined && options.preparedSyntax
+    ? options.preparedSyntax(rawInput)
+    : parseScriptSceneInput(rawInput, {
     retainInvalidHeaderDrafts: overrides.retainInvalidHeaderDrafts,
     ...(options.defaultDurationMs !== undefined ? { defaultDurationMs: options.defaultDurationMs } : {}),
   });

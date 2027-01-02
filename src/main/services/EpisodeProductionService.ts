@@ -19,7 +19,7 @@ import { missingGraphicOverrides, missingGraphicUses } from '../../domain/export
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { collectProjectResourceClosure, projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareEpisodeCast } from './EpisodeCompileCast';
-import { parseScriptPerformanceInput } from '../../domain/scene/scriptPerformanceInput';
+import { parseScriptPerformanceScenes, parseScriptSceneInput } from '../../domain/scene/scriptPerformanceInput';
 import { ProjectService } from './ProjectService';
 import { AtomicWriteCommitRejectedError, ProjectFileSystemService } from './ProjectFileSystemService';
 import { selectedSourceVersion, withSelectedSourceDigest, SelectedSourceAccessDenied, SelectedSourceChangedError, copyScopedSelectedSource, readScopedSelectedSourceBytes, verifyScopedSelectedSourceDigest } from './selected-source-version';
@@ -387,11 +387,11 @@ async function recoverCompile(destination: string, hash: string, operationId: st
 }
 
 
-async function prepareLocalVoices(action: CompileSubmission, directory: string, cache: ProductionCacheManager | undefined,
+async function prepareLocalVoices(action: CompileSubmission, preparedSyntax: typeof parseScriptSceneInput, directory: string, cache: ProductionCacheManager | undefined,
   owner: string, assertAccess: () => void, ledger: OwnedTreeLedger,
   onReady: (file: string, digest: string, durationMs: number, ordinals: number[]) => Promise<void>) {
   const batch = action.voiceBatch!;
-  const script = parseScriptPerformanceInput(action.sheet.shots.map(row => row.script).join('\n---\n'), []);
+  const script = parseScriptPerformanceScenes(preparedSyntax(action.sheet.shots.map(row => row.script).join('\n---\n')), []);
   const lines = batch.lines.filter(line => !Object.hasOwn(action.recordings, line.ordinal));
   const shots = lines.map(line => {
     const actual = script.dialogues.find(row => row.ordinal === line.ordinal);
@@ -987,7 +987,11 @@ export class EpisodeProductionService {
         }, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
       if (cast) prepared.project = cast.project;
       const script = sheet.shots.map(row => row.script).join('\n---\n');
-      const parsed = parseScriptPerformanceInput(script, prepared.project.characters);
+      // Share the default syntax of this exact script only. Each stage still
+      // resolves its own actor aliases and checks the authorized literal lines.
+      const syntax = parseScriptSceneInput(script);
+      const preparedSyntax = (raw: string) => raw === script ? syntax : parseScriptSceneInput(raw);
+      const parsed = parseScriptPerformanceScenes(syntax, prepared.project.characters);
       const ordinals = new Set(parsed.dialogues.map(row => row.ordinal));
       const failedMedia = Object.keys(media).flatMap((key, index) => {
         const result = prepared.imports[index]!;
@@ -1004,9 +1008,9 @@ export class EpisodeProductionService {
       const bound = bindPreparedMedia(cast?.sheet ?? sheet, prepared);
       // Each callback owns just its completed lines; only the final verified
       // import can turn temporary audio references into publishable IDs.
-      const streamed = action.voiceBatch ? stageEpisodeVoices(prepared.project, bound, audio) : undefined;
+      const streamed = action.voiceBatch ? stageEpisodeVoices(prepared.project, bound, audio, preparedSyntax) : undefined;
       let assemblyMs = 0;
-      const generated = action.voiceBatch ? await prepareLocalVoices(action, staging, this.services.productionCache,
+      const generated = action.voiceBatch ? await prepareLocalVoices(action, preparedSyntax, staging, this.services.productionCache,
         cacheOwner(dest, operationId), assertAccess, stageLedger, async (file, digest, durationMs, ready) => {
           await analyze(file, digest, durationMs);
           assertAccess();
@@ -1147,7 +1151,7 @@ export class EpisodeProductionService {
           version.assertCurrentSync();
         }
       }
-      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media, acoustic);
+      const plan = planMixedEpisodeSheet(prepared.project, bound, audio, levels, streamed, prepared.media, acoustic, preparedSyntax);
       const creation = plan.creation;
       if (!creation?.project || !creation.project.shots.length) throw new EpisodeCompileRejected('制作单无法生成合法镜头。');
       if (plan.receipt.shots.some(row => row.materialAuthorization.some(item => item.authorization === 'restricted'))) throw new EpisodeCompileRejected('制作单包含受限素材。');
