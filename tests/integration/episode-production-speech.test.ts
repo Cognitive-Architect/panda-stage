@@ -37,6 +37,19 @@ function wave(ordinal: number) {
   return bytes;
 }
 
+function nativeDrawing() {
+  const graphic = buildSourceGraphicFixture().project.animations[0]!;
+  if (!isFlaGraphicDefinition(graphic)) throw Error();
+  const frame = graphic.frames[0]!;
+  delete frame.assetId; delete frame.sha256; frame.drawMode = 'structure';
+  const nodes = graphic.structure!.frames[0]!.layers[0]!.nodes;
+  nodes.splice(2);
+  for (const node of nodes) if (node.type === 'opaque') {
+    node.authored = 'native'; delete node.fallbackAssetId;
+  }
+  return graphic;
+}
+
 type Scenario = 'interrupted' | 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged';
 /** Keep one real restart fixture per scenario. Each phase is a separate
  * product behavior with the ordinary deadline; the next phase uses the
@@ -76,6 +89,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
         anchor: { x: 0, y: 0 }, documentCanvas: { width: 1, height: 1 } },
       frames: [{ ordinal: 0, sourceFrameIndex: 0, assetId, sha256, sourceViewport: { x: 0, y: 0, width: 1, height: 1 },
         offset: { x: 0, y: 0 }, startMs: 0, durationMs: 100, createdBySequenceImport: false }] });
+    if (mode === 'partial' && input.name === '角色a') project.animations[0] = { ...nativeDrawing(), id: animationId };
     project.characters[0]!.actions = [{ id: actionId, name: '站', animationId,
       placement: { offsetX: 0, offsetY: 0, scale: 1 } }];
     const { assets, animations, characters, voiceProfiles } = project;
@@ -334,15 +348,18 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
       const root = path.join(output, retrySheet.name + '.pandastage');
       const service = new ProjectService({ structureFiles: true });
       const { project } = await service.open(root);
-      const graphic = buildSourceGraphicFixture().project.animations[0]!;
-      if (!isFlaGraphicDefinition(graphic)) throw Error();
-      const frame = graphic.frames[0]!;
-      delete frame.assetId; delete frame.sha256; frame.drawMode = 'structure';
-      const nodes = graphic.structure!.frames[0]!.layers[0]!.nodes;
-      nodes.splice(2);
-      for (const node of nodes) if (node.type === 'opaque') {
-        node.authored = 'native'; delete node.fallbackAssetId;
-      }
+      const voice = project.assets.find(row => row.id === project.shots[0]!.audioClips.find(clip =>
+        clip.id === project.shots[0]!.dialogues[0]!.audioClipId)!.assetId)!;
+      const audioPath = path.join(root, voice.relativePath);
+      await rename(audioPath, audioPath + '.away');
+      await connection.stop(); connection = await start();
+      await submitRetry(); await connection.settle();
+      const absent = (await retry({ kind: 'status' })).data;
+      expect(absent).toMatchObject({ status: 'failed', message: expect.stringContaining(voice.relativePath) });
+      expect(absent.message).toContain(project.shots[0]!.name);
+      await rename(audioPath + '.away', audioPath);
+      yield 'refuses replay with a missing physical recording and identifies its shot';
+      const graphic = nativeDrawing();
       const placed = placeGraphicLayer({ ...project, animations: [...project.animations, graphic] }, project.shots[0]!.id, graphic.id);
       const adjusted = new LayerService().updateFlaGraphicInstanceTransform(placed.project, project.shots[0]!.id,
         placed.layerId, 0, [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 30, ty: 5 });
@@ -416,6 +433,26 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
       expect(payloads.length).toBe(priorPayloadCount);
       await shelf.setAgentAccess(sources, { level: 4 });
       yield 'rejects resume without current source permission';
+      const service = new ProjectService({ structureFiles: true });
+      const { project } = await service.open(ready.projectRoot);
+      const graphic = project.animations[0]!;
+      const placed = placeGraphicLayer(project, project.shots[0]!.id, graphic.id);
+      const adjusted = new LayerService().updateFlaGraphicInstanceTransform(placed.project, project.shots[0]!.id,
+        placed.layerId, 0, [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 37, ty: 5 });
+      await service.save(ready.projectRoot, adjusted, 1);
+      const previous = await readFile(partialFile, 'utf8');
+      const override = JSON.parse(previous).structureFiles.dependencies.find((item: { type: string }) =>
+        item.type === 'flaGraphicInstanceTransformOverrides');
+      const adjustment = path.join(ready.projectRoot, 'structures', override.sha256 + '.json');
+      await rename(adjustment, adjustment + '.away');
+      await submitRetry(); await connection.settle();
+      const gap = (await retry({ kind: 'status' })).data;
+      expect(gap).toMatchObject({ status: 'failed', message: expect.stringContaining(override.sha256) });
+      expect(gap.message).toContain('导演手改');
+      expect(await readFile(partialFile, 'utf8')).toBe(previous);
+      expect(payloads.length).toBe(priorPayloadCount);
+      await rename(adjustment + '.away', adjustment);
+      yield 'rejects missing retained instance adjustment before resuming the other actor';
     }
     if (mode === 'media-conflict') {
     await writeFile(music, wave(4));
@@ -460,6 +497,9 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
     const final = await new ProjectService().openReadOnly(path.join(output, retrySheet.name + '.pandastage'));
     expect(final.project.characters.map(c => c.name)).toEqual(['角色a', '角色b']);
     if (mode === 'partial') {
+      expect(final.project.shots[1]!.layers.some(layer =>
+        Object.values(layer.flaGraphicInstanceTransformOverrides?.[0] ?? {}).some(matrix => matrix.tx === 37) &&
+        !layer.missingOverrideFiles?.length)).toBe(true);
       expect(final.project.animations[0]!.name).toBe('导演改动画名');
       expect(final.project.characters[0]!.actions![0]!.name).toBe('导演改动作名');
     }
@@ -518,6 +558,7 @@ const resume = ['admits the original retry after the exact prerequisite returns'
   'resumes only the failed role and preserves original recordings, timing and edits'];
 const phases: Record<Scenario, readonly string[]> = {
   interrupted: [...initialPartial, 'resumes the interrupted operation without consuming the prior actor checkpoint early',
+    'refuses replay with a missing physical recording and identifies its shot',
     'rejects reuse with a missing required drawing and identifies its shot', 'rejects reuse with a missing instance override',
     'replays the original after both dependencies return'],
   baseline: ['reuses exact speech cache across render and restart',
@@ -525,7 +566,8 @@ const phases: Record<Scenario, readonly string[]> = {
     'refuses new publication after the original is moved', 'retains uncertain native publication and its recovery receipt',
     'publishes an independent replacement order', 'rejects old operation against its replacement',
     'retains uncertainty after the publication directory moves'],
-  partial: [...partialSetup, 'rejects resume without current source permission', ...resume],
+  partial: [...partialSetup, 'rejects resume without current source permission',
+    'rejects missing retained instance adjustment before resuming the other actor', ...resume],
   'media-conflict': [...partialSetup, 'rejects the changed shared media version before publication', ...resume],
   'animation-conflict': [...partialSetup, 'rejects an incompatible retained animation without discarding its edit', ...resume],
   damaged: ['retains the completed actor draft, then damages its physical source for restart',

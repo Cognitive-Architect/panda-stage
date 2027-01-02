@@ -208,10 +208,7 @@ function assertReadDestination(access: Access, destination: string, projectId?: 
       !access.canOperateLexical(destination, 4, projectId, true)) throw new EpisodeAccessDenied(4);
 }
 
-/** Recovery checks the allowed target, its referenced images and its recording bytes.
- * An offline source or loss of write permission cannot require rebuilding it. */
-async function recoverCompile(destination: string, hash: string, operationId: string, access: Access, expectedProjectId?: string): Promise<{ progress: Progress; assertCurrent: () => void }> {
-  assertReadDestination(access, destination, expectedProjectId);
+function deliveryGuards(destination: string, access: Access, expectedProjectId?: string) {
   const assertOwned = pinOwnedDirectory(destination);
   const assertTarget = () => { assertReadDestination(access, destination, expectedProjectId); assertOwned(); };
   const assertSource = (file: string, lexicalOnly: boolean) => {
@@ -220,30 +217,13 @@ async function recoverCompile(destination: string, hash: string, operationId: st
     if (lexicalOnly) assertLexicalEpisodeSource(access, file, expectedProjectId);
     else if (!access.canOperate(file, 4, expectedProjectId)) throw new EpisodeAccessDenied(4);
   };
-  const receiptPath = path.join(destination, 'episode-receipt.json');
-  const receipt = await readScopedSelectedSourceBytes(receiptPath, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
-  let prior: z.infer<typeof compileReceiptSchema>;
-  try { prior = compileReceiptSchema.parse(JSON.parse(receipt.bytes.toString('utf8'))); }
-  catch { throw new EpisodeCompileRejected('原制作单回执无法读取。'); }
-  if (prior.hash !== hash || prior.operationId !== operationId || (expectedProjectId && prior.projectId !== expectedProjectId))
-    throw new EpisodeCompileRejected('目标工程已有其他制作单，请另存副本。');
-  const projectFile = await readScopedSelectedSourceBytes(path.join(destination, 'project.json'), assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
-  const saved = await new ProjectService().openReadOnly(destination, projectFile.bytes)
-    .catch(() => { throw new EpisodeCompileRejected('原工程无法读取。'); });
-  if (saved.project.id !== prior.projectId || prior.shots.some(row => row.shotId &&
-      !saved.project.shots.some(shot => shot.id === row.shotId))) throw new EpisodeCompileRejected('原工程或镜头身份已变更，请核对回执。');
-  if (prior.dialogues.some(row => {
-    if (!row.dialogueId) return false;
-    const shot = saved.project.shots.find(shot => shot.id === row.shotId);
-    const line = shot?.dialogues.find(line => line.id === row.dialogueId);
-    return !line || (row.audioClipId && (line.audioClipId !== row.audioClipId ||
-      shot?.audioClips.find(clip => clip.id === row.audioClipId)?.assetId !== row.audioAssetId));
-  }) || prior.media.some(row => 'assetId' in row && !saved.project.assets.some(asset =>
-    asset.id === row.assetId && asset.sha256 === row.sha256))) throw new EpisodeCompileRejected('原单的对白或素材身份已变更，保留现有工程。');
+  return { assertTarget, assertSource };
+}
 
+function deliveryFiles(destination: string, access: Access, assertTarget: () => void,
+  assertSource: (file: string, lexicalOnly: boolean) => void, expectedProjectId?: string) {
   // Verify each referenced delivery file once, independent of offline import sources.
   const verified = new Map<string, { reason?: RecordingIssue['reason']; assertCurrent?: () => void; authorize: () => void }>();
-  const recordingIssues: RecordingIssue[] = [];
   const assetsRoot = path.join(destination, 'assets');
   // A missing owned directory is a missing delivery dependency, not a
   // failed canonicalization of an external source. Check the durable target
@@ -284,6 +264,74 @@ async function recoverCompile(destination: string, hash: string, operationId: st
     }
     return evidence;
   };
+  return { verifyAsset, assetsDirectoryMissing, checkFiles() {
+    for (const evidence of verified.values()) { evidence.authorize(); evidence.assertCurrent?.(); }
+    assertTarget(); assertAssets();
+  } };
+}
+
+async function checkEpisodeDelivery(root: string, project: PreparedActor['project'], access: Access, hints: string[] = []) {
+  const { assertTarget, assertSource } = deliveryGuards(root, access);
+  const { verifyAsset, checkFiles } = deliveryFiles(root, access, assertTarget, assertSource);
+  const uses = new Map<string, string[]>();
+  const missing: string[] = [];
+  for (const shot of project.shots) {
+    const closure = projectShotAssetClosure(project, shot.id);
+    if (!closure || closure.issueCount) missing.push('镜头“' + shot.name + '”的素材引用不完整');
+    for (const id of closure?.assetIds ?? []) {
+      const locations = uses.get(id) ?? [];
+      locations.push('镜头“' + shot.name + '”');
+      uses.set(id, locations);
+    }
+  }
+  for (const asset of project.assets) {
+    const locations = uses.get(asset.id);
+    if (!locations) continue;
+    const reason = asset.sha256 ? (await verifyAsset(asset, asset.sha256)).reason : 'changed-or-unavailable';
+    if (reason) missing.push((reason === 'missing' ? '缺少素材' : '素材已变化或无法核实') + '：' +
+      asset.relativePath + '，影响' + locations.join('、'));
+  }
+  checkFiles();
+  for (const item of project.animations) {
+    if (!('missingStructureFile' in item) || !item.missingStructureFile) continue;
+    const impacts = missingGraphicUses(project, item.id);
+    if (impacts.length) missing.push('缺少元件结构“' + item.name + '”：structures/' + item.missingStructureFile.sha256 +
+      '.json，影响' + impacts.join('、'));
+  }
+  for (const item of missingGraphicOverrides(project))
+    missing.push('缺少元件手调：structures/' + item.sha256 + '.json，影响' + item.location);
+  if (missing.length) throw Error([...hints, ...missing].join('；') + '。补回后可重新核对原单。');
+  return { checkFiles, uses };
+}
+
+/** Recovery checks the allowed target, its referenced images and its recording bytes.
+ * An offline source or loss of write permission cannot require rebuilding it. */
+async function recoverCompile(destination: string, hash: string, operationId: string, access: Access, expectedProjectId?: string): Promise<{ progress: Progress; assertCurrent: () => void }> {
+  assertReadDestination(access, destination, expectedProjectId);
+  const { assertTarget, assertSource } = deliveryGuards(destination, access, expectedProjectId);
+  const receiptPath = path.join(destination, 'episode-receipt.json');
+  const receipt = await readScopedSelectedSourceBytes(receiptPath, assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
+  let prior: z.infer<typeof compileReceiptSchema>;
+  try { prior = compileReceiptSchema.parse(JSON.parse(receipt.bytes.toString('utf8'))); }
+  catch { throw new EpisodeCompileRejected('原制作单回执无法读取。'); }
+  if (prior.hash !== hash || prior.operationId !== operationId || (expectedProjectId && prior.projectId !== expectedProjectId))
+    throw new EpisodeCompileRejected('目标工程已有其他制作单，请另存副本。');
+  const projectFile = await readScopedSelectedSourceBytes(path.join(destination, 'project.json'), assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
+  const saved = await new ProjectService().openReadOnly(destination, projectFile.bytes)
+    .catch(() => { throw new EpisodeCompileRejected('原工程无法读取。'); });
+  if (saved.project.id !== prior.projectId || prior.shots.some(row => row.shotId &&
+      !saved.project.shots.some(shot => shot.id === row.shotId))) throw new EpisodeCompileRejected('原工程或镜头身份已变更，请核对回执。');
+  if (prior.dialogues.some(row => {
+    if (!row.dialogueId) return false;
+    const shot = saved.project.shots.find(shot => shot.id === row.shotId);
+    const line = shot?.dialogues.find(line => line.id === row.dialogueId);
+    return !line || (row.audioClipId && (line.audioClipId !== row.audioClipId ||
+      shot?.audioClips.find(clip => clip.id === row.audioClipId)?.assetId !== row.audioAssetId));
+  }) || prior.media.some(row => 'assetId' in row && !saved.project.assets.some(asset =>
+    asset.id === row.assetId && asset.sha256 === row.sha256))) throw new EpisodeCompileRejected('原单的对白或素材身份已变更，保留现有工程。');
+
+  const { verifyAsset, assetsDirectoryMissing, checkFiles } = deliveryFiles(destination, access, assertTarget, assertSource, expectedProjectId);
+  const recordingIssues: RecordingIssue[] = [];
   for (const row of prior.dialogues) {
     if (!row.audioAssetId || !row.audioClipId || !row.dialogueId || !row.shotId) continue;
     const asset = saved.project.assets.find(item => item.id === row.audioAssetId);
@@ -293,8 +341,8 @@ async function recoverCompile(destination: string, hash: string, operationId: st
       audioAssetId: row.audioAssetId, reason: evidence.reason });
   }
   const assertCurrent = () => {
-    for (const evidence of verified.values()) { evidence.authorize(); evidence.assertCurrent?.(); }
-    receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget(); assertAssets();
+    checkFiles();
+    receipt.assertCurrentSync(); projectFile.assertCurrentSync(); assertTarget();
   };
   // Verify images, actor parts and independent soundtrack clips referenced by saved shots,
   // without going back to the source library or using temporary preparation.
@@ -1319,20 +1367,12 @@ export class EpisodeProductionService {
       }
       const hints = [Array.isArray(prior.missingMouths) && prior.missingMouths.length ? '部分镜头待补口型' : '',
         Array.isArray(prior.missingExpressions) && prior.missingExpressions.length ? '部分表情沿用角色默认外观' : ''].filter(Boolean);
-      const missing: string[] = [];
-      for (const item of saved.project.animations) {
-        if (!('missingStructureFile' in item) || !item.missingStructureFile) continue;
-        const impacts = missingGraphicUses(saved.project, item.id);
-        if (impacts.length) missing.push('缺少元件结构“' + item.name + '”：structures/' + item.missingStructureFile.sha256 +
-          '.json，影响' + impacts.join('、'));
-      }
-      for (const item of missingGraphicOverrides(saved.project))
-        missing.push('缺少元件手调：structures/' + item.sha256 + '.json，影响' + item.location);
-      if (missing.length) throw Error([...hints, ...missing].join('；') + '。补回后可重新核对原单。');
+      const { checkFiles } = await checkEpisodeDelivery(dest, saved.project, access, hints);
       if (hints.length) progress.message = hints.join('；') + '，详见回执。';
       if (legacy && !legacy.projectId) await legacy.bindProject(saved.project.id);
       await receipt.assertCurrent();
       await projectFile.assertCurrent();
+      checkFiles();
       assertReuse(receiptPath);
       assertReuse(path.join(dest, 'project.json'));
       Object.assign(progress, { status: 'completed', phase: '复用', projectId: saved.project.id,
@@ -1375,6 +1415,9 @@ export class EpisodeProductionService {
           throw Error('分镜草稿索引变化或重名歧义，请核对原稿。');
         retainedIndices.add(index); retainedShotIds.add(item.id); retainedIndexByShot.set(item.id, index);
       }
+      const retainedFiles = partial && await checkEpisodeDelivery(partial.previous, { ...partial.previousProject,
+        shots: partial.previousProject.shots.filter(shot => retainedShotIds.has(shot.id)) }, access);
+      if (retainedFiles) partialPins.push(retainedFiles.checkFiles);
       for (const pin of partialPins) pin();
       const pendingIndices = sheet.shots.flatMap((_, index) => retainedIndices.has(index) ? [] : [index]);
       const pendingShots = pendingIndices.map(index => sheet.shots[index]!);
@@ -1548,9 +1591,9 @@ export class EpisodeProductionService {
             const existing = project.assets.find(row => row.id === assetId);
             if (!asset?.sha256 || (existing && existing.sha256 !== asset.sha256)) throw Error('分镜草稿素材身份冲突。');
             const src = path.join(previous, asset.relativePath);
-            const proof = await verifyScopedSelectedSourceDigest(src, assertProductionSource, asset.sha256);
-            if (!proof.matches) throw Error('分镜草稿素材有变化。');
-            partialPins.push(proof.assertCurrentSync);
+            // The retained shot's closure was already pinned before new work started.
+            // Do not accept a dependency omitted by the initial closure.
+            if (!retainedFiles?.uses.has(assetId)) throw Error('分镜草稿素材范围变化。');
             if (!existing) {
               const relativePath = 'assets/' + asset.id + path.extname(asset.relativePath);
               await copyScopedSelectedSource(src, path.join(projectRoot, relativePath), assertProductionSource, assertAccess, { expectedSha256: asset.sha256 });
