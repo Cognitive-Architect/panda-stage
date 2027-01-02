@@ -261,7 +261,8 @@ export class DirectBatchCoordinator {
     if (request.rawSegment) {
       try {
         const result = await this.encodeRawFallbackSegment(requestId, jobId, request.rawSegment, encoderConfig);
-        if (!result.ok && result.fallbackReason === 'encoder-failed' && encoderConfig.hardwareAccelerated &&
+        if (!result.ok && result.fallbackReason &&
+            ['encoder-failed', 'decoder-config-changed', 'b-frame-reordering'].includes(result.fallbackReason) && encoderConfig.hardwareAccelerated &&
             !this.cancelledJobs.has(jobId)) {
           this.trackPolicy.recordHardwareFailure(jobId, envFingerprint, profileKey, result.fallbackReason);
           const software = await chooseTrack();
@@ -574,7 +575,7 @@ export class DirectBatchCoordinator {
     try {
       let fail = await runPool(segments, encoderConfig);
       if (fail && encoderConfig.hardwareAccelerated &&
-          ['encoder-failed', 'decoder-config-changed', 'b-frame-reordering'].includes(fail.fallbackReason ?? '')) {
+          ['encoder-failed', 'decoder-config-changed', 'b-frame-reordering', 'worker-error'].includes(fail.fallbackReason ?? '')) {
         this.trackPolicy.recordHardwareFailure(jobId, envFingerprint, profileKey, fail.fallbackReason!);
         const remaining = segments.filter(s => !issued.has(s.segmentIndex));
         const software = yielding ? undefined : await chooseTrack();

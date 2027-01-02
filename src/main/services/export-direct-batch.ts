@@ -841,6 +841,9 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
       pendingSaveTasks.push({ promise: run, bytes });
     };
 
+    // Never call a serial renderer from its own streaming callback. Defer
+    // an incompatible GOP until the batch returns, then try one local repair.
+    const incompatible = new Set<number>();
     const stageSegment = async (seg: ExportEncodedVideoBatchSegment, workers: number): Promise<string | undefined> => {
       const item = slotAssignments[seg.segmentIndex];
       if (!item || item.plan.count !== seg.totalFrames) return 'missing-batch-segment';
@@ -871,6 +874,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
         keyFrames: [0],
       });
       if (signature && signature !== segSig) {
+        discardedPaintedFrames += seg.paintedFrames + (seg.discardedPass?.paintedFrames ?? 0);
         return 'segment-avcc-mismatch';
       }
       signature ??= segSig;
@@ -967,6 +971,11 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
           if (!verifyRoute()) { failure = 'route-changed'; return; }
           if (pendingSaveError !== undefined) throw pendingSaveError;
           failure = await stageSegment(segment, cap ?? maxWorkers ?? 1);
+          if (failure === 'segment-avcc-mismatch' && options.renderFallbackSegment) {
+            incompatible.add(segment.segmentIndex);
+            failure = undefined;
+            yielding = true;
+          }
           streamed.add(segment.segmentIndex);
           if (pendingSaveBytes >= maxPendingSaveBytes) await waitForSaveBudget(1);
           if (mode === 'balanced' && balancedLimit > 2 && freemem() < 4 * 1024 ** 3) {
@@ -1098,7 +1107,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
           (batchResult.unsupportedSegments ?? []).map((u) => [u.segmentIndex, u.reason]),
         );
         for (const spec of sliceSpecs) {
-          if (streamed.has(spec.segmentIndex)) continue;
+          if (streamed.has(spec.segmentIndex) && !incompatible.has(spec.segmentIndex)) continue;
           signal.throwIfAborted();
           let seg = byIndex.get(spec.segmentIndex);
           const item = slotAssignments[spec.segmentIndex];
@@ -1107,7 +1116,19 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
             await cleanupWrittenSegments();
             return { status: 'fallback', reason: 'missing-batch-segment' };
           }
-          const unsupportedReason = unsupportedByIndex.get(spec.segmentIndex);
+          if (seg) {
+            const reason = await stageSegment(seg, batchResult.workerCount);
+            if (!reason) continue;
+            if (reason !== 'segment-avcc-mismatch' || !options.renderFallbackSegment) {
+              await drainPendingSaves();
+              await cleanupWrittenSegments();
+              return { status: 'fallback', reason };
+            }
+            incompatible.add(spec.segmentIndex);
+            seg = undefined;
+          }
+          const unsupportedReason = incompatible.has(spec.segmentIndex)
+            ? 'segment-avcc-mismatch' : unsupportedByIndex.get(spec.segmentIndex);
           if (!seg && unsupportedReason) {
             if (!options.renderFallbackSegment) {
               await drainPendingSaves();
@@ -1130,7 +1151,8 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
               signal,
             );
             fallbackMs += performance.now() - fallbackStarted;
-            if (!fallbackSeg) {
+            signal.throwIfAborted();
+            if (!fallbackSeg || fallbackSeg.segmentIndex !== spec.segmentIndex || !verifyRoute()) {
               await drainPendingSaves();
               await cleanupWrittenSegments();
               return { status: 'fallback', reason: unsupportedReason };

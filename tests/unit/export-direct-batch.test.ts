@@ -142,6 +142,36 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         };
       };
 
+      for (const streamSegments of [false, true]) {
+        const repairJob = path.join(root, 'repair-' + streamSegments);
+        await mkdir(repairJob);
+        const repaired: number[] = [];
+        const result = await runDirectWebCodecsBatch({
+          jobId: 'repair', input: fakeInput, layout, directory: repairJob, outputPath: repairJob + '.mp4',
+          bitrateKbps: 1500, solidClear: true, media: [], renderSettings: fakeInput.candidate.renderSettings,
+          streamSegments, drawingMode: () => 'full',
+          encodeDirectVideoBatch: async (req, _signal, accept) => {
+            const batch = await mockEncode(req);
+            const avcC = batch.segments[1]!.avcC;
+            avcC[3] = avcC[3]! + 1;
+            if (!accept) return batch;
+            for (const seg of batch.segments) await accept(seg);
+            return { ...batch, streamedCount: 2, segments: [] };
+          },
+          renderFallbackSegment: async spec => {
+            repaired.push(spec.segmentIndex);
+            return (await mockEncode({ jobId: 'repair', cameraMode: 'static', bitrateKbps: 1500,
+              renderSettings: fakeInput.candidate.renderSettings, segments: [spec] })).segments[0]!;
+          },
+          fs: { cleanupFinalOutputStaging: async () => undefined },
+          signal: new AbortController().signal, verifyRoute: () => true,
+        });
+        expect(result).toMatchObject({ status: 'completed', fallbackSegments: [
+          { segmentIndex: 1, reason: 'segment-avcc-mismatch' }] });
+        expect(repaired).toEqual([1]);
+        expect(parseMp4VideoFile(await readFile(repairJob + '.mp4')).samples).toHaveLength(48);
+      }
+      encodeCalls = 0;
       const res1 = await runDirectWebCodecsBatch({
         jobId: '00000000-0000-4000-8000-000000000010',
         input: fakeInput,

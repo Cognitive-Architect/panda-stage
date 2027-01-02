@@ -6,12 +6,13 @@ import type { ExportEncodeVideoBatchRequest } from '../../src/shared/export-type
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-function fixture(failure?: string) {
+function fixture(failure?: string, failAt = 1) {
   const attempts: Array<[number, string]> = [];
   vi.stubGlobal('VideoFrame', class {});
   vi.stubGlobal('VideoEncoder', { isConfigSupported: async () => ({ supported: true }) });
   vi.stubGlobal('Worker', class {
     onmessage?: (ev: { data: unknown }) => void;
+    onerror?: (ev: { message: string }) => void;
     config!: DirectBatchWorkerEncoderConfig;
     terminate() {}
     postMessage(msg: DirectBatchWorkerInMessage) {
@@ -24,7 +25,11 @@ function fixture(failure?: string) {
       const { segmentIndex } = msg.segment;
       const { hardwareAcceleration, hardwareAccelerated, codec } = this.config;
       attempts.push([segmentIndex, hardwareAcceleration]);
-      if (failure && hardwareAccelerated && segmentIndex === 1) {
+      if (failure && hardwareAccelerated && segmentIndex === failAt) {
+        if (failure === 'worker-error') {
+          setTimeout(() => this.onerror?.({ message: 'worker lost' }), 0);
+          return;
+        }
         setTimeout(() => emit({ type: 'segment-failed', segmentIndex, fallbackReason: failure, error: failure }), 0);
       } else {
         queueMicrotask(() => emit({ type: 'segment-done', segmentIndex, hardwareAccelerated, codec,
@@ -54,6 +59,16 @@ describe('direct encoder handoff', () => {
     expect(received).toEqual([0, 1]);
     expect(attempts).toEqual([[0, 'prefer-hardware'], [1, 'prefer-hardware'], [1, 'prefer-software']]);
     expect(result).toMatchObject({ ok: true, streamedCount: 2, paintMs: 2, encodeMs: 40 });
+  });
+
+  it.each([0, 1, 2])('repairs a lost hardware worker from GOP %i without redispatching accepted frames', async failAt => {
+    const { coordinator, request, attempts } = fixture('worker-error', failAt);
+    const result = await coordinator.encodeBatch({ ...request, maxWorkers: 1,
+      segments: [0, 1, 2].map(segmentIndex => ({ segmentIndex, frames: [] })) });
+    expect(result).toMatchObject({ ok: true, segments: [0, 1, 2].map(segmentIndex =>
+      ({ segmentIndex, hardwareAccelerated: segmentIndex < failAt })) });
+    expect(attempts).toEqual([...Array.from({ length: failAt + 1 }, (_, i) => [i, 'prefer-hardware']),
+      ...[0, 1, 2].slice(failAt).map(i => [i, 'prefer-software'])]);
   });
 
   it('keeps buffered segments and the frozen media on a continuation retry', async () => {
