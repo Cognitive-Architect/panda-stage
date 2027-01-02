@@ -1,3 +1,4 @@
+import { editLayerEffectStack } from '../../src/domain/services/LayerEffectStackService';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildEditorStageRenderModel,
@@ -224,4 +225,25 @@ describe('Phase D4: Editor playback/scrub DirectStagePainter adapter & scrubbing
     timelineUiStore.resetForShot();
     expect(timelineUiStore.getSnapshot().scrubbing).toBe(false);
   });
+});
+
+it('pins direct afterimages to the same decoded editor version without crossing a split', () => {
+  const base = buildProject(), shot = base.shots[0]!;
+  const project = editLayerEffectStack(base, shot.id, [shot.layers[1]!.id], { kind: 'add', settings: {
+    kind: 'afterimage', count: 2, offsetMs: 200, intervalMs: 200, strength: 0.8, decay: 0.5, tint: true, color: '#11bbff',
+  } });
+  const evaluatedShot = evaluateShotAtTime(project.shots[0]!, 1000, project);
+  const stageModel = buildEditorStageRenderModel(project, project.shots[0]!, evaluatedShot);
+  const images = new Map(project.assets.filter(a => a.kind === 'image').map(a => [a.id, {} as HTMLImageElement]));
+  const keys = new Map([...images.keys()].map(id => [id, 'version']));
+  const input = { project, stageModel, evaluatedShot, stageWidth: project.width, stageHeight: project.height,
+    currentReadyImages: images, visualSourceKeysByLayer: new Map([[shot.layers[1]!.id, keys]]),
+    imagesByResourceKey: new Map([...images].map(([id, image]) => [canvasImageResourceKey(id, 'version'), image])),
+    hasCoverageMasks: false };
+  const plan = buildEditorDirectStagePlan(input);
+  if (!plan.supported) throw Error(plan.reason);
+  const owner = plan.model.layers.find(l => l.id === shot.layers[1]!.id)!;
+  expect(owner.historyGroups).toHaveLength(2);
+  expect(owner.historyGroups![0]!.parts[0]!.asset).toEqual(owner.parts[0]!.asset);
+  expect(buildEditorDirectStagePlan({ ...input, hasOcclusionSplits: true }).supported).toBe(false);
 });

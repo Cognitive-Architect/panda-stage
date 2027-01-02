@@ -19,6 +19,7 @@ import type {
   StageRenderModel,
   StageRenderPart,
 } from '../../../shared/stage/render-model';
+import { buildStageHistoryGroups } from '../../../shared/stage/render-model';
 import { canDirectPaintModel } from '../../stage/direct-painter/canDirectPaint';
 import type { DirectPaintFrameOptions } from '../../stage/direct-painter/DirectStagePainter';
 import { canvasImageForSource, canvasImageResourceKey } from './canvasImageResources';
@@ -186,9 +187,6 @@ export function buildEditorDirectStagePlan(
     ) {
       continue;
     }
-    if (visual.history && visual.history.length > 0) {
-      return { supported: false, reason: 'history-groups' };
-    }
     const layerSourceKeys = input.visualSourceKeysByLayer?.get(layer.id);
     if (visual.flaGraphic) {
       if (evaluated.pinWarp) {
@@ -296,7 +294,21 @@ export function buildEditorDirectStagePlan(
       height: visual.flaGraphic?.canvas.height ?? render.height,
     };
     const primarySourceUrl = parts[0]?.sourceUrl ?? layer.id;
+    // Pin historical samples to this layer's already-decoded version, not
+    // whichever image happens to be under the raw asset ID in another layer.
+    const historyGroups = visual.history?.length
+      ? buildStageHistoryGroups(input.project, visual).map(group => ({
+          ...group,
+          parts: group.parts.map(part => {
+            const source = layerSourceKeys?.get(part.asset.id);
+            const key = source ? canvasImageResourceKey(part.asset.id, source) : part.asset.id;
+            const current = parts.find(row => row.asset.id === key);
+            return current ? { ...part, asset: current.asset, sourceUrl: current.sourceUrl } : part;
+          }),
+        }))
+      : undefined;
     renderLayers.push({
+      historyGroups,
       ...evaluated,
       ...(layer.visualEffects ? { visualEffects: layer.visualEffects } : {}),
       asset: primaryAsset,
@@ -316,7 +328,7 @@ export function buildEditorDirectStagePlan(
   };
   const check = canDirectPaintModel(model, {
     hasCoverageMasks: false,
-    hasOcclusionSplits: false,
+    hasOcclusionSplits: input.hasOcclusionSplits,
     hasExplicitBackground: false,
   });
   if (!check.supported) {
