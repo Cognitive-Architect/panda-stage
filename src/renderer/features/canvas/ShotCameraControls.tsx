@@ -123,12 +123,16 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   onCurveDraft?: (draft: ShotCameraCurveDraft | null) => void;
 }): React.JSX.Element {
   const [error, setError] = useState('');
+  const [delivery, setDelivery] = useState('');
   const [coverage, setCoverage] = useState<{ project: Project; shot: Shot;
     receipt: ReturnType<typeof inspectCameraBackgroundCoverage> } | null>(null);
   const [coverageModeChoice, setCoverageModeChoice] = useState<'follow-playback' | 'static' | 'speaker-focus'>('follow-playback');
   const coverageMode = coverageModeChoice === 'follow-playback' ? legacyCameraMode : coverageModeChoice;
   const currentProject = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot)?.project;
+  const profiles = currentProject?.editorialSequences?.flatMap(sequence =>
+    (sequence.presentations ?? []).map(profile => ({ key: sequence.id + ':' + profile.id, profile, name: sequence.name }))) ?? [];
+  const selected = profiles.find(row => row.key === delivery)?.profile;
   const coverageReceipt = coverage && coverage.project === currentProject && coverage.shot === shot &&
     coverage.receipt.legacyMode === coverageMode ? coverage.receipt : null;
   const selectedOverrideId = useSyncExternalStore(
@@ -462,11 +466,19 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
           <option value="follow-playback">跟随当前播放设置（{legacyCameraMode === 'static' ? '固定' : '自动运镜'}）</option>
           <option value="static">指定固定</option><option value="speaker-focus">指定自动运镜</option>
         </select></label>}
+        {profiles.length > 0 && <label>检查画幅<select value={selected ? delivery : ''}
+          onChange={event => { setDelivery(event.currentTarget.value); setCoverage(null); }}>
+          <option value="">工程原画幅</option>
+          {profiles.map(row => <option key={row.key} value={row.key}>{row.name} · {row.profile.name}</option>)}
+        </select></label>}
         <Button variant="secondary" onClick={() => {
           const snapshot = currentSnapshot();
-          if (!snapshot) return;
+          if (!snapshot || snapshot.project !== currentProject) return;
           setCoverage({ project: snapshot.project, shot,
-            receipt: inspectCameraBackgroundCoverage(snapshot.project, shot, coverageMode) });
+            receipt: inspectCameraBackgroundCoverage(snapshot.project, shot, coverageMode, selected ? {
+              width: selected.width, height: selected.height, fit: selected.fit === 'cover' ? 'crop' : 'fit',
+              cropPosition: selected.cropPosition,
+            } : undefined) });
         }}>检查整段露边</Button>
       </div>
       {coverageReceipt && <div role="status">
@@ -476,6 +488,8 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
             已检查 {coverageReceipt.inspectedFrames}/{coverageReceipt.totalFrames} 帧；
             {coverageReceipt.status === 'geometric-gap' ? `背景矩形露边风险 ${coverageReceipt.gapFrames} 帧。`
               : coverageReceipt.status === 'rectangle-covered' ? '背景矩形覆盖画面四角。' : '几何覆盖未能全部确认。'}
+            {'gapRanges' in coverageReceipt && coverageReceipt.gapRanges.length > 0 &&
+              ` 首段风险：第 ${coverageReceipt.gapRanges[0]!.startFrame + 1} 至 ${coverageReceipt.gapRanges[0]!.endFrameExclusive} 帧。`}
             {coverageReceipt.unknownFrames > 0 && `其中 ${coverageReceipt.unknownFrames} 帧存在隐藏或复杂背景等未知情况。`}
             {'partialOpacityFrames' in coverageReceipt && coverageReceipt.partialOpacityFrames > 0 &&
               `背景半透明 ${coverageReceipt.partialOpacityFrames} 帧。`}

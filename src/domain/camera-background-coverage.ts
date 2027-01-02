@@ -1,3 +1,4 @@
+import { visibleExportSourceRectangle, type ExportOutputConfiguration } from '../shared/export-output-profile';
 import { invertAffineMatrix, multiplyAffineMatrices, projectAffinePoint } from '../shared/affine-matrix';
 import { layerPoseMatrix } from './layer-parent-space';
 import type { Project, Shot } from './models';
@@ -5,7 +6,7 @@ import { konvaPoseAffineMatrix } from './selectors/coverageMaskGeometry';
 import { evaluateExportShotAtTime } from './selectors/formalShotFrame';
 import { resolveLayerVisualParts } from './selectors/visualParts';
 import { prepareShotCamera, resolveLayerCameraTransform } from './shot-camera';
-import { exportFrameTimeMs, frameTimeMs, resolveExportFrameAuthoringTime } from './timeline/frame-grid';
+import { exportFrameTimeMs, resolveExportFrameAuthoringTime } from './timeline/frame-grid';
 
 const MAX_FRAMES = 2400;
 const corners = ['top-left', 'top-right', 'bottom-right', 'bottom-left'] as const;
@@ -20,28 +21,40 @@ type CameraMode = 'static' | 'speaker-focus';
  * may cover the indicated corners, and even a covering rectangle may contain
  * transparent pixels. The check never edits camera keys or material.
  */
-export function inspectCameraBackgroundCoverage(project: Project, shot: Shot, legacyMode: CameraMode = 'static') {
-  const totalFrames = Math.ceil(shot.durationMs * project.fps / 1000);
+export function inspectCameraBackgroundCoverage(project: Project, shot: Shot, legacyMode: CameraMode = 'static',
+  output?: Pick<ExportOutputConfiguration, 'width' | 'height' | 'fit' | 'cropPosition'> & { fps?: number }) {
+  const fps = output?.fps ?? project.fps;
+  const viewport = output ? visibleExportSourceRectangle(project.width, project.height, output.width, output.height,
+    output.fit, output.cropPosition) : { left: 0, right: project.width, top: 0, bottom: project.height };
+  const totalFrames = Math.ceil(shot.durationMs * fps / 1000);
   const frameLimit = Math.min(totalFrames, MAX_FRAMES);
-  const base = { shotId: shot.id, backgroundLayerId: shot.backgroundLayerId, legacyMode, totalFrames,
+  const base = { viewport, fps, shotId: shot.id, backgroundLayerId: shot.backgroundLayerId, legacyMode, totalFrames,
     pixelCoverage: 'not-inspected' as const, subjectProtection: 'not-inspected' as const };
   if (!shot.backgroundLayerId) return { ...base, status: 'no-background' as const, inspectedFrames: 0, gapFrames: 0, unknownFrames: 0 };
   const authored = shot.layers.find(layer => layer.id === shot.backgroundLayerId);
   const cameraAt = prepareShotCamera(project, shot, legacyMode);
-  const points = [{ x: 0, y: 0 }, { x: project.width, y: 0 },
-    { x: project.width, y: project.height }, { x: 0, y: project.height }];
+  const { left, right, top, bottom } = viewport;
+  const points = [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }];
+  const gapRanges: { startFrame: number; endFrameExclusive: number }[] = [];
+  const unknownRanges: typeof gapRanges = [];
+  const record = (ranges: typeof gapRanges, frame: number) => {
+    const last = ranges.at(-1);
+    if (last?.endFrameExclusive === frame) last.endFrameExclusive++;
+    else ranges.push({ startFrame: frame, endFrameExclusive: frame + 1 });
+  };
   let firstGap: Gap | undefined;
   let firstUnknown: Unknown | undefined;
   let gapFrames = 0;
   let unknownFrames = 0;
   let partialOpacityFrames = 0;
   const markUnknown = (sample: FrameEvidence, reason: Unknown['reason']) => {
+    record(unknownRanges, sample.frameIndex);
     unknownFrames++;
     firstUnknown ??= { ...sample, reason };
   };
   for (let frameIndex = 0; frameIndex < frameLimit; frameIndex++) {
-    const timeMs = exportFrameTimeMs(frameIndex, project.fps);
-    const sample = { frameIndex, timeMs, authoringTimeMs: frameTimeMs(frameIndex, project.fps) };
+    const timeMs = exportFrameTimeMs(frameIndex, fps);
+    const sample = { frameIndex, timeMs, authoringTimeMs: resolveExportFrameAuthoringTime(timeMs, shot.durationMs) };
     const evaluated = evaluateExportShotAtTime(project, shot, timeMs);
     const layer = evaluated.layers.find(candidate => candidate.id === shot.backgroundLayerId);
     if (!layer || !layer.visible || layer.opacity <= 0) { markUnknown(sample, 'hidden'); continue; }
@@ -75,12 +88,13 @@ export function inspectCameraBackgroundCoverage(project: Project, shot: Shot, le
         p.y < rect.y - tolerance || p.y > rect.y + rect.height + tolerance;
     });
     if (outside.length) {
+      record(gapRanges, frameIndex);
       gapFrames++;
       firstGap ??= { ...sample, corners: outside };
     }
   }
   return { ...base, status: gapFrames ? 'geometric-gap' as const
     : unknownFrames || frameLimit < totalFrames ? 'unknown' as const : 'rectangle-covered' as const,
-    inspectedFrames: frameLimit, gapFrames, unknownFrames, partialOpacityFrames, firstGap, firstUnknown,
+    gapRanges, unknownRanges, inspectedFrames: frameLimit, gapFrames, unknownFrames, partialOpacityFrames, firstGap, firstUnknown,
     complete: frameLimit === totalFrames };
 }

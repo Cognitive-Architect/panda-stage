@@ -75,3 +75,21 @@ describe('formal Shot camera-background rectangle coverage (#2664)', () => {
     expect(inspectCameraBackgroundCoverage(project, shot)).toMatchObject({ status: 'no-background', inspectedFrames: 0 });
   });
 });
+
+it('limits mid-pan edge evidence to the delivered crop and its clock', () => {
+  const project = buildProject();
+  const shot = project.shots[0]!;
+  shot.durationMs = 1000;
+  shot.camera = { mode: 'manual', keys: [0, 500, 958].map(timeMs => ({
+    timeMs, centerX: timeMs === 500 ? 1200 : 960, centerY: 540, zoom: 1,
+    rotationDeg: 0, interpolationToNext: 'linear' as const,
+  })) };
+  const output = { width: 720, height: 1280, fit: 'crop' as const, fps: 30 };
+  expect(inspectCameraBackgroundCoverage(project, shot, 'static', output))
+    .toMatchObject({ gapFrames: 0, gapRanges: [], inspectedFrames: 30 });
+  const risk = inspectCameraBackgroundCoverage(project, shot, 'static', { ...output, cropPosition: 1 });
+  expect(risk.gapFrames).toBeGreaterThan(0);
+  expect(inspectCameraBackgroundCoverage(project, shot, 'static', { ...output, cropPosition: 1, fps: 60 }))
+    .toMatchObject({ firstGap: { timeMs: 16, authoringTimeMs: 16 } });
+  expect(risk).toMatchObject({ gapRanges: [{ startFrame: 1, endFrameExclusive: 29 }] });
+});

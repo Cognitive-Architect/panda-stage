@@ -897,7 +897,7 @@ const cameraEditStepFor = <T extends z.ZodType>(targetId: T) => z.strictObject({
       .omit({ timeMs: true, dialogueAnchorId: true }).partial() }),
     z.strictObject({ kind: z.literal('key.move'), fromTimeMs: TimeMsSchema, toTimeMs: TimeMsSchema }),
     z.strictObject({ kind: z.literal('key.remove'), timeMs: TimeMsSchema }),
-    z.strictObject({ kind: z.literal('coverage.inspect'), legacyMode: z.enum(['static', 'speaker-focus']).optional() }),
+    z.strictObject({ kind: z.literal('coverage.inspect'), output: ExportOutputConfigurationSchema.optional(), legacyMode: z.enum(['static', 'speaker-focus']).optional() }),
     z.strictObject({ kind: z.literal('preset.plan'), motion: CameraMotionPresetSchema }),
     z.strictObject({ kind: z.literal('preset.apply'), motion: CameraMotionPresetSchema.extend({
       startTargetLayerId: targetId.optional(), targetLayerId: targetId.optional(),

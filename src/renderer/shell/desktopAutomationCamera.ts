@@ -17,7 +17,7 @@ export function applyDesktopCameraEdit(project: Project, { shotId, edit }: Camer
   const shot = project.shots.find(candidate => candidate.id === shotId);
   if (!shot) throw new Error('Shot not found in the current Project.');
   if (edit.kind === 'coverage.inspect') {
-    return { project, label: '检查整段运镜露边', value: inspectCameraBackgroundCoverage(project, shot, edit.legacyMode) };
+    return { project, label: '检查整段运镜露边', value: inspectCameraBackgroundCoverage(project, shot, edit.legacyMode, edit.output) };
   }
   if (edit.kind === 'preset.plan' || edit.kind === 'preset.apply') {
     const plan = planCameraMotionPreset(project, shotId, edit.motion);
