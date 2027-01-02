@@ -1953,6 +1953,7 @@ async function awaitPackagedStreamSession(startEditor, acquireStartupGate, produ
 // MCP is only a stdio adapter. Keep grants, project guards and actual command
 // validation in Main; never let a tool select the socket, files or another name.
 const mcpFields = {
+  background: { type: 'boolean' },
   session: { type: 'object' }, expected: { type: ['object', 'null'] }, expectedRevision: { type: 'integer', minimum: 0 },
   action: { type: 'object' }, sheet: { type: 'object' }, target: { type: 'object' }, snapshot: { type: 'object' },
   shotIds: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 12 },
@@ -1964,7 +1965,8 @@ const mcpTools = [
   ['query', 'Read project identity, revision or production context.', 'target', 'snapshot'],
   ['episode.build', 'V2 create: mode=create, sessionId, operationId, action (submit/status/cancel). Preview: mode=plan, session, expectedRevision, sheet. Omit mode only for legacy episode.produce.', '', 'mode sessionId operationId action session expectedRevision sheet'],
   ['episode.patch', 'V2 update sheet. Plan before apply; use the exact active project and revision.', 'mode session expectedRevision sheet'],
-  ['project.open', 'Open an authorized project. Never discard unsaved work.', 'sessionId expected projectRoot'],
+  ['project.open', 'Open an authorized project. Never discard unsaved work. Set background:true only for the initial episode-worker open.', 'sessionId expected projectRoot', 'background'],
+  ['dialogue.update', 'Update one authorized dialogue text at the exact current revision. Does not save.', 'session expectedRevision shotId dialogueId text'],
   ['project.save', 'Save the exact authorized project revision.', 'sessionId expected'],
   ['observe.storyboard', 'Inline PNG contact sheet for selected shotIds at the exact revision.', 'session expectedRevision shotIds', 'frameIndexesByShot qaByShot'],
   ['export.prepare', 'Prepare a local export to an authorized destination.', 'session expectedRevision jobId outputPath target'],

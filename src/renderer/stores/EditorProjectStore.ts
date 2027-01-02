@@ -1,18 +1,13 @@
+import { prepareEditorCommit } from '../../domain/prepare-editor-commit';
 import { tryParseImageAppend } from '../../domain/models/project';
 import { consumeParsedOpen } from '../window-contracts';
 import { bindEditorSnapshot } from '../../domain/editor-project-edit';
 import { sameSerializedValue } from '../../shared/json-value-equality';
-import { shareValidatedShotInputs } from '../../domain/validated-shot-sharing';
 import { projectCompositionShot } from '../../domain/models/shot';
-import { followEffectCues } from '../../domain/services/EffectCueService';
-import { guardFinalShots } from '../../domain/services/ShotFinalService';
-import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
-  reconcileSharedSceneLocalOverrides,
   scanAssetReferences,
-  tryParseProjectEdit,
   type Asset,
   type Project,
 } from '../../domain';
@@ -458,26 +453,7 @@ export class EditorProjectStore {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
     }
-    rawProject = followEffectCues(current.project, rawProject);
-    const local = tryParseProjectEdit(current.project, rawProject);
-    const parsedProject = local ?? ProjectSchema.parse(rawProject);
-    this.assertSameProject(current.project, parsedProject);
-    // Validated immutable catalogs that the domain transform did not replace
-    // keep their original identity across motion-only commits and History.
-    // Changed catalogs and all untrusted data keep the parsed canonical form.
-    const previous = current.project;
-    const canonical = {
-      ...parsedProject,
-      shots: local?.shots ?? shareValidatedShotInputs(previous, rawProject, parsedProject),
-      assets: rawProject.assets === previous.assets ? previous.assets : parsedProject.assets,
-      animations: rawProject.animations === previous.animations ? previous.animations : parsedProject.animations,
-      characters: rawProject.characters === previous.characters ? previous.characters : parsedProject.characters,
-    };
-    const project = preserveShotTakes(previous, reconcileSharedSceneLocalOverrides(
-      previous,
-      reconcileFlaGraphicLayerOverrides(previous, canonical),
-    ));
-    guardFinalShots(previous, project);
+    const project = prepareEditorCommit(current.project, rawProject);
     if (sameSerializedValue(project, current.project)) {
       return { project: current.project, changed: false };
     }

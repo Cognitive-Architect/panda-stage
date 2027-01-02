@@ -1,6 +1,8 @@
 import { HistoryStore } from '../../history/HistoryStore';
 import { ProjectCommand } from '../../history/commands/ProjectCommand';
-import { areJsonValuesEqual } from '../../shared/json-value-equality';
+import { prepareEditorCommit } from '../../domain/prepare-editor-commit';
+import { DialogueService } from '../../domain/services/DialogueService';
+import { areJsonValuesEqual, sameSerializedValue } from '../../shared/json-value-equality';
 import { tryParseProjectEdit } from '../../domain/models/project';
 import { mapShotOffsets } from '../../shared/export-types';
 import { randomUUID } from 'node:crypto';
@@ -747,6 +749,38 @@ export class AutosaveService {
       };
     }
     return null;
+  }
+
+  /** Main editor commands use the same versioned owner, not a hidden or shadow editor. */
+  workerTurn(root: string, owner: EditorSaveOwner, expected: { projectId: string; instanceId: number; revision: number },
+    action?: 'undo' | 'redo' | { shotId: string; dialogueId: string; text: string }) {
+    const session = this.sessionAt(root);
+    if (!session || this.sessions.size !== 1 || session.saved !== owner || session.discarding ||
+        session.disconnected || !session.openToken || owner.recoveryOnly || expected.instanceId !== session.openInstanceId ||
+        expected.projectId !== session.project.id || expected.revision !== session.revision ||
+        !this.paths.same(recoveryRoot(session), realpathSync.native(root))) throw Error('工程版本已变化，请核对。');
+    const { history, project: before } = session;
+    const replay = typeof action === 'string';
+    const label = !replay ? 'Edit dialogue' : action === 'undo' ?
+      history.getSnapshot().nextUndoLabel : history.getSnapshot().nextRedoLabel;
+    const next = !action ? undefined : action === 'undo' ? history.projectBeforeUndo(1) :
+      action === 'redo' ? history.projectAfterRedo() :
+        prepareEditorCommit(before, new DialogueService({ ownsValidatedSnapshot: project => project === before })
+          .update(before, action));
+    const changed = !!next && !sameSerializedValue(next, before);
+    if (next && changed) {
+      if (!replay && history.getSnapshot().redoCount) throw Error('请先完成历史比较，已保留重做记录。');
+      this.applyUpdate(session, { projectRoot: root, project: next, openInstanceId: expected.instanceId,
+        revision: expected.revision + 1, dirty: !sameSerializedValue(next, owner.project) }, true);
+      if (replay) {
+        if (!history.replayAccepted(action, before, next)) history.clear();
+      } else {
+        const end = history.beginAutomation(session.updateToken, () => undefined);
+        try { history.recordApplied(new ProjectCommand('Edit dialogue', before, next, () => undefined)); }
+        finally { end(); }
+      }
+    }
+    return { revision: session.revision, dirty: session.dirty, changed, label, updateToken: session.updateToken };
   }
 
   /** One renderer died. Only offer an unambiguous, already accepted Main

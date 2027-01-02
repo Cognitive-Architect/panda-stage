@@ -560,6 +560,7 @@ export async function startDesktopAutomation(options: {
   seriesContinuity?: ReturnType<typeof createDesktopAutomationSeries>;
   seriesProduction?: import('../services/SeriesProductionService').SeriesProductionService;
   episodeProduction?: import('../services/EpisodeProductionService').EpisodeProductionService;
+  episodeEditor?: ReturnType<typeof import('./desktop-automation-worker').createEpisodeEditorCommands>;
   ensureEpisodeSession?: () => Promise<void>;
   openEpisodeEditor?: () => Promise<void>;
   seriesTemplates?: { projects: import('../services/ProjectService').ProjectService;
@@ -2692,9 +2693,25 @@ export async function startDesktopAutomation(options: {
         if (command.sessionId !== sessionId) reply(failure('STALE_SESSION', '请重新读取桌面会话。'));
         else if (!options.episodeProduction) reply(failure('NOT_FOUND', '当前会话没有整集制作服务。'));
         else if (command.action.kind === 'openEditor') {
+          if (options.episodeEditor?.owns() && (!options.openEpisodeEditor || !options.episodeEditor.handoff())) {
+            reply(failure('UNAVAILABLE', '后台工程仍在处理，请稍后接手。'));
+            return;
+          }
           await options.openEpisodeEditor?.();
           reply({ ok: true, data: { status: 'opening' } });
         } else reply({ ok: true, data: await options.episodeProduction.runLegacy(command, libraryShelf, recoveryStore.episodeCompile) });
+        return;
+      }
+      if (command.name === 'project.open' && command.background ||
+          options.episodeEditor?.owns() && (command.name === 'project.open' || command.name === 'project.close' ||
+            command.name === 'project.save' || command.name === 'query' || command.name === 'dialogue.update' ||
+            command.name === 'undo' || command.name === 'redo')) {
+        if (!options.episodeEditor || options.getWindow()) {
+          reply(failure('UNAVAILABLE', '请使用指定的后台制作会话。'));
+          return;
+        }
+        if (isProjectIO(command.name)) socket.setTimeout(PROJECT_IO_TIMEOUT_MS + 1_000);
+        reply(await options.episodeEditor.invoke(command, sessionId, () => !socket.destroyed && status !== null));
         return;
       }
       // A worker only starts the shared session for an explicit initial open.

@@ -52,6 +52,7 @@ import { createActorTextPainter } from './services/actor-static-text';
 import { createAnimatedImageReader } from './services/animated-image-reader';
 import { HiddenWindowManager } from './windows/hidden-window-manager';
 import { createMainWindow } from './windows/main-window';
+import { createEpisodeEditorCommands } from './ipc/desktop-automation-worker';
 import { prepareEpisodeSession, registerAssetScheme, type StartingEditor } from './windows/start-editor';
 import { openRehearsalPlayer } from './windows/rehearsal-player';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
@@ -1662,6 +1663,10 @@ async function initialize(): Promise<void> {
       libraryAudioProbe: ffmpegAdapter,
       libraryVideo: libraryMedia,
       localDialogueRecognition,
+      episodeEditor: createEpisodeEditorCommands({
+        projects: projectService, autosave: autosaveService!, recovery: recoveryService,
+        available: () => episodeWorker && !mainWindow && !openingSession && !quitting,
+      }),
       ensureEpisodeSession: async () => {
         if (openingSession) return openingSession;
         if (!episodeWorker || mainWindow || quitting) return;

@@ -1786,7 +1786,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   cameraEditStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('redo'), session: SessionSchema, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('project.create'), ...LifecycleGuard, parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema }),
-  z.strictObject({ name: z.literal('project.open'), ...LifecycleGuard, projectRoot: ProjectPathSchema }),
+  z.strictObject({ name: z.literal('project.open'), ...LifecycleGuard, projectRoot: ProjectPathSchema, background: z.literal(true).optional() }),
   z.strictObject({ name: z.literal('project.close'), ...LifecycleGuard }),
   z.strictObject({ name: z.literal('project.save'), sessionId: LifecycleGuard.sessionId, expected: LifecycleGuard.expected }),
   ShotCreateSchema.extend({ ...Scene, expectedRevision: TimeMsSchema }),

@@ -100,6 +100,11 @@ export class HistoryStore {
     return command instanceof ProjectCommand ? command.before : undefined;
   }
 
+  projectAfterRedo(): Project | undefined {
+    const command = this.redoStack.at(-1)?.command;
+    return command instanceof ProjectCommand ? command.after : undefined;
+  }
+
   /** For pre-upgrade drafts and renderer handoff. Capture data, never command callbacks or another project file. */
   trialHistory(project: Project, saved?: Project): string | undefined {
     const collect = (stack: HistoryEntry[], undo: boolean) => {
