@@ -49,7 +49,7 @@ export interface RetakeBatchInput {
   /** Explicit user-selected valid subset to adopt without touching unselected lines. */
   readonly selectedDialogueIds?: readonly string[];
   /** Manual mouth event IDs explicitly confirmed by the director after 1x comparison. */
-  readonly confirmManualMouthCollisionIds?: readonly string[];
+  readonly confirmManualMouthCollisions?: readonly { dialogueId: string; eventId: string }[];
 }
 
 export type RetakeBatchConflictKind =
@@ -628,8 +628,7 @@ export function planRetakeBatch(
   steps?: ReadonlyMap<string, RecordingSteps>,
 ): RetakeBatchPlan {
   input = selectedRetakeInput(input);
-  const confirmedCollisionIds = new Set(input.confirmManualMouthCollisionIds ?? []);
-  const confirmedLines = new Set<string>();
+  const confirmations = input.confirmManualMouthCollisions ?? [];
   const allConflicts: RetakeBatchConflict[] = [];
   const lineReports: RetakeBatchLineReport[] = [];
   const seenDialogueIds = new Set<string>();
@@ -854,14 +853,9 @@ export function planRetakeBatch(
     const mouthCollisions = audioOk
       ? detectManualMouthCollisions(evalProject, shot, line, clip.startMs, clipEndMs, stress)
       : [];
-    const unresolvedMouthCollisions = mouthCollisions.filter(c => {
-      if (!confirmedCollisionIds.has(c.eventId)) return true;
-      // A persistent rest cue may cover several lines. A single event confirmation
-      // cannot approve a different line as a side effect.
-      if (confirmedLines.has(c.eventId)) return true;
-      confirmedLines.add(c.eventId);
-      return false;
-    });
+    // A persistent rest cue can cover multiple lines. Each comparison is a separate decision.
+    const unresolvedMouthCollisions = mouthCollisions.filter(c =>
+      !confirmations.some(item => item.dialogueId === row.dialogueId && item.eventId === c.eventId));
     for (const collision of unresolvedMouthCollisions) {
       pushConflict('manual-mouth-collision', collision.reason, 'comparison-required', {
         eventId: collision.eventId,

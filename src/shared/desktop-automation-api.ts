@@ -1628,7 +1628,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     auditionDialogueId: z.uuid().optional(),
     comparisonEventId: z.uuid().optional(),
     selectedDialogueIds: z.array(z.uuid()).min(1).max(50).optional(),
-    confirmManualMouthCollisionIds: z.array(z.uuid()).max(50).optional(),
+    confirmManualMouthCollisions: z.array(z.strictObject({ dialogueId: z.uuid(), eventId: z.uuid() })).max(500).optional(),
     lines: z.array(z.strictObject({
       shotId: z.uuid(), dialogueId: z.uuid(), expectedText: z.string(), expectedAssetId: z.uuid(),
       text: z.string().trim().min(1).max(8000), assetId: z.uuid(), allowExtend: z.boolean().optional(),

@@ -400,6 +400,30 @@ describe('#2753 batch retake conflict aggregation, subtitle & manual-mouth prese
     expect(store.getSnapshot()!.project).toEqual(project);
   });
 
+  it('requires confirmation per dialogue for a single rest cue spanning two lines', () => {
+    const old = makeAudioAsset('old', 1000, '1');
+    const next = makeAudioAsset('new', 1000, '2');
+    const base = buildProject();
+    const voiced = new DialogueService().createManyTimedWithAudio(
+      { ...base, assets: [...base.assets, old, next] }, {
+        shotId: IDS.shot,
+        lines: [200, 1400].map(startMs => ({ characterId: IDS.character, speakerLayerId: IDS.layerChar,
+          text: '原词', audioAssetId: old.id, startMs, endMs: startMs + 1000 })),
+      }).project;
+    const eventId = randomUUID();
+    const project = ProjectSchema.parse({ ...voiced, shots: voiced.shots.map(shot => ({ ...shot,
+      timelineEvents: [...shot.timelineEvents, { id: eventId, type: 'mouth-cue', layerId: IDS.layerChar,
+        startMs: 0, endMs: 0, state: 'rest' }] })) });
+    const lines = project.shots[0]!.dialogues.map(d => ({ shotId: IDS.shot, dialogueId: d.id,
+      text: '换录', expectedText: d.text, expectedAssetId: old.id, assetId: next.id }));
+    const confirmations = lines.map(({ dialogueId }) => ({ dialogueId, eventId }));
+    const plan = (count: number) => planRetakeBatch(project, { lines, confirmManualMouthCollisions: confirmations.slice(0, count) },
+      () => undefined, new Map([[next.id, 1000]]), new Map([[next.id, makeSteps(next.sha256, '2'.repeat(25))]]));
+    expect(plan(0).conflicts).toHaveLength(2);
+    expect(plan(1).conflicts.map(item => item.dialogueId)).toEqual([lines[1]!.dialogueId]);
+    expect(plan(2).canApplyWholeBatch).toBe(true);
+  });
+
   it('AC3 & AC4: explicitly adopts a valid subset without touching unselected lines, supports whole-batch adoption once fixed, single Undo/Redo without extra history, and blocks overwriting post-rehearsal manual edits', async () => {
     const oldAudio = makeAudioAsset('old3', 1000, '6');
     const newAudioA = makeAudioAsset('newA', 1000, '7');
