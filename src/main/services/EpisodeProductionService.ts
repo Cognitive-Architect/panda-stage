@@ -1258,8 +1258,12 @@ export class EpisodeProductionService {
       if (parent !== parentDirectory) assertOutput(parent);
       assertSources();
     };
+    // One synchronous witness sweep already checked the whole grant set.
+    // Keep each pin's own path, identity and authorization checks. Never
+    // share this decision across a promise, disk copy or publication step.
+    let checkingPins = false;
     const assertProductionSource = (source: string, lexicalOnly: boolean) => {
-      assertAccess();
+      if (!checkingPins) assertAccess();
       if (lexicalOnly) assertLexicalSource(source);
       else if (!access.canOperate(source, 4)) throw new EpisodeAccessDenied(4);
       if (!lexicalOnly) confirmedSources.add(source);
@@ -1422,7 +1426,14 @@ export class EpisodeProductionService {
       };
       const { results, assertCurrent, originals } = await prepareCast(sheet, this.services, owner, parent, staging, assertAccess,
         assertProductionSource, progress, guardDraft, legacy);
-      const guardMerge = () => { assertAccess(); assertCurrent(); };
+      const guardMerge = (includePartial = false) => {
+        assertAccess();
+        checkingPins = true;
+        try {
+          assertCurrent();
+          if (includePartial) for (const pin of partialPins) pin();
+        } finally { checkingPins = false; }
+      };
       guardMerge();
       const castPreparedMs = Math.round(performance.now() - castStart);
       const faceImages = new Map<string, typeof project.assets[number]>();
@@ -1596,12 +1607,12 @@ export class EpisodeProductionService {
         voiceBatch: { source: 'windows-sapi', locale: 'zh-CN', format: 'wav', lineCount: sheet.shots.length,
           requestCount, reusedLineCount: sheet.shots.length - requestCount }, shots };
       const document = JSON.stringify(receipt, null, 2);
-      guardMerge(); for (const pin of partialPins) pin();
+      guardMerge(true);
       await legacy?.beforeDelivery();
-      guardMerge(); for (const pin of partialPins) pin();
+      guardMerge(true);
       progress.phase = '交付';
       let assertPublished: (() => void) | undefined;
-      const saved = await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, project, projectRoot, document, () => { guardMerge(); for (const pin of partialPins) pin(); },
+      const saved = await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, project, projectRoot, document, () => { guardMerge(true); },
         check => { assertPublished = check; });
       // The receipt carries the operation ID across a lost acknowledgement.
       // Bind only published projects, so a pre-publication failure can retry.

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } fr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_CIRCLE_PATH } from '../helpers/nativeGraphicProject';
 import { CharacterService, isFlaGraphicDefinition, LayerService } from '../../src/domain';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
@@ -38,11 +38,10 @@ function wave(ordinal: number) {
 }
 
 type Scenario = 'interrupted' | 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged';
-/** The durable fixture is established in the normal beforeEach hook; its
- * operation and continuation retain separate normal test/hook deadlines.
- * Returning the generator after the test waits through the actual owner
- * cleanup before any following test can install a new mock. */
-async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, void> {
+/** Keep one real restart fixture per scenario. Each phase is a separate
+ * product behavior with the ordinary deadline; the next phase uses the
+ * exact previous durable result rather than rebuilding or mocking it. */
+async function* productionScenario(mode: Scenario): AsyncGenerator<string, void, void> {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-episode-speech-')));
   const sources = path.join(directory, 'sources'), output = path.join(directory, 'output');
   await mkdir(sources); await mkdir(output);
@@ -111,7 +110,8 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     const { data: { sessionId } } = await run('session.info');
     // The status response may precede final background ownership cleanup.
     // Settle that actual owner before closing/reopening its SQLite shelf.
-    return { async stop() { await episodeProduction.pendingExecution; stop(); }, run, sessionId };
+    return { async stop() { await episodeProduction.pendingExecution; stop(); },
+      settle: async () => { await episodeProduction.pendingExecution; }, run, sessionId };
   };
   let connection: Awaited<ReturnType<typeof start>> | undefined;
   try {
@@ -123,6 +123,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       cast: ['a', 'b'].map(role => ({ name: '角色' + role, role, sourcePath: source, poses: { stand: '站' } })),
       media: { bg: background }, shots: variants.map((row, index) => ({ ...row, id: String(index), title: '镜' + index,
         pauseMs: 250, background: 'bg', actors: [], camera: [{ at: 0, zoom: 1, x: 960, y: 540 }] })) };
+    yield 'setup';
     if (mode === 'baseline') {
     // Same approved parent after restart: the unchanged clip survives, only the new reading is synthesized.
     const cacheOptions = { rootDir: path.join(directory, 'voice-cache'), allowTempDirForTests: true };
@@ -145,12 +146,12 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
         throw Error('interrupted');
       })).rejects.toThrow('interrupted');
     expect((await render('改读', 'C')).requestCount).toBe(1);
+    yield 'reuses exact speech cache across render and restart';
     connection = await start();
     const operationId = randomUUID();
     const submit = () => connection!.run('episode.produce', { operationId, sessionId: connection!.sessionId,
       action: { kind: 'submit', parentDirectory: output, sheet } });
     const status = () => connection!.run('episode.produce', { operationId, sessionId: connection!.sessionId, action: { kind: 'status' } });
-    yield;
     await submit();
     await vi.waitFor(async () => expect((await status()).data.status).not.toBe('running'), { timeout: 6000 });
     expect((await status()).data, JSON.stringify((await status()).data)).toMatchObject({ status: 'completed', shotCount: 7 });
@@ -180,6 +181,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     expect(receipt.voiceBatch).toEqual({ source: 'windows-sapi', locale: 'zh-CN', format: 'wav', lineCount: 7, requestCount: 5, reusedLineCount: 2 });
     expect(project.shots[0]!.dialogues[0]!.characterId).not.toBe(project.shots[1]!.dialogues[0]!.characterId);
     expect(project.shots[3]!.dialogues[0]!.voiceContext).toBe('thought');
+    yield 'maps distinct local recordings to all seven saved shots';
     // Fresh owner / reconnect, same receipt and original operation: no new
     // local speech dispatch. It is an existing project, not an online recovery.
     await connection.stop(); connection = await start();
@@ -193,6 +195,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     await vi.waitFor(async () => expect((await status()).data).toMatchObject({ status: 'completed', phase: '复用' }), { timeout: 6000 });
     expect(payloads).toHaveLength(1);
     expect(await readdir(output)).toEqual(['配音复用.pandastage']);
+    yield 'replays exact operation and rejects cross-kind reuse';
     // The already-published original may be manually moved while the
     // service is stopped. A new process cannot infer safe retry from absence.
     await connection.stop(); connection = undefined;
@@ -202,6 +205,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     expect(await submit()).toMatchObject({ data: { status: 'unknown' } });
     expect(payloads).toHaveLength(1);
     expect(await readdir(output)).toEqual(['保留原工程.pandastage']);
+    yield 'refuses new publication after the original is moved';
     // Lost acknowledgement after the real native publish cannot be
     // mistaken for a failure which occurred before the publication call.
     const uncertainId = randomUUID();
@@ -230,6 +234,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       expect(new Set(await readdir(output))).toEqual(new Set(['保留原工程.pandastage', '发布后保留.pandastage']));
     } finally { publish.mockRestore(); }
 
+    yield 'retains uncertain native publication and its recovery receipt';
     // Same contents, same output name, different order. The old ticket cannot
     // claim the new project, even though its receipt matches its own files.
     const replacementId = randomUUID();
@@ -241,6 +246,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       data: { status: 'completed' },
     }), { timeout: 6000 });
     const replacementProject = (await new ProjectService().openReadOnly(root)).project;
+    yield 'publishes an independent replacement order';
     expect(replacementProject.id).not.toBe(project.id);
     await connection.stop(); connection = await start();
     await submit();
@@ -250,6 +256,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     expect((await new ProjectService().openReadOnly(moved)).project.id).toBe(project.id);
     expect((await new ProjectService().openReadOnly(root)).project.id).toBe(replacementProject.id);
 
+    yield 'rejects old operation against its replacement';
     const movedId = randomUUID();
     const lateMove = vi.spyOn(ProjectService.prototype, 'publishEpisode').mockImplementationOnce(async function (this: ProjectService, ...args) {
       const saved = await realPublish.apply(this, args);
@@ -267,6 +274,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       expect(await order(request)).toMatchObject({ data: { status: 'unknown' } });
       expect(payloads).toHaveLength(4);
     } finally { lateMove.mockRestore(); }
+    yield 'retains uncertainty after the publication directory moves';
 
     return;
     }
@@ -297,19 +305,20 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       early = await readFile(checkpoint);
       expect(JSON.parse(early.toString())).toMatchObject({ legacyRetryable: true, actorDrafts: [{ index: 0 }] });
     } finally { release(); }
+    yield 'records a durable actor before the other assembly finishes';
     await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data,
       JSON.stringify((await retry({ kind: 'status' })).data)).toMatchObject({
       status: 'failed', failedActors: ['b'], actorDrafts: [{ role: 'a' }], partialDraft: { shots: ['0'] },
       actorPreviews: [{ role: 'b', kind: 'fla.inspect.preview', sourceSha256: 'a'.repeat(64), symbol: '站',
         candidateId: 'stand', frameIndex: 0, frameCount: 30 }],
     }), { timeout: 6000 });
+    yield 'publishes the isolated valid shot and retains the failed actor preview';
     if (mode === 'interrupted') {
       // Replay exactly the checkpoint that was durable while B was blocked.
       await connection.stop();
       await writeFile(checkpoint, early);
       failSecond = false;
       connection = await start();
-      yield;
       // A second interruption while B is being retried must retain the
       // very same durable recovery record for A, not consume its marker.
       let resumed: Buffer | undefined;
@@ -321,6 +330,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       expect(cast.mock.calls.map(([input]) => input.name)).toEqual(['角色a', '角色b', '角色b']);
       expect(resumed).toEqual(early);
       expect(JSON.parse(await readFile(checkpoint, 'utf8'))).not.toHaveProperty('legacyRetryable');
+      yield 'resumes the interrupted operation without consuming the prior actor checkpoint early';
       const root = path.join(output, retrySheet.name + '.pandastage');
       const service = new ProjectService({ structureFiles: true });
       const { project } = await service.open(root);
@@ -348,6 +358,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       }));
       expect((await retry({ kind: 'status' })).data.message).toContain(project.shots[0]!.name);
       await rename(file + '.away', file);
+      yield 'rejects reuse with a missing required drawing and identifies its shot';
       const override = manifest.structureFiles.dependencies.find((item: {type: string}) =>
         item.type === 'flaGraphicInstanceTransformOverrides');
       const adjustment = path.join(root, 'structures', override.sha256 + '.json');
@@ -357,10 +368,12 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
         status: 'failed', message: expect.stringContaining(override.sha256),
       }));
       await rename(adjustment + '.away', adjustment);
+      yield 'rejects reuse with a missing instance override';
       await submitRetry();
       await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
         status: 'completed', phase: '复用',
       }));
+      yield 'replays the original after both dependencies return';
       return;
     }
     const partialFolder = (await retry({ kind: 'status' })).data.partialDraft.folder;
@@ -393,7 +406,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     // The saved approved local copy remains part of the partial project.
     const movedOnlyA = path.join(sources, 'moved-onlyA.png');
     await rename(onlyA, movedOnlyA);
-    yield;
+    yield 'preserves director shot edits and checks revoked preview access';
     if (mode === 'partial') {
       await shelf.setAgentAccess(sources, { level: 3 });
       await submitRetry();
@@ -402,6 +415,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       }));
       expect(payloads.length).toBe(priorPayloadCount);
       await shelf.setAgentAccess(sources, { level: 4 });
+      yield 'rejects resume without current source permission';
     }
     if (mode === 'media-conflict') {
     await writeFile(music, wave(4));
@@ -411,6 +425,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     }), { timeout: 6000 });
     expect((await readdir(output)).includes(retrySheet.name + '.pandastage')).toBe(false);
     await writeFile(music, wave(3));
+    yield 'rejects the changed shared media version before publication';
     }
     if (mode === 'animation-conflict') {
     const animation = edited.animations.find((row: { id: string }) => row.id === ready.project.animations[0]!.id);
@@ -425,15 +440,22 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     expect(JSON.parse(await readFile(partialFile, 'utf8')).animations[0].name).toBe('导演改动作');
     animation.name = originalName;
     await writeFile(partialFile, JSON.stringify(edited));
+    yield 'rejects an incompatible retained animation without discarding its edit';
     }
     const resumePayloadCount = payloads.length;
-    await submitRetry();
-    await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
-      status: 'completed',
-    }), { timeout: 6000 });
+    const admitted = await submitRetry();
+    expect(admitted.data, JSON.stringify(admitted.data)).toMatchObject({ status: 'running' });
+    yield 'admits the original retry after the exact prerequisite returns';
+    // The actual owner exposes its execution promise, already drained at
+    // teardown. Do not hammer the authorization-bearing status route while
+    // the operation is verifying and installing its files.
+    await connection.settle();
+    const settled = (await retry({ kind: 'status' })).data;
+    expect(settled, JSON.stringify(settled)).toMatchObject({ status: 'completed' });
     expect(cast.mock.calls.map(([input]) => input.name)).toEqual(['角色a', '角色b', '角色b']);
     expect(payloads.slice(resumePayloadCount).flatMap(row => row.lines)).toHaveLength(1);
     expect(payloads.at(-1)!.lines[0]!.text).toBe(retrySheet.shots[0]!.text);
+    yield 'settles only the remaining actor and dialogue';
     await rename(movedOnlyA, onlyA);
     const final = await new ProjectService().openReadOnly(path.join(output, retrySheet.name + '.pandastage'));
     expect(final.project.characters.map(c => c.name)).toEqual(['角色a', '角色b']);
@@ -455,6 +477,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     if (musicDuration?.kind !== 'audio') throw Error('missing BGM');
     expect(nextBgm[0]!.offsetMs).toBe(priorBgm.reduce((sum, clip) => sum + clip.endMs - clip.startMs, 0) % musicDuration.durationMs!);
     expect((await retry({ kind: 'status' })).data.throughPublicationMs).toBeGreaterThanOrEqual(0);
+    yield 'resumes only the failed role and preserves original recordings, timing and edits';
     return;
     }
     const interrupted = randomUUID();
@@ -472,7 +495,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     await writeFile(broken, 'damaged');
     failSecond = false;
     await connection.stop(); connection = await start();
-    yield;
+    yield 'retains the completed actor draft, then damages its physical source for restart';
     await repeat();
     await vi.waitFor(async () => expect((await damaged({ kind: 'status' })).data).toMatchObject({
       status: 'failed', preservedDrafts: [{ role: 'a', folder: oldFolder }],
@@ -480,31 +503,73 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     expect(await readFile(broken, 'utf8')).toBe('damaged');
     expect((await readdir(output)).includes('草稿缺件.pandastage')).toBe(false);
     expect((await damaged({ kind: 'status' })).data.message).toContain('分镜草稿动作结构或共享覆写有变化');
+    yield 'rejects incomplete recovery while preserving the damaged actor draft';
   } finally {
     await connection?.stop(); shelf.close(); cast.mockRestore(); locality.mockRestore(); speech.spawn.mockReset();
     await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 40 });
   }
 }
-describe.each([
-  ['interrupted', 'resumes published actors after interruption, verifying missing visual dependencies before replay'],
-  ['baseline', 'uses exact local speech requests once and maps their native recordings to each shot on reopened delivery'],
-  ['partial', 'reuses only finished shots with duplicate labels, exact source versions and preserved director edits'],
-  ['media-conflict', 'rejects a changed shared source and resumes only after its exact version returns'],
-  ['animation-conflict', 'rejects changed retained animation definitions and resumes after the director restores the original'],
-  ['damaged', 'preserves a damaged prior actor and refuses to silently rebind its completed shot'],
-] as const)('%s', (mode, title) => {
-  let scenario: AsyncGenerator<void, void, void> | undefined;
-  beforeEach(async () => {
-    scenario = productionScenario(mode);
-    expect((await scenario.next()).done).toBe(false);
-  }, 5000);
-  it(title, async () => {
-    expect((await scenario!.next()).done).toBe(true);
+const initialPartial = ['records a durable actor before the other assembly finishes',
+  'publishes the isolated valid shot and retains the failed actor preview'];
+const partialSetup = [...initialPartial, 'preserves director shot edits and checks revoked preview access'];
+const resume = ['admits the original retry after the exact prerequisite returns',
+  'settles only the remaining actor and dialogue',
+  'resumes only the failed role and preserves original recordings, timing and edits'];
+const phases: Record<Scenario, readonly string[]> = {
+  interrupted: [...initialPartial, 'resumes the interrupted operation without consuming the prior actor checkpoint early',
+    'rejects reuse with a missing required drawing and identifies its shot', 'rejects reuse with a missing instance override',
+    'replays the original after both dependencies return'],
+  baseline: ['reuses exact speech cache across render and restart',
+    'maps distinct local recordings to all seven saved shots', 'replays exact operation and rejects cross-kind reuse',
+    'refuses new publication after the original is moved', 'retains uncertain native publication and its recovery receipt',
+    'publishes an independent replacement order', 'rejects old operation against its replacement',
+    'retains uncertainty after the publication directory moves'],
+  partial: [...partialSetup, 'rejects resume without current source permission', ...resume],
+  'media-conflict': [...partialSetup, 'rejects the changed shared media version before publication', ...resume],
+  'animation-conflict': [...partialSetup, 'rejects an incompatible retained animation without discarding its edit', ...resume],
+  damaged: ['retains the completed actor draft, then damages its physical source for restart',
+    'rejects incomplete recovery while preserving the damaged actor draft'],
+};
+for (const [mode, steps] of Object.entries(phases) as [Scenario, readonly string[]][]) {
+  describe.sequential(mode, () => {
+    let scenario: AsyncGenerator<string, void, void> | undefined;
+    let completed = 0, running = false, failed = false;
+    const advance = async (index: number) => {
+      if (running || failed || completed !== index) throw Error('Previous scenario phase did not complete.');
+      running = true;
+      try {
+        expect(await scenario!.next()).toEqual({ done: false, value: steps[index] });
+        completed++;
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally { running = false; }
+    };
+    beforeAll(async () => {
+      scenario = productionScenario(mode);
+      expect(await scenario.next()).toEqual({ done: false, value: 'setup' });
+    }, 5000);
+    // A focused -t can omit earlier test cases. Replay only those missing
+    // prerequisites, with identical assertions and the normal hook deadline
+    // per behavior. Never retry a phase that actually failed or timed out.
+    for (const [index] of steps.entries()) {
+      beforeEach(async ({ task, onTestFailed }) => {
+        onTestFailed(() => { failed = true; });
+        if (index < steps.indexOf(task.name) && completed <= index) await advance(index);
+      }, 5000);
+    }
+    for (const [index, title] of steps.entries()) {
+      it(title, async () => { await advance(index); });
+    }
+    afterAll(async () => {
+      // Always drain the real native owner before the next fixture opens;
+      // on success, also detect an accidentally omitted phase.
+      try {
+        if (scenario && completed === steps.length) expect((await scenario.next()).done).toBe(true);
+      } finally {
+        await scenario?.return();
+        scenario = undefined;
+      }
+    }, 5000);
   });
-  afterEach(async () => {
-    // Even a timed-out test cannot leave its socket/mock owner live for the
-    // next scenario. Async generator return waits for an in-flight next.
-    await scenario?.return();
-    scenario = undefined;
-  }, 5000);
-});
+}
