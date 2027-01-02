@@ -20,12 +20,13 @@ it('binds only an explicit saved role in the active work and detaches that exact
       id: id(6), characterId: role.id, role, sourceVersion: candidate.sourceVersion, sourceDigest: 'a'.repeat(64), status: 'current',
     };
     if (operation.kind === 'shelf' && operation.action.type === 'actor-work-detach') mapping = undefined;
-    return { kind: 'actor-work', ...(relocated && { relocatedMapping: true as const }), projectId: scope.projectId, projectName: '当前作品', supportsBinding: true, roles: [role], next: null, mapping };
+    return { kind: 'actor-work', selectedSourceDigest: 'c'.repeat(64), ...(relocated && { relocatedMapping: true as const }), projectId: scope.projectId, projectName: '当前作品', supportsBinding: true, roles: [role], next: null, mapping };
   });
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
   const examine = vi.fn();
   const props = { candidate, scope, preview, invoke, busy: false,
-    approvedActorCheck: (actor: string) => actor === id(8) ? examine : undefined };
+    approvedActorCheck: (actor: string, selected: { sha256: string; libraryItemName: string }) =>
+      actor === id(8) && selected.sha256 === 'c'.repeat(64) && selected.libraryItemName === candidate.libraryItemName ? examine : undefined };
   try {
     await act(async () => root.render(createElement(ArsenalActorWork, props)));
     const button = (label: string) => Array.from(host.querySelectorAll('button')).find(row => row.textContent === label)!;
@@ -51,7 +52,7 @@ it('binds only an explicit saved role in the active work and detaches that exact
       sourceVersion: 'old', sourceDigest: 'b'.repeat(64), status: 'needs-recheck' };
     await act(async () => button('刷新作品映射').click());
     invoke.mockClear();
-    await act(async () => button('对照资源库认可版试换画稿').click());
+    await act(async () => button('试换所选元件的认可版').click());
     expect(examine).toHaveBeenCalledOnce();
     expect(invoke).not.toHaveBeenCalled();
     expect(button('确认更新本作品映射').disabled).toBe(false);

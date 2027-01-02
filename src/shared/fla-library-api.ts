@@ -321,7 +321,7 @@ export type ArsenalActorWorkScope = z.infer<typeof ArsenalActorWorkScopeSchema>;
 const ActorWorkRole = z.strictObject({ id: z.uuid(), name: z.string(), voiceCount: z.int().nonnegative(), voices: z.array(z.strictObject({
   id: z.uuid(), name: z.string(),
 })).max(24) });
-const ActorWorkReport = z.strictObject({ kind: z.literal('actor-work'), projectId: z.uuid(), projectName: z.string(), supportsBinding: z.boolean(),
+const ActorWorkReport = z.strictObject({ kind: z.literal('actor-work'), selectedSourceDigest: z.hash('sha256').optional(), projectId: z.uuid(), projectName: z.string(), supportsBinding: z.boolean(),
   handoffs: z.array(BundleLinkSummary).optional(),
   roles: z.array(ActorWorkRole).max(48), next: z.int().nonnegative().nullable(),
   undoMapping: z.uuid().optional(), relocatedMapping: z.literal(true).optional(),

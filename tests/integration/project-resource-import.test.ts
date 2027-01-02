@@ -4042,7 +4042,11 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
     ], bones: [{ id: handId, parentBoneId: null, partId: one.partId, semanticSlot: 'hand.R', name: '腕骨',
       restLocal: { x: 12, y: 3, rotationDeg: 0 }, length: 10 },
       { id: conflictBoneId, parentBoneId: handId, partId: conflictId, name: '另一只手', restLocal: { x: incoming ? 25 : 0, y: 0, rotationDeg: 0 } }] };
-    let saved = ProjectSchema.parse({ ...source.sourceProject, characters: [character] });
+    const assets = source.sourceProject.assets.map(asset => incoming && asset.id === secondAsset
+      ? { ...asset, flaSnapshot: { sourceBasename: 'actor.fla', sourceSha256: (restricted ? 'b' : 'a').repeat(64),
+        sourceLibraryItemName: 'Actor/Back', targetName: 'Back', renderTargetId: 'Back', selectedFrameIndex: 0,
+        previewSha256: asset.sha256 } } : asset);
+    let saved = ProjectSchema.parse({ ...source.sourceProject, assets, characters: [character] });
     if (restricted) saved = recordPartSourceEvidence(saved, secondAsset, saved.assets.find(asset => asset.id === secondAsset)!.sha256!, {
       use: 'adaptation', decision: 'restricted', basis: '新手势画稿只供原稿查看，不授权改编。',
     });
@@ -4181,6 +4185,13 @@ it('reports exact approved-version reach on nominated old mirrors without offeri
   expect(deniedVersion.version.restrictedArtworkUses).toMatchObject([{ assetId: secondAsset, use: 'adaptation' }]);
   await library.decideVersion(folder, old.entry.id, deniedVersion.version.id, 'approved');
   expect(readImageSourceEvidence(local.project, local.assetId, 'adaptation').status).toBe('unknown');
+  const selected = (sha256: string, libraryItemName: string) => runLibraryOperation(access, folder, {
+    kind: 'sync', characterId: character.id, selectedArtwork: { sha256, libraryItemName }, impactScope: { kind: 'episode' },
+  }, snapshot);
+  expect((await selected('a'.repeat(64), 'Actor/Back')).sync?.availableVersionId).toBe(incoming.version.id);
+  await expect(selected('c'.repeat(64), 'Actor/Back')).rejects.toThrow('所选元件');
+  await expect(selected('a'.repeat(64), 'Actor/Front')).rejects.toThrow('所选元件');
+  expect(await readFile(path.join(host.projectRoot, 'project.json'))).toEqual(originals);
   const deniedScope = await runLibraryOperation(access, folder, { kind: 'sync', characterId: character.id,
     versionId: deniedVersion.version.id, impactScope: exactInstance }, snapshot);
   const deniedReport = ResourceLibraryNativeResponseSchema.parse({ status: 'sync-plan', sync: deniedScope.sync });

@@ -99,6 +99,7 @@ const LibraryCharacterShotImpactSchema = z.strictObject({
   })),
 });
 const Sync = z.strictObject({ kind: z.literal('sync'), characterId: z.uuid(), versionId: z.uuid().optional(), impactScope: LibraryCharacterShotScopeSchema.optional(), proposalPartId: z.uuid().optional(), partMap: z.record(z.uuid(), z.uuid()).optional(),
+  selectedArtwork: z.strictObject({ sha256: z.hash('sha256'), libraryItemName: z.string().min(1).max(500) }).optional(),
   resetSlots: z.array(z.strictObject({ sourcePartId: z.uuid(), skinId: z.uuid().optional() })).max(200).optional(),
 });
 export const ResourceLibrarySyncPreviewSchema = z.strictObject({

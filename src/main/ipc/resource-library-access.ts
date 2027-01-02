@@ -252,7 +252,27 @@ export async function runLibraryOperation(access: ResourceLibraryAccess, directo
     if (!character || !link || !access.readLibraryProject) throw new Error('此角色未关联已安装的资源来源。');
     if (link.mode === 'independent') throw new Error('独立角色不接收旧来源的更新。');
     const prior = await access.library.resolveVersion(directory, link.entryId, link.versionId);
-    const latest = await access.library.resolveVersion(directory, link.entryId, operation.versionId);
+    const selected = operation.selectedArtwork;
+    const matchArtwork = async (artwork: NonNullable<typeof selected>) => {
+      if (operation.versionId || operation.impactScope?.kind !== 'episode' || prior.entry.retired)
+        throw Error('请先核对所选元件在本集的影响。');
+      const index = prior.entry.versions.findIndex(item => item.id === prior.version.id);
+      for (const item of prior.entry.versions.slice(index + 1).reverse()) {
+        if (item.review !== 'approved') continue;
+        const candidate = await access.library.resolveVersion(directory, link.entryId, item.id);
+        const pack = candidate.reviewedProject;
+        if (!pack || candidate.version.review !== 'approved') continue;
+        // An approved package contains the selected character's dependencies.
+        // Compare both the archive contents and the exact symbol, never a display name.
+        if (pack.animations.some(({ source }) => source.sha256 === artwork.sha256 &&
+          source.sourceLibraryItemName === artwork.libraryItemName) ||
+          pack.assets.some(asset => asset.kind === 'image' && asset.flaSnapshot?.sourceSha256 === artwork.sha256 &&
+            asset.flaSnapshot.sourceLibraryItemName === artwork.libraryItemName)) return candidate;
+      }
+      throw Error('未找到所选元件对应的认可版本，原画稿已保留。');
+    };
+    const latest = selected ? await matchArtwork(selected) :
+      await access.library.resolveVersion(directory, link.entryId, operation.versionId);
     if (!usableLibraryVersion(latest.version)) throw new Error('试装尚未认可，不能同步。');
     if (latest.entry.versions.findIndex(item => item.id === latest.version.id) <
         latest.entry.versions.findIndex(item => item.id === prior.version.id)) throw new Error('只能跟随比当前版本新的发布。');

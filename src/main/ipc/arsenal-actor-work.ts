@@ -155,6 +155,7 @@ export async function runActorWork(db: DatabaseSync, directory: string, action: 
   const bound = mapping && role(mapping.character_id);
   const held = director && undo.get(db);
   return { kind: 'actor-work' as const, projectId: project.id, projectName: project.name, supportsBinding,
+    ...(digest && { selectedSourceDigest: digest }),
     ...(handoffs.length && { handoffs }),
     ...(held && actual && JSON.stringify(actual) === JSON.stringify(held.after) && held.identity === JSON.stringify(identity) && { undoMapping: held.token }),
     roles: project.characters.slice(offset, offset + 48).flatMap(character => role(character.id) ?? []),

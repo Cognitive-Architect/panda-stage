@@ -6,7 +6,7 @@ import { Button } from '../../ui';
 type Report = Extract<FlaLibraryResult, { kind: 'actor-work' }>;
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
 
-export type ApprovedActorCheck = (characterId: string) => (() => void) | undefined;
+export type ApprovedActorCheck = (characterId: string, artwork: { sha256: string; libraryItemName: string }) => (() => void) | undefined;
 
 export function ArsenalActorWork({ candidate, scope, preview, invoke, busy, approvedActorCheck }: {
   approvedActorCheck?: ApprovedActorCheck;
@@ -35,7 +35,8 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy, appr
     return () => { current = false; };
   }, [busy, invoke, relativePath, archiveEntry, sourceVersion, libraryItemName, projectRoot, projectId, openInstanceId, revision, offset, refresh]);
   const blocked = busy || pending;
-  const examine = report?.mapping?.role && approvedActorCheck?.(report.mapping.characterId);
+  const examine = report?.mapping?.role && report.selectedSourceDigest && preview?.code === candidate.code &&
+    approvedActorCheck?.(report.mapping.characterId, { sha256: report.selectedSourceDigest, libraryItemName });
   function write(detach?: string, update?: 'replace' | 'undo') {
     const role = update === 'replace' ? report?.mapping?.characterId : characterId;
     if (blocked || !report || report.projectId !== projectId || (!detach && (!report.supportsBinding || !preview || !role))) return;
@@ -72,7 +73,7 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy, appr
           <p>{report.relocatedMapping ? '候选原映射来自同名 FLA，请确认确为同一演员素材。' : '确认采用预览中的同名元件为本作原件。'}仅更换映射，画面不变。</p>
           <Button variant="secondary" disabled={blocked || !preview} onClick={() => write(undefined, 'replace')}>确认更新本作品映射</Button>
         </>}
-        {examine && <Button variant="secondary" disabled={blocked} onClick={examine}>对照资源库认可版试换画稿</Button>}
+        {examine && <Button variant="secondary" disabled={blocked} onClick={examine}>试换所选元件的认可版</Button>}
         {report.undoMapping && <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id, 'undo')}>撤销本次映射更新</Button>}
         {!report.relocatedMapping && <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id)}>只撤掉本作品映射</Button>}
       </>}

@@ -499,18 +499,17 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         </div>
       </header>
       {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName} initialShelf={catalog.offline || catalog.libraryToken === movedShelf}
-        approvedActorCheck={id => {
+        approvedActorCheck={(id, selectedArtwork) => {
           // A same-name FLA alone never proves an artwork successor. Only
           // offer the existing approved-version flow for this installed actor.
           const actor = installed.find(item => item.character.id === id);
-          const version = actor && approvedUpdate(actor.link);
-          if (!version) return;
+          if (!actor || !approvedUpdate(actor.link)) return;
           return () => {
             if (busy || !isCurrent() || editorProjectStore.getSnapshot()?.revision !== snapshot.revision) return;
             setShowSymbols(false);
             setOccurrenceReport(undefined);
             void operate(() => ({ kind: 'sync', libraryToken: catalog.libraryToken, scope: scope(),
-              characterId: id, versionId: version.id, impactScope: { kind: 'episode' } }));
+              characterId: id, selectedArtwork, impactScope: { kind: 'episode' } }));
           };
         }}
         onOpenShelf={plan => void operate(() => ({ kind: 'shelf-open', plan, libraryToken: catalog.libraryToken }))}
