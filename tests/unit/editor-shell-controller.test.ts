@@ -176,6 +176,21 @@ describe('EditorShell ProjectSessionController ownership', () => {
     expect(harness.createController).toHaveBeenCalledTimes(1);
   });
 
+  it('ignores late recovery write errors from the previously open project', () => {
+    const { session, store, onError } = createHarness();
+    const notify = vi.fn();
+    store.open('D:/previous.pandastage', migrateProject(exampleProject));
+    session.activateAutosaveErrors(notify);
+    const [deliver] = onError.mock.calls[0] as unknown as [(error: import('../../src/shared/recovery-api').RecoveryError) => void];
+    store.open('D:/current.pandastage', migrateProject(exampleProject));
+    const failure = { code: 'RECOVERY_WRITE_FAILED' as const, message: 'disk full' };
+    deliver({ ...failure, projectRoot: 'D:/previous.pandastage' });
+    expect(notify).not.toHaveBeenCalled();
+    deliver({ ...failure, projectRoot: 'D:/current.pandastage' });
+    expect(notify).toHaveBeenCalledOnce();
+    session.deactivateAutosaveErrors();
+  });
+
   it('deduplicates autosave snapshots, waits for shared acknowledgement, and owns one onError source', async () => {
     const harness = createHarness();
     harness.store.open(

@@ -435,7 +435,9 @@ export class EditorShellSession {
       throw new Error('Cannot activate a disposed editor shell session.');
     }
     this.lifecycleGeneration += 1;
-    this.autosaveErrorUnsubscribe = this.autosaveApi.onError(onError);
+    this.autosaveErrorUnsubscribe = this.autosaveApi.onError(error => {
+      if (this.store.getSnapshot()?.projectRoot === error.projectRoot) onError(error);
+    });
   }
 
   deactivateAutosaveErrors(): void {
@@ -1269,8 +1271,8 @@ export function EditorShell(): React.JSX.Element {
   const [sessionSnapshot, setSessionSnapshot] = useState(() =>
     session.getSnapshot(),
   );
-  const [feedback, setStatus] = useState<string | FormattedRecoveryError>('');
-  const status = typeof feedback === 'string' ? feedback : feedback.message;
+  const [feedback, setStatus] = useState<string | (FormattedRecoveryError & { instance: number | null })>('');
+  const status = typeof feedback === 'string' ? feedback : feedback.instance === openInstanceId ? feedback.message : '';
   const [saveFailureFeedbackDismissed, setSaveFailureFeedbackDismissed] =
     useState(false);
   const [recoveryError, setRecoveryError] =
@@ -2205,7 +2207,7 @@ export function EditorShell(): React.JSX.Element {
 
   useEffect(() => {
     session.activateAutosaveErrors((error) =>
-      setStatus(formatRecoveryError(error)),
+      setStatus({ ...formatRecoveryError(error), instance: editorProjectStore.getProjectInstanceId() }),
     );
     return () => {
       session.deactivateAutosaveErrors();
@@ -4782,7 +4784,7 @@ export function EditorShell(): React.JSX.Element {
                     onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
                     savingRevision={saveActivity.revision}
-                    recoveryWriteFailed={typeof feedback !== 'string' && feedback.code === 'RECOVERY_WRITE_FAILED'}
+                    recoveryWriteFailed={typeof feedback !== 'string' && feedback.instance === openInstanceId && feedback.code === 'RECOVERY_WRITE_FAILED'}
                     saveConflict={conflictInstance !== null && conflictInstance === openInstanceId}
                     onReopenDisk={() => void reopenProtectedDisk()}
                     onSaveCopy={requestSaveCopy}
