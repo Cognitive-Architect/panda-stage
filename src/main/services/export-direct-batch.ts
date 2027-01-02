@@ -719,7 +719,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
   let saveAndRetainMs = 0;
   let saveOverlapMs = 0;
   let queueWaitMs = 0;
-  let conversionMs = 0, backpressureMs = 0, flushMs = 0;
+  let conversionMs = 0, backpressureMs = 0, flushMs = 0, encoderStarts = 0;
   let batchTailWaitMs = 0;
   const fallbackSegments: Array<{
     readonly segmentIndex: number;
@@ -1078,6 +1078,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
         conversionMs += batchResult.conversionMs ?? 0;
         backpressureMs += batchResult.backpressureMs ?? 0;
         flushMs += batchResult.flushMs ?? 0;
+        encoderStarts += batchResult.encoderStarts ?? 0;
         batchTailWaitMs += batchResult.tailWaitMs ?? 0;
 
         const byIndex = new Map(batchResult.segments.map((s) => [s.segmentIndex, s]));
@@ -1263,6 +1264,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
       directWorkerConversionSumMs: Math.round(conversionMs),
       directWorkerBackpressureSumMs: Math.round(backpressureMs),
       directWorkerSubmitSumMs: Math.round(Math.max(0, encodeMs - flushMs)),
+      directWorkerEncoderStarts: encoderStarts,
       directWorkerFlushSumMs: Math.round(flushMs),
       directWorkerEncodeSumMs: Math.round(encodeMs),
       directDiscardedPaintSumMs: Math.round(discardedPaintMs),

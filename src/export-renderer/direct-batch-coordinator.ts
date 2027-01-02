@@ -399,7 +399,7 @@ export class DirectBatchCoordinator {
     const unsupportedSegments: Array<{ segmentIndex: number; reason: string }> = [];
     let totalPaintMs = 0;
     let totalEncodeMs = 0;
-    let conversionMs = 0, backpressureMs = 0, flushMs = 0;
+    let conversionMs = 0, backpressureMs = 0, flushMs = 0, encoderStarts = 0;
     type Failure = { fallbackReason?: string; error: string };
     const dispatchStartAt = performance.now();
     let firstWorkerDispatchedAt: number | null = null;
@@ -496,6 +496,7 @@ export class DirectBatchCoordinator {
               conversionMs += msg.conversionMs ?? 0;
               backpressureMs += msg.backpressureMs ?? 0;
               flushMs += msg.flushMs ?? 0;
+              encoderStarts += msg.encoderStarts ?? 0;
               const segment: ExportEncodedVideoBatchSegment = {
                 segmentIndex: msg.segmentIndex,
                 avcC: msg.avcC,
@@ -635,7 +636,7 @@ export class DirectBatchCoordinator {
         encodeMs: totalEncodeMs,
         queueWaitMs,
         tailWaitMs,
-        conversionMs, backpressureMs, flushMs,
+        conversionMs, backpressureMs, flushMs, encoderStarts,
         ...(streamedCount && { streamedCount }),
         segments: results,
         ...(unsupportedSegments.length > 0 ? { unsupportedSegments } : {}),

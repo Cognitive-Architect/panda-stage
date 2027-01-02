@@ -287,7 +287,7 @@ it.each([[640, 640, 641], [640, 641, 640], [640, 640.0004, 641]])(
     });
     if (!retry) expect(result).not.toHaveProperty('discardedPass');
     const final = submitted.slice(-3);
-    expect(final.map(frame => frame.timestamp)).toEqual([0, 41_667, 83_333]);
+    expect(final.map(frame => frame.timestamp)).toEqual(retry ? [83_333, 125_000, 166_667] : [0, 41_667, 83_333]);
     expect(final[0]!.mark === final[1]!.mark).toBe(first === second);
     expect(final[0]!.mark === final[2]!.mark).toBe(first === third);
     expect(final[1]!.mark === final[2]!.mark).toBe(second === third);
@@ -664,12 +664,13 @@ it('retries an incompatible encoded hold as ordinary CFR within that GOP, withou
     encode(frame: { timestamp: number }, options: { keyFrame: boolean }) {
       this.timestamps.push(frame.timestamp);
       const description = new Uint8Array(avcC);
-      if (changeDecoderConfig && this.timestamps.length > 1) {
+      if (changeDecoderConfig && !options.keyFrame) {
         description[3] = 31; description[11] = 31;
       }
       this.callbacks.output({ timestamp: frame.timestamp, byteLength: fakeIdr.length,
         type: options.keyFrame ? 'key' : 'delta', copyTo: (dest: Uint8Array) => dest.set(fakeIdr),
-      } as unknown as EncodedVideoChunk, { decoderConfig: { codec: 'avc1', description } });
+      } as unknown as EncodedVideoChunk, this.timestamps.length === 1 || changeDecoderConfig
+        ? { decoderConfig: { codec: 'avc1', description } } : undefined);
     }
     async flush() {}
     close() { this.state = 'closed'; }
@@ -695,11 +696,13 @@ it('retries an incompatible encoded hold as ordinary CFR within that GOP, withou
   expect(long).toMatchObject({ type: 'segment-done', totalFrames: 5, pskipSupported: false,
     backpressureMs: expect.any(Number), conversionMs: expect.any(Number), flushMs: expect.any(Number),
     chunkRepeatCounts: [1, 1, 1, 1, 1], paintedFrames: 1, discardedPass: { paintedFrames: 1 } });
-  expect(submitted).toEqual([[0], [0, 41667, 83333, 125000, 166667]]);
+  expect(submitted).toEqual([[0, 41667, 83333, 125000, 166667, 208333]]);
+  expect(long).toMatchObject({ encoderStarts: 1 });
   const short = await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 1, frames: frames(4) } });
   expect(short).toMatchObject({ type: 'segment-done', totalFrames: 4, pskipSupported: true, chunkRepeatCounts: [4], paintedFrames: 1 });
   expect(short).not.toHaveProperty('discardedPass');
-  expect(submitted.at(-1)).toEqual([0]);
+  expect(submitted).toEqual([[0, 41667, 83333, 125000, 166667, 208333, 250000]]);
+  expect(short).toMatchObject({ encoderStarts: 0, avcC });
 
   // Even an ordinary CFR retry is unsafe when later access units advertise
   // a different decoder configuration; don't publish a mixed-description GOP.

@@ -566,6 +566,7 @@ export const ExportEncodeVideoBatchResultSchema = z.discriminatedUnion('ok', [
       conversionMs: z.number().nonnegative().optional(),
       backpressureMs: z.number().nonnegative().optional(),
       flushMs: z.number().nonnegative().optional(),
+      encoderStarts: z.number().int().nonnegative().optional(),
       tailWaitMs: z.number().nonnegative().optional(),
       streamedCount: z.number().int().min(1).max(2048).optional(),
       segments: z.array(ExportEncodedVideoBatchSegmentSchema),
