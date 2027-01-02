@@ -2091,6 +2091,7 @@ export async function startDesktopAutomation(options: {
     let inputBytes = 0;
     let persistent = false;
     let acceptsPackedStage = false;
+    let lastCorrection: string | undefined;
 
     async function parseLine(chunk: Buffer): Promise<void> {
       if (!wire) return;
@@ -2178,6 +2179,9 @@ export async function startDesktopAutomation(options: {
       received: number, stream?: z.infer<typeof DesktopAutomationStreamSchema>, continuation: string[] = []) {
       const command = input.name === 'episode.compile' && input.mode === 'staged' ? readEditorUpload(input) : input;
       const authenticated = stream?.timings ? performance.now() : undefined;
+      const previousCorrection = lastCorrection;
+      lastCorrection = undefined;
+      let dispatchedEdit: string | undefined;
       let wireReceipt: WireReceipt | undefined;
       if (stream && command.name !== 'session.info') {
         if (wireReceipts.has(stream.id)) {
@@ -2251,6 +2255,10 @@ export async function startDesktopAutomation(options: {
               result.data.operationId === command.operationId && ['running', 'completed'].includes(String(result.data.status)))
             wireReceipt.admitted = true;
           if (!result.ok && result.outcomeUnknown) wireReceipt.outcomeUnknown = true;
+        }
+        if (stream && dispatchedEdit && result.ok && result.data.changed === true) {
+          lastCorrection = dispatchedEdit;
+          result = { ...result, data: { ...result.data, correctionId: dispatchedEdit } };
         }
         activeRequestId = undefined;
         if (socket.destroyed) return;
@@ -6532,9 +6540,13 @@ export async function startDesktopAutomation(options: {
             });
           },
           ...((command.name === 'asset.import' || command.name === 'resource.source') && command.session.sessionId === sessionId ? { fileCommand: command } : {}) });
+        if (command.name === 'shot.rename' || command.name === 'dialogue.update') dispatchedEdit = requestId;
         bindLateDirector?.(requestId, target.webContents.id);
         try {
           target.webContents.send(IPC_CHANNELS.DESKTOP_AUTOMATION_REQUEST, {
+            ...(localCommand && { workbenchTurn: true }),
+            ...(stream && command.name === 'undo' && previousCorrection && command.correctionOf === previousCorrection &&
+              { correctionTarget: previousCorrection }),
             requestId, sessionId, deadlineMs, appVersion: options.appVersion, command, ...(flaSequence ? { flaSequence } : {}),
             // A frame request can beat the next React autosave effect. Synchronize
             // its project query before Main checks and freezes the requested revision.

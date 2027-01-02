@@ -488,7 +488,9 @@ export class AutosaveService {
     const history = session.history;
     if (!step || request.revision !== request.baseRevision + 1) history.clear();
     else if (step.action === 'edit') {
-      history.recordApplied(new ProjectCommand(step.label, before, project, () => {}));
+      const end = step.automated && history.beginAutomation(session.updateToken, () => undefined);
+      try { history.recordApplied(new ProjectCommand(step.label, before, project, () => undefined)); }
+      finally { if (end) end(); }
     } else if (!history.replayAccepted(step.action, before, project)) history.clear();
     return session.updateToken;
   }

@@ -142,7 +142,7 @@ export const AutosaveShotUpdateRequestSchema = z.strictObject({
   dirty: z.boolean(),
   updatedAt: IsoDateTimeSchema,
   editingContext: RecoveryEditingContextSchema.optional(),
-  historyStep: z.strictObject({ action: z.enum(['edit', 'undo', 'redo']), label: z.string().max(1024) }).optional(),
+  historyStep: z.strictObject({ automated: z.boolean().optional(), action: z.enum(['edit', 'undo', 'redo']), label: z.string().max(1024) }).optional(),
   metadata: RecoveryMetadataSchema.optional(),
   replacements: z.array(z.union([z.strictObject({
     index: z.number().int().nonnegative(),

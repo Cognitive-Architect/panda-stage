@@ -2092,7 +2092,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     ]) }),
   layerTemporalEditStep.extend(GuardedScene),
   layerKeyframeStep.extend({ ...Scene, expectedRevision: TimeMsSchema }),
-  DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend(CompatEditScene),
+  DialogueEditSchema.extend(CompatEditScene), DialogueAnchorEditSchema.extend(CompatEditScene), DialogueTimingEditSchema.extend(CompatEditScene), PresetEditSchema.extend(CompatEditScene), RecipeEditSchema.extend(CompatEditScene), UndoSchema.extend({ ...CompatEditScene, correctionOf: z.uuid().optional() }),
   z.strictObject({ name: z.literal('recipe.ensemble.exchange.capture'), ...Scene, expectedRevision: TimeMsSchema,
     shotId: z.uuid(), title: NameSchema, input: EnsembleExchangeCaptureSchema }),
   z.strictObject({ name: z.literal('recipe.ensemble.extract.plan'), ...EnsembleExtractSelection }),
@@ -2688,6 +2688,8 @@ export const DesktopFlaSequenceManifestSchema = FlaLibrarySequenceManifestSchema
 export type DesktopFlaSequenceManifest = z.infer<typeof DesktopFlaSequenceManifestSchema>;
 
 export const DesktopAutomationRendererRequestSchema = z.object({
+  workbenchTurn: z.literal(true).optional(),
+  correctionTarget: z.uuid().optional(),
   requestId: z.uuid(),
   sessionId: z.uuid(),
   appVersion: z.string(),

@@ -481,6 +481,7 @@ export class EditorProjectStore {
     if (sameSerializedValue(project, current.project)) {
       return { project: current.project, changed: false };
     }
+    this.history.checkPendingEdit(current.project, project);
     beforeCommit?.(current.project, project);
     this.history.execute(
       new ProjectCommand(

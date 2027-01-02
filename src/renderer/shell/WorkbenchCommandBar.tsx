@@ -7,7 +7,7 @@ import { useHistoryCommands } from '../features/editor/HistoryControls';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../ui/keyboard';
 import { formatTimecode } from '../features/timeline/timeGeometry';
 import { useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
-import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import { historyStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 
 export type ProjectSaveState = 'saved' | 'dirty' | 'saving' | 'failed';
@@ -202,9 +202,9 @@ export function WorkbenchCommandBar({
     </div>
     <div className="workbench-command-row">
       <div className="workbench-command-history" data-testid="history-controls" data-undo-count={history.undoCount} data-redo-count={history.redoCount}>
-        <IconButton variant="secondary" aria-label="撤销" title={history.nextUndoLabel ? '撤销 · ' + history.nextUndoLabel : '撤销'}
+        <IconButton variant="secondary" aria-label="撤销" title={history.nextUndoLabel ? '撤销 · ' + history.nextUndoLabel + '（' + historyStore.origin('undo') + '）' : '撤销'}
           icon={<DecorativeIcon icon={Undo2} />} disabled={blocked || history.undoCount === 0} onClick={undo} />
-        <IconButton variant="secondary" aria-label="重做" title={history.nextRedoLabel ? '重做 · ' + history.nextRedoLabel : '重做'}
+        <IconButton variant="secondary" aria-label="重做" title={history.nextRedoLabel ? '重做 · ' + history.nextRedoLabel + '（' + historyStore.origin('redo') + '）' : '重做'}
           icon={<DecorativeIcon icon={Redo2} />} disabled={blocked || history.redoCount === 0} onClick={redo} />
         <output className="workbench-history-status" aria-live="polite" data-testid="history-status">{historyStatus}</output>
       </div>

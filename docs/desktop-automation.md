@@ -39,6 +39,8 @@ Windows 随包 `panda-live.cmd stream` 不带会话选项时复用唯一可用�
 3. 对已有 `session / expectedRevision` 契约的命令，可发送 `{"id":"edit","useBoundProject":true,"command":{"name":"shot.rename","shotId":"<id>","title":"新镜头"}}`，由 CLI 补齐身份与版本并在成功回执后更新 revision。切换工程、版本冲突或写入回执未知时重新核对；不会将旧命令改绑新工程或自动重放写入。正式生产任务恢复继续用原操作身份调用 `production.reconcile`。 排练的 `start / confirm / extract-motion / retain / resume / list-drafts / discard-draft` 会把绑定版本补入 `action.expectedRevision`，比较、派生等其他排练动作只补身份；不需要绑定时仍可按 `help rehearsal` 的正式结构显式传参。
 4. 空闲断线后，只读可重连原服务。服务停止或凭据失效时，回执会给出 `recovery` 和已验证的在线会话列表（不含凭据）。同一个 stream 可发送 `{"id":"list","command":{"name":"sessions"}}`，再用 `{"id":"verify","command":{"name":"inspect-session","sessionId":"<id>"}}` 只读核对工程，最后用 `{"id":"bind","command":{"name":"bind","sessionId":"<id>","projectId":"<id>","instanceId":1}}` 显式重新绑定。三个 ID 都匹配才切换，真正的业务查询失败原样返回。写入前连接失败会说明未发送。写入后回执丢失会给出 `outcomeUnknown`、传输追踪号 `wireRequestId` 和请求携带的 `jobId`、`operationId`、`generation`。用原任务号查 `job.status`，或用操作号和代次查 `production.status`。写入不会自动重发。
 
+在持续连接中，`shot.rename`、`dialogue.update` 实际产生编辑才返回 `data.correctionId`。自动纠错仅可在同一条连接紧接着发送 `{"id":"undo-my-edit","useBoundProject":true,"command":{"name":"undo","correctionOf":"<correctionId>"}}`，且这一步仍须在历史栈顶。断线、失败、空操作、插入手改或编号不匹配时禁止改用无编号撤销；只有导演明确委托全局撤销才使用原 `undo`。
+
 串行请求开启 `timings:true` 后，`timing.command / wireRequestId / timeoutMs / transport` 分别记录命令名、传输追踪号、等待上限和通信结果。只读查询如 `job.status` 断线后最多再查一次，首轮耗时和追踪号保留在 `timing.retry`。收到回执只代表通信完成，受理与成片发布以正式任务状态为准。
 
 回执丢失时，可向原桌面发 `{"name":"session.info","wireRequestId":"<原传输追踪号>"}`。当前会话只记最近 256 个非 session.info 流请求的命令名和通信状态。`accepted` 表示已收到，`replied` 表示服务端已有答复，`unknown` 表示找不到或编号有歧义。重启后记录清空。查真实产物仍用任务号或操作号，切勿依据通信状态重放写入。

@@ -8,6 +8,8 @@ import type {
 } from './HistoryCommand';
 
 interface HistoryEntry {
+  readonly automated?: boolean;
+  readonly automationId?: string;
   readonly command: HistoryCommand;
   readonly coalescing?: HistoryCoalescing;
 }
@@ -40,6 +42,33 @@ export class HistoryStore {
 
   readonly getSnapshot = (): HistorySnapshot => this.snapshot;
 
+  private automation?: { id: string; approved?: Project; check: (before: Project, after: Project) => void };
+  private correctable?: HistoryEntry;
+
+  // Synchronous dispatch only. No origin flag survives into a later UI turn.
+  beginAutomation(id: string, check: (before: Project, after: Project) => void): () => void {
+    const previous = this.automation;
+    this.automation = { id, check };
+    return () => { this.automation = previous; };
+  }
+
+  checkPendingEdit(before: Project, after: Project): void {
+    if (!this.automation) return;
+    this.automation.check(before, after);
+    this.automation.approved = after;
+  }
+
+  preservesDraft(project: Project): boolean { return this.automation?.approved === project; }
+
+  canCorrect(id: string): boolean {
+    return this.correctable?.automationId === id && this.correctable === this.undoStack.at(-1);
+  }
+
+  origin(direction: 'undo' | 'redo'): string {
+    const entry = (direction === 'undo' ? this.undoStack : this.redoStack).at(-1);
+    return entry?.automated ? '自动化' : '导演';
+  }
+
   private transition?: 'edit' | 'undo' | 'redo';
 
   /** Only an adjacent, already-applied formal history step can accompany a
@@ -51,7 +80,8 @@ export class HistoryStore {
     if (!(command instanceof ProjectCommand) || command.label.length > 1024 ||
         command.before !== (action === 'undo' ? after : before) ||
         command.after !== (action === 'undo' ? before : after)) return;
-    return { action, label: command.label };
+    const automated = this.origin(action === 'undo' ? 'redo' : 'undo') === '自动化';
+    return { action, label: command.label, automated };
   }
 
   /** Validate the actual edge before moving the retained history cursor. */
@@ -76,7 +106,7 @@ export class HistoryStore {
       const steps: string[] = [];
       let current = project;
       let budget = 8 * 1024 * 1024 - 64;
-      for (const { command } of [...stack].reverse()) {
+      for (const { command, automated } of [...stack].reverse()) {
         if (!(command instanceof ProjectCommand) ||
             !sameSerializedValue(current, undo ? command.after : command.before)) break;
         const next = undo ? command.before : command.after;
@@ -107,7 +137,7 @@ export class HistoryStore {
             sameSerializedValue(from[from.length - last - 1], to[to.length - last - 1])) last++;
           return [key, first, from.length - first - last, to.slice(first, to.length - last)];
         });
-        let step = JSON.stringify({ label: command.label, values });
+        let step = JSON.stringify({ label: command.label, automated, values });
         // A first change to a large animation can exceed the whole history
         // budget. Trial recovery is already pinned to the exact source version:
         // refer to unchanged baseline fields rather than copying their bytes.
@@ -116,7 +146,7 @@ export class HistoryStore {
             const key = changed[i] as keyof Project;
             return sameSerializedValue(next[key], saved[key]) ? [key, 'saved', true] : value;
           });
-          step = JSON.stringify({ label: command.label, values: compact });
+          step = JSON.stringify({ label: command.label, automated, values: compact });
         }
         budget -= step.length + 1;
         if (budget < 0) break;
@@ -186,7 +216,7 @@ export class HistoryStore {
           if (next.id !== project.id || next.createdAt !== project.createdAt) throw Error();
           const command = new ProjectCommand(step.label, undo ? next : current, undo ? current : next, apply);
           current = next;
-          return { command };
+          return { command, automated: 'automated' in step && step.automated === true };
         }).reverse();
       };
       const undo = decode(parsed.undo, true), redo = decode(parsed.redo, false);
@@ -223,7 +253,7 @@ export class HistoryStore {
   ): void {
     const previous = this.undoStack.at(-1);
     const merged =
-      previous &&
+      previous && !previous.automated && !this.automation &&
       options.coalescing &&
       this.sameGesture(previous.coalescing, options.coalescing)
         ? previous.command.mergeWith?.(command) ?? null
@@ -235,6 +265,7 @@ export class HistoryStore {
       };
     } else {
       this.undoStack.push({
+        ...(this.automation && { automated: true, automationId: this.automation.id }),
         command,
         coalescing: options.coalescing,
       });
@@ -243,6 +274,7 @@ export class HistoryStore {
       }
     }
     this.redoStack.length = 0;
+    this.correctable = this.automation ? this.undoStack.at(-1) : undefined;
     this.transition = 'edit';
     this.emit();
   }
@@ -253,6 +285,7 @@ export class HistoryStore {
     entry.command.undo();
     this.undoStack.pop();
     this.redoStack.push(entry);
+    this.correctable = undefined;
     this.transition = 'undo';
     this.emit();
     return true;
@@ -275,6 +308,7 @@ export class HistoryStore {
     }
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.correctable = undefined;
     this.transition = undefined;
     this.emit();
   }
