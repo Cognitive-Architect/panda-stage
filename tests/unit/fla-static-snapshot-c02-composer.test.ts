@@ -1,3 +1,4 @@
+import { compileFlaShapeIrFromSvg } from '../../src/domain/fla-shape-ir';
 import { deflateSync } from 'node:zlib';
 import { withFlaFrameCache } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
 import { describe, expect, it } from 'vitest';
@@ -174,6 +175,25 @@ function c02Fixture(withFrameBlur = false): {
 }
 
 describe('P0-C02 composed snapshot SVG', () => {
+  it('takes editable actor contours directly from the compositor only for an isolated local drawing', () => {
+    const render = (tx: number, captureLocalShape: boolean) => {
+      const matrix = { ...FLA_DISPLAY_LIST_IDENTITY_MATRIX, tx };
+      return buildSvgForResolvedDisplayList({
+        captureLocalShape, displayList: { kind: 'graphic', sourceName: 'face', frameIndex: 0, resolvedNodeCount: 1,
+          layers: [{ name: 'face', children: [{ kind: 'shape', shapeId: 'face', worldTransform: matrix, localTransform: matrix }] }] },
+        renderTargetId: 'face', stageWidth: 40, stageHeight: 40,
+        shapeBlocks: new Map([['face', SHAPE_BLOCK.replace('alpha="1"', 'alpha="0.6"')]]),
+        resolveBitmapMedia: c02Fixture().lookup,
+      });
+    };
+    const legacy = render(0, false), direct = render(0, true), transformed = render(8, true);
+    if (!legacy.ok || !direct.ok || !transformed.ok) throw Error('fixture did not render');
+    expect(direct.svg).toBe(legacy.svg);
+    expect(direct.localShape).toBeDefined();
+    expect(direct.localShape).toEqual(compileFlaShapeIrFromSvg(legacy.svg));
+    expect(transformed.localShape).toBeUndefined();
+  });
+
   // #2728: local geometry survives a change of frame and placement.
   it.each(['LinearGradient', 'RadialGradient'])('keeps moving %s parts identical to independent renders', async tag => {
     const render = (frameIndex: number, color: string, maxPathCommandsPerShape?: number) => {

@@ -2864,6 +2864,7 @@ export class FlaPartPreviewService {
                       worldTransform: FLA_DISPLAY_LIST_IDENTITY_MATRIX, clipPaths: undefined,
                     }] }],
                   },
+                  captureLocalShape: actorPass,
                   renderTargetId: targetIdFor(`isolated-shape\u0000${node.shapeId}`),
                   stageWidth: prepared.source.stageWidth, stageHeight: prepared.source.stageHeight,
                   shapeBlocks: nodeShapeBlocks, resolveBitmapMedia: mediaLookup,
@@ -2875,7 +2876,7 @@ export class FlaPartPreviewService {
                      totalBytes + bytes.byteLength > FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes)) return undefined;
                 if (!isolatedFallbacks.has(node.shapeId)) {
                   totalBytes += bytes.byteLength;
-                  const vector = actorPass ? compileFlaShapeIrFromSvg(rendered.svg) : undefined;
+                  const vector = actorPass ? rendered.localShape ?? compileFlaShapeIrFromSvg(rendered.svg) : undefined;
                   isolatedFallbacks.set(node.shapeId, { sourceRef: node.shapeId, svg: rendered.svg, vector,
                     sha256: crypto.createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.byteLength,
                     width: rendered.width, height: rendered.height,
