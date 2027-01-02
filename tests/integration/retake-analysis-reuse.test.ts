@@ -115,6 +115,13 @@ it('shares three pinned analyses through plan, audition and adoption across an u
     expect(await call('plan', { expectedRevision: store.getSnapshot()!.revision })).toMatchObject({
       ok: true, data: { status: 'conflicts', conflicts: [{ dialogueId: lines[0]!.dialogueId }] },
     });
+    for (const abortedReason of ['tool-missing', 'disk-error'] as const) {
+      vi.mocked(adapter.prepareDialogueAudioBatch).mockResolvedValueOnce({
+        results: new Map(), failed: new Map(), ffmpegSpawns: 0, tempBytesWritten: 0, abortedReason,
+      });
+      expect(await service.prepareRetakeAudio({ projectRoot: root,
+        recordings: [{ assetId: audio[2]!.id, sha256: audio[2]!.sha256 }] })).toBeNull();
+    }
     expect(sources.slice(-2)).toEqual(['cache', 'cache']);
   } finally {
     store.clear();

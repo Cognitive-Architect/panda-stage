@@ -378,6 +378,8 @@ export class AssetPreviewAudioService {
     }
     if (!work.length) return [];
     const batch = await this.audioTiming.prepareDialogueAudioBatch(work, AbortSignal.timeout(30_000));
+    // A missing tool or unwritable scratch directory still permits the verified Web Audio path.
+    if (batch.abortedReason) return null;
     return work.flatMap(({ id, expectedDurationMs, assertCurrent, mimeType }) => {
       try { assertCurrent(); } catch { return []; }
       const entry = batch.results.get(id);
