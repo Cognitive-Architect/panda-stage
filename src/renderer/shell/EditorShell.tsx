@@ -1,3 +1,4 @@
+import { screeningRange } from './productPreviewModel';
 import { captureShotInputs } from '../../domain/services/ShotFinalService';
 import { openForEditor, openRecentForEditor } from '../window-contracts';
 import { resolveEditorialStory, type StoryLocation } from '../../domain/selectors/editorialStoryLocator';
@@ -5076,8 +5077,7 @@ export function EditorShell(): React.JSX.Element {
               key={productPreviewSessionRef.current}
               autoPlay={productPreviewDraft !== null && !draftPreviewPaused.current}
               autoCameraEnabled={autoCameraEnabled}
-              initialRange={productPreviewDraft ? draftPreviewRange.current :
-                returnScreening.current?.sessionId === productPreviewSessionId && !returnScreening.current.shotId ? 'project' : 'shot'}
+              initialRange={productPreviewDraft ? draftPreviewRange.current : screeningRange(productPreviewSessionId, returnScreening.current)}
               initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               previewGeometry={productPreviewDraft && draftPreviewGeometry.current ? { ...draftPreviewGeometry.current,
                 fit: draftPreviewGeometry.current.fit === 'cover' ? 'crop' : 'fit', transparent: false } : undefined}

@@ -50,6 +50,11 @@ export interface ProductPreviewClockAnchor {
 /** The two playback ranges owned by one Product Preview surface. */
 export type ProductPreviewRange = 'project' | 'shot';
 
+/** Only the explicit return from export may override ordinary single-shot startup. */
+export function screeningRange(sessionId: number, returning: { sessionId: number; shotId?: string } | null): ProductPreviewRange {
+  return returning?.sessionId === sessionId && !returning.shotId ? 'project' : 'shot';
+}
+
 export type ProductPreviewTransportAction =
   | { type: 'play' }
   | { type: 'pause' }
