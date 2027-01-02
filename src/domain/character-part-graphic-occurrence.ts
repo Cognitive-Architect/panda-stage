@@ -62,7 +62,7 @@ export function resolveCharacterPartGraphicOccurrence(
   const source = visual?.source ?? reference;
   // A peeled vector region does not own the surrounding Graphic's occurrence.
   // An actively skinned Part is not a rigid matrix projection.
-  if (source?.kind !== 'fla-graphic' || source.regionRef || source.regionVector ||
+  if (source?.kind !== 'fla-graphic' || source.missingOverrideFiles || source.regionRef || source.regionVector ||
     (visual?.deformation !== 'rigid' && character.vectorSkins?.some(skin => skin.partId === partId))) return null;
   // The stored Part remains intact while a baked action or an appearance
   // channel hides it. Those states do not offer a write target on the stage.

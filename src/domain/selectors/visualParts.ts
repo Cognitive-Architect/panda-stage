@@ -415,6 +415,7 @@ export type VisualPartSource =
   | {
       kind: 'adaptive-part-fla-graphic';
       characterPartId: string;
+      missingTransform?: string;
       animationId: string;
     };
 
@@ -1404,10 +1405,11 @@ function adaptivePartVisuals(
           `Adaptive Part ${part.partId} references unknown or unstructured FLA Graphic Definition: ${visualSource.animationId}.`,
         );
       }
-      if (definition.missingStructureFile || visualSource.nodePath || visualSource.regionRef || visualSource.regionVector) {
+      const missingTransform = visualSource.missingOverrideFiles?.[0]?.sha256;
+      if (missingTransform || definition.missingStructureFile || visualSource.nodePath || visualSource.regionRef || visualSource.regionVector) {
         const pinnedFrameOrdinal =
           visualSource.poseFrameOrdinal ?? (definition.frames[0]?.ordinal ?? 0);
-        const evaluated = definition.structure && visualSource.nodePath
+        const evaluated = !missingTransform && definition.structure && visualSource.nodePath
           ? evaluateFlaGraphicVisual({
               definition,
               frameOrdinal: pinnedFrameOrdinal,
@@ -1473,6 +1475,7 @@ function adaptivePartVisuals(
             kind: 'adaptive-part-fla-graphic',
             characterPartId: part.partId,
             animationId: definition.id,
+            ...(missingTransform ? { missingTransform } : {}),
           },
           flaGraphic: subtreeVisual,
           localRect: tightBounds ?? {

@@ -52,9 +52,6 @@ function mapFields(input: unknown, map: (type: Dependency['type'], data: unknown
     if (next === value) continue;
     if (result === row) result = Array.isArray(input) ? input.slice() as unknown as typeof row : { ...row };
     if (next instanceof MissingFile && type !== 'structure') {
-      // Character rig subtrees can bind through several skin/pose owners.
-      // Do not silently drop an unresolved binding outside the Layer contract.
-      if (type === 'instanceTransformOverrides') throw Error('元件覆写缺失，请补回 structures/' + leaf(next.dep));
       if (row.missingOverrideFiles !== undefined) throw fail();
       delete result[key];
       result.missingOverrideFiles = [...(result.missingOverrideFiles as Dependency[] ?? []), next.dep];
