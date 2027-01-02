@@ -26,6 +26,7 @@ export interface EditorTemporalCanvasModelInput {
   project: Project;
   shot: Shot;
   currentTimeMs: number;
+  playbackActive?: boolean;
   cameraViewActive?: boolean;
   activeDialogueId?: string | null;
   dialogueSilence?: DialogueSilence;
@@ -232,6 +233,7 @@ export function buildEditorTemporalCanvasModel({
   project,
   shot,
   currentTimeMs,
+  playbackActive = false,
   cameraViewActive = false,
   activeDialogueId,
   dialogueSilence,
@@ -256,6 +258,7 @@ export function buildEditorTemporalCanvasModel({
     readyAssetSourceKeys,
     missingAssetIds,
     readyResourceKeys,
+    playbackActive,
   );
 
   const positionAuthoringShakeOffset = positionDraft

@@ -1939,6 +1939,7 @@ export function CanvasStage({
     () =>
       snapshot && shot && effectivePreviewProject && effectivePreviewShot
         ? buildEditorTemporalCanvasModel({
+            playbackActive,
             cameraViewActive,
             dialogueSilence,
             currentTimeMs: effectivePreviewTimeMs,
