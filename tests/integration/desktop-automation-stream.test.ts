@@ -1134,13 +1134,23 @@ it('retains legacy chunking without a negotiated upload and checks a lost receip
   const sessionId = randomUUID(), operationId = randomUUID();
   const seen: string[] = [];
   let submittedId: string | undefined;
+  const unexpected = new Set<Error>();
   const server = createServer(socket => {
-    socket.on('error', () => undefined);
-    createInterface({ input: socket }).on('line', line => {
+    let closing = false;
+    // Windows can reset the peer during intentional disconnect or client
+    // shutdown. Readline re-emits input errors independently of the socket.
+    const onError = (error: NodeJS.ErrnoException) => {
+      if (!closing || error.code !== 'ECONNRESET') unexpected.add(error);
+    };
+    socket.on('error', onError);
+    const lines = createInterface({ input: socket });
+    lines.on('error', onError);
+    lines.on('line', line => {
       const { stream, command } = JSON.parse(line);
       seen.push(command.name);
       if (command.name === 'production.submit') {
         submittedId = stream.id;
+        closing = true;
         socket.destroy();
         return;
       }
@@ -1148,7 +1158,11 @@ it('retains legacy chunking without a negotiated upload and checks a lost receip
         ...(submittedId && command.wireRequestId === submittedId && {
           wireReceipt: { state: 'replied', command: 'production.submit', ok: true },
         }) } : { status: 'uploading' };
-      socket.write(JSON.stringify({ id: stream.id, result: { ok: true, data } }) + '\n');
+      const reply = JSON.stringify({ id: stream.id, result: { ok: true, data } }) + '\n';
+      if (command.name === 'session.info' && submittedId) {
+        closing = true;
+        socket.end(reply);
+      } else socket.write(reply);
     });
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -1163,9 +1177,10 @@ it('retains legacy chunking without a negotiated upload and checks a lost receip
     expect(seen).toEqual(['session.info', 'production.stage', 'production.stage', 'production.stage', 'production.submit', 'session.info']);
   } finally {
     client.stop();
-    server.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     await rm(dir, { force: true, recursive: true });
   }
+  expect([...unexpected]).toEqual([]);
 });
 
 it('recovers a lost job read once and retains the original identities on an interrupted write', async () => {
