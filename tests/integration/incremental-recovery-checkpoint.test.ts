@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { stagePickEditingScope } from '../../src/domain';
+import { captureShotInputs } from '../../src/domain/services/ShotFinalService';
 import { editShotTake } from '../../src/domain/services/ShotTakeService';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -687,7 +688,7 @@ describe('verified checkpoint proof reuse (#2749)', () => {
     const withTake = editShotTake(base, base.shots[0]!.id, { kind: 'fork', name: 'Take A' });
     const withFinal = {
       ...withTake,
-      shotFinals: [{ shotId: withTake.shots[0]!.id, takeId: withTake.shotTakes![0]!.activeId, approvedAt: withTake.updatedAt }],
+      shotFinals: [{ shotId: withTake.shots[0]!.id, ...captureShotInputs(withTake, withTake.shots[0]!) }],
     };
 
     const stringifySpy = vi.spyOn(JSON, 'stringify');
