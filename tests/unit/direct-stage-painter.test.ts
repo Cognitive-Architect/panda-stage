@@ -150,6 +150,28 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
     } finally { painter.dispose(); vi.unstubAllGlobals(); }
   });
 
+  it('renders geometric particles without a bitmap and invalidates when only a sprite moves', () => {
+    const { model } = buildSampleModel();
+    const owner = model.layers.find(l => !l.render.isBackground)!;
+    const sprite = { id: 1, x: 1, y: 2, lifetimeMs: 400, birthMs: 0, ageMs: 10, scale: 1, opacity: 1 };
+    owner.parts = [{ ...owner.parts[0]!, particleBatch: { frameKey: 'same', sprites: [sprite],
+      appearance: { kind: 'square', color: '#abcdef' } } }];
+    const frame = { ...model, layers: [owner] };
+    const painter = new DirectStagePainter();
+    expect(canDirectPaintModel(frame).supported).toBe(true);
+    expect(painter.hasPartAssets(owner.parts[0]!)).toBe(true);
+    const signature = buildDirectFrameSignature(frame, null, []);
+    sprite.x++;
+    expect(buildDirectFrameSignature(frame, null, [])).not.toBe(signature);
+    const fillRect = vi.fn();
+    const noop = () => {};
+    const ctx = { save: noop, restore: noop, clearRect: noop, fillRect, setTransform: noop, rotate: noop,
+      translate: noop, transform: noop, scale: noop };
+    painter.paintFrame({ getContext: () => ctx } as unknown as HTMLCanvasElement, frame);
+    expect(fillRect).toHaveBeenCalledOnce();
+    painter.dispose();
+  });
+
   it('decouples local visual-effect cache keys from outer transform, opacity, and camera motion', () => {
     const { model: modelA } = buildSampleModel((project) => {
       const layer = project.shots[0]!.layers[1]!;

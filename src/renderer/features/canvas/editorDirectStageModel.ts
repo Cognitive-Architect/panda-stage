@@ -1,3 +1,4 @@
+import { isGeometricParticleAppearance } from '../../../domain/models/particleEmitter';
 import {
   compareCameraDrawingLayers,
   resolveLayerCameraTransform,
@@ -202,7 +203,7 @@ export function buildEditorDirectStagePlan(
     for (const part of visual.parts) {
       if (part.visible === false) continue;
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
-      if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
+      if (part.particleBatch?.textureIds?.length) return { supported: false, reason: 'particle-sequence' };
 
       if (part.flaGraphic) {
         if (evaluated.pinWarp || part.bitmapSkin) {
@@ -219,7 +220,7 @@ export function buildEditorDirectStagePlan(
       const geometryOnly = graphic?.structureFrame && (!part.assetId ||
         (graphic.frameAssetId === part.assetId && !graphic.resourceAssetIds.includes(part.assetId)));
       if (!part.assetId || geometryOnly) {
-        if (!part.flaGraphic && !geometryOnly) return { supported: false, reason: 'missing-asset-id' };
+        if (!part.flaGraphic && !geometryOnly && !isGeometricParticleAppearance(part.particleBatch?.appearance)) return { supported: false, reason: 'missing-asset-id' };
         const characterPartId =
           'characterPartId' in part.source ? part.source.characterPartId : undefined;
         const syntheticAsset: RenderModelAsset = {
@@ -238,7 +239,7 @@ export function buildEditorDirectStagePlan(
           drawOrder: part.drawOrder,
           asset: syntheticAsset,
           sourceUrl: '',
-          compositionClips: part.compositionClips,
+          particleBatch: part.particleBatch, compositionClips: part.compositionClips,
           flaGraphic: part.flaGraphic,
           render: buildLocalPartRender(part, true),
         });
@@ -277,7 +278,7 @@ export function buildEditorDirectStagePlan(
         drawOrder: part.drawOrder,
         asset: partAsset,
         sourceUrl: sha256 ?? borrowedAssetKey,
-        compositionClips: part.compositionClips,
+        particleBatch: part.particleBatch, compositionClips: part.compositionClips,
         ...(part.flaGraphic ? { flaGraphic: part.flaGraphic } : {}),
         ...(part.bitmapSkin ? { bitmapSkin: part.bitmapSkin } : {}),
         render: isBackgroundPart ? render : buildLocalPartRender(part, true),

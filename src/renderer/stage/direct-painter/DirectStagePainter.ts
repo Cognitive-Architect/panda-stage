@@ -1,5 +1,7 @@
+import { isGeometricParticleAppearance } from '../../../domain/models/particleEmitter';
 import type { CameraView, EvaluatedPinWarpMesh, VisualLocalRect } from '../../../domain';
 import type { CharacterPropOcclusionSplit } from '../../../domain/selectors/propOcclusionSplit';
+import { drawParticleSprites } from '../drawParticleSprites';
 import { rasterizeSvg } from './rasterizeSvg';
 import { resolveLayerCameraTransform } from '../../../domain/shot-camera';
 import { visualHeadGroupRenderTransform } from '../../../domain/selectors/visualParts';
@@ -569,6 +571,8 @@ export class DirectStagePainter {
   }
 
   hasPartAssets(part: StageRenderPart): boolean {
+    if (part.particleBatch) return (isGeometricParticleAppearance(part.particleBatch.appearance) ||
+      this.hasAsset(part.asset.id)) && (part.particleBatch.textureIds ?? []).every(id => this.hasAsset(id));
     if (part.flaGraphic) {
       return part.flaGraphic.resourceAssetIds.every((id) => this.imagesByAssetId.has(id));
     }
@@ -1147,7 +1151,7 @@ export class DirectStagePainter {
       ctx.globalAlpha *= render.opacity;
       // A local precomposite can round differently from the original
       // parts. Never switch representations inside a retained surface.
-      const allowStaticRun = render.opacity === 1 && !this.exactParts;
+      const allowStaticRun = render.opacity === 1 && !this.exactParts && !visibleParts.some(p => p.particleBatch);
       this.paintPartsLocal(ctx, layer, visibleParts, pinWarp, cacheLayerId, allowStaticRun, targetCacheScale);
     }
     ctx.restore();
@@ -1397,6 +1401,15 @@ export class DirectStagePainter {
         }
         this.paintSinglePart(ctx, { ...part, compositionClips: undefined }, mesh, partScale);
       } finally { ctx.restore(); }
+      return;
+    }
+    if (part.particleBatch) {
+      ctx.save();
+      ctx.globalAlpha *= part.render.opacity;
+      applyKonvaTransform(ctx, part.render);
+      drawParticleSprites(ctx, this.imageSourceMap.get(part.asset.id), part.particleBatch,
+        part.render.width, part.render.height, this.imageSourceMap);
+      ctx.restore();
       return;
     }
     if (part.flaGraphic) {

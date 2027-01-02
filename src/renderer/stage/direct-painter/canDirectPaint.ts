@@ -87,7 +87,9 @@ export function canDirectPaintModel(
         return { supported: false, reason: 'fla-graphic-part-warp' };
       }
       if (part.nestedGroup) return { supported: false, reason: 'nested-group' };
-      if (part.particleBatch) return { supported: false, reason: 'particle-batch' };
+      if (part.particleBatch && (layer.pinWarp || part.flaGraphic || part.bitmapSkin || layer.render.isBackground ||
+          layer.visualEffects || ordered?.length || layer.parts.length > 1 || layer.visual?.flaGraphic))
+        return { supported: false, reason: 'particle-batch' };
       if (part.compositionClips?.length && (layer.visual?.headGroup || layer.visual?.flaGraphic ||
           layer.render.isBackground || typeof Path2D === 'undefined' || typeof Path2D.prototype.addPath !== 'function')) {
         return { supported: false, reason: 'composition-clips' };
