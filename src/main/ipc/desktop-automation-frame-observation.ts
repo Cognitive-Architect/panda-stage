@@ -2566,6 +2566,8 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     const project = baseline.project;
     const rows = [{ shotId: cmd.shotId, frameIndex: cmd.samples.kind === 'frames' ? cmd.samples.frameIndexes[0] : undefined,
       qa: cmd.qa }, ...cmd.storyboard ?? []];
+    const taskReader = MainProjectAssetReader.createTaskScoped({ projectRoot: root, projectId: project.id }, OBSERVATION_IMAGE_BUDGET / 2);
+    const taskWorkspace = makePreparation(OBSERVATION_IMAGE_BUDGET / 2, taskReader);
     const delta = new DeltaVisualQaService();
     const owners = new Map<string, Job>();
     const held = new Set<Job>();
@@ -2663,7 +2665,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               failures.set(slotId, 'Requested frame outside the current Shot duration.');
               continue;
             }
-            const result = request(child, root);
+            const result = request(child, root, undefined, taskWorkspace);
             const job = result.ok && jobs.get(child.jobId);
             if (job) {
               await job.completion;
@@ -2743,7 +2745,9 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
       }
       const denied = await reauthorize?.();
       if (denied) return denied;
-      if (!current() || [...held].some(owner => !valid(owner)) || [...sources.values()].some(source => source &&
+      if (!current() || [...held].some(owner => !valid(owner)) || [...sources].some(([file, source]) => source &&
+        // A thumbnail may finish from its verified snapshot. A repair or review still needs a live witness.
+        (!taskReader.hasFrozenImage(file) || slots.some(slot => slot.qa)) &&
         (!sameFileIdentity(localStat(source.path), source.stat) || !sameFileIdentity(localStat(source.requestedPath), source.stat)))) return conflict();
       const shots = report.entries.map((entry, i) => {
         const { child, target, key, index, frameIndex, plan, qa, reasons } = slots[i]!;
@@ -2784,11 +2788,12 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
     } catch (error) {
       return current() ? fail('INVALID_REQUEST', error instanceof Error ? error.message : 'Invalid storyboard.') : conflict();
     } finally {
+      taskReader.dispose();
       for (const owner of held) releaseComparisonSource(owner);
     }
   }
 
-  function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation): DesktopAutomationResult {
+  function request(cmd: ObservationCommand, projectRoot: string, saved?: SavedObservation, workspace = preparation): DesktopAutomationResult {
     const signature = JSON.stringify([cmd, saved?.root, saved?.sourceVersion, saved?.authorization?.key, saved?.approvedEndMs, saved?.soundScope]);
     const existing = jobs.get(cmd.jobId);
     if (consumers.has(cmd.jobId)) return fail('INVALID_REQUEST', 'This jobId belongs to another observation.');
@@ -2945,7 +2950,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         active = job;
         if (cmd.samples.kind === 'sequence' && times.length > MAX_OBSERVATION_SAMPLES) {
           await runSequence(job, projectRoot, snapshot, cmd, times);
-        } else await run(job, projectRoot, snapshot, cmd, times, prior);
+        } else await run(job, projectRoot, snapshot, cmd, times, prior, workspace);
       });
       job.completion = completion.finally(() => {
         if (job.timing) job.timing.elapsedMs = performance.now() - admittedAt;

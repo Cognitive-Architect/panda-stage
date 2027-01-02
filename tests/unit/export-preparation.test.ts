@@ -243,6 +243,7 @@ function mediaReader(
 }
 
 async function harness(options: {
+  projectRoot?: string;
   project?: Project;
   media?: Map<string, Uint8Array>;
   reader?: ExportPreparationMediaReader;
@@ -250,7 +251,7 @@ async function harness(options: {
 } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'panda-export-preparation-'));
   roots.push(root);
-  const projectRoot = path.join(root, 'project');
+  const projectRoot = options.projectRoot ?? path.join(root, 'project');
   const outputDirectory = path.join(root, 'output');
   await Promise.all([
     mkdir(path.join(projectRoot, 'assets'), { recursive: true }),
@@ -3873,4 +3874,103 @@ it('freezes portrait packaging and shifted captions without writing into the ori
   expect(result.candidate.project.shots[0]?.layers.some(row => row.name === '交付水印')).toBe(true);
   expect(f.getCurrent().project.shots[0]?.layers.some(row => row.name === '交付水印')).toBe(false);
   expect(f.getCurrent().project.editorialSequences?.[0]?.subtitleCues?.[0]?.startMs).toBe(200);
+});
+
+describe('MainProjectAssetReader task-scoped verified freeze sharing (#2741)', () => {
+  it('reuses verified bytes/length/mimeType/sha256 within one task+project+asset version and rejects same-name projects, same-name diff-content, untrusted readers, and post-dispose reads', async () => {
+    const dirA = await mkdtemp(path.join(os.tmpdir(), 'panda-task-share-a-'));
+    const dirB = await mkdtemp(path.join(os.tmpdir(), 'panda-task-share-b-'));
+    roots.push(dirA, dirB);
+    const rootA = path.join(dirA, 'SameName.pandastage');
+    const rootB = path.join(dirB, 'SameName.pandastage');
+    await mkdir(path.join(rootA, 'assets'), { recursive: true });
+    await mkdir(path.join(rootB, 'assets'), { recursive: true });
+
+    const pngA = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(255) });
+    const pngB = encodeRgbaPng({ width: 2, height: 2, data: new Uint8Array(16).fill(128) });
+    await writeFile(path.join(rootA, 'assets/hero.png'), pngA);
+    await writeFile(path.join(rootB, 'assets/hero.png'), pngB);
+
+    const base = buildProject();
+    const assetA = {
+      ...base.assets.find(a => a.id === IDS.assetBg)!,
+      relativePath: 'assets/hero.png',
+      width: 2,
+      height: 2,
+      sha256: hash(pngA),
+    };
+    const projectA = ProjectSchema.parse({
+      ...base,
+      name: 'SameName',
+      assets: [assetA],
+      characters: [],
+      voiceProfiles: [],
+      shots: [{
+        ...base.shots[0]!,
+        backgroundLayerId: null,
+        dialogues: [],
+        timelineEvents: [],
+        audioClips: [],
+        layers: [base.shots[0]!.layers.find(l => l.source.kind === 'asset')!],
+      }],
+    });
+    const projectB = ProjectSchema.parse({
+      ...projectA,
+      id: randomUUID(),
+      assets: [{ ...assetA, sha256: hash(pngB) }],
+    });
+
+    const taskReader = MainProjectAssetReader.createTaskScoped({
+      projectRoot: await realpath(rootA),
+      projectId: projectA.id,
+    });
+    expect(taskReader).toBeInstanceOf(MainProjectAssetReader);
+    expect(taskReader.read).toBe(MainProjectAssetReader.prototype.read);
+
+    // Prepare twice on projectA with same taskReader -> second prepare hits task cache (0 extra disk reads)
+    const fA = await harness({ reader: taskReader, project: projectA, projectRoot: rootA });
+    const sel1 = await selectOutput(fA, 'shot1.mp4');
+    const prep1 = await fA.service.prepare({ ...requestFor(fA, sel1.selectionId), output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false } });
+    expect(prep1.status).toBe('PREPARATION_READY');
+    expect(taskReader.stats()).toMatchObject({ diskReads: 1, hits: 0, verifiedEntries: 1 });
+
+    // Mutate disk file after freeze -> second prepare in SAME task gets frozen bytes, NOT mutated disk bytes!
+    await writeFile(path.join(rootA, 'assets/hero.png'), pngB);
+    const sel2 = await selectOutput(fA, 'shot2.mp4');
+    const prep2 = await fA.service.prepare({ ...requestFor(fA, sel2.selectionId), output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false } });
+    expect(prep2.status).toBe('PREPARATION_READY');
+    expect(taskReader.stats()).toMatchObject({ diskReads: 1, hits: 1, verifiedEntries: 1 });
+
+    // Same-name project at different canonical root (rootB, different projectId, same filename hero.png) must NOT reuse rootA's cache!
+    const fB = await harness({ reader: taskReader, project: projectB, projectRoot: rootB });
+    const selB = await selectOutput(fB, 'shotB.mp4');
+    const prepB = await fB.service.prepare({ ...requestFor(fB, selB.selectionId), output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false } });
+    expect(prepB.status).toBe('PREPARATION_READY');
+    if (prepB.status === 'PREPARATION_READY') {
+      expect(prepB.candidate.mediaManifest[0]?.sha256).toBe(hash(pngB));
+    }
+    expect(taskReader.stats().diskReads).toBe(2);
+
+    // After dispose(), reading rootA again must hit disk and REJECT the tampered file (pngB vs declared hash(pngA))!
+    taskReader.dispose();
+    const selAfterDispose = await selectOutput(fA, 'shot3.mp4');
+    const prepAfterDispose = await fA.service.prepare({
+      ...requestFor(fA, selAfterDispose.selectionId),
+      output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false },
+    });
+    expect(prepAfterDispose.status).toBe('BLOCK');
+
+    // Untrusted plain-object reader must NEVER skip SHA-256 verification (catches forged/mismatched bytes!)
+    const untrustedReader: ExportPreparationMediaReader = {
+      getByteLength: async () => pngB.byteLength,
+      read: async () => ({ bytes: Uint8Array.from(pngB), mimeType: 'image/png' }),
+    };
+    const fUntrusted = await harness({ reader: untrustedReader, project: projectA, projectRoot: rootA });
+    const selUntrusted = await selectOutput(fUntrusted, 'untrusted.mp4');
+    const prepUntrusted = await fUntrusted.service.prepare({
+      ...requestFor(fUntrusted, selUntrusted.selectionId),
+      output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, audio: false },
+    });
+    expect(prepUntrusted.status).toBe('BLOCK');
+  });
 });

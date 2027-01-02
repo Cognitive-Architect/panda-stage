@@ -286,6 +286,28 @@ function mainReadResult(bytes: Uint8Array, mimeType: string, digest: string | un
 }
 
 export class MainProjectAssetReader implements ExportPreparationMediaReader {
+  private scope?: { projectRoot: string; projectId: string; budget: number };
+  private readonly frozen = new Map<string, MainReadResult>();
+  private readonly frozenPaths = new Set<string>();
+  hasFrozenImage(relativePath: string) { return this.frozenPaths.has(relativePath); }
+  private diskReads = 0;
+  private hits = 0;
+
+  static createTaskScoped(scope: {projectRoot: string; projectId: string}, budget = 32 * 1024 ** 2) {
+    const reader = new MainProjectAssetReader();
+    reader.scope = { ...scope, budget };
+    return reader;
+  }
+
+  stats() { return { diskReads: this.diskReads, hits: this.hits, verifiedEntries: this.frozen.size }; }
+  dispose() { this.scope = undefined; this.frozen.clear(); this.frozenPaths.clear(); }
+
+  private taskKey(root: string, asset: Asset) {
+    return this.scope && this.scope.projectRoot === root && asset.sha256 && asset.kind === 'image'
+      ? JSON.stringify([asset.id, asset.relativePath, asset.sha256, asset.mimeType, asset.width, asset.height])
+      : undefined;
+  }
+
   // This reader is only called after Main has validated the exact preparation
   // snapshot. Preserve file/metadata/hash checks without re-parsing the entire
   // Project once for every image and every bound recording.
@@ -293,6 +315,9 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
   private readonly audio = new AssetPreviewAudioService({ getCurrentProjectSnapshot: () => null });
 
   async getByteLength(projectRoot: string, asset: Asset): Promise<number> {
+    const key = this.taskKey(projectRoot, asset);
+    const prior = key && this.frozen.get(key);
+    if (prior) return prior.bytes.byteLength;
     const sourcePath = await resolveProjectAssetPath(
       projectRoot,
       asset.relativePath,
@@ -315,12 +340,24 @@ export class MainProjectAssetReader implements ExportPreparationMediaReader {
     asset: Asset,
   ): Promise<{ bytes: Uint8Array; mimeType: string }> {
     if (asset.kind === 'image') {
+      const key = this.scope?.projectId === project.id ? this.taskKey(projectRoot, asset) : undefined;
+      const prior = key && this.frozen.get(key);
+      if (prior) {
+        this.hits++;
+        return mainReadResult(Uint8Array.from(prior.bytes), prior.mimeType, asset.sha256);
+      }
+      this.diskReads++;
       const result = await this.images.readFromValidatedProject(project, {
         projectRoot,
         assetId: asset.id,
         sha256: asset.sha256,
       });
       if (!result.ok) throw new Error(result.error.message);
+      if (key && this.scope && result.mimeType === asset.mimeType && result.bytes.byteLength <= this.scope.budget) {
+        this.frozen.set(key, { bytes: Uint8Array.from(result.bytes), mimeType: result.mimeType });
+        this.frozenPaths.add(asset.relativePath);
+        this.scope.budget -= result.bytes.byteLength;
+      }
       return mainReadResult(result.bytes, result.mimeType, asset.sha256);
     }
 
