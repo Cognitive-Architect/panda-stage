@@ -164,7 +164,7 @@ export class ProjectFileSystemService {
 
   async copyProjectAssets(sourceRoot: string, targetRoot: string, paths: readonly string[], requireAll = false,
     allowMissingAsset?: (relativePath: string) => boolean, writeGuard?: () => void,
-    publication?: { ledger: OwnedTreeLedger; sourceLedger?: OwnedTreeLedger; expected: ReadonlyMap<string, string> }): Promise<void> {
+    publication?: { beforeAsset?: () => void; ledger: OwnedTreeLedger; sourceLedger?: OwnedTreeLedger; expected: ReadonlyMap<string, string> }): Promise<void> {
     const copied = new Set<string>();
     const ownedDirectories = new Map<string, () => void>();
     if (writeGuard) {
@@ -214,6 +214,7 @@ export class ProjectFileSystemService {
       if (writeGuard) {
         const assertTargetParent = prepareTargetDirectory(path.dirname(target));
         writeGuard(); assertTargetParent();
+        publication?.beforeAsset?.();
         try {
           if (publication && !publication.sourceLedger) {
             // Upgrade always copies; a source may still be edited by the original software.

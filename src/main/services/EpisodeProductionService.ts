@@ -1612,8 +1612,8 @@ export class EpisodeProductionService {
       guardMerge(true);
       progress.phase = '交付';
       let assertPublished: (() => void) | undefined;
-      const saved = await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, project, projectRoot, document, () => { guardMerge(true); },
-        check => { assertPublished = check; });
+      const saved = await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, project, projectRoot, document, assertAccess,
+        check => { assertPublished = check; }, undefined, () => guardMerge(true));
       // The receipt carries the operation ID across a lost acknowledgement.
       // Bind only published projects, so a pre-publication failure can retry.
       await legacy?.bindProject(project.id);

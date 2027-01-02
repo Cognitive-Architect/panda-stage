@@ -304,17 +304,21 @@ export class ProjectService {
    * @returns The freshly created project document.
    */
   async publishEpisode(parent: string, project: Project, staging: string, receipt: string | ((project: Project) => string), commitGuard: () => void = () => {}, onOwnedDirectory?: (check: () => void) => void,
-    publication?: EpisodePublicationEvidence): Promise<ProjectDocument> {
+    publication?: EpisodePublicationEvidence, verifyInputs?: () => void): Promise<ProjectDocument> {
     const root = this.resolveNewProjectRoot(parent, project.name);
     // A draft lives in a user-visible directory too. Only remove the
     // leaves this publication created and can still account for.
     const ledger = publication?.ledger ?? new OwnedTreeLedger(root);
-    const evidence = publication ?? { ledger, expected: new Map(project.assets.flatMap(asset =>
+    // Private stage reads keep their own descriptor and digest checks. Recheck
+    // the retained actor/shot set per asset and at publication, not for every
+    // chunk of an unrelated file. Access is still checked on every I/O.
+    const evidence = publication ?? { ledger, beforeAsset: verifyInputs, expected: new Map(project.assets.flatMap(asset =>
       asset.sha256 ? [[asset.relativePath, asset.sha256] as const] : [])) };
     return this.writeNewProject(root, () => ProjectSchema.parse(project), staging,
-      { requireAllAssets: true, commitGuard: () => { commitGuard(); ledger.assertFinalizedFiles(); },
+      { requireAllAssets: true, commitGuard: () => { commitGuard(); verifyInputs?.(); ledger.assertFinalizedFiles(); },
         writeGuard: commitGuard, onOwnedDirectory, ledger, publication: evidence,
         verifyCopy: async normalized => {
+          verifyInputs?.();
           const payload = typeof receipt === 'string' ? receipt : receipt(normalized);
           const receiptPath = path.join(root, 'episode-receipt.json');
           commitGuard();

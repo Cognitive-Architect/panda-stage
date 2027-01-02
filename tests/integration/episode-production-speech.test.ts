@@ -486,9 +486,10 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<string, void,
     const repeat = () => damaged({ kind: 'submit', parentDirectory: output, sheet: { ...retrySheet, name: '草稿缺件' } });
     failSecond = true;
     await repeat();
-    await vi.waitFor(async () => expect((await damaged({ kind: 'status' })).data).toMatchObject({
+    await connection.settle();
+    expect((await damaged({ kind: 'status' })).data).toMatchObject({
       status: 'failed', failedActors: ['b'], actorDrafts: [{ role: 'a' }], partialDraft: { shots: ['0'] },
-    }));
+    });
     const oldFolder = (await damaged({ kind: 'status' })).data.actorDrafts[0].folder;
     const stale = await new ProjectService().openReadOnly(path.join(output, oldFolder));
     const broken = path.join(stale.projectRoot, stale.project.assets[0]!.relativePath);

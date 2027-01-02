@@ -255,6 +255,11 @@ it('preserves the selected filename of retained bytes and rejects a revoked fina
       .rejects.toMatchObject({ name: AtomicWriteCommitRejectedError.name, cause: denial });
     expect(await readdir(directory)).not.toContain('final.pandastage');
     expect(await readdir(directory)).toContain('staging.pandastage');
+    revoked = false;
+    await expect(guarded.publishEpisode(directory, project, staging.projectRoot, '{}', () => {},
+      undefined, undefined, () => { if (revoked) throw denial; }))
+      .rejects.toMatchObject({ name: AtomicWriteCommitRejectedError.name, cause: denial });
+    expect(await readdir(directory)).not.toContain('final.pandastage');
   } finally {
     locality.mockRestore();
     await rm(directory, { recursive: true, force: true });
