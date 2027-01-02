@@ -189,7 +189,7 @@ export class FlaImportService {
         finishFlaProfile('fla.source.file-read', sourceReadStartedAt, { requestId, byteLength: source.bytes.byteLength });
         checked = await preflightFlaWithRecovery(source, abortController.signal, requestId, scope, Boolean(inspectOptions?.actorSymbols?.length));
         if (batch && checked.ok && source.fileVersion)
-          this.actorReads.set(batch, { file: source.sourcePath, version: source.fileVersion, checked });
+          this.actorReads.set(batch, { file: await realpath(source.sourcePath), version: source.fileVersion, checked });
       }
       trace = checked.trace;
       if (!checked.ok) return errorResponse(checked.error.code, checked.error.message, checked);

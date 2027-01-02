@@ -140,6 +140,9 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     const recovery = await projects.receivePortableCopy(recoveryRequest);
     expect(recovery).toMatchObject(incomplete);
     const draftRoot = recovery.projectRoot;
+    const targetRequest = { projectRoot: draftRoot, projectId: recovery.projectId, sha256: seal.sha256 };
+    const lookup = await projects.inspectReceivedPortableCopy(targetRequest);
+    expect(lookup.managedDependencies?.structures?.[0]).toMatchObject({ missing: true, location: expect.stringContaining('First') });
     const local = (await projects.open(draftRoot)).project;
     const issuesBefore = evaluateExportPreparationSupport(local, 'static', { imagesOnly: true });
     expect(issuesBefore.some(row => row.location.includes('First'))).toBe(true);
@@ -152,7 +155,12 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     const partialSeal = await sealAgain(true);
     const partialPath = await publishPortableProjectSeal(forwarded.projectRoot, partialSeal);
     expect(await projects.inspectPortableCopy(partialPath, partialSeal.sha256)).toMatchObject(incomplete);
-    await writeFile(path.join(draftRoot, 'structures', path.basename(firstMember)), original);
+    const restoreService = new ProjectService({ structureFiles: true, canRestorePortableDependency: () => true });
+    const restore = { ...targetRequest, assetId: page.structures![0]!.sha256, assetFile: path.join(root, 'structures', path.basename(firstMember)) };
+    await expect(restoreService.restorePortableDependency({ ...restore, assetFile: transferred })).rejects.toThrow();
+    await restoreService.restorePortableDependency(restore);
+    const afterRestore = await projects.inspectReceivedPortableCopy(targetRequest);
+    expect(afterRestore.managedDependencies?.structures?.[0]?.missing).toBeUndefined();
     const relinkedReceipt = (await projects.open(draftRoot)).project;
     expect(relinkedReceipt.animations).toEqual(saved.animations);
     expect(relinkedReceipt.shots).toEqual(saved.shots);
@@ -226,6 +234,10 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     await projects.save(target, arrived, 3);
     await new RecoveryService().writeRecovery(target, arrived);
     await rename(overrideFile, overrideFile + '.bak');
+    expect((await projects.open(target)).project).toEqual(arrived);
+    const history = path.join(target, 'recovery');
+    const snapshot = (await readdir(history)).find(name => name.endsWith('.recovery.json'))!;
+    await rename(path.join(history, snapshot), path.join(history, '.' + snapshot + '.' + randomUUID() + '.checkpoint'));
     expect((await projects.open(target)).project).toEqual(arrived);
     await rename(overrideFile + '.bak', overrideFile);
     // Remove the recovery candidate so the subsequent missing-structure scenario is real.

@@ -2507,7 +2507,7 @@ export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('read-asset'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetId: z.union([z.uuid(), z.hash('sha256')]),
       byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() }),
     z.strictObject({ kind: z.literal('restore-dependency'), projectRoot: ProjectPathSchema, projectId: z.uuid(), sha256: z.hash('sha256'),
-      assetId: z.uuid(), assetFile: ProjectPathSchema }),
+      assetId: z.union([z.uuid(), z.hash('sha256')]), assetFile: ProjectPathSchema }),
     z.strictObject({ kind: z.literal('claim-unit'), projectRoot: ProjectPathSchema, projectId: z.uuid(), sha256: z.hash('sha256'),
       sourceOperationId: z.uuid(), sourceUnitId: z.string().regex(/^[a-zA-Z][\w-]{0,63}$/u), authorize: z.literal('claim-unstarted-unit') }),
     PortableReceiveSchema,

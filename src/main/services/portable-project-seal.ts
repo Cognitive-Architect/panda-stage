@@ -5,6 +5,7 @@ import { constants, linkSync, lstatSync, realpathSync, type BigIntStats } from '
 import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { missingGraphicOverrides, missingGraphicUses } from '../../domain/export-preparation';
 import { ProjectSchema, type Project } from '../../domain';
 import { MAX_OBSERVATION_FRAME_CHUNK_BYTES } from '../../shared/desktop-frame-observation';
 import { ProductionRecoveryBlockerSchema } from '../../shared/structured-script-input';
@@ -364,6 +365,7 @@ export async function readPortableProjectSealChunk(packagePath: string, sha256: 
 const ReceiveReceiptSchema = z.strictObject({
   version: z.literal(1), kind: z.literal('local-project-receipt'), recipientProjectId: z.uuid(),
   receiveRequestSha256: z.hash('sha256').optional(),
+  missingStructures: z.array(z.hash('sha256')).max(100_000).optional(),
   originProjectId: z.uuid(), sealedProjectId: z.uuid(), sourceRevision: z.int().nonnegative().safe(), sha256: z.hash('sha256'),
 });
 
@@ -375,6 +377,7 @@ export async function retainPortableReceiveReceipt(root: string, recipientProjec
   const canonical = await canonicalDirectory(root);
   await publishPortableProjectSeal(canonical, { ...seal, expectedMissing }, ledger);
   const receipt = ReceiveReceiptSchema.parse({ version: 1, kind: 'local-project-receipt', recipientProjectId, receiveRequestSha256,
+    ...(expectedMissing?.size && { missingStructures: [...expectedMissing] }),
     originProjectId: seal.originProjectId, sealedProjectId: seal.sealedProjectId, sourceRevision: seal.revision, sha256 });
   const handle = await open(path.join(canonical, RECEIPT_FILENAME), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
@@ -388,10 +391,12 @@ export async function retainPortableReceiveReceipt(root: string, recipientProjec
   return receipt;
 }
 
-export async function readPortableReceiveReceipt(root: string, recipientProjectId: string, sha256: string) {
+export async function readPortableReceiveReceipt(root: string, recipientProjectId: string, sha256: string, forRepair = false) {
   const canonical = await canonicalDirectory(root);
-  const receipt = ReceiveReceiptSchema.parse(JSON.parse((await readPortableFile(canonical, [RECEIPT_FILENAME], 8192)).toString('utf8')));
-  const base = await readVerifiedSeal(path.join(canonical, PACKAGE_FILENAME), sha256);
+  const receipt = ReceiveReceiptSchema.parse(JSON.parse((await readPortableFile(canonical, [RECEIPT_FILENAME], MAX_PACKAGE_BYTES)).toString('utf8')));
+  const allowed = new Set(forRepair ? receipt.missingStructures : undefined);
+  const base = await readVerifiedSeal(path.join(canonical, PACKAGE_FILENAME), sha256, allowed.size ? true : undefined);
+  for (const id of base.missingStructures) if (!allowed.has(id)) throw denied();
   if (receipt.recipientProjectId !== recipientProjectId || receipt.sha256 !== sha256 ||
       receipt.originProjectId !== base.originProjectId || receipt.sealedProjectId !== base.sealedProjectId ||
       receipt.sourceRevision !== base.revision) throw denied();
@@ -492,8 +497,20 @@ export function portableManagedManifestPage(seal: PortableContent, offset = 0) {
     const { item } = selectedManagedAsset(seal, assetId);
     return { assetId, name, byteCount: item.byteCount, sha256: item.sha256 };
   });
+  const locations = new Map<string, string[]>();
+  if (seal.missingStructures.size) {
+    for (const { location, sha256 } of missingGraphicOverrides(seal.project)) {
+      const list = locations.get(sha256) ?? [];
+      list.push(location);
+      locations.set(sha256, list);
+    }
+    for (const animation of seal.project.animations) {
+      if ('missingStructureFile' in animation && animation.missingStructureFile)
+        locations.set(animation.missingStructureFile.sha256, missingGraphicUses(seal.project, animation.id));
+    }
+  }
   const structures = seal.structures.slice(offset, offset + 64).map(({ sha256, length }) => ({ sha256, byteCount: length,
-    ...(seal.missingStructures.has(sha256) && { missing: true }) }));
+    ...(seal.missingStructures.has(sha256) && { missing: true, location: locations.get(sha256)?.join('、') }) }));
   return { assets, assetTotal: seal.project.assets.length,
     ...(seal.structures.length > 0 && { structures, structureTotal: seal.structures.length }),
     nextAssetOffset: offset + 64 < Math.max(seal.project.assets.length, seal.structures.length) ? offset + 64 : null };
@@ -580,15 +597,28 @@ export async function portableDelivery(packagePath: string, seal: PortableConten
 export async function restorePortableManagedAsset(root: string, current: Project, base: PortableContent,
   assetId: string, assetFile: string, guard: () => Promise<void>, assertIdle: () => void) {
   if (!base.splitManifest || !path.isAbsolute(assetFile)) throw denied();
-  const { asset, item } = selectedManagedAsset(base, assetId);
-  const local = current.assets.find(row => row.id === assetId);
-  if (!local || local.relativePath !== asset.relativePath || (local.sha256 && local.sha256 !== item.sha256) ||
-      current.assets.some(row => key(row.relativePath.replace(/\\/gu, '/')) === key(item.relativePath) &&
-        (!base.project.assets.some(original => original.id === row.id && original.relativePath === row.relativePath) ||
-          (row.sha256 && row.sha256 !== item.sha256)))) throw denied();
+  const sidecar = base.structures.find(dep => dep.sha256 === assetId);
+  let item: ManagedAsset;
+  if (sidecar) {
+    if (!base.missingStructures.has(assetId)) throw denied();
+    const { separateProject } = await import('./project-structure-files');
+    const currentSplit = separateProject(current);
+    if (currentSplit.files.has(assetId) || !currentSplit.manifest.structureFiles.dependencies.some(dep =>
+      dep.sha256 === assetId && dep.length === sidecar.length)) throw denied();
+    item = { relativePath: 'structures/' + assetId + '.json', sha256: assetId, byteCount: sidecar.length };
+  } else {
+    const selected = selectedManagedAsset(base, assetId);
+    const { asset } = selected;
+    item = selected.item;
+    const local = current.assets.find(row => row.id === assetId);
+    if (!local || local.relativePath !== asset.relativePath || (local.sha256 && local.sha256 !== item.sha256) ||
+        current.assets.some(row => key(row.relativePath.replace(/\\/gu, '/')) === key(item.relativePath) &&
+          (!base.project.assets.some(original => original.id === row.id && original.relativePath === row.relativePath) ||
+            (row.sha256 && row.sha256 !== item.sha256)))) throw denied();
+  }
   await guard();
   const canonical = await canonicalDirectory(root);
-  const parts = portableParts(item.relativePath);
+  const parts = sidecar ? ['structures', assetId + '.json'] : portableParts(item.relativePath);
   const parent = await prepareAssetParent(canonical, parts);
   const directoryIdentity = (stat: BigIntStats) => stat.isDirectory() && !stat.isSymbolicLink() && stat.ino !== 0n
     ? [stat.dev, stat.ino, stat.birthtimeNs].join(':') : undefined;
@@ -621,6 +651,16 @@ export async function restorePortableManagedAsset(root: string, current: Project
       if (read.sha256 !== item.sha256 || read.byteCount !== item.byteCount) throw denied();
       await handle.sync();
     } finally { await handle.close(); }
+    // The sender supplied the digest too. Check the actual drawing against
+    // both manifests before publishing a previously unseen structure.
+    if (sidecar) {
+      const { separateProject, hydrateProjectFile } = await import('./project-structure-files');
+      const bytes = await readPortableFile(canonical, ['structures', path.basename(temporary)], item.byteCount);
+      for (const draft of [base.project, current]) {
+        const candidate = await hydrateProjectFile(canonical, separateProject(draft).manifest, new Set<string>(), { sha256: assetId, bytes });
+        assertPortable(ProjectSchema.parse(candidate), true);
+      }
+    }
     await guard();
     await assertParent();
     if (!owns(await lstat(temporary, { bigint: true }))) throw denied();

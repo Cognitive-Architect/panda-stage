@@ -372,7 +372,8 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         name => '<Include href="' + name + '.xml"/>').join('') + '</symbols></DOMDocument>');
       await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
       const lateCandidate = await new SharedExpressionLibraryCache().loadCoreExpressions({ faceLibraryPath: file, rasterizer, names: ['Smile'] });
-      expect(lateCandidate.mouthPoses['大张口']?.sha256).toBe(multi.mouthPoses['大张口']!.sha256);
+      for (const pose of ['闭口', '张口', '大张口'] as const)
+        expect(lateCandidate.mouthPoses[pose]?.sha256).toBe(multi.mouthPoses[pose]!.sha256);
       expect(Object.keys(lateCandidate.images)).toEqual(['Smile']);
       for (const name of twins) zip.remove('LIBRARY/' + name + '.xml');
     }
@@ -706,11 +707,12 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     expect(bindings.size).toBe(3);
     expect(expressionAssets.size).toBe(1);
     const reads = vi.spyOn(sourceReader, 'readFlaSourceBytes');
-    const still = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer, flaImportService,
+    const stillPath = path.relative(process.cwd(), sourcePath);
+    const still = await assembleT01Actor({ sourcePath: stillPath, faceLibraryPath, rasterizer, flaImportService,
       partPreviewService, name: '静图演员', optionalBasisOnly: true,
       poses: { a: 'turn', b: 'two', c: 'three', d: 'four', missing: 'absent', front: 'pose' },
       projectRoot: path.join(dir, 'still.pandastage') });
-    const sourceReads = reads.mock.calls.filter(([file]) => file === sourcePath).length;
+    const sourceReads = reads.mock.calls.filter(([file]) => file === stillPath).length;
     reads.mockRestore();
     expect(sourceReads).toBe(1);
     expect(still.receipt.referencePose).toBe('front');

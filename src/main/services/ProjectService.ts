@@ -844,7 +844,7 @@ export class ProjectService {
     return this.coordinator.runExclusive(root, async () => {
       const { project } = await this.openReadOnly(root);
       if ('projectId' in input && project.id !== input.projectId) throw Error('Received project identity changed.');
-      const { receipt, base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
+      const { receipt, base } = await readPortableReceiveReceipt(root, project.id, request.sha256, true);
       if ('command' in input && receipt.receiveRequestSha256 !== receiveRequestDigest(input.command, input.receiveId, root, project.id))
         throw Error('Original receive request does not match this receipt.');
       const comparison = request.latePackage
@@ -877,12 +877,12 @@ export class ProjectService {
       const { project, upgradeSourceVersion } = await this.openReadOnly(root);
       if (upgradeSourceVersion) throw Error('请先保存为新版，再补回素材。');
       if (project.id !== request.projectId) throw Error('Received project identity changed.');
-      const { base } = await readPortableReceiveReceipt(root, project.id, request.sha256);
+      const { base } = await readPortableReceiveReceipt(root, project.id, request.sha256, true);
       const guard = async () => {
         assertIdle();
         const saved = await this.openReadOnly(root);
         if (saved.upgradeSourceVersion || stableReceiptJson(saved.project) !== stableReceiptJson(project)) throw Error('Receiving Project changed.');
-        await readPortableReceiveReceipt(root, project.id, request.sha256);
+        await readPortableReceiveReceipt(root, project.id, request.sha256, true);
       };
       return restorePortableManagedAsset(root, project, base, request.assetId, request.assetFile, guard, assertIdle);
     });
