@@ -365,12 +365,11 @@ export async function analyzeWavDialogueEnergy(
     ? Math.min(availableSourceMs, Math.max(0, options.sourceDurationMs))
     : availableSourceMs;
   if (
-    options.sourceDurationMs === undefined &&
     options.durationMs !== undefined &&
     Number.isFinite(options.durationMs) &&
     options.durationMs > 0
   ) {
-    effectiveSourceMs = Math.min(availableSourceMs, options.durationMs * rate);
+    effectiveSourceMs = Math.min(effectiveSourceMs, options.durationMs * rate);
   }
   const analyzedDurationMs = effectiveSourceMs / rate;
   if (frameCount <= 0 || analyzedDurationMs <= 0) {

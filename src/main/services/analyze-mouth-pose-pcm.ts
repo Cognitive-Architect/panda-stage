@@ -27,10 +27,10 @@ export interface DialogueAnalysisCacheKeyParams extends DialogueEnergySliceOptio
 /** Shared analysis is reusable only for identical content version, trim, and playback parameters. */
 export function dialogueAnalysisCacheKey(params: DialogueAnalysisCacheKeyParams): string {
   const offset = params.sourceOffsetMs ?? 0;
-  const duration = params.sourceDurationMs ?? (params.durationMs !== undefined ? `cap:${params.durationMs}` : 'full');
+  const duration = params.sourceDurationMs ?? 'full';
   const rate = params.playbackRate ?? 1;
   const pitch = params.preservePitch ? 1 : 0;
-  return `${params.sha256}@o=${offset}@d=${duration}@r=${rate}@p=${pitch}`;
+  return `${params.sha256}@o=${offset}@d=${duration}@cap=${params.durationMs ?? 'full'}@r=${rate}@p=${pitch}`;
 }
 
 /** Same time grid and rest threshold as mouth analysis. Measure per-channel
@@ -52,9 +52,7 @@ export function dialogueEnergy(
   const sourceOffsetMs = Math.max(0, options?.sourceOffsetMs ?? 0);
   const totalSourceMs = (totalFrames / clip.sampleRate) * 1000;
   const availableSourceMs = Math.max(0, totalSourceMs - sourceOffsetMs);
-  const effectiveSourceMs = options?.sourceDurationMs !== undefined
-    ? Math.min(availableSourceMs, Math.max(0, options.sourceDurationMs))
-    : Math.min(availableSourceMs, durationMs * rate);
+  const effectiveSourceMs = Math.min(availableSourceMs, options?.sourceDurationMs ?? availableSourceMs, durationMs * rate);
   if (effectiveSourceMs <= 0) return [];
 
   const sliceStartFrame = Math.min(totalFrames, Math.max(0, Math.round((sourceOffsetMs * clip.sampleRate) / 1000)));
