@@ -106,13 +106,44 @@ export class RecoveryFileSystemService {
 
   private readonly trialPaths = new Map<string, string>();
 
+  private readonly pinnedOwners = new Map<string, { trial?: string; count: number }>();
+
+  private trialAddress(key: string, version?: string) {
+    if (!version || !this.trialDirectory) return undefined;
+    return path.join(this.trialDirectory, recoveryCheckpointDigest(JSON.stringify([key, version])));
+  }
+
+  /** Keep the editor's physical recovery address stable across speculative opens
+   * and a failed switch. The saved-version object retains this closure on rollback. */
+  editorOwner(root: string) {
+    const key = pathKey(root);
+    const trial = this.trialPaths.get(key);
+    return () => {
+      const owner = this.pinnedOwners.get(key) ?? { trial, count: 0 };
+      if (owner.trial !== trial) throw Error('恢复归属已变化，请另存副本。');
+      if (trial) this.trialPaths.set(key, trial);
+      else this.trialPaths.delete(key);
+      owner.count++;
+      this.pinnedOwners.set(key, owner);
+      return () => { if (!--owner.count) this.pinnedOwners.delete(key); };
+    };
+  }
+
+  matchesTrial(projectRoot: string, version?: string) {
+    if (!this.trialDirectory) return true;
+    const key = pathKey(realpathSync.native(projectRoot));
+    return this.trialPaths.get(key) === this.trialAddress(key, version);
+  }
+
   trackTrial(projectRoot: string, version?: string): void {
     // Autosave pins the physical root, whereas the editor may have opened a
     // junction or other alias. Both must resolve to the same private history.
     const key = pathKey(realpathSync.native(projectRoot));
+    if (this.pinnedOwners.has(key) && !this.matchesTrial(projectRoot, version))
+      throw Error('正式稿与当前试改起点不一致，请保留原会话并另存。');
     if (!version) { this.trialPaths.delete(key); return; }
     if (!this.trialDirectory) throw new Error('应用恢复区不可用。');
-    this.trialPaths.set(key, path.join(this.trialDirectory, recoveryCheckpointDigest(JSON.stringify([key, version]))));
+    this.trialPaths.set(key, this.trialAddress(key, version)!);
   }
 
   private trialPath(projectRoot: string): string | undefined {

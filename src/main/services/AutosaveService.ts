@@ -53,6 +53,7 @@ export interface AutosaveClock {
 interface SavedVersion {
   // Accepted writes survive ordinary newer edits, not an ownership discontinuity.
   writeEpoch?: number;
+  pinRecovery?: () => () => void;
   project: Project;
   revision: number;
   directory?: { root: string; check: () => void };
@@ -87,6 +88,7 @@ interface AutosaveSession {
   project: Project;
   saved: SavedVersion;
   openToken?: string;
+  releaseRecovery?: () => void;
   releaseLease?: () => void;
   releaseDirtyLease?: () => void;
   openInstanceId: number | null;
@@ -188,7 +190,9 @@ export class AutosaveService {
     const rollback = stopped && stopped.projectRoot === projectRoot && stopped.openInstanceId === request.openInstanceId &&
       stopped.saved.project.id === request.project.id && stopped.saved.revision <= request.revision;
     const saved = rollback ? stopped.saved : savedVersion(projectRoot, request);
+    if (saved.directory) saved.pinRecovery ??= this.recoveryService.editorOwner?.(saved.directory.root);
     const session: AutosaveSession = {
+      releaseRecovery: saved.pinRecovery?.(),
       projectRoot,
       project: request.project,
       saved,
@@ -569,6 +573,7 @@ export class AutosaveService {
     if (allowRollback && openInstanceId !== null) this.stoppedEditor = { projectRoot, openInstanceId, saved };
     session.releaseDirtyLease?.();
     session.releaseLease?.();
+    session.releaseRecovery?.();
     this.sessions.delete(projectRoot);
     this.onSnapshotChange?.(projectRoot, session.project.id, null, session.revision);
   }

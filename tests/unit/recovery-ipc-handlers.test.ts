@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
@@ -37,6 +37,7 @@ import {
   ProjectServiceError,
   ProjectService,
 } from '../../src/main/services/ProjectService';
+import { RecoveryFileSystemService } from '../../src/main/services/RecoveryFileSystemService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
@@ -61,6 +62,7 @@ function dependencies(): {
 } {
   return {
     projectService: {
+      openReadOnly: vi.fn().mockResolvedValue({ project }),
       open: vi.fn().mockResolvedValue({
         projectRoot,
         projectFilePath: `${projectRoot}\\project.json`,
@@ -280,7 +282,7 @@ describe('recovery IPC handlers', () => {
   it('separates formal project.json failures from recovery file errors (#1610)', async () => {
     const services = dependencies();
     const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
-    services.projectService.open = vi.fn().mockRejectedValue(
+    services.projectService.openReadOnly = vi.fn().mockRejectedValue(
       new ProjectServiceError(
         'INVALID_JSON',
         projectRoot,
@@ -371,7 +373,7 @@ describe('recovery IPC handlers', () => {
 
   it('discards only the explicitly authorized historical recovery file and marks it settled (#1610 R03)', async () => {
     const services = dependencies();
-    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    const recoveryFilePath = path.join(projectRoot, 'recovery', project.id + '.4102444800000.recovery.json');
     services.autosaveService.getProjectSnapshot = vi.fn().mockReturnValue({
       projectRoot,
       project,
@@ -478,6 +480,45 @@ it('opens, registers and detects recovery from one formal read and rejects a rep
     await writeFile(before.projectFilePath, JSON.stringify({ ...before.project, name: 'External edit' }));
     expect(await track(event(), { projectRoot: root, openInstanceId: 2, projectId: before.project.id, openToken: before.openToken })).toMatchObject({ ok: false });
     expect(autosaveService.getProjectSnapshotIdentity(root)).toBeNull();
+  } finally {
+    remove();
+    await autosaveService.stop(root);
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+it.each([false, true])('keeps trial A private after read-only redetection of replacement B (modern=%s)', async modern => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'recover-owner-'));
+  const root = path.join(parent, 'Trial.pandastage');
+  const files = new RecoveryFileSystemService({}, path.join(parent, 'private'));
+  const projectService = new ProjectService({ structureFiles: true, onTrialOpen: (source, version) => files.trackTrial(source, version) });
+  const recoveryService = new RecoveryService({ fileSystem: files, nowMs: () => Date.now() + 5000 });
+  const autosaveService = new AutosaveService({ recoveryService });
+  const remove = registerRecoveryIpcHandlers({ getMainWindow: () => mainWindow(), projectService, recoveryService, autosaveService });
+  try {
+    const initial = await new ProjectService().create(root, { name: 'A' });
+    const trial = await projectService.open(root);
+    const owner = files.recoveryDirectory(root);
+    const request = { projectRoot: root, project: trial.project, dirty: false, revision: 0, openInstanceId: 5 };
+    autosaveService.track(request);
+    const changed = { ...trial.project, name: 'B' };
+    await writeFile(initial.projectFilePath, JSON.stringify(modern
+      ? { ...changed, structureFiles: { version: 1, dependencies: [] } } : changed));
+    const detect = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_DETECT)!;
+    expect(await detect(event(), { projectRoot: root })).toMatchObject({ ok: false, error: { code: 'RECOVERY_CONTEXT_CHANGED' } });
+    await expect(projectService.open(root)).rejects.toThrow('试改');
+    await autosaveService.stop(root);
+    const replacement = await projectService.open(root);
+    expect(files.recoveryDirectory(root)).not.toBe(owner);
+    autosaveService.track(request); // failed switch rolls back the exact stopped instance
+    autosaveService.update({ ...request, project: { ...trial.project, name: 'A draft' }, dirty: true, revision: 1 });
+    await autosaveService.tick(root);
+    expect(files.recoveryDirectory(root)).toBe(owner);
+    expect((await recoveryService.detectLatest(root, trial.project))?.project.name).toBe('A draft');
+    expect(await readdir(path.join(root, 'recovery'))).toEqual([]);
+    await autosaveService.stop(root);
+    await projectService.open(root);
+    expect(await recoveryService.detectLatest(root, replacement.project)).toBeNull();
   } finally {
     remove();
     await autosaveService.stop(root);

@@ -58,6 +58,11 @@ export function registerRecoveryIpcHandlers(
   dependencies: RecoveryIpcHandlerDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  const readFormal = async (root: string) => {
+    const document = await dependencies.projectService.openReadOnly(root);
+    dependencies.recoveryService.assertTrialOwner?.(root, document.upgradeSourceVersion);
+    return document;
+  };
   const runExclusive = <T>(
     projectRoot: string,
     operation: () => Promise<T>,
@@ -241,7 +246,7 @@ export function registerRecoveryIpcHandlers(
       );
       const request = recoveryInvoke.detect.request.parse(rawRequest);
       try {
-        const document = await dependencies.projectService.open(
+        const document = await readFormal(
           request.projectRoot,
         );
         const candidate = await runExclusive(request.projectRoot, async () => {
@@ -307,7 +312,7 @@ export function registerRecoveryIpcHandlers(
       try {
         const parsed = recoveryInvoke.restore.request.parse(rawRequest);
         projectRoot = parsed.projectRoot;
-        const document = await dependencies.projectService.open(
+        const document = await readFormal(
           parsed.projectRoot,
         );
         const candidate = await runExclusive(parsed.projectRoot, () =>
@@ -356,7 +361,7 @@ export function registerRecoveryIpcHandlers(
           dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
         const expectedProjectId = trackedSnapshot
           ? trackedSnapshot.project.id
-          : (await dependencies.projectService.open(parsed.projectRoot))
+          : (await readFormal(parsed.projectRoot))
               .project.id;
         await dependencies.recoveryService.ignore(
           parsed.projectRoot,
@@ -396,7 +401,7 @@ export function registerRecoveryIpcHandlers(
           dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
         const expectedProjectId = trackedSnapshot
           ? trackedSnapshot.project.id
-          : (await dependencies.projectService.open(parsed.projectRoot))
+          : (await readFormal(parsed.projectRoot))
               .project.id;
         const receipt = await runExclusive(parsed.projectRoot, async () => {
           if (dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(parsed.projectRoot)?.has(path.basename(parsed.recoveryFilePath))) {

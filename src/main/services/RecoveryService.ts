@@ -152,6 +152,13 @@ export class RecoveryService {
     return this.fileSystem.recoveryDirectory(projectRoot);
   }
 
+  editorOwner(root: string) { return this.fileSystem.editorOwner(root); }
+
+  assertTrialOwner(root: string, version?: string) {
+    if (!this.fileSystem.matchesTrial(root, version))
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', root, '正式稿已变更，请保留当前试改并另存。');
+  }
+
   async writeRecovery(
     rawProjectRoot: string,
     rawProject: Project,
