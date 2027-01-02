@@ -230,6 +230,29 @@ describe('#2747 batched MP3 decode with binary-split corrupt line isolation', ()
     }
   });
 
+  it('keeps successful siblings when one output is absent and retries just that file', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-missing-output-'));
+    try {
+      const paths = [0, 1, 2].map(i => path.join(dir, i + '.mp3'));
+      await Promise.all(paths.map(file => writeFile(file, 'fixture')));
+      const batches: number[] = [];
+      const runner: ProcessRunner = { run: async (_, args) => {
+        const outputs = args.filter(arg => arg.endsWith('.f32'));
+        batches.push(outputs.length);
+        for (const [i, output] of outputs.entries()) {
+          if (outputs.length > 1 && i !== 1) await writeFile(output, Buffer.alloc(38400));
+        }
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      }};
+      const result = await new FFmpegAdapter({ runner }).prepareDialogueAudioBatch(
+        paths.map((sourcePath, i) => ({ id: String(i), sourcePath, sha256: String(i).repeat(64),
+          expectedDurationMs: 100, assertCurrent: () => {} })));
+      expect([...result.results.keys()]).toEqual(['0', '2']);
+      expect([...result.failed.keys()]).toEqual(['1']);
+      expect(batches).toEqual([3, 1]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   it('stops splitting immediately on missing ffmpeg tool or mid-batch AbortSignal and cleans temp directories', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-w03b-stop-'));
     const tempBase = await mkdtemp(path.join(tmpdir(), 'panda-w03b-tmp-'));
@@ -284,7 +307,7 @@ describe('#2747 batched MP3 decode with binary-split corrupt line isolation', ()
       const cancelRunner: ProcessRunner = {
         run: vi.fn(async () => {
           controller.abort(new DOMException('cancelled by user', 'AbortError'));
-          return { code: 1, signal: 'SIGTERM', stdout: '', stderr: 'aborted' };
+          return { code: 1, signal: 'SIGTERM' as const, stdout: '', stderr: 'aborted' };
         }),
       };
       const cancelAdapter = new FFmpegAdapter({ ffmpegPath: 'ffmpeg', runner: cancelRunner });

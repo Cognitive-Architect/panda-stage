@@ -667,7 +667,7 @@ export class FFmpegAdapter {
           if (levels.length > 0) {
             const entry = { sampleRate: cachedClip.sampleRate, durationMs: targetDurationMs, levels };
             await this.incrementalAudioCache.storeDialogueAnalysis(work.cacheKey, entry);
-            recordSuccess(work, { ...entry, source: 'cache', clip: cachedClip });
+            recordSuccess(work, { ...entry, source: 'cache' });
             continue;
           }
         }
@@ -835,21 +835,26 @@ export class FFmpegAdapter {
         }
 
         // Verify each output strictly in order: existence, non-empty alignment, and non-truncation.
-        const decodedEntries: Array<{ work: UniqueWorkItem; clip: DecodedStereoClip } | { work: UniqueWorkItem; reason: BatchDialogueAudioFailureReason; message: string }> = [];
+        const retryItems: UniqueWorkItem[] = [];
+        const rejectOutput = ({ work, reason, message }: { work: UniqueWorkItem; reason: BatchDialogueAudioFailureReason; message: string }) => {
+          if (chunk.length > 1) retryItems.push(work);
+          else recordFailure(work, reason, message);
+        };
         for (let i = 0; i < chunk.length; i++) {
           signal?.throwIfAborted();
           const work = chunk[i]!;
           const outFile = outFiles[i]!;
+          let clip: DecodedStereoClip;
           try {
             const info = await lstat(outFile);
             if (!info.isFile() || info.size < 8 || info.size > 128 * 1024 ** 2 || info.size % 8 !== 0) {
-              decodedEntries.push({ work, reason: 'decode-failed', message: 'Decoded audio output is missing or invalid.' });
+              rejectOutput({ work, reason: 'decode-failed', message: 'Decoded audio output is missing or invalid.' });
               continue;
             }
             tempBytesWritten += info.size;
             const raw = await readFile(outFile, { signal });
             if (raw.byteLength !== info.size || raw.byteLength < 8 || raw.byteLength % 8 !== 0) {
-              decodedEntries.push({ work, reason: 'decode-failed', message: 'Decoded audio output is misaligned.' });
+              rejectOutput({ work, reason: 'decode-failed', message: 'Decoded audio output is misaligned.' });
               continue;
             }
             const stereo = raw.byteOffset % 4 === 0
@@ -858,59 +863,47 @@ export class FFmpegAdapter {
             const frameCount = stereo.length / 2;
             const decodedDurationMs = (frameCount / 48_000) * 1000;
             if (await isDecodedClipTruncated(decodedDurationMs, work, signal)) {
-              decodedEntries.push({
+              rejectOutput({
                 work,
                 reason: 'truncated-output',
                 message: `Decoded audio output truncated (${Math.round(decodedDurationMs)}ms vs expected ${work.expectedDurationMs}ms).`,
               });
               continue;
             }
-            decodedEntries.push({ work, clip: { sampleRate: 48_000, frameCount, stereo } });
+            clip = { sampleRate: 48_000, frameCount, stereo };
           } catch (error) {
             if (signal?.aborted) throw error;
             const fatal = classifyBatchDecodeFatalError(error);
-            if (fatal) {
+            if (fatal === 'disk-error') {
               abortedReason = fatal;
               for (let j = i; j < chunk.length; j++) {
                 recordFailure(chunk[j]!, fatal, 'Disk read error during batch decode.');
               }
               return;
             }
-            decodedEntries.push({ work, reason: 'decode-failed', message: 'Failed to read decoded audio output.' });
+            rejectOutput({ work, reason: 'decode-failed', message: 'Failed to read decoded audio output.' });
+            continue;
           }
+          assertAllCurrent(work);
+          const clipDurationMs = (clip.frameCount / clip.sampleRate) * 1000;
+          const targetDurationMs = work.options.durationMs !== undefined && work.options.durationMs > 0
+            ? Math.min(clipDurationMs, work.options.durationMs)
+            : clipDurationMs;
+          const levels = dialogueEnergy(clip, targetDurationMs);
+          if (levels.length === 0) {
+            recordFailure(work, 'decode-failed', 'Decoded audio energy could not be computed.');
+            continue;
+          }
+          const entry = { sampleRate: clip.sampleRate, durationMs: targetDurationMs, levels };
+          await this.incrementalAudioCache.storeDialogueAnalysis(
+            work.cacheKey,
+            entry,
+            work.isNormalFull ? { sha256: work.sha256, clip: clip } : undefined,
+          );
+          recordSuccess(work, { ...entry, source: 'decoded-48k' });
         }
-
-        // Release temp files immediately before analyzing and storing
         await rm(dir, { recursive: true, force: true }).catch(() => undefined);
         dir = undefined;
-
-        const retryItems: UniqueWorkItem[] = [];
-        for (const item of decodedEntries) {
-          signal?.throwIfAborted();
-          if ('reason' in item) {
-            if (chunk.length > 1) retryItems.push(item.work);
-            else recordFailure(item.work, item.reason, item.message);
-            continue;
-          }
-          assertAllCurrent(item.work);
-          const clipDurationMs = (item.clip.frameCount / item.clip.sampleRate) * 1000;
-          const targetDurationMs = item.work.options.durationMs !== undefined && item.work.options.durationMs > 0
-            ? Math.min(clipDurationMs, item.work.options.durationMs)
-            : clipDurationMs;
-          const levels = dialogueEnergy(item.clip, targetDurationMs);
-          if (levels.length === 0) {
-            recordFailure(item.work, 'decode-failed', 'Decoded audio energy could not be computed.');
-            continue;
-          }
-          const entry = { sampleRate: item.clip.sampleRate, durationMs: targetDurationMs, levels };
-          await this.incrementalAudioCache.storeDialogueAnalysis(
-            item.work.cacheKey,
-            entry,
-            item.work.isNormalFull ? { sha256: item.work.sha256, clip: item.clip } : undefined,
-          );
-          recordSuccess(item.work, { ...entry, source: 'decoded-48k', clip: item.clip });
-        }
-
         // Re-verify any individually truncated/missing items from a multi-file batch in isolation
         for (const retry of retryItems) {
           if (abortedReason || signal?.aborted) break;
@@ -962,6 +955,9 @@ export class FFmpegAdapter {
     }
 
     signal?.throwIfAborted();
+    if (abortedReason) for (const { id } of items) {
+      if (!results.has(id) && !failed.has(id)) failed.set(id, { id, reason: abortedReason, message: 'Batch halted.' });
+    }
     return {
       results,
       failed,

@@ -58,7 +58,7 @@ const MAX_EPISODE_REUSE_JSON_BYTES = 64 * 1024 * 1024;
 const failedMediaSchema = z.object({ key: z.string(), sourceName: z.string(), code: z.string() });
 const recordingIssueSchema = z.object({ ordinal: z.int().positive(), shotId: z.uuid(), dialogueId: z.uuid(),
   audioAssetId: z.uuid(), reason: z.enum(['missing', 'changed-or-unavailable']) });
-const compileGapsSchema = z.object({ missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
+const compileGapsSchema = z.object({ pendingMouthAnalysis: z.array(z.int().positive()).optional(), missingRecordings: z.array(z.int().positive()), shotKeys: z.array(z.string()),
   unverifiedAuthorizationRefs: z.array(z.int().positive()).optional(), pendingDeliveryChecks: z.array(z.int().positive()).optional(),
   failedMedia: z.array(failedMediaSchema).optional(), recordingIssues: z.array(recordingIssueSchema).optional(),
   requirements: z.array(EpisodeRequirementGapSchema).optional(), shotIssues: z.array(EpisodeShotGapSchema).optional(),
@@ -940,6 +940,7 @@ export class EpisodeProductionService {
         ingestMs += Math.round(performance.now() - started);
       }
       const levels: Record<number, ReturnType<typeof dialogueEnergy>> = {};
+      const pendingMouthAnalysis: number[] = [];
       let batchFfmpegSpawns = 0;
       let batchTempBytesWritten = 0;
       const pendingBatch: Array<{
@@ -1004,6 +1005,7 @@ export class EpisodeProductionService {
           for (const item of pendingBatch) {
             verifiedVersions.get(item.file)!.assertCurrentSync();
             const entry = batchResult.results.get(String(item.ordinal));
+            if (!entry?.levels.length) pendingMouthAnalysis.push(item.ordinal);
             const samples = entry?.levels ?? [];
             if (!analyzed.has(item.analysisKey)) {
               analyzed.set(item.analysisKey, Promise.resolve(samples));
@@ -1013,7 +1015,8 @@ export class EpisodeProductionService {
         } catch (error) {
           if (isControlError(error)) throw error;
           if (cancelled()) throw new EpisodeCancelled();
-          // Isolate batch decode failure cleanly without re-synthesizing.
+          // Keep the recordings playable and identify the lines that still need analysis.
+          pendingMouthAnalysis.push(...pendingBatch.map(item => item.ordinal));
           for (const item of pendingBatch) {
             if (!analyzed.has(item.analysisKey)) {
               analyzed.set(item.analysisKey, Promise.resolve([]));
@@ -1043,7 +1046,7 @@ export class EpisodeProductionService {
         const clip = creation.project.shots.find(shot => shot.id === row?.shotId)?.audioClips.find(clip => clip.id === row?.audioClipId);
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
-      const complete = plan.receipt.complete && !missingAudio && !failedMedia.length;
+      const complete = plan.receipt.complete && !pendingMouthAnalysis.length && !missingAudio && !failedMedia.length;
       const sourceCandidates = (ids?: readonly string[]) => {
         if (!ids || !cast) return {};
         const sourceActionIds = ids.flatMap(id => cast.sourceActionIds.get(id) ?? []);
@@ -1054,7 +1057,7 @@ export class EpisodeProductionService {
           ? [{ shotKey: row.key, key: item.key, message: item.message, ...sourceCandidates(item.candidates) }] : []));
       const shotIssues = plan.receipt.shots.flatMap(row => (row.missingOrConflicts ?? [])
         .filter(issue => issue.severity === 'error').map(issue => ({ shotKey: row.key, message: issue.message })));
-      if (!complete) progress.gaps = { missingRecordings, ...(requirements.length && { requirements }),
+      if (!complete) progress.gaps = { missingRecordings, ...(pendingMouthAnalysis.length && { pendingMouthAnalysis }), ...(requirements.length && { requirements }),
         ...(shotIssues.length && { shotIssues }), ...(failedMedia.length && { failedMedia }),
         ...(plan.receipt.authorization.length && { unverifiedAuthorizationRefs: plan.receipt.authorization.map((_, index) => index + 1) }),
         ...(plan.receipt.deliveryChecks.length && { pendingDeliveryChecks: plan.receipt.deliveryChecks.map((_, index) => index + 1) }),
