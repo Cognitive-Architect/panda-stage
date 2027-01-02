@@ -233,6 +233,22 @@ describe('ProjectSessionController transactional switching', () => {
     harness = createHarness();
   });
 
+  it('defers a dirty trial switch to one upgrade dialog and preserves the trial on cancel', async () => {
+    harness.open.mockResolvedValueOnce({ ok: true, value: { projectRoot: PROJECT_A_ROOT, project: PROJECT_A,
+      upgradeSourceVersion: 'a'.repeat(64), upgradeDestination: 'D:/existing.pandastage' } });
+    await openDirtyProjectA(harness);
+    const trial = harness.store.getSnapshot();
+    const pending = await harness.controller.switchProject(PROJECT_B_ROOT).catch(error => error);
+    expect(pending).toMatchObject({ name: 'ProjectSessionSwitchError', root: PROJECT_B_ROOT, projectId: PROJECT_B.id });
+    expect(harness.confirmSwitch).not.toHaveBeenCalled();
+    expect(harness.controller.getSnapshot().upgradeDestination).toBe('D:/existing.pandastage');
+    expect(harness.autosave.trackedProjectCount()).toBe(1);
+    expect(harness.store.getSnapshot()).toBe(trial);
+    pending.check();
+    harness.store.updateProject({ ...PROJECT_A, name: '更新' });
+    expect(() => pending.check()).toThrow();
+  });
+
   it('keeps the old dirty project and autosave when opening the new path fails', async () => {
     await openDirtyProjectA(harness);
     const oldSnapshot = harness.store.getSnapshot();

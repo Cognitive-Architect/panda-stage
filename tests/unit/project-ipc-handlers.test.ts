@@ -115,6 +115,24 @@ describe('project IPC handlers', () => {
     await expect(cancel(event(), { operationId: id })).resolves.toEqual({ accepted: false });
   });
 
+  it('reports the published path even if updating the upgrade continuation fails', async () => {
+    const service = projectService();
+    const project = migrateProject(exampleProject);
+    const projectRoot = 'D:/projects/Upgrade.pandastage';
+    vi.mocked(service.upgradeProject).mockResolvedValue({ reused: false, document: {
+      projectRoot, projectFilePath: projectRoot + '/project.json', project, migrated: false, sourceVersion: PROJECT_SCHEMA_VERSION,
+    } });
+    const onRecentProjectError = vi.fn();
+    registerProjectIpcHandlers({ getMainWindow: () => mainWindow(), projectService: service, onRecentProjectError,
+      onUpgradePublished: async () => { throw Error('launcher unavailable'); } });
+    await expect(electronMocks.handlers.get(IPC_CHANNELS.PROJECT_SAVE_COPY)!(event(), {
+      projectRoot: 'D:/projects/Episode.pandastage', project, revision: 4, openInstanceId: 7,
+      parentDirectory: 'D:/projects', projectName: 'Upgrade', upgradeSourceVersion: 'a'.repeat(64),
+      upgradeOperationId: '60000000-0000-4000-8000-000000000001',
+    })).resolves.toMatchObject({ ok: true, value: { projectRoot, upgradeRecentFailed: true } });
+    expect(onRecentProjectError).toHaveBeenCalledOnce();
+  });
+
   it('registers every project channel through its shared invoke contract', () => {
     // Main no longer keeps its own channel/schema association: the module
     // registers the descriptor's channel, so a channel added here without a

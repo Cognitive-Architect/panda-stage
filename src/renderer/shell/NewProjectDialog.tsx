@@ -11,6 +11,7 @@ export interface NewProjectDialogProps {
   busy: boolean;
   opener?: HTMLElement | null;
   mode?: 'project' | 'from-template' | 'save-template' | 'save-copy' | 'save-recovery-copy' | 'upgrade';
+  onDiscardAndSwitch?: () => void;
   onContinueUpgrade?: () => void;
   onIndependentCopy?: () => void;
   recheckingCopy?: boolean;
@@ -42,7 +43,7 @@ export function NewProjectDialog({
   busy,
   opener,
   mode = 'project',
-  onContinueUpgrade, onIndependentCopy, recheckingCopy = false,
+  onDiscardAndSwitch, onContinueUpgrade, onIndependentCopy, recheckingCopy = false,
   parentDirectoryTouched = false,
   projectNameTouched = false,
   templateSummary = null,
@@ -101,7 +102,7 @@ export function NewProjectDialog({
       : '选择或输入新项目的存放文件夹';
   const nameLabel = savingTemplate ? '模板名称' : savingCopy ? '副本名称' : '项目名称';
   const namePlaceholder = savingTemplate ? '输入模板名称' : savingCopy ? '输入副本名称，无需填写后缀' : '输入项目名称，无需填写后缀';
-  const confirmLabel = upgrade ? '保存并继续新版' : recheckingCopy ? '核对原副本' : savingTemplate ? '保存模板' : savingCopy ? '保存副本' : '创建项目';
+  const confirmLabel = onDiscardAndSwitch ? '保存新版并切换' : upgrade ? '保存并继续新版' : recheckingCopy ? '核对原副本' : savingTemplate ? '保存模板' : savingCopy ? '保存副本' : '创建项目';
   const showParentDirectoryValidation =
     parentDirectoryTouched && !validation.parentDirectory.valid;
   const showProjectNameValidation =
@@ -120,6 +121,7 @@ export function NewProjectDialog({
       <div className="new-project-dialog-body">
         <h3 id="new-project-heading">{heading}</h3>
         {upgrade && <p>将当前编辑保存到新版，旧软件仍可打开原稿。取消可继续试改。</p>}
+        {upgrade && onDiscardAndSwitch && <Button disabled={busy} type="button" onClick={onDiscardAndSwitch}>放弃试改并切换</Button>}
         {upgrade && onContinueUpgrade && <Button disabled={busy} type="button" onClick={onContinueUpgrade}>继续已有新版</Button>}
         {upgrade && onIndependentCopy && <Button disabled={busy} type="button" onClick={onIndependentCopy}>另存独立副本</Button>}
         {savingCopy && <p>{historical ? '只复制旧稿和核对无误的原素材。当前工程与旧稿保持不变，素材授权范围不变。' : '可编辑工程副本：复制当前修订和必要素材，不是审片视频，不改变源工程或授予额外素材许可。'}</p>}

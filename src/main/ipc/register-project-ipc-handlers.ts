@@ -241,7 +241,13 @@ export function registerProjectIpcHandlers(
           } finally {
             if (operationId) upgrades.delete(operationId);
           }
-          await dependencies.onUpgradePublished?.(document, request.projectRoot, request.upgradeSourceVersion);
+          try {
+            await dependencies.onUpgradePublished?.(document, request.projectRoot, request.upgradeSourceVersion);
+          } catch (error) {
+            // The native commit is final even if the launcher cannot be updated.
+            document = { ...document, upgradeRecentFailed: true };
+            dependencies.onRecentProjectError?.(error);
+          }
           return projectInvoke.saveCopy.response.parse({ ok: true, value: document });
         }
         const value = await dependencies.projectService.saveAsCopy(request, () => {

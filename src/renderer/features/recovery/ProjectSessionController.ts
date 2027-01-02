@@ -71,6 +71,14 @@ export class ProjectSessionSwitchError extends Error {
   }
 }
 
+/** Defer the switch until the existing upgrade dialog settles. No temporary
+ * tracking or discard has happened, so cancel keeps the exact trial alive. */
+export class TrialSwitchRequired extends ProjectSessionSwitchError {
+  constructor(readonly root: string, readonly projectId: string, readonly check: () => void) {
+    super('SWITCH_CANCELLED', '请先决定是否保存试改。');
+  }
+}
+
 export class ProjectSessionController {
   private snapshot: ProjectSessionSnapshot = {
     trackedProjectRoot: null,
@@ -210,6 +218,9 @@ export class ProjectSessionController {
         };
         return this.snapshot;
       }
+
+      if (!automation && currentEditor?.dirty && this.snapshot.upgradeSourceVersion)
+        throw new TrialSwitchRequired(opened.document.projectRoot, preparedProject.id, checkCurrent);
 
       // Out-of-order reads can be abandoned. Once ownership starts moving,
       // keep stop/rollback exclusive so a late cleanup never stops a new owner.

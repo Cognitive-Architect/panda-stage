@@ -270,6 +270,7 @@ export const ProjectDocumentSchema = z
     projectFilePath: FileSystemPathSchema,
     project: ProjectSchema,
     migrated: z.boolean(),
+    upgradeRecentFailed: z.literal(true).optional(),
     upgradeDestination: FileSystemPathSchema.optional(),
     upgradeSourceVersion: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     sourceVersion: z.literal(READABLE_PROJECT_SCHEMA_VERSIONS),

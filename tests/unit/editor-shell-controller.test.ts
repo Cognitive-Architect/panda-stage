@@ -110,6 +110,28 @@ describe('EditorShell ProjectSessionController ownership', () => {
     expect(recovered.getSnapshot()?.project.shots).toEqual(project.shots);
   });
 
+  it('protects the latest revision before conflict reopen and refuses edits during copy', async () => {
+    const { session, store } = createHarness();
+    const project = migrateProject(exampleProject);
+    store.open('D:/projects/a.pandastage', project);
+    store.editProject(current => ({ ...current, name: '新修改' }));
+    const captured = store.getSnapshot()!;
+    const instance = store.getProjectInstanceId()!;
+    const projectRoot = 'D:/projects/copy.pandastage';
+    const copy = vi.fn().mockResolvedValue({ ok: true, value: { projectRoot } });
+    await expect(session.protectBeforeReopen(captured, instance, copy)).resolves.toBe(projectRoot);
+    expect(copy).toHaveBeenCalledWith(expect.objectContaining({
+      project: captured.project, revision: captured.revision, parentDirectory: 'D:/projects/', openInstanceId: instance,
+    }));
+    expect(store.getSnapshot()).toBe(captured);
+    copy.mockImplementationOnce(() => {
+      store.editProject(current => ({ ...current, name: '迟到修改' }));
+      return Promise.resolve({ ok: true, value: { projectRoot } });
+    });
+    await expect(session.protectBeforeReopen(captured, instance, copy)).rejects.toThrow('未重开');
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: '迟到修改' } });
+  });
+
   it('synchronizes edits skipped while a cancelled switch unwinds', async () => {
     const { session, controller, store, update } = createHarness();
     const project = migrateProject(exampleProject);

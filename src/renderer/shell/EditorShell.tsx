@@ -68,6 +68,7 @@ import { projectDurationMs } from '../../domain/selectors/projectDuration';
 import {
   ProjectSessionController,
   ProjectSessionSwitchError,
+  TrialSwitchRequired,
   type AutomationProjectSwitchGuard,
   type ProjectSessionApi,
   type ProjectSessionSnapshot,
@@ -849,6 +850,28 @@ export class EditorShellSession {
     return this.controller.clearRecoveryCandidate(false);
   }
 
+  async protectBeforeReopen(snapshot: EditorProjectSnapshot, openInstanceId: number,
+    saveCopy: typeof window.pandaStage.project.saveCopy): Promise<string> {
+    const check = () => {
+      this.store.assertProjectOperationIdle();
+      this.store.assertSnapshotCurrent({ snapshot, projectInstanceId: openInstanceId,
+        onStale: () => Error('当前修改已变化，未重开磁盘稿。') });
+    };
+    check();
+    const ack = await this.syncAutosave(snapshot);
+    if (ack && !ack.ok) throw Error(ack.error.message);
+    check();
+    const { projectRoot, project, revision } = snapshot;
+    const separator = Math.max(projectRoot.lastIndexOf('/'), projectRoot.lastIndexOf('\\'));
+    if (separator < 0) throw Error('请手动另存工程副本。');
+    const result = await saveCopy({ projectRoot, project, revision, openInstanceId,
+      parentDirectory: projectRoot.slice(0, separator + 1),
+      projectName: '冲突保留稿-' + crypto.randomUUID() });
+    if (!result.ok) throw Error(result.error.message);
+    check();
+    return result.value.projectRoot;
+  }
+
   async saveCurrentProject(): Promise<EditorProjectSaveResult> {
     this.store.assertProjectOperationIdle();
     this.store.flushPresentation();
@@ -1253,7 +1276,7 @@ export function EditorShell(): React.JSX.Element {
     | { kind: 'save-template' }
     | { kind: 'from-template'; templateRoot: string; summary: ProjectTemplateSummary }
     | { kind: 'save-copy' }
-    | { kind: 'upgrade'; version: string; instance: number; resumeImport?: 'files' | 'fla' | 'project'; closeAfter?: boolean }
+    | { kind: 'upgrade'; version: string; instance: number; resumeImport?: 'files' | 'fla' | 'project'; closeAfter?: boolean; switchAfter?: TrialSwitchRequired }
     | { kind: 'save-recovery-copy'; target: Pick<RecoveryProtectedCopyRequest, 'projectRoot' | 'projectId' | 'recoveryFilePath' | 'savedAtMs' | 'snapshotSha256'> }
     | { kind: 'handoff' }
     | null
@@ -2400,6 +2423,19 @@ export function EditorShell(): React.JSX.Element {
     setStatus(nextSession.recoveryCandidate ? '' : cleanStatus);
   };
 
+  const requestUpgrade = (resumeImport?: 'files' | 'fla' | 'project', closeAfter = false, switchAfter?: TrialSwitchRequired) => {
+    const version = session.getSnapshot().upgradeSourceVersion;
+    const instance = editorProjectStore.getProjectInstanceId();
+    const root = editorProjectStore.getSnapshot()?.projectRoot;
+    if (!version || instance === null || !root) return;
+    switchAfter?.check();
+    const separator = Math.max(root.lastIndexOf('/'), root.lastIndexOf('\\'));
+    requestNewProject(fileMenuTrigger.current);
+    setProjectTemplateMode({ kind: 'upgrade', version, instance, resumeImport, closeAfter, switchAfter });
+    setNewProjectParentDirectory(root.slice(0, separator + 1));
+    setNewProjectName(root.slice(separator + 1).replace(/\.pandastage$/iu, '') + '-新版');
+  };
+
   const switchToProject = async (
     projectRoot: string,
     cleanStatus = '项目已打开，暂无未保存更改。',
@@ -2407,7 +2443,14 @@ export function EditorShell(): React.JSX.Element {
     automation?: AutomationProjectSwitchGuard,
   ): Promise<boolean> => {
     if (blockSessionChangeDuringExport(allowPersistedFlaRecovery)) return false;
-    const nextSession = await session.switchProject(projectRoot, automation);
+    let nextSession: ProjectSessionSnapshot;
+    try {
+      nextSession = await session.switchProject(projectRoot, automation);
+    } catch (error) {
+      if (!(error instanceof TrialSwitchRequired)) throw error;
+      requestUpgrade(undefined, false, error);
+      return false;
+    }
     await clearExportTask();
     // The preview belongs to the project that was open when it was requested.
     invalidateProductPreviewSession();
@@ -2416,6 +2459,19 @@ export function EditorShell(): React.JSX.Element {
     updateSession(nextSession, cleanStatus);
     setRequestedPage('editor');
     return true;
+  };
+
+  // Re-open via the ordinary directory route so a target that is itself a
+  // legacy original still gets its current continuation, not a stale hint.
+  const resumeTrialSwitch = async (target: TrialSwitchRequired, guard: AutomationProjectSwitchGuard) => {
+    const opened = await switchToProject(target.root, undefined, false, {
+      ...guard,
+      verifyOpened: (root, project) => {
+        if (root !== target.root || project.id !== target.projectId) throw Error('目标工程已变化，请重新选择。');
+      },
+    });
+    if (opened && session.getSnapshot().upgradeDestination) requestUpgrade();
+    return opened;
   };
 
   const switchToRecentProject = async (
@@ -2454,6 +2510,7 @@ export function EditorShell(): React.JSX.Element {
       setRequestedPage('editor');
       return { status: 'opened' };
     } catch (error) {
+      if (error instanceof TrialSwitchRequired) requestUpgrade(undefined, false, error);
       if (error instanceof ProjectSessionSwitchError && error.code === 'SWITCH_CANCELLED') {
         return { status: 'cancelled' };
       }
@@ -2587,7 +2644,9 @@ export function EditorShell(): React.JSX.Element {
         setStatus('');
         return;
       }
-      await switchToProject(response.projectRoot);
+      const opened = await switchToProject(response.projectRoot);
+      if (opened && session.getSnapshot().upgradeDestination)
+        requestUpgrade();
     } catch (error) {
       setStatus(projectOpenErrorMessage(error));
     } finally {
@@ -2840,6 +2899,7 @@ export function EditorShell(): React.JSX.Element {
           setNewProjectStatus('原稿已变化，请重新核对。');
           return;
         }
+        upgrade?.switchAfter?.check();
         if (operation?.cancelled) { cancelNewProject(); return; }
         if (operation) operation.dispatched = true;
         const response = await window.pandaStage.project.saveCopy({
@@ -2881,6 +2941,16 @@ export function EditorShell(): React.JSX.Element {
               publishedUpgrade: { projectRoot: response.value.projectRoot, sourceVersion: upgrade.version },
             });
             if (!opened) setStatus('新版已保存，暂未切换。请稍后打开新版。');
+            else if (upgrade.switchAfter && !operation?.cancelled) {
+              const next = upgrade.switchAfter;
+              const savedInstance = editorProjectStore.getProjectInstanceId();
+              const check = () => {
+                const saved = editorProjectStore.getSnapshot();
+                if (!saved || saved.dirty || saved.projectRoot !== response.value.projectRoot ||
+                    savedInstance !== editorProjectStore.getProjectInstanceId()) throw Error('新版已变化，请重新切换。');
+              };
+              if (!await resumeTrialSwitch(next, { check })) setStatus('新版已保存，暂未切换。');
+            }
             else if (upgrade.closeAfter && !operation?.cancelled)
               await finishCloseProject('save-and-close', true);
             else if (upgrade.resumeImport && !operation?.cancelled) {
@@ -2893,6 +2963,8 @@ export function EditorShell(): React.JSX.Element {
               });
             }
           } catch { setStatus('新版已保存，未能自动切换。请核对当前编辑后打开新版。'); }
+          if (response.value.upgradeRecentFailed)
+            setStatus(`新版已保存至 ${response.value.projectRoot}。最近项目列表更新失败，可直接打开该目录。`);
         } else {
           if (conflictInstance === openInstanceId) setProtectedCopy(current);
           setStatus(`已保存工程副本“${response.value.project.name}”。`);
@@ -2915,10 +2987,10 @@ export function EditorShell(): React.JSX.Element {
         return;
       }
       try {
-        await switchToProject(
+        if (!await switchToProject(
           response.value.projectRoot,
           '新项目已创建并打开，暂无未保存更改。',
-        );
+        )) return;
       } catch (error) {
         setNewProjectStatus(
           `项目已创建，但无法自动打开：${projectOpenErrorMessage(error)}`,
@@ -4370,12 +4442,7 @@ export function EditorShell(): React.JSX.Element {
     const instance = editorProjectStore.getProjectInstanceId();
     if (version && instance !== null && projectSnapshot) {
       if (blockSessionChangeDuringExport()) return;
-      const root = projectSnapshot.projectRoot;
-      const separator = Math.max(root.lastIndexOf('/'), root.lastIndexOf('\\'));
-      requestNewProject(fileMenuTrigger.current);
-      setProjectTemplateMode({ kind: 'upgrade', version, instance, resumeImport, closeAfter });
-      setNewProjectParentDirectory(root.slice(0, separator + 1));
-      setNewProjectName(root.slice(separator + 1).replace(/\.pandastage$/iu, '') + '-新版');
+      requestUpgrade(resumeImport, closeAfter);
       return;
     }
     if (!projectSnapshot?.dirty) return;
@@ -4404,25 +4471,35 @@ export function EditorShell(): React.JSX.Element {
 
   const reopenProtectedDisk = async () => {
     const captured = editorProjectStore.getSnapshot();
-    if (!captured || captured !== protectedCopy || conflictInstance !== editorProjectStore.getProjectInstanceId()) return;
-    if (!await askGraphic({ title: '重新打开磁盘稿？', description: '当前修改已另存为工程副本。重开后显示磁盘上的版本，不会合并或覆盖任一稿。',
+    if (!captured || conflictInstance === null || conflictInstance !== editorProjectStore.getProjectInstanceId()) return;
+    if (!await askGraphic({ title: '重新打开磁盘稿？', description: captured === protectedCopy
+      ? '当前修改已另存为工程副本。重开后显示磁盘上的版本，不会合并或覆盖任一稿。'
+      : '先将最新修改另存为同目录下的独立冲突保留稿，再打开磁盘稿。不会合并或覆盖任一稿。',
       confirmLabel: '重开磁盘稿', cancelLabel: '继续编辑' })) return;
     const check = () => {
       if (captured !== editorProjectStore.getSnapshot() || conflictInstance !== editorProjectStore.getProjectInstanceId())
         throw Error('当前修改已变化，请重新另存副本。');
     };
     setBusy(true);
+    let copy: string | undefined;
     try {
       check();
+      if (captured !== protectedCopy) {
+        copy = await session.protectBeforeReopen(captured, conflictInstance, request => window.pandaStage.project.saveCopy(request));
+        check();
+        setProtectedCopy(captured);
+      }
       const read = await window.pandaStage.recentProjects.open({
         projectRoot: captured.projectRoot, expectedProjectId: captured.project.id, mode: 'read-only',
       });
       if (!read.ok) throw Error(read.error.message);
       check();
-      if (await finishCloseProject('close-without-saving', true, check))
-        await switchToRecentProject(captured.projectRoot, captured.project.id);
+      if (await finishCloseProject('close-without-saving', true, check)) {
+        const reopened = await switchToRecentProject(captured.projectRoot, captured.project.id);
+        if (copy && reopened.status === 'opened') setStatus(`已重开磁盘稿，当前修改保存在 ${copy}。`);
+      }
     } catch (error) {
-      setStatus(projectOpenErrorMessage(error));
+      setStatus((copy ? `当前修改保存在 ${copy}。` : '') + projectOpenErrorMessage(error));
     } finally {
       setBusy(false);
     }
@@ -4667,7 +4744,7 @@ export function EditorShell(): React.JSX.Element {
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
                     savingRevision={saveActivity.revision}
                     saveConflict={conflictInstance !== null && conflictInstance === openInstanceId}
-                    onReopenDisk={protectedCopy === projectSnapshot ? () => void reopenProtectedDisk() : undefined}
+                    onReopenDisk={() => void reopenProtectedDisk()}
                     onSaveCopy={requestSaveCopy}
                     onProjectHandoff={requestProjectHandoff}
                     onClose={requestCloseProject} onFolder={() => void openProjectFolder()}
@@ -4954,8 +5031,21 @@ export function EditorShell(): React.JSX.Element {
         <NewProjectDialog
           busy={busy}
           mode={projectTemplateMode?.kind}
-          onIndependentCopy={projectTemplateMode?.kind === 'upgrade' && projectTemplateMode.closeAfter ? undefined : requestSaveCopy}
-          onContinueUpgrade={sessionSnapshot.upgradeDestination && !(projectTemplateMode?.kind === 'upgrade' && projectTemplateMode.closeAfter) ? () => {
+          onDiscardAndSwitch={projectTemplateMode?.kind === 'upgrade' && projectTemplateMode.switchAfter ? () => {
+            const next = projectTemplateMode.switchAfter!;
+            try { next.check(); } catch { setNewProjectStatus('试改已变化，请取消后重新切换。'); return; }
+            cancelNewProject();
+            setBusy(true);
+            void resumeTrialSwitch(next, {
+              choice: 'discard',
+              check: () => {
+                if (projectTemplateMode.instance !== editorProjectStore.getProjectInstanceId() ||
+                    projectSnapshot !== editorProjectStore.getEditingSnapshot()) throw Error('试改已变化，请重新切换。');
+              },
+            }).catch(error => setStatus(projectOpenErrorMessage(error))).finally(() => setBusy(false));
+          } : undefined}
+          onIndependentCopy={projectTemplateMode?.kind === 'upgrade' && (projectTemplateMode.closeAfter || projectTemplateMode.switchAfter) ? undefined : requestSaveCopy}
+          onContinueUpgrade={sessionSnapshot.upgradeDestination && !(projectTemplateMode?.kind === 'upgrade' && (projectTemplateMode.closeAfter || projectTemplateMode.switchAfter)) ? () => {
             const destination = session.getSnapshot().upgradeDestination;
             const current = editorProjectStore.getSnapshot();
             if (!destination || !current || projectTemplateMode?.kind !== 'upgrade' ||
