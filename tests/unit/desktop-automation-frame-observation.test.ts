@@ -379,6 +379,8 @@ describe('formal desktop frame observation', () => {
         async () => denied ? { ok: false, code: 'PAUSED', message: 'Paused during capture' } : undefined);
       const first = data(await run());
       expect(first).toMatchObject({ capturedCount: 6, reusedCount: 0, pendingCount: 0, fullReviewMs: null, aiObservationCount: 0 });
+      expect(first.overviewDecodes).toBe(6);
+      expect(data(await run())).toMatchObject({ overviewDecodes: 0, overviewPngBase64: first.overviewPngBase64 });
       expect(Buffer.from(String(first.overviewPngBase64), 'base64').readUInt32BE(16)).toBe(1152);
       type Receipt = { qa: { keys: string[] }; frames: { path: string }[] };
       (first.shots as Receipt[]).forEach((shot, i) => { rows[i]!.qa.reviewedKeys = shot.qa.keys; });
@@ -391,7 +393,7 @@ describe('formal desktop frame observation', () => {
       edit.shots[2]!.dialogues[0]!.text = '改字';
       replaceSnapshot(edit);
       const delta = data(await run(9));
-      expect(delta).toMatchObject({ capturedCount: 1, reusedCount: 5, pendingCount: 0, repeatFetchCount: 0 });
+      expect(delta).toMatchObject({ overviewDecodes: 1, capturedCount: 1, reusedCount: 5, pendingCount: 0, repeatFetchCount: 0 });
       expect(renders).toHaveLength(7);
       expect((delta.shots as Receipt[]).map((row, i) => row.qa.keys[0] === rows[i]!.qa.reviewedKeys![0]))
         .toEqual([true, true, false, true, true, true]);
@@ -423,6 +425,10 @@ describe('formal desktop frame observation', () => {
       const partial = data(await run(10));
       expect(partial.fullReviewMs).toBeNull();
       expect((partial.shots as Receipt[])[0]!.qa).toHaveProperty('originalEvidence.jobId');
+      const count = renders.length;
+      const again = data(await run(10));
+      expect((again.shots as Receipt[])[0]!.qa).toHaveProperty('originalEvidence.jobId');
+      expect(renders).toHaveLength(count);
       epoch = 'renderer-2';
       renderer.renderFrame = async input => { replaceSnapshot(project); return original(input); };
       expect(await run(10)).toMatchObject({ ok: false, code: 'REVISION_CONFLICT' });

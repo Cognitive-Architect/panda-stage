@@ -415,6 +415,9 @@ type Job = {
   outputPath?: string; frames?: ObservedFrame[];
   qa?: Omit<ReturnType<typeof planStoryboardQa>, 'captureKeys' | 'targets'> & { repeatFetchCount: number };
   qaCaptureKeys?: string[];
+  // Owned by this bounded capture only. Never promote a tile to original evidence.
+  overviewTile?: { digest: string; pixels: import('../services/sprite-sheet-atlas').RgbaImage };
+  originalCapture?: WeakRef<Job>;
   storyboard?: { picture: string; key: string; verdict?: QaFrameVerdict };
   beatLabels?: string[]; trajectory?: boolean; followTargets?: FollowTargets; allowPartialFrames?: boolean; silhouetteWindow?: true;
   silhouetteStageSize?: { width: number; height: number };
@@ -2622,6 +2625,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         slots.push({ target, key, child, index, frameIndex, plan, unverified, qa: row.qa, reasons: event ? [...event[1]] : [] });
       }
       let overviewPngBase64: string | undefined;
+      let overviewDecodes = 0;
       const failures = new Map<string, string>();
       const originals = new Map<string, { jobId: string; sha256: string }>();
       const localReviewSlots = new Set(rows.filter(row => row.qa?.verifyOriginal).map(row => row.shotId));
@@ -2638,11 +2642,17 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
             if (!owner || owner.frames?.[0]?.width !== project.width || owner.frames[0].height !== project.height || cmd.region) {
               const original = { ...slot.child, jobId: randomUUID(), region: undefined,
                 output: { width: project.width, height: project.height, transparent: cmd.output?.transparent } };
-              const result = request(original, root);
-              owner = result.ok ? jobs.get(original.jobId) : undefined;
-              if (!owner) continue;
-              await owner.completion;
-              if (!valid(owner)) continue;
+              const thumbnail = owner;
+              const prior = thumbnail?.originalCapture?.deref();
+              if (prior && valid(prior)) owner = prior;
+              else {
+                const result = request(original, root, undefined, taskWorkspace);
+                owner = result.ok ? jobs.get(original.jobId) : undefined;
+                if (!owner) continue;
+                await owner.completion;
+                if (!valid(owner)) continue;
+                if (thumbnail) thumbnail.originalCapture = new WeakRef(owner);
+              }
               held.add(owner);
               comparisonUses.set(owner, (comparisonUses.get(owner) ?? 0) + 1);
             }
@@ -2681,6 +2691,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
         },
         publishOverview: async entries => {
           if (!current()) return;
+          const digests = new Map<string, string>();
           overviewPngBase64 = await storyboardOverview(entries.map(({ slotId }, i) => ({
             shotNumber: slots[i]!.index + 1, frameIndex: slots[i]!.frameIndex,
             read: async () => {
@@ -2690,7 +2701,15 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               if (!size || size > 32n * 1024n * 1024n) throw Error('Storyboard image exceeds the inline budget.');
               const bytes = await readCapturedFrame(owner, file, undefined, { offset: 0, length: Number(size) });
               if (!bytes) throw Error('Storyboard frame changed.');
+              const digest = createHash('sha256').update(bytes).digest('hex');
+              if (owner.overviewTile?.digest === digest) return owner.overviewTile.pixels;
+              digests.set(slotId, digest);
+              overviewDecodes++;
               return bytes;
+            },
+            retain: pixels => {
+              const owner = owners.get(slotId), digest = digests.get(slotId);
+              if (owner && digest) owner.overviewTile = { digest, pixels };
             },
           }))).catch(() => undefined); // Original files and the existing CLI compositor remain available.
         },
@@ -2780,7 +2799,7 @@ export function createDesktopFrameObservationJobs(exporter: RendererOwner, getSn
               repair: checks.get(entry.slotId) ?? { status: 'pending', reason: 'not-authorized' },
               automaticEdit: false } }) } };
       });
-      return ok({ kind: 'storyboard', session: cmd.session, revision: baseline.revision, shots, overviewPngBase64,
+      return ok({ kind: 'storyboard', session: cmd.session, revision: baseline.revision, shots, overviewPngBase64, overviewDecodes,
         capturedCount: report.capturedCount, pendingCount: report.pendingCount, reusedCount: report.reusedCount,
         repeatFetchCount: report.repeatFetchCount, aiObservationCount: report.aiObservationCount,
         overviewReadyMs: overviewPngBase64 ? Math.round(setupMs + report.overviewReadyMs) : null,
