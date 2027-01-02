@@ -79,6 +79,7 @@ it('uses exact local speech requests once and maps their native recordings to ea
   });
   const shelf = createArsenalShelf(directory);
   const service = () => new EpisodeProductionService({
+    structureFiles: true,
     createActorSession: parallel ? () => ({ close() {} }) : undefined,
     audioProbe: { probeAudioFile: async () => { throw Error('fixture PCM needs no external probe'); } } } as unknown as ConstructorParameters<typeof EpisodeProductionService>[0]);
   const start = async () => {
@@ -133,7 +134,9 @@ it('uses exact local speech requests once and maps their native recordings to ea
     expect(payloads[0]!.lines).toEqual(variants.slice(0, 4).map(row => ({ text: row.text, ...row.voice }))
       .concat({ text: '另文', ...shared.voice }));
     const root = (await status()).data.projectRoot as string;
-    const { project } = await new ProjectService().openReadOnly(root);
+    const opened = await new ProjectService({ structureFiles: true, onTrialOpen: () => undefined }).openReadOnly(root);
+    expect(opened.upgradeSourceVersion).toBeUndefined();
+    const { project } = opened;
     const receipt = JSON.parse(await readFile(path.join(root, 'episode-receipt.json'), 'utf8'));
     const expectedOrdinals = [0, 1, 2, 3, 0, 4, 0];
     const assets = new Map(project.assets.map(asset => [asset.id, asset]));
@@ -270,6 +273,7 @@ it('uses exact local speech requests once and maps their native recordings to ea
     expect(ready.project.shots).toHaveLength(1);
     const partialFile = path.join(ready.projectRoot, 'project.json');
     const edited = JSON.parse(await readFile(partialFile, 'utf8'));
+    expect(edited.structureFiles.version).toBe(1);
     edited.shots[0].name = '导演手改';
     await writeFile(partialFile, JSON.stringify(edited));
     expect(ready.project.shots[0]!.dialogues[0]!.characterId).toBe(ready.project.characters[0]!.id);

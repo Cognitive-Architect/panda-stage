@@ -35,6 +35,8 @@ import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor, type MissingEpisodeExpression } from './episode-timeline';
 
 type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & {
+  /** Only delivered projects use the new layout; private assembly remains inline. */
+  structureFiles?: boolean;
   createActorSession?: () => Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { close(): void };
   audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio' | 'prepareDialogueAudioBatch' | 'decodeMouthPosePcm'>>;
   productionCache?: ProductionCacheManager;
@@ -1195,7 +1197,7 @@ export class EpisodeProductionService {
         stageLedger.assertFile(path.join(prepared.projectRoot, asset.relativePath));
         expected.set(asset.relativePath, asset.sha256);
       }
-      const saved = await new ProjectService().publishEpisode(parent, creation.project, prepared.projectRoot, JSON.stringify(receipt, null, 2), publicationGuard, scope.retainReservation,
+      const saved = await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, creation.project, prepared.projectRoot, JSON.stringify(receipt, null, 2), publicationGuard, scope.retainReservation,
         { ledger: publicationLedger, sourceLedger: stageLedger, expected });
       completed = { status: 'completed', phase: '完工', projectRoot: saved.projectRoot, projectId: saved.project.id,
         receiptPath, shotCount: saved.project.shots.length, saveStatus: 'saved', delivery, next: 'open-editor' };
@@ -1385,7 +1387,7 @@ export class EpisodeProductionService {
             projectId: project.id, mapping: subset.shots.map((shot, index) => ({ key: shot.id, id: project.shots[index]!.id,
               bgm: stableReceiptJson(project.shots[index]!.audioClips.filter(clip => clip.role === 'bgm')) })),
             missingMouths, missingExpressions });
-          await new ProjectService().publishEpisode(parent, { ...project, name }, projectRoot, receipt,
+          await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, { ...project, name }, projectRoot, receipt,
             () => { guardDraft(name); assertCurrent(); });
           legacy.partialEpisode = { id, digest: digestActor(receipt) };
           progress.partialDraft = { folder: name + '.pandastage', shots };
@@ -1494,7 +1496,7 @@ export class EpisodeProductionService {
       guardMerge(); for (const pin of partialPins) pin();
       progress.phase = '交付';
       let assertPublished: (() => void) | undefined;
-      const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, document, () => { guardMerge(); for (const pin of partialPins) pin(); },
+      const saved = await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, project, projectRoot, document, () => { guardMerge(); for (const pin of partialPins) pin(); },
         check => { assertPublished = check; });
       // The receipt carries the operation ID across a lost acknowledgement.
       // Bind only published projects, so a pre-publication failure can retry.
@@ -1585,7 +1587,7 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
     const snapshot = { ...project, name: draftName(id) };
     let payload = '';
     const started = performance.now();
-    await new ProjectService().publishEpisode(parent, snapshot, projectRoot, normalized => {
+    await new ProjectService({ structureFiles: services.structureFiles }).publishEpisode(parent, snapshot, projectRoot, normalized => {
       payload = JSON.stringify({ actor, projectDigest: digestActor(stableReceiptJson(normalized)) });
       return payload;
     }, () => { guardDraft(snapshot.name); result.assertPrepared?.(); });

@@ -1213,6 +1213,8 @@ export class SeriesProductionService {
     const root = row.projectRoot;
     if (this.editorOwns(root)) throw new Error('请先保存并关闭原分集。');
     const base = await this.projects.openReadOnly(root);
+    if (action.kind === 'adopt-template-scene' && base.upgradeSourceVersion)
+      throw new Error('请先升级所选旧分集，再在新版中采用场景。');
     if (base.project.id !== row.projectId || digest(base.project) !== action.expectedSavedDigest ||
         base.project.seriesTemplate?.spec.versionId !== templatePin(journal, row).templateVersionId ||
         base.project.seriesTemplate.episode?.episodeId !== action.episodeId ||
@@ -1333,7 +1335,7 @@ export class SeriesProductionService {
     if ((await verifyPinnedEpisodeAssets(root, localAssets)).length ||
         (await verifyPinnedEpisodeAssets(templateRoot, approved)).length)
       throw new Error('选定素材无法核对。');
-    const local = new ProjectService({ coordinator: this.coordinator });
+    const local = this.projects.seriesWriter(this.coordinator);
     const assertSource = () => {
       if (this.editorOwns(root) || canonicalPathKeySync(root) !== portablePathKey(canonicalRoot) || !readFileSync(file).equals(originalBytes))
         throw new Error('原分集在复制期间变化，未确认候选。');
@@ -1899,7 +1901,9 @@ export class SeriesProductionService {
       });
       if (existing) {
         if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error('目标不是安全的分集工程目录。');
-        project = (await this.projects.openReadOnly(root)).project;
+        const opened = await this.projects.openReadOnly(root);
+        if (opened.upgradeSourceVersion) throw new Error('请先升级所选旧分集，不能从后台覆盖原稿。');
+        project = opened.project;
         // Another batch can reuse this episode operation ID. Before the first
         // receipt, only our exact pre-publication snapshot proves ownership.
         const owned = row.projectId ? project.id === row.projectId : row.priorSignature === digest(project);
@@ -1986,9 +1990,9 @@ export class SeriesProductionService {
       let active: AssetImportRevisionSnapshot = { project, revision: 0, openInstanceId: 1 };
       const snapshot = (candidate: string) => candidate === root && !this.editorOwns(root) &&
         (active.revision > 0 || readFileSync(projectFile).equals(originalBytes)) ? active : null;
-      const local = new ProjectService({ coordinator: this.coordinator, onProjectSaved: (_root, saved, revision) => {
+      const local = this.projects.seriesWriter(this.coordinator, (_root, saved, revision) => {
         formal = saved; active = { ...active, project: saved, revision: revision ?? active.revision + 1 };
-      } });
+      });
       const importer = new AssetImportService({ projectService: local, getCurrentProjectSnapshot: snapshot });
       const changedAtSave: string[] = [];
       const scripts = new GenesisScriptService({ projects: local, importer, getSnapshot: snapshot, getSavedProject: () => formal,

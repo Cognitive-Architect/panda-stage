@@ -650,6 +650,7 @@ async function initialize(): Promise<void> {
   });
   const performances = createDirectorReviewStore(app.getPath('userData'));
   projectService = new ProjectService({
+    structureFiles: true,
     onTrialOpen: (root, version) => recoveryFiles.trackTrial(root, version),
     castNewSeriesEpisode: (document, template, recognizedDefault) => castApprovedTrials(document, template, projectService!, resourceLibrary.library, recognizedDefault),
     coordinator: projectOperationCoordinator,
@@ -1604,7 +1605,7 @@ async function initialize(): Promise<void> {
     let footReferenceModel: LocalOnnxRuntimeService | undefined;
     // Native pose work is independent; only text/filter fallbacks share the single browser window.
     let actorBrowser = Promise.resolve();
-    episodeProduction = new EpisodeProductionService({ flaImportService,
+    episodeProduction = new EpisodeProductionService({ flaImportService, structureFiles: true,
       createActorSession: () => {
         const imports = flaImportService.forkActorSession();
         const rasterizer = createResvgFlaRasterizer({ fallback: {

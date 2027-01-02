@@ -262,6 +262,7 @@ it('protects a current-schema inline original when desktop structural files and 
   await expect(desktop.save(root, { ...opened.project, name: '试改' })).rejects.toThrow('新版');
   let entered = false;
   await expect(desktop.transact(root, async () => { entered = true; })).rejects.toThrow('新版');
+  await expect(desktop.seriesWriter().transact(root, async () => { entered = true; })).rejects.toThrow('新版');
   expect(entered).toBe(false);
   expect(await readFile(file, 'utf8')).toBe(text);
   const fresh = await desktop.create(path.join(parent, 'new.pandastage'), { name: '新稿' });

@@ -229,6 +229,13 @@ export class ProjectService {
     this.canRestorePortableDependency = options.canRestorePortableDependency;
   }
 
+  /** Background series writes share the same on-disk format policy, not editor
+   * callbacks or recovery registrations. Recheck the file under the writer lock. */
+  seriesWriter(coordinator: ProjectOperationCoordinator = this.coordinator, onProjectSaved?: ProjectServiceOptions['onProjectSaved']) {
+    return new ProjectService({ coordinator, onProjectSaved, structureFiles: this.structureFiles,
+      onTrialOpen: this.onTrialOpen ? () => undefined : undefined });
+  }
+
   async create(
     rawProjectRoot: string,
     rawMetadata: ProjectCreateMetadata,
