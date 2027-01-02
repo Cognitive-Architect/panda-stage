@@ -1169,11 +1169,13 @@ export class ProjectService {
     enforceAuthoritativeSnapshot = false,
     editorRoot?: string,
   ): Promise<ProjectDocument> {
-    const base = knownBase ?? {
+    const base: SaveBase = knownBase ?? {
       owner: this.borrowSaveOwner?.(projectRoot),
       version: await this.fileSystem.projectFileVersion(projectRoot),
       project: (await this.open(projectRoot)).project,
     };
+    // Close and switch save a full snapshot without going through the queued writer.
+    if (!knownBase && this.lastTrackedWrite?.project === base.project) base.disk = this.lastTrackedWrite.disk;
     let project: Project;
     try {
       project = ProjectSchema.parse(rawProject);
@@ -1270,7 +1272,7 @@ export class ProjectService {
           // The first write of each lane also needs the exact opened/installed
           // bytes unless the independent NTFS journal still proves their identity.
           const queued = base.lane?.installedBytes;
-          if (queued !== undefined || (tracked && (!journal || journal !== base.disk?.journal))) {
+          if (queued !== undefined || (source === 'explicit-save' && (!journal || journal !== base.disk?.journal))) {
             const expected = queued ?? base.disk?.serialized;
             if (expected === undefined) throw this.diskChanged(projectRoot);
             try {
@@ -1286,7 +1288,7 @@ export class ProjectService {
           base.project = project;
           if (separated) this.separated.add(project);
           if (tracked) this.lastTrackedWrite = { disk: { serialized, journal }, root: projectRoot, version: installed, project };
-        }, undefined, undefined, undefined, tracked);
+        }, undefined, undefined, undefined, source === 'explicit-save' && !!base.disk?.journal);
       } finally {
         await release();
       }

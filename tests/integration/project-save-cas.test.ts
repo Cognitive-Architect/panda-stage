@@ -1132,6 +1132,24 @@ describe('formal tracked Project save', () => {
   });
 });
 
+it('preserves an equal-length external edit during full-snapshot save on close', async () => {
+  const root = await createRoot();
+  const bootstrap = new ProjectService({ structureFiles: true });
+  const { project } = await bootstrap.create(root, { name: 'Initial' });
+  const fileSystem = new ProjectFileSystemService({
+    async beforeAtomicReplace({ targetPath }) {
+      const text = await readFile(targetPath, 'utf8');
+      await writeFile(targetPath, text.replace('Initial', 'Outside'));
+      vi.spyOn(fileSystem, 'matchesProjectVersion').mockReturnValue(true);
+    },
+  });
+  vi.spyOn(fileSystem, 'projectJournal').mockResolvedValue(undefined);
+  const service = new ProjectService({ fileSystem, structureFiles: true });
+  await expect(service.save(root, { ...project, name: 'Closing' }, 1))
+    .rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+  expect((await bootstrap.openReadOnly(root)).project.name).toBe('Outside');
+});
+
 it.each(['latest', 'external A', 'external B', 'same stamp', 'first stamp', 'next stamp', 'after install', 'unknown', 'reopen'])(
   'freezes explicitly queued saves while continuing to edit (%s)', async mode => {
     const root = await createRoot();
