@@ -497,20 +497,23 @@ export function portableManagedManifestPage(seal: PortableContent, offset = 0) {
     const { item } = selectedManagedAsset(seal, assetId);
     return { assetId, name, byteCount: item.byteCount, sha256: item.sha256 };
   });
-  const locations = new Map<string, string[]>();
+  const locations = new Map<string, Set<string>>();
+  const addLocation = (sha: string, label: string) => {
+    const list = locations.get(sha) ?? new Set<string>();
+    list.add(label);
+    locations.set(sha, list);
+  };
   if (seal.missingStructures.size) {
     for (const { location, sha256 } of missingGraphicOverrides(seal.project)) {
-      const list = locations.get(sha256) ?? [];
-      list.push(location);
-      locations.set(sha256, list);
+      addLocation(sha256, location);
     }
     for (const animation of seal.project.animations) {
       if ('missingStructureFile' in animation && animation.missingStructureFile)
-        locations.set(animation.missingStructureFile.sha256, missingGraphicUses(seal.project, animation.id));
+        for (const label of missingGraphicUses(seal.project, animation.id)) addLocation(animation.missingStructureFile.sha256, label);
     }
   }
   const structures = seal.structures.slice(offset, offset + 64).map(({ sha256, length }) => ({ sha256, byteCount: length,
-    ...(seal.missingStructures.has(sha256) && { missing: true, location: locations.get(sha256)?.join('、') }) }));
+    ...(seal.missingStructures.has(sha256) && { missing: true, location: [...locations.get(sha256) ?? []].join('、') }) }));
   return { assets, assetTotal: seal.project.assets.length,
     ...(seal.structures.length > 0 && { structures, structureTotal: seal.structures.length }),
     nextAssetOffset: offset + 64 < Math.max(seal.project.assets.length, seal.structures.length) ? offset + 64 : null };
