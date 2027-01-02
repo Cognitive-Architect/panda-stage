@@ -5,6 +5,7 @@ import {
   rename,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -1130,7 +1131,7 @@ describe('formal tracked Project save', () => {
   });
 });
 
-it.each(['latest', 'external A', 'external B', 'same stamp', 'unknown', 'reopen'])(
+it.each(['latest', 'external A', 'external B', 'same stamp', 'first stamp', 'next stamp', 'after install', 'unknown', 'reopen'])(
   'freezes explicitly queued saves while continuing to edit (%s)', async mode => {
     const root = await createRoot();
     const bootstrap = new ProjectService();
@@ -1146,9 +1147,11 @@ it.each(['latest', 'external A', 'external B', 'same stamp', 'unknown', 'reopen'
           entered.resolve();
           await resume.promise;
         }
-        if (writing === 2 && mode === 'same stamp') {
+        if ((writing === 2 && mode === 'same stamp') || (writing === 1 && mode === 'first stamp') ||
+            (writing === 3 && mode === 'next stamp')) {
           const bytes = await readFile(targetPath, 'utf8');
-          const external = bytes.replace(/"name":\s*"A"/, value => value.replace('A', 'X'));
+          const external = bytes.replace(/"name":\s*"(Initial|A|B)"/, (value, name: string) =>
+            value.replace(name, name === 'Initial' ? 'Outside' : 'X'));
           expect(external).not.toBe(bytes);
           await writeFile(targetPath, external);
           vi.spyOn(fileSystem, 'matchesProjectVersion').mockReturnValue(true);
@@ -1158,6 +1161,20 @@ it.each(['latest', 'external A', 'external B', 'same stamp', 'unknown', 'reopen'
         }
       },
     });
+    if (mode === 'after install') {
+      let journal = 'original';
+      vi.spyOn(fileSystem, 'projectJournal').mockImplementation(async folder => {
+        const file = fileSystem.projectFilePath(folder);
+        const text = await readFile(file, 'utf8');
+        if (writing === 2 && /"name":\s*"B"/.test(text)) {
+          await writeFile(file, text.replace(/"name":\s*"B"/, value => value.replace('B', 'X')));
+          await utimes(file, 1, 1);
+          journal = 'outside';
+        }
+        return journal;
+      });
+    }
+    if (mode.endsWith('stamp')) vi.spyOn(fileSystem, 'projectJournal').mockResolvedValue(undefined);
     if (mode === 'unknown') {
       const version = fileSystem.projectFileVersion.bind(fileSystem);
       vi.spyOn(fileSystem, 'projectFileVersion').mockImplementation((folder, inode) =>
@@ -1177,7 +1194,7 @@ it.each(['latest', 'external A', 'external B', 'same stamp', 'unknown', 'reopen'
     store.open(root, (await service.open(root)).project);
     const openInstanceId = store.getProjectInstanceId()!;
     autosave.track({ ...store.getSnapshot()!, openInstanceId });
-    const sent = [deferred(), deferred(), deferred()];
+    const sent = [deferred(), deferred(), deferred(), deferred()];
     const shell = new EditorShellSession({
       store,
       sessionApi: { open: vi.fn(), openRecent: vi.fn(), track: vi.fn(), stop: vi.fn(), detect: vi.fn(), confirmSwitch: vi.fn() },
@@ -1216,13 +1233,17 @@ it.each(['latest', 'external A', 'external B', 'same stamp', 'unknown', 'reopen'
       resume.resolve();
       const [a, replaced, b] = await Promise.all([first, skipped, last]);
       expect(replaced).toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
-      expect(a).toMatchObject(mode === 'external A' || mode === 'reopen'
+      expect(a).toMatchObject(mode === 'first stamp' || mode === 'external A' || mode === 'reopen'
         ? { code: 'PROJECT_SAVE_STALE_REVISION' } : { savedRevision: 1, acknowledgement: 'stale' });
-      expect(b).toMatchObject(mode === 'latest' ? { savedRevision: 3, acknowledgement: 'stale' }
+      const retry = mode === 'next stamp' || mode === 'after install';
+      const both = mode === 'latest' || retry;
+      expect(b).toMatchObject(both ? { savedRevision: 3, acknowledgement: 'stale' }
         : { code: 'PROJECT_SAVE_STALE_REVISION' });
-      expect(installed).toEqual(mode === 'latest' ? [1, 3] : mode === 'external B' || mode === 'same stamp' || mode === 'unknown' ? [1] : []);
+      if (retry)
+        await expect(shell.saveCurrentProject()).rejects.toMatchObject({ code: 'PROJECT_SAVE_STALE_REVISION' });
+      expect(installed).toEqual(both ? [1, 3] : mode === 'external B' || mode === 'same stamp' || mode === 'unknown' ? [1] : []);
       expect((await bootstrap.openReadOnly(root)).project.name).toBe(mode === 'latest' ? 'B'
-        : mode === 'reopen' ? 'Initial' : mode === 'unknown' ? 'A' : mode === 'same stamp' ? 'X' : 'External');
+        : mode === 'first stamp' ? 'Outside' : retry ? 'X' : mode === 'reopen' ? 'Initial' : mode === 'unknown' ? 'A' : mode === 'same stamp' ? 'X' : 'External');
       expect(store.getSnapshot()).toMatchObject({ dirty: true, project: { name: 'C' } });
       edit('Still editable');
     } finally {

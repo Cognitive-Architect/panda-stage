@@ -1,3 +1,4 @@
+import { localImageJournalVersion } from './windows-volume';
 import { constants, lstatSync, mkdirSync, type BigIntStats } from 'node:fs';
 import { pinOwnedDirectory, OwnedDirectoryChangedError, type OwnedFileIdentity, type OwnedTreeLedger } from './owned-directory';
 import { copyScopedSelectedSource, selectedSourceVersion, verifyScopedSelectedSourceDigest } from './selected-source-version';
@@ -138,6 +139,11 @@ export class ProjectFileSystemService {
     } catch { return undefined; } // Fall through to the normal read and its error handling.
   }
 
+  /** Fixed local NTFS only. Unsupported media and unavailable helpers need byte comparison. */
+  projectJournal(projectRoot: string): Promise<string | undefined> {
+    return localImageJournalVersion(this.projectFilePath(projectRoot)).catch(() => undefined);
+  }
+
   /** Synchronous, like the other guards immediately before atomic replacement. */
   matchesProjectVersion(projectRoot: string, version: string): boolean {
     try { return projectVersion(lstatSync(this.projectFilePath(projectRoot), { bigint: true })) === version; }
@@ -270,11 +276,12 @@ export class ProjectFileSystemService {
   async writeProjectFileAtomically(
     projectRoot: string,
     serializedProject: string,
-    commitGuard?: () => void,
-    onInstalledVersion?: (version: string) => void,
+    commitGuard?: (journal?: string) => void,
+    onInstalledVersion?: (version: string, journal?: string) => void,
     writeGuard?: () => void,
     cleanupGuard?: () => void,
     ledger?: OwnedTreeLedger,
+    useJournal = false,
   ): Promise<void> {
     await this.assertProjectRoot(projectRoot);
     const targetPath = this.projectFilePath(projectRoot);
@@ -307,7 +314,8 @@ export class ProjectFileSystemService {
       await this.faults.afterTemporarySync?.(context);
       await this.faults.beforeAtomicReplace?.(context);
       try {
-        this.privateScope?.write(); commitGuard?.();
+        const journal = useJournal ? await this.projectJournal(projectRoot) : undefined;
+        this.privateScope?.write(); commitGuard?.(journal);
       } catch (error) {
         throw new AtomicWriteCommitRejectedError({ cause: error });
       }
@@ -335,8 +343,15 @@ export class ProjectFileSystemService {
         finalizeDocument(targetPath);
       }
       if (written && onInstalledVersion) {
+        const journal = useJournal ? await this.projectJournal(projectRoot) : undefined;
         const version = await this.projectFileVersion(projectRoot, written.ino);
-        if (version) onInstalledVersion(version);
+        if (version) {
+          // A different writer can win between rename and the first journal
+          // query. Never bind that writer's USN to our serialized snapshot.
+          const [, , size, modified] = version.split('/');
+          const unchanged = size === String(written.size) && modified === String(written.mtimeNs);
+          onInstalledVersion(version, unchanged ? journal : undefined);
+        }
       }
     } finally {
       await handle?.close().catch(() => undefined);

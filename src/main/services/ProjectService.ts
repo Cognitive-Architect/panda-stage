@@ -92,7 +92,8 @@ const OpenedHeader = ProjectDocumentSchema.omit({ project: true });
 
 export type ProjectSaveSource = 'explicit-save' | 'transaction';
 
-type SaveBase = { lane?: SaveLane; project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
+type SavedFile = { serialized: string; journal?: string };
+type SaveBase = { disk?: SavedFile; lane?: SaveLane; project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
 
 export interface ProjectServiceOptions {
   /** Production routes pre-migration trials to application-owned recovery. */
@@ -212,7 +213,7 @@ export class ProjectService {
   private readonly trialSources = new WeakSet<Project>();
   private readonly separated = new WeakSet<Project>();
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
-  private lastTrackedWrite?: { root: string; version: string; project: Project; openToken?: string };
+  private lastTrackedWrite?: { disk: SavedFile; root: string; version: string; project: Project; openToken?: string };
 
   constructor(options: ProjectServiceOptions = {}) {
     this.structureFiles = options.structureFiles ?? false;
@@ -944,19 +945,22 @@ export class ProjectService {
   async open(rawProjectRoot: string): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     const version = await this.fileSystem.projectFileVersion(projectRoot);
-    const document = await this.openReadOnly(rawProjectRoot);
+    const journal = this.borrowTrackedProjectForSave ? await this.fileSystem.projectJournal(projectRoot) : undefined;
+    let disk: SavedFile | undefined;
+    const document = await this.openReadOnly(rawProjectRoot, undefined, false, serialized => { disk = { serialized, journal }; });
     this.onTrialOpen?.(document.projectRoot, document.upgradeSourceVersion);
     if (!document.upgradeSourceVersion || !this.onTrialOpen)
       await this.onProjectOpened?.(document.projectRoot, document.project);
-    if (version && this.fileSystem.matchesProjectVersion(document.projectRoot, version)) {
-      this.lastTrackedWrite = { root: document.projectRoot, version, project: document.project };
+    if (disk && version && this.fileSystem.matchesProjectVersion(document.projectRoot, version)) {
+      this.lastTrackedWrite = { disk, root: document.projectRoot, version, project: document.project };
     }
     return document;
   }
 
   /** An internal read owner may supply the exact bytes it has already pinned
    * from this root. Parsing, migration and projection rejection stay here. */
-  async openReadOnly(rawProjectRoot: string, pinnedBytes?: Uint8Array, forUpgrade = false): Promise<ProjectDocument> {
+  async openReadOnly(rawProjectRoot: string, pinnedBytes?: Uint8Array, forUpgrade = false,
+    capture?: (serialized: string) => void): Promise<ProjectDocument> {
     const projectRoot = this.resolveProjectRoot(rawProjectRoot);
     let serialized: string;
     try {
@@ -968,6 +972,7 @@ export class ProjectService {
     let input: unknown;
     try {
       input = JSON.parse(serialized);
+      capture?.(serialized);
     } catch (error) {
       throw new ProjectServiceError(
         'INVALID_JSON',
@@ -1087,15 +1092,18 @@ export class ProjectService {
       const last = this.lastTrackedWrite;
       const previous = last && this.pathService.same(last.root, projectRoot) ? last.project : undefined;
       let existingDocument: ProjectDocument;
+      let disk: SavedFile | undefined;
       if (previous && last && version && last.version === version) {
+        disk = last.disk;
         existingDocument = this.document(projectRoot, previous);
         if (!this.trialSources.has(previous)) await this.onProjectOpened?.(projectRoot, previous);
       } else {
         existingDocument = await this.open(projectRoot);
+        if (this.lastTrackedWrite?.project === existingDocument.project) disk = this.lastTrackedWrite.disk;
       }
       this.assertSaveIdentity(projectRoot, existingDocument, project);
       return this.commitValidatedProject(
-        projectRoot, project, proof.revision, 'explicit-save', { lane, project: existingDocument.project, version, owner },
+        projectRoot, project, proof.revision, 'explicit-save', { disk, lane, project: existingDocument.project, version, owner },
         check,
         true,
         undefined,
@@ -1252,30 +1260,33 @@ export class ProjectService {
           ? await encodeProjectFile(physicalRoot, project, () => { checkOwner(); commitGuard?.(); },
             tracked ? this.trackedSaveEncoder : undefined, undefined, check => { verify = check; })
           : tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project);
-        await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, () => {
+        await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, journal => {
           commitGuard?.();
           checkOwner();
           verify?.();
           if (!version || !this.fileSystem.matchesProjectVersion(physicalRoot, version) ||
             (!this.pathService.same(liveRoot, physicalRoot) && !this.fileSystem.matchesProjectVersion(liveRoot, version)))
             throw this.diskChanged(projectRoot);
-          // A queued successor must not trust metadata alone: in-place edits on
-          // coarse media can keep the same inode, length and both timestamps.
-          if (base.lane?.installedBytes !== undefined) {
+          // The first write of each lane also needs the exact opened/installed
+          // bytes unless the independent NTFS journal still proves their identity.
+          const queued = base.lane?.installedBytes;
+          if (queued !== undefined || (tracked && (!journal || journal !== base.disk?.journal))) {
+            const expected = queued ?? base.disk?.serialized;
+            if (expected === undefined) throw this.diskChanged(projectRoot);
             try {
               const bytes = readFileSync(this.fileSystem.projectFilePath(physicalRoot));
-              if (!bytes.equals(Buffer.from(base.lane.installedBytes))) throw this.diskChanged(projectRoot);
+              if (!bytes.equals(Buffer.from(expected))) throw this.diskChanged(projectRoot);
             } catch { throw this.diskChanged(projectRoot); }
           }
-        }, installed => {
+        }, (installed, journal) => {
           if (base.lane) base.lane.installedBytes = serialized;
           // A transaction may restore its original document after a downstream failure.
           installedVersion = installed;
           base.version = installed;
           base.project = project;
           if (separated) this.separated.add(project);
-          if (tracked) this.lastTrackedWrite = { root: projectRoot, version: installed, project };
-        });
+          if (tracked) this.lastTrackedWrite = { disk: { serialized, journal }, root: projectRoot, version: installed, project };
+        }, undefined, undefined, undefined, tracked);
       } finally {
         await release();
       }
