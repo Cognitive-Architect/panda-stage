@@ -1,3 +1,4 @@
+import { sameSerializedValue } from '../../shared/json-value-equality';
 import { EpisodeCompileCreateCommand } from '../../shared/episode-production';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { resolveEditorialStory } from '../../domain/selectors/editorialStoryLocator';
@@ -1551,6 +1552,9 @@ export async function startDesktopAutomation(options: {
     job.steps = steps;
     const details = job.unitDetails = new Map();
     let revision = job.revision;
+    // Only the read-only observation suffix can advance to another revision.
+    // Never promote a later editor snapshot to a write/export authorization.
+    let observationBase: { root: string; project: Project } | undefined;
     const summarize = () => ({ revision, hasIssues: steps.some(step => step.status !== 'succeeded') });
     const checkpointUnavailable = () => {
       job.result = { ok: false, code: 'UNAVAILABLE', outcomeUnknown: true,
@@ -1882,11 +1886,37 @@ export async function startDesktopAutomation(options: {
         } else {
           const jobs = options.frameObservation;
           const jobId = randomUUID();
-          readObservationScope(target, job.session, revision, scope => {
+          const independentReads = !job.recovery && units.slice(index).every(row => 'observe' in row &&
+            !row.dependsOn?.some(id => id !== row.observe.unitId));
+          readObservationScope(target, job.session, observationBase ? undefined : revision, scope => {
             if (job.cancelRequested) {
               step.status = 'cancelled'; stop(index + 1); return;
             }
             if (!scope.ok) { onOutcome(scope); return; }
+            if (independentReads) {
+              const live = options.readLiveProjectSnapshot?.(scope.root);
+              const project = live?.openInstanceId === job.session.instanceId &&
+                live.project.id === job.session.projectId && live.revision === scope.revision ? live.project : undefined;
+              if (!observationBase && project) observationBase = { root: scope.root, project };
+              if (observationBase && (!project || scope.root !== observationBase.root || scope.revision < revision)) {
+                onOutcome(failure('REVISION_CONFLICT', '无法验证当前观测版本。'));
+                return;
+              }
+              if (observationBase && project && project !== observationBase.project) {
+                // Exact shot, all shared catalogs/rights, and sequence layout.
+                // Ignore only unrelated shot bodies and the project timestamp.
+                const inputs = (value: Project) => ({ ...value, updatedAt: undefined,
+                  shots: value.shots.map(shot => shot.id === observedShot ? shot : [shot.id, shot.durationMs]) });
+                if (!sameSerializedValue(inputs(observationBase.project), inputs(project))) {
+                  step.status = 'blocked';
+                  step.code = 'REVISION_CONFLICT';
+                  step.message = '该观测的镜头或共享依赖已更改，请重新核对。';
+                  advance(index + 1);
+                  return;
+                }
+              }
+              if (observationBase) revision = scope.revision;
+            }
             const requested = jobs.request({ name: 'observe.frames', session: job.session, expectedRevision: revision,
               shotId: observedShot, jobId, samples: unit.observe.frameIndexes
                 ? { kind: 'frames', frameIndexes: unit.observe.frameIndexes } : { kind: 'milestones' } }, scope.root);
@@ -1908,7 +1938,7 @@ export async function startDesktopAutomation(options: {
                   ? result.data.error : 'No completed formal observation for this Shot and revision.'));
               }
             }, () => onOutcome(failure('COMMAND_FAILED', 'Formal observation failed.')));
-          });
+          }, independentReads && !!options.readLiveProjectSnapshot);
         }
         return;
       }
