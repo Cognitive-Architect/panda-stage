@@ -2504,7 +2504,7 @@ export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetOffset: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('read'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
       byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() }),
-    z.strictObject({ kind: z.literal('read-asset'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetId: z.uuid(),
+    z.strictObject({ kind: z.literal('read-asset'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetId: z.union([z.uuid(), z.hash('sha256')]),
       byteOffset: TimeMsSchema.optional(), byteLimit: z.int().min(1).max(MAX_OBSERVATION_FRAME_CHUNK_BYTES).optional() }),
     z.strictObject({ kind: z.literal('restore-dependency'), projectRoot: ProjectPathSchema, projectId: z.uuid(), sha256: z.hash('sha256'),
       assetId: z.uuid(), assetFile: ProjectPathSchema }),

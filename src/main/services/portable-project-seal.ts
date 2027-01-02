@@ -299,14 +299,16 @@ export async function readVerifiedSeal(packagePath: string, expectedSha256: stri
     expected.add(relative);
   }
   if (expected.size !== managed.size || [...managed.keys()].some(name => !expected.has(name))) throw denied();
-  return { project, entries, managed, splitManifest: envelope.version === 2,
+  // hydrateProjectFile(strict) checked every digest, type, reference and length.
+  const structures: { sha256: string; length: number }[] = envelope.version === 2 ? raw.structureFiles?.dependencies ?? [] : [];
+  return { project, entries, managed, structures, splitManifest: envelope.version === 2,
     originProjectId: envelope.originProjectId, sealedProjectId: envelope.projectId,
     revision: envelope.revision, sha256: expectedSha256, bytes, progress: envelope.progress };
 }
 
 export async function readPortableProjectSeal(packagePath: string, expectedSha256: string) {
-  const { project, entries, managed, splitManifest, originProjectId, sealedProjectId, revision, sha256, progress } = await readVerifiedSeal(packagePath, expectedSha256);
-  return { project, entries, managed, splitManifest, originProjectId, sealedProjectId, revision, sha256, ...(progress && { progress }) };
+  const { project, entries, managed, structures, splitManifest, originProjectId, sealedProjectId, revision, sha256, progress } = await readVerifiedSeal(packagePath, expectedSha256);
+  return { project, entries, managed, structures, splitManifest, originProjectId, sealedProjectId, revision, sha256, ...(progress && { progress }) };
 }
 
 /** Persist the exact original envelope in the explicitly chosen, newly created
@@ -387,9 +389,11 @@ export async function readPortableManagedAssetChunk(packagePath: string, sha256:
   const seal = await readPortableProjectSeal(packagePath, sha256);
   if (!seal.splitManifest || !Number.isSafeInteger(byteOffset) || byteOffset < 0 ||
       !Number.isSafeInteger(byteLimit) || byteLimit < 1 || byteLimit > MAX_OBSERVATION_FRAME_CHUNK_BYTES) throw denied();
-  const { item } = selectedManagedAsset(seal, assetId);
+  const sidecar = seal.structures.find(dep => dep.sha256 === assetId);
+  const item = sidecar ? { relativePath: 'structures/' + sidecar.sha256 + '.json', byteCount: sidecar.length, sha256: sidecar.sha256 }
+    : selectedManagedAsset(seal, assetId).item;
   const parent = await canonicalDirectory(path.dirname(packagePath));
-  const read = await scanPortableFile(parent, portableParts(item.relativePath), item.byteCount, { offset: byteOffset, limit: byteLimit });
+  const read = await scanPortableFile(parent, sidecar ? item.relativePath.split('/') : portableParts(item.relativePath), item.byteCount, { offset: byteOffset, limit: byteLimit });
   if (read.byteCount !== item.byteCount || read.sha256 !== item.sha256 || !read.selected) throw denied();
   const next = byteOffset + read.selected.length;
   return { kind: 'project-managed-asset', assetId, sha256: item.sha256, packageSha256: sha256,
@@ -463,7 +467,10 @@ export function portableManagedManifestPage(seal: PortableContent, offset = 0) {
     const { item } = selectedManagedAsset(seal, assetId);
     return { assetId, name, byteCount: item.byteCount, sha256: item.sha256 };
   });
-  return { assets, assetTotal: seal.project.assets.length, nextAssetOffset: offset + assets.length < seal.project.assets.length ? offset + assets.length : null };
+  const structures = seal.structures.slice(offset, offset + 64).map(({ sha256, length }) => ({ sha256, byteCount: length }));
+  return { assets, assetTotal: seal.project.assets.length,
+    ...(seal.structures.length > 0 && { structures, structureTotal: seal.structures.length }),
+    nextAssetOffset: offset + 64 < Math.max(seal.project.assets.length, seal.structures.length) ? offset + 64 : null };
 }
 
 export async function inspectPortableManagedPage(root: string, current: Project, base: PortableContent, offset = 0, cache?: ManagedReadCache) {

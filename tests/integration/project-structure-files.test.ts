@@ -4,7 +4,7 @@ import { resolveExportScope } from '../../src/shared/export-types';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { sealPortableProject, publishPortableProjectSeal } from '../../src/main/services/portable-project-seal';
 import { evaluateExportPreparationSupport } from '../../src/domain/export-preparation';
-import { mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
@@ -93,8 +93,44 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     expect(copy.project.id).not.toBe(project.id);
     const seal = await sealPortableProject(copy.projectRoot, copy.project, root, saved, 1, undefined, true);
     const packagePath = await publishPortableProjectSeal(copy.projectRoot, seal);
-    const received = await projects.receivePortableCopy({ packagePath, sha256: seal.sha256,
-      parentDirectory: parent, projectName: 'Arrived', allowMissing: true });
+    const remote = path.join(parent, 'remote');
+    await mkdir(remote);
+    const chunks: Buffer[] = [];
+    let offset: number | null = 0;
+    while (offset !== null) {
+      const part: Awaited<ReturnType<ProjectService['readPortableCopyChunk']>> = await projects.readPortableCopyChunk({ packagePath, sha256: seal.sha256, byteOffset: offset, byteLimit: 2048 });
+      chunks.push(Buffer.from(part.chunkBase64, 'base64'));
+      offset = part.nextOffset;
+    }
+    const transferred = path.join(remote, 'seal.json');
+    await writeFile(transferred, Buffer.concat(chunks));
+    expect(await readdir(remote)).toEqual(['seal.json']);
+    const requestCopy = { packagePath: transferred, sha256: seal.sha256,
+      parentDirectory: parent, projectName: 'Arrived', allowMissing: true };
+    await expect(projects.receivePortableCopy(requestCopy)).rejects.toThrow();
+    const page = (await projects.inspectPortableCopy(packagePath, seal.sha256)).managedManifest!;
+    expect(page.assets).toHaveLength(0);
+    expect(page.structures).toHaveLength(3);
+    await mkdir(path.join(remote, 'structures'));
+    for (const member of page.structures!) {
+      const ranges: Buffer[] = [];
+      let start: number | null = 0;
+      while (start !== null) {
+        const part: Awaited<ReturnType<ProjectService['readPortableAssetChunk']>> = await projects.readPortableAssetChunk({ packagePath, sha256: seal.sha256,
+          assetId: member.sha256, byteOffset: start, byteLimit: 2048 });
+        ranges.push(Buffer.from(part.chunkBase64, 'base64'));
+        start = part.nextOffset;
+      }
+      const memberPath = path.join(remote, 'structures', member.sha256 + '.json');
+      await writeFile(memberPath, Buffer.concat(ranges));
+    }
+    await expect(projects.readPortableAssetChunk({ packagePath, sha256: seal.sha256, assetId: 'a'.repeat(64) })).rejects.toThrow();
+    const firstMember = path.join(remote, 'structures', page.structures![0]!.sha256 + '.json');
+    const original = await readFile(firstMember);
+    await writeFile(firstMember, Buffer.alloc(original.length));
+    await expect(projects.receivePortableCopy(requestCopy)).rejects.toThrow();
+    await writeFile(firstMember, original);
+    const received = await projects.receivePortableCopy(requestCopy);
     const target = received.projectRoot;
     const arrived = (await new ProjectService().open(target)).project;
     expect(arrived.id).not.toBe(copy.project.id);

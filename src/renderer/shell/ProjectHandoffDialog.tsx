@@ -24,6 +24,7 @@ const identity = z.object({ originProjectId: z.uuid(), sealedProjectId: z.uuid()
 const manifestPage = z.object({
   assets: z.array(z.object({ assetId: z.uuid(), name: z.string().optional(), byteCount: z.int().nonnegative(), sha256: sha,
     state: z.enum(['verified', 'missing', 'missing-or-changed']).optional() })),
+  structures: z.array(z.object({ sha256: sha, byteCount: z.int().nonnegative() })).optional(), structureTotal: z.int().optional(),
   assetTotal: z.int().nonnegative(), nextAssetOffset: z.int().nullable(),
 });
 const sourceProgressSchema = z.object({ operationId: z.uuid(), sourceRevision: z.int().nonnegative(),
@@ -55,7 +56,7 @@ const receivedSchema = z.object({ comparison: comparisonSchema.optional(), recei
 const receiveStatusSchema = receivedSchema.extend({ projectRoot: z.string().min(1), receiveId: z.uuid() });
 const rangeSchema = identity.extend({ kind: z.enum(['project-package', 'project-managed-asset']),
   byteOffset: z.int().nonnegative(), byteCount: z.int().nonnegative(), totalBytes: z.int().nonnegative(),
-  nextOffset: z.int().nonnegative().nullable(), assetId: z.uuid().optional(), packageSha256: sha.optional() });
+  nextOffset: z.int().nonnegative().nullable(), assetId: z.union([z.uuid(), sha]).optional(), packageSha256: sha.optional() });
 const sealReceiptSchema = z.object({ status: z.string(), error: z.string().optional(), packagePath: z.string().optional(),
   packageRef: z.object({ sha256: sha, totalBytes: z.int().nonnegative() }).optional(),
   copy: z.object({ projectId: z.uuid(), projectRoot: z.string() }).optional() });
@@ -396,12 +397,17 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
           <CreativeKnowledgeEvidence knowledge={inspect.creativeKnowledge} />
           {inspect.managedManifest && <details><summary>分离素材清单（本页 {inspect.managedManifest.assets.length} / {inspect.managedManifest.assetTotal}）</summary>
             <ul>{inspect.managedManifest.assets.map(row => <li key={row.assetId}>{row.name && <strong>{row.name} · </strong>}<code>{row.assetId}</code> · {row.byteCount} 字节 · <code>{row.sha256}</code></li>)}</ul>
+            {inspect.managedManifest.structures && <>
+              <p>请一并传输 {inspect.managedManifest.structureTotal} 份元件文件，放在清单旁的 structures 目录。</p>
+              <ul>{inspect.managedManifest.structures.map(row => <li key={row.sha256}><code>{row.sha256}.json</code> · {row.byteCount} 字节</li>)}</ul>
+            </>}
             {sourceOffset > 0 && <Button type="button" variant="secondary" onClick={() => void inspectPackage(Math.max(0, sourceOffset - 64))}>上一页</Button>}
             {inspect.managedManifest.nextAssetOffset !== null && <Button type="button" variant="secondary" onClick={() => void inspectPackage(inspect.managedManifest!.nextAssetOffset!)}>下一页</Button>}
           </details>}
           <details><summary>核验限定字节范围</summary>
             <label className="new-project-field">读取对象<select value={readAsset} onChange={e => { setReadAsset(e.target.value); setRange(undefined); setOffset(0); }}>
-              <option value="">封存清单文件</option>{inspect.managedManifest?.assets.map(row => <option key={row.assetId} value={row.assetId}>{row.name ?? row.assetId}</option>)}</select></label>
+              <option value="">封存清单文件</option>{inspect.managedManifest?.assets.map(row => <option key={row.assetId} value={row.assetId}>{row.name ?? row.assetId}</option>)}
+              {inspect.managedManifest?.structures?.map(row => <option key={row.sha256} value={row.sha256}>元件 {row.sha256}.json</option>)}</select></label>
             <label className="new-project-field">起始偏移<input type="number" min={0} value={offset} onChange={e => { setOffset(Number(e.target.value)); setRange(undefined); }} /></label>
             <label className="new-project-field">最大字节数<input type="number" min={1} max={MAX_OBSERVATION_FRAME_CHUNK_BYTES} value={limit} onChange={e => { setLimit(Number(e.target.value)); setRange(undefined); }} /></label>
             <Button type="button" variant="secondary" disabled={!validRead} onClick={() => void readRange(offset)}>读取并核验</Button>

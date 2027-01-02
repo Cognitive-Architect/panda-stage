@@ -720,7 +720,8 @@ export class ProjectService {
 
   async inspectPortableCopy(packagePath: string, sha256: string, assetOffset?: number) {
     const seal = await readPortableProjectSeal(packagePath, sha256);
-    const { entries, managed, splitManifest, project, progress, ...identity } = seal;
+    const { entries, managed, splitManifest, project, progress, originProjectId, sealedProjectId, revision } = seal;
+    const identity = { originProjectId, sealedProjectId, revision, sha256 };
     return { ...identity, purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
       assetFiles: managed.size, shotCount: project.shots.length,
       creativeKnowledge: portableCreativeKnowledge(project, project),
