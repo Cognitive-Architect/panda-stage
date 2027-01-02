@@ -18,7 +18,9 @@ export function prepareRecordingSteps(snapshot: EditorProjectSnapshot, shot: Sho
   assetId: string, api: Pick<PandaStageBridge['assets'], 'analyzeMouthPoses'>,
   requestedMode?: MouthPoseRuleMode): Promise<RecordingSteps> | undefined {
   const line = shot?.dialogues.find(d => d.id === dialogueId);
-  if (!shot || !line?.speechSteps || shot.audioClips.some(c => c.id === line.audioClipId && c.assetId === assetId)) return;
+  if (!shot || !line?.speechSteps) return;
+  const pending = line.speechSteps.kind === 'temporary' && line.speechSteps.reason === 'analysis-unavailable';
+  if (!pending && shot.audioClips.some(c => c.id === line.audioClipId && c.assetId === assetId)) return;
   if (resolveDialogueSpeakerLayer(shot, line)?.locked) throw Error('说话实例已锁定，保留原口型和配音。');
   const asset = snapshot.project.assets.find(a => a.id === assetId);
   if (asset?.kind !== 'audio' || !asset.durationMs || !asset.sha256 ||

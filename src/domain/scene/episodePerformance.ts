@@ -47,7 +47,8 @@ function planCamera(project: Project, shot: Shot, direction: Direction): Shot['c
 
 function lineRequiresExplicitMouth(
   row: EpisodeCompileMixedSheet['shots'][number],
-  lineId: string,
+  line: Dialogue,
+  block: ScriptPerformancePlan['blocks'][number],
   ordinal: number | undefined,
   speakerLayerId: string | undefined,
 ): boolean {
@@ -56,12 +57,16 @@ function lineRequiresExplicitMouth(
     if (req.kind === 'speech') {
       const target = req.edit?.line;
       if (!target) return true;
-      return typeof target === 'string' ? target === lineId : target.ordinal === ordinal;
+      return typeof target === 'string' ? target === line.id : target.ordinal === ordinal;
     }
     if (req.kind === 'mouth') {
       const target = req.edit?.layer;
       if (!target) return true;
-      return typeof target === 'string' ? target === speakerLayerId : true;
+      if (req.edit!.timeMs < line.startMs || req.edit!.timeMs >= line.endMs) return false;
+      const layerId = typeof target === 'string' ? target : 'cast' in target
+        ? block.scene.cast.find(member => member.index === target.cast)?.layerId
+        : block.scene.props.find(prop => prop.index === target.prop)?.layerId;
+      return !!layerId && layerId === speakerLayerId;
     }
     return false;
   });
@@ -146,7 +151,7 @@ export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: Epis
       // When analysis ran for this batch (levels map was provided) but this
       // playable recording could not be reliably analyzed: keep audio, play
       // temporary mouth animation, and record it in the pending list.
-      const requiresMouth = lineRequiresExplicitMouth(row, line.id, ordinal, speaker?.id);
+      const requiresMouth = lineRequiresExplicitMouth(row, line, block, ordinal, speaker?.id);
       if (levels !== undefined && (!continuous || requiresMouth)) {
         pendingMouthAnalysis?.push({
           shotKey: row.key,

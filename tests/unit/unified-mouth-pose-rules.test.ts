@@ -13,13 +13,13 @@ import { planMixedEpisodeSheet } from '../../src/domain/scene/mixedEpisodeCompil
 import { previewSpeechConversion } from '../../src/domain/scene/episodePerformance';
 import {
   MOUTH_POSE_RULE_VERSION,
-  applySingleLineMouthFill,
   buildUnifiedRecordingSpeechSteps,
   classifyEnergyLevelsToMouthSegments,
   resolveMouthAnalysisWithFallback,
   resolveStoryMouthException,
 } from '../../src/domain/services/MouthPoseRuleService';
 import { analyzeMouthPosePcm, dialogueEnergy } from '../../src/main/services/analyze-mouth-pose-pcm';
+import { applyDesktopSoundEdit } from '../../src/renderer/shell/desktopAutomationAudio';
 import { prepareRecordingSteps } from '../../src/renderer/features/dialogue/recordingSpeechSteps';
 import { prepareScriptLineVoiceComparison, prepareScriptLineVoiceAdoption } from '../../src/renderer/shell/desktopAutomationScriptLineVoiceRevision';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -356,6 +356,11 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
       ({ ...row, performance: { mode: 'continuous' as const } })) }, { 1: audioId }, {});
     expect(guarded.receipt.pendingMouthAnalysis?.[0]?.requiresMouth).toBe(true);
     expect(guarded.receipt.complete).toBe(false);
+    const elsewhere = planMixedEpisodeSheet(project, { ...directed, shots: directed.shots.map(row => ({
+      ...row, requirements: [{ key: 'later', kind: 'mouth' as const, required: true, detail: '后段表演',
+        edit: { layer: { cast: 0 }, timeMs: 2400, state: 'open' as const } }],
+    })) }, { 1: audioId }, {});
+    expect(elsewhere.receipt.pendingMouthAnalysis?.some(item => item.requiresMouth) ?? false).toBe(false);
     expect(requiredPlan.receipt.strictReady).toBe(false);
     expect(requiredPlan.receipt.pendingMouthAnalysis).toEqual([
       expect.objectContaining({ shotKey: 's1', ordinal: 1, requiresMouth: true }),
@@ -579,11 +584,12 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
     })!;
     editorProjectStore.open('C:/tmp/single-fill-2751.pandastage', created);
     const beforeFill = editorProjectStore.getSnapshot()!;
-    const filled = applySingleLineMouthFill(beforeFill.project, {
-      shotId: created.shots[0]!.id,
-      dialogueId: created.shots[0]!.dialogues[0]!.id,
-      steps: filledSteps,
-    });
+    const filled = applyDesktopSoundEdit(beforeFill.project, {
+      name: 'dialogue.edit', expectedRevision: beforeFill.revision,
+      session: { sessionId: randomUUID(), instanceId: editorProjectStore.getProjectInstanceId(), projectId: created.id },
+      shotId: created.shots[0]!.id, dialogueId: created.shots[0]!.dialogues[0]!.id,
+      edit: { kind: 'voice.bind', source: { assetId: audioId } },
+    }, () => undefined, new Map([[audioId, filledSteps]])).project;
     expect(filled.shots[0]!.dialogues[0]!.speechSteps).toEqual(filledSteps);
     expect(filled.shots[1]).toBe(beforeFill.project.shots[1]);
     expect(filled.shots[2]).toBe(beforeFill.project.shots[2]);
