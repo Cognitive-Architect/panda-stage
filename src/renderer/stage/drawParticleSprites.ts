@@ -13,7 +13,7 @@ function tint(image: CanvasImageSource, color: string, width: number, height: nu
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
   const context = canvas.getContext('2d');
-  if (!context) return image;
+  if (!context || !('drawImage' in context)) return image;
   context.drawImage(image, 0, 0, canvas.width, canvas.height);
   context.globalCompositeOperation = 'source-in';
   context.fillStyle = color;
