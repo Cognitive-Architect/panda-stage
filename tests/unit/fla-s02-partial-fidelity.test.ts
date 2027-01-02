@@ -759,11 +759,13 @@ describe('S02-B (#1299): dynamic complex subtree partial fidelity & time evaluat
     // Content-dependent text rasterizer so distinct strings produce distinct resolved SVGs while identical strings match.
     const pngStateA = Buffer.from(makeSolidPng(2, 1)).toString('base64');
     const pngStateB = Buffer.from(makeSolidPng(3, 1)).toString('base64');
+    const isolatedTexts: string[] = [];
     const contentAwareRasterizer: FlaStaticSnapshotRasterizer = {
       async rasterize(input) {
         let resolvedSvg = input.svg;
         if (input.returnResolvedSvg && input.staticTexts?.length) {
           const text = input.staticTexts.map((item) => item.descriptor.runs.map((r) => r.characters).join('')).join('|');
+          if (!input.svg.includes('#ff0000')) isolatedTexts.push(text);
           const payload = text.includes('State B') ? pngStateB : pngStateA;
           resolvedSvg = resolvedSvg.replaceAll(FLA_STATIC_TEXT_PLACEHOLDER_BASE64, payload);
         }
@@ -798,6 +800,7 @@ describe('S02-B (#1299): dynamic complex subtree partial fidelity & time evaluat
         }
         return textNode.fallbackAssetId;
       });
+      expect(isolatedTexts).toEqual(['State A', 'State B']);
       expect(textAssets[0]).not.toBe(textAssets[1]);
       expect(textAssets[2]).toBe(textAssets[0]); // repeated State A reuses frame 0's text asset!
     } finally {

@@ -2474,6 +2474,9 @@ export class FlaPartPreviewService {
         }
 
         const isolatedSubtreeByNode = new Map<FlaResolvedDisplayNode, IsolatedSubtreeCaptureResult>();
+        // Reuse only an identical, already measured local text drawing inside
+        // this one batch. Keep placement, masks and text edits per occurrence.
+        const measuredText = new Map<string, IsolatedSubtreeCaptureResult>();
         const staticTextByNode = new Map<FlaResolvedDisplayNode, FlaStaticTextDescriptor>();
         const isolatedLayerByRef = new Map<FlaResolvedDisplayLayer, IsolatedFilteredLayerCaptureResult>();
         const shapeBlocksByNode = new Map<FlaResolvedDisplayNode, ReadonlyMap<string, string>>();
@@ -2506,6 +2509,12 @@ export class FlaPartPreviewService {
           let finalWidth = renderedSubtree.width;
           let finalHeight = renderedSubtree.height;
           let viewBox = renderedSubtree.composition.framing.viewBox;
+          const textKey = opaqueKind === 'text' && renderedSubtree.staticTexts?.length
+            ? crypto.createHash('sha256').update(finalSvg).update('\0').update(JSON.stringify([
+              renderedSubtree.staticTexts, renderedSubtree.graphicFraming, viewBox, finalWidth, finalHeight,
+            ])).digest('hex') : undefined;
+          const priorText = textKey && measuredText.get(textKey);
+          if (priorText) return priorText;
           if (renderedSubtree.staticTexts?.length) {
             let resolvedRaster: FlaStaticSnapshotRasterizeOutput;
             try {
@@ -2567,12 +2576,16 @@ export class FlaPartPreviewService {
               height: finalHeight,
             });
           }
-          return {
+          const result: IsolatedSubtreeCaptureResult = {
             scope: 'subtree',
             viewBox: { ...viewBox },
             sourceRef,
             reason,
           };
+          if (textKey && measuredText.size < FLA_STATIC_TEXT_LIMITS.maxTextNodesPerComposition) {
+            measuredText.set(textKey, result);
+          }
+          return result;
         };
 
         const isolateSubtreesInNodes = async (
