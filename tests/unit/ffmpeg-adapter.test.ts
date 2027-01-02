@@ -783,6 +783,30 @@ describe('FFmpegAdapter', () => {
     await expect(stat(palettePath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('retries a failed bounded actor GIF graph with the original global palette and clean output', async () => {
+    const framesDirectory = path.join(temporaryRoot, 'frames'), outputPath = path.join(temporaryRoot, 'actor.gif');
+    await writeFrames(framesDirectory, [0, 1, 2]);
+    const output: FakeResponse = async (_, args) => {
+      await writeFile(args.at(-1)!, new Uint8Array([1]), { flag: 'wx' });
+      return VERSION_RESULT;
+    };
+    const runner = new FakeRunner([
+      VERSION_RESULT, { ...ENCODERS_RESULT, stdout: ' V..... gif' }, { ...ENCODERS_RESULT, stdout: ' E gif' },
+      { ...ENCODERS_RESULT, stdout: ' ... palettegen paletteuse' },
+      async (_, args) => {
+        await writeFile(args.at(-1)!, new Uint8Array([0]));
+        return { ...VERSION_RESULT, code: 1 };
+      }, output, output,
+    ]);
+    const receipt = await new FFmpegAdapter({ runner }).encodePngSequence({
+      framesDirectory, outputPath, fps: 24, overwrite: false, quality: 'compact',
+    }, undefined, 1024);
+    expect(runner.calls[4]!.args.join(' ')).toContain('split=2[frames][colors];[colors]palettegen=reserve_transparent=1:max_colors=96');
+    expect(receipt.args).toContain(runner.calls[5]!.args.at(-1));
+    expect(receipt.args).toContain('[0:v][1:v]paletteuse=dither=bayer:alpha_threshold=128');
+    expect([...await readFile(outputPath)]).toEqual([1]);
+  });
+
   it('uses a short temporary encode name when the target is itself a staged file', async () => {
     const framesDirectory = path.join(temporaryRoot, 'frames');
     const outputDirectory = path.join(temporaryRoot, 'output with spaces');

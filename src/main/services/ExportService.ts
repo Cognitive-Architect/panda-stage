@@ -170,6 +170,7 @@ export interface FullProbeMediaAdapter {
       overwrite: boolean;
     },
     signal?: AbortSignal,
+    actorGifPixels?: number,
   ): Promise<unknown>;
   renderObservationSoundtrack?: FFmpegAdapter['renderObservationSoundtrack'];
   clearAudioMixCache?: FFmpegAdapter['clearAudioMixCache'];
@@ -3378,6 +3379,7 @@ export class ExportService {
             ...(quality ? { quality } : {}), ...(videoBitrateKbps ? { videoBitrateKbps } : {}),
             ...(webmAlpha ? { webmAlpha: true } : {}), overwrite: false },
           active.controller.signal,
+          ...(gif && input.candidate.actorDelivery ? [gif.width * gif.height] : []),
         );
       }
       this.throwIfCancelled(active);

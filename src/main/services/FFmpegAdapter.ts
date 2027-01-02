@@ -5,7 +5,7 @@ import { detectedSilences } from './ffmpeg-silence';
 import type { ReviewWork } from '../../shared/export-review';
 import { inspectDeliveryAudioWindow, processDelivery } from './delivery-review';
 import type { DeliveryAudioWindow } from '../../shared/series-delivery-api';
-import { availableParallelism, tmpdir } from 'node:os';
+import { availableParallelism, freemem, tmpdir } from 'node:os';
 import { configureFormalOutput, type ExportOutputConfiguration, type ExportVideoFormat } from '../../shared/export-output-profile';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -1363,6 +1363,7 @@ export class FFmpegAdapter {
   async encodePngSequence(
     rawRequest: EncodePngSequenceRequest,
     signal?: AbortSignal,
+    actorGifPixels?: number,
   ): Promise<EncodePngSequenceResult> {
     const request = EncodePngSequenceRequestSchema.parse(rawRequest);
     const framesDirectory = path.resolve(request.framesDirectory);
@@ -1386,21 +1387,34 @@ export class FFmpegAdapter {
     }
     const temporaryOutputPath = createTemporaryOutputPath(outputPath);
     const palettePath = gif ? path.join(path.dirname(outputPath), `.panda-stage-palette-${randomUUID()}.png`) : undefined;
-    const args = this.buildEncodeArguments({
-      ...request,
-      framesDirectory,
-      outputPath: temporaryOutputPath,
-      frameCount,
-    }, palettePath);
+    const encode = { ...request, framesDirectory, outputPath: temporaryOutputPath, frameCount };
+    const palette = 'palettegen=reserve_transparent=1' +
+      (request.quality === 'compact' ? ':max_colors=96' : request.quality === 'standard' ? ':max_colors=192' : '');
+    let args = this.buildEncodeArguments(encode, palettePath);
     const startedAt = performance.now();
-    let result: ProcessResult;
+    let result: ProcessResult | undefined;
     try {
-      if (palettePath) {
+      // A global palette buffers the split frames until its last input.
+      // Only the formal actor capture supplies a trusted size. Keep the
+      // disk-backed path for longer clips, low memory or incompatible builds.
+      if (palettePath && actorGifPixels && actorGifPixels > 0 && frameCount <= 256 &&
+          actorGifPixels * frameCount * 4 <= Math.min(64 * 1024 ** 2, freemem() / 16)) {
+        const fused = this.buildEncodeArguments(encode, undefined, palette);
+        const attempt = await this.runProcess(this.ffmpegPath, fused, { signal });
+        if (signal?.aborted) throw this.cancelledError(this.ffmpegPath, fused, attempt.code, attempt.signal, attempt.stderr);
+        if (attempt.code === 0 && (await stat(temporaryOutputPath).catch(() => undefined))?.size) {
+          args = fused;
+          result = attempt;
+        } else {
+          await rm(temporaryOutputPath, { force: true });
+        }
+      }
+      if (palettePath && !result) {
         const paletteArgs = [
           '-n', '-hide_banner', '-loglevel', 'error',
           '-framerate', String(request.fps), '-start_number', '0',
           '-i', path.join(framesDirectory, 'frame_%06d.png'),
-          '-filter_threads', '1', '-vf', 'palettegen=reserve_transparent=1' + (request.quality === 'compact' ? ':max_colors=96' : request.quality === 'standard' ? ':max_colors=192' : ''),
+          '-filter_threads', '1', '-vf', palette,
           '-frames:v', '1', palettePath,
         ];
         const paletteResult = await this.runProcess(this.ffmpegPath, paletteArgs, { signal });
@@ -1409,7 +1423,7 @@ export class FFmpegAdapter {
         }
         if (paletteResult.code !== 0) throw this.mapEncodeFailure(paletteArgs, paletteResult);
       }
-      result = await this.runProcess(this.ffmpegPath, args, { signal });
+      result ??= await this.runProcess(this.ffmpegPath, args, { signal });
       if (signal?.aborted) {
         throw this.cancelledError(
           this.ffmpegPath,
@@ -3642,7 +3656,7 @@ export class FFmpegAdapter {
     cavlc?: boolean;
     reordered?: boolean;
     threads?: number;
-  }, palettePath?: string): readonly string[] {
+  }, palettePath?: string, fusedPalette?: string): readonly string[] {
     const webm = path.extname(request.outputPath).toLowerCase() === '.webm';
     const rawPixelFormat = request.rawVideo?.pixelFormat ?? (request.rawVideo?.rgb24 ? 'rgb24' : 'rgba');
     const input = [
@@ -3659,15 +3673,16 @@ export class FFmpegAdapter {
         : ['-start_number', '0', '-i', path.join(request.framesDirectory, 'frame_%06d.png')]),
     ];
     const output = ['-frames:v', String(request.frameCount), '-an'];
-    if (palettePath) {
+    if (palettePath || fusedPalette) {
       const end = Math.round(request.frameCount * 100 / request.fps);
       const lastFrame = Math.round((request.frameCount - 1) * 100 / request.fps);
       return [
         ...input,
-        '-i', palettePath,
+        ...(palettePath ? ['-i', palettePath] : []),
         '-filter_complex_threads', '1',
         '-filter_complex',
-        '[0:v][1:v]paletteuse=dither=' + (request.quality === 'compact' ? 'bayer' : 'sierra2_4a') + ':alpha_threshold=128',
+        (fusedPalette ? '[0:v]split=2[frames][colors];[colors]' + fusedPalette + '[palette];[frames][palette]' : '[0:v][1:v]') +
+        'paletteuse=dither=' + (request.quality === 'compact' ? 'bayer' : 'sierra2_4a') + ':alpha_threshold=128',
         ...output,
         '-c:v', 'gif',
         '-loop', request.gifLoop === false ? '-1' : '0',
