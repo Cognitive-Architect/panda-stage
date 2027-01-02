@@ -30,7 +30,7 @@ export function buildDirectFrameSignature(
       layer.render,
       resolveLayerCameraTransform(layer, camera ?? undefined, model.width, model.height),
       layer.parentSpace,
-      layer.visualEffects,
+      layer.visualEffects, layer.historyGroups,
       layer.visual?.adjustedEffects ?? layer.effectStack,
       pinWarp,
       // Background and structural compatibility paint the first part even

@@ -1,5 +1,5 @@
 import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
-import { applySpatialEffects, layerEffectPadding, needsLayerEffectBackdrop, processOrderedLayerEffects } from '../layerVisualEffects';
+import { type TemporalEffectUnderlay, applySpatialEffects, layerEffectPadding, needsLayerEffectBackdrop, processOrderedLayerEffects } from '../layerVisualEffects';
 import type { LayerVisualEffects } from '../../../domain/models/layerVisualEffects';
 import type { VisualLocalRect } from '../../../domain';
 import type { PinWarpScratchCanvasFactory } from '../pinWarpCanvas';
@@ -180,6 +180,7 @@ export class DirectEffectsResourcePool {
     scale = 1,
     stack: readonly EvaluatedLayerEffect[] = [],
     destination?: DirectCanvas2D,
+    history?: { bounds: VisualLocalRect; rasterize: () => ReadonlyMap<string, TemporalEffectUnderlay> },
   ): CachedEffectBitmap | null {
     const readsBelow = needsLayerEffectBackdrop(stack);
     const existing = readsBelow ? undefined : this.get(key);
@@ -203,7 +204,8 @@ export class DirectEffectsResourcePool {
       drawLocal(output.ctx);
       output.ctx.restore();
       const image = output.ctx.getImageData(0, 0, width, height);
-      const local = { ...bounds, x: bounds.x - offsetX, y: bounds.y - offsetY };
+      const subject = history?.bounds ?? bounds;
+      const local = { ...subject, x: subject.x - offsetX, y: subject.y - offsetY };
       let below: ImageData | undefined;
       if (readsBelow) {
         if (!destination) throw new Error('Missing effect backdrop');
@@ -215,7 +217,7 @@ export class DirectEffectsResourcePool {
         below = scratch.ctx.getImageData(0, 0, width, height);
       }
       if (effects && spatial) applySpatialEffects(image, effects, local);
-      processOrderedLayerEffects(image, stack, local, { x: offsetX, y: offsetY }, below);
+      processOrderedLayerEffects(image, stack, local, { x: offsetX, y: offsetY }, below, history?.rasterize());
       output.ctx.putImageData(image, 0, 0);
       const result = { canvas: output.canvas, offsetX, offsetY, width, height };
       if (!readsBelow) this.set(key, result);

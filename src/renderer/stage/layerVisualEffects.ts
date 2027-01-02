@@ -5,7 +5,7 @@ import { defaultLayerVisualEffects, type LayerVisualEffects } from '../../domain
 import { applyOutlineAlpha } from './outlineAlpha';
 
 type Rect = { x: number; y: number; width: number; height: number };
-export type TemporalEffectUnderlay = { canvas: HTMLCanvasElement; rect: Rect;
+export type TemporalEffectUnderlay = { canvas: HTMLCanvasElement | OffscreenCanvas; rect: Rect;
   renderWithBackdrop?: (backdrop: HTMLCanvasElement, ownerOrigin: { x: number; y: number }) => HTMLCanvasElement };
 
 const inheritedBackdrops = new WeakMap<CanvasRenderingContext2D, HTMLCanvasElement>();

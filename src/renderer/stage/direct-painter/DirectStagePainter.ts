@@ -15,9 +15,9 @@ import {
   pinWarpMeshDrawBounds,
   resolvePinWarpDrawPlan,
 } from '../pinWarpCanvas';
-import { buildFlaGraphicSignature, buildLocalEffectsCacheKey } from './canDirectPaint';
+import { directHistoryPlan, buildFlaGraphicSignature, buildLocalEffectsCacheKey } from './canDirectPaint';
 import {
-  DIRECT_BLEND_MODES,
+  createDirectSurface, DIRECT_BLEND_MODES,
   DirectEffectsResourcePool,
   type DirectCanvas2D,
   type DirectCanvasSurface,
@@ -1137,9 +1137,10 @@ export class DirectStagePainter {
       const cacheKey = cacheLayerIdOverride
         ? `${cacheLayerIdOverride}:s${targetCacheScale}:${buildLocalEffectsCacheKey({ ...layer, parts: visibleParts }, pinWarp)}`
         : `s${targetCacheScale}:${buildLocalEffectsCacheKey({ ...layer, parts: visibleParts }, pinWarp)}`;
-      const cached = this.effectsPool.renderAndCacheLocal(cacheKey, tightBounds, fx, (localCtx) => {
+      const history = directHistoryPlan(layer);
+      const cached = this.effectsPool.renderAndCacheLocal(cacheKey, history?.rect ?? tightBounds, fx, (localCtx) => {
         this.paintPartsLocal(localCtx, layer, visibleParts, pinWarp, cacheLayerId, false, targetCacheScale);
-      }, targetCacheScale, stack, ctx);
+      }, targetCacheScale, stack, ctx, history && { bounds: tightBounds, rasterize: () => this.historyUnderlay(layer, history) });
       if (cached) {
         ctx.globalAlpha *= render.opacity;
         if (fx?.blend && fx.blend !== 'normal') {
@@ -1327,6 +1328,29 @@ export class DirectStagePainter {
       }
       i = j;
     }
+  }
+
+  private historyUnderlay(layer: StageRenderLayer, plan: NonNullable<ReturnType<typeof directHistoryPlan>>) {
+    const { rect, groups, id } = plan;
+    const { canvas, ctx } = createDirectSurface(rect.width, rect.height);
+    ctx.translate(-rect.x, -rect.y);
+    for (const { sample, parts } of groups) {
+      const visible = parts.filter(p => p.render.visible && p.render.opacity > 0)
+        .sort((a, b) => (a.render.zIndex - b.render.zIndex) || (a.drawOrder - b.drawOrder));
+      const source = { ...layer, visual: { ...sample.visual, adjustedEffects: sample.prefix },
+        parts: visible, historyGroups: undefined, visualEffects: sample.legacy, effectStack: undefined };
+      const key = 'history:' + buildLocalEffectsCacheKey(source, null);
+      const bitmap = this.effectsPool.renderAndCacheLocal(key, sample.visual.combinedLocalBounds, sample.legacy,
+        local => this.paintPartsLocal(local, source, visible, null, key, false), 1, sample.prefix);
+      if (!bitmap) throw new Error('Unable to rasterize temporal sample');
+      const { a, b, c, d, tx, ty } = sample.matrix;
+      ctx.save();
+      ctx.transform(a, b, c, d, tx, ty);
+      ctx.globalAlpha = sample.opacity;
+      ctx.drawImage(bitmap.canvas, bitmap.offsetX, bitmap.offsetY);
+      ctx.restore();
+    }
+    return new Map([[id, { canvas, rect }]]);
   }
 
   private paintPartsLocal(

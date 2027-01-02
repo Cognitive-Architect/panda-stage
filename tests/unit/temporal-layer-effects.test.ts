@@ -1,4 +1,7 @@
-import { expect, it } from 'vitest';
+import { buildDirectFrameSignature } from '../../src/renderer/stage/direct-painter/frameSignature';
+import { canDirectPaintModel, buildLocalEffectsCacheKey } from '../../src/renderer/stage/direct-painter/canDirectPaint';
+import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
+import { expect, it, vi } from 'vitest';
 import { evaluateShotAtTime } from '../../src/domain/evaluate-shot-at-time';
 import { resolveLayerVisualParts } from '../../src/domain/selectors/visualParts';
 import { ProjectSchema, type Project } from '../../src/domain/models/project';
@@ -84,4 +87,41 @@ it('keeps history in deterministic source time inside a genuinely reversed compo
   expect(first).toHaveLength(3);
   expect(at(500, true)?.[0]).toBeLessThan(first![0]!);
   expect(at(250, true)).toEqual(first);
+});
+
+it('invalidates both direct caches when only a prior pose changes', () => {
+  const project = movingProject(), shot = project.shots[0]!;
+  const frame = buildStageRenderModel(project, evaluateExportShotAtTime(project, shot, 1000),
+    Object.fromEntries(project.assets.map(asset => [asset.id, asset.relativePath])));
+  const owner = frame.layers.find(layer => layer.id === IDS.layerChar)!;
+  const current = { ...frame, layers: [owner] };
+  expect(canDirectPaintModel(current)).toEqual({ supported: true });
+  const edited = { ...owner, historyGroups: owner.historyGroups!.map(({ sample, ...group }, index) =>
+    ({ ...group, sample: index ? sample : { ...sample, matrix: { ...sample.matrix, tx: sample.matrix.tx + 1 } } })) };
+  expect(buildDirectFrameSignature(current, null, [])).not.toEqual(
+    buildDirectFrameSignature({ ...frame, layers: [edited] }, null, []));
+  expect(buildLocalEffectsCacheKey(owner, null)).not.toEqual(buildLocalEffectsCacheKey(edited, null));
+  expect(canDirectPaintModel(current, { hasOcclusionSplits: true }).supported).toBe(false);
+
+  const matrix = vi.fn(), noop = () => {};
+  class Surface {
+    constructor(public width: number, public height: number) {}
+    context = { canvas: this, transform: matrix, getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+      save: noop, restore: noop, setTransform: noop, clearRect: noop, translate: noop, rotate: noop,
+      scale: noop, fillRect: noop, putImageData: noop, drawImage: noop,
+      getImageData: () => ({ width: this.width, height: this.height, data: new Uint8ClampedArray(4) }) };
+    getContext() { return this.context; }
+  }
+  vi.stubGlobal('OffscreenCanvas', Surface);
+  try {
+    const painter = new DirectStagePainter();
+    for (const part of owner.parts) painter.setAssetBitmap(part.asset.id, {} as ImageBitmap);
+    const target = new OffscreenCanvas(frame.width, frame.height);
+    for (const layer of [owner, edited]) {
+      matrix.mockClear();
+      painter.paintFrame(target, { ...frame, layers: [layer] });
+      for (const { sample: { matrix: { a, b, c, d, tx, ty } } } of layer.historyGroups!)
+        expect(matrix).toHaveBeenCalledWith(a, b, c, d, tx, ty);
+    }
+  } finally { vi.unstubAllGlobals(); }
 });

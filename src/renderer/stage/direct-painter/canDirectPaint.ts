@@ -1,5 +1,6 @@
 import { fitsOrderedEffects } from './effectsDirectCanvas';
-import { needsLayerEffectBackdrop } from '../layerVisualEffects';
+import { transformRectToWorldBounds } from '../../../domain/layout/excalidrawBoundsMath';
+import { layerEffectPadding, needsLayerEffectBackdrop } from '../layerVisualEffects';
 import { buildCoverageMaskClips } from '../../../domain/selectors/coverageMaskGeometry';
 import type { CameraView, EvaluatedPinWarpMesh } from '../../../domain';
 import { buildFlaGraphicSignature } from '../../../shared/stage/fla-graphic-signature';
@@ -75,7 +76,7 @@ export function canDirectPaintModel(
     } else if (layer.adjustments?.length) {
       return { supported: false, reason: 'adjustments' };
     }
-    if (layer.historyGroups && layer.historyGroups.length > 0) {
+    if (layer.historyGroups?.length && (options.hasOcclusionSplits || !directHistoryPlan(layer))) {
       return { supported: false, reason: 'history-groups' };
     }
     if (layer.visual?.flaGraphic && layer.pinWarp) {
@@ -155,5 +156,37 @@ export function buildLocalEffectsCacheKey(
     : null;
   const layerFlaKey = buildFlaGraphicSignature(layer.visual?.flaGraphic);
   return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds,
-    layerFlaKey, layer.visual?.adjustedEffects ?? layer.effectStack]);
+    layerFlaKey, layer.historyGroups, layer.visual?.adjustedEffects ?? layer.effectStack]);
+}
+
+
+// Keep a single authored temporal pass in owner space. Only reuse already
+// resident current assets: a different historical costume needs the full
+// resource/compatibility path. Prefix effects run before each sample transform.
+export function directHistoryPlan(layer: StageRenderLayer) {
+  const groups = layer.historyGroups;
+  const id = groups?.[0]?.sample.effectId;
+  const stack = layer.visual?.adjustedEffects ?? layer.effectStack;
+  if (!id || !groups || !layer.visual || layer.visual.compositionCrop ||
+      !stack?.some(entry => entry.id === id) || !layer.parts.some(part => part.render.visible && part.render.opacity > 0)) return;
+  const owner = layer.visual.combinedLocalBounds;
+  let left = owner.x, top = owner.y, right = left + owner.width, bottom = top + owner.height;
+  for (const { sample, parts, histories } of groups) {
+    if (sample.effectId !== id || histories?.length || sample.visual.flaGraphic || sample.visual.compositionCrop ||
+        needsLayerEffectBackdrop(sample.prefix) || sample.legacy && sample.legacy.blend !== 'normal' ||
+        sample.prefix.some(entry => entry.coverage && typeof Path2D === 'undefined') ||
+        parts.some(p => p.nestedGroup || p.bitmapSkin || p.particleBatch || p.flaGraphic || p.compositionClips?.length ||
+          !layer.parts.some(row => row.asset.id === p.asset.id && row.render.visible && row.render.opacity > 0))) return;
+    const bounds = sample.visual.combinedLocalBounds;
+    if (!fitsOrderedEffects(bounds, sample.legacy, sample.prefix)) return;
+    const pad = layerEffectPadding(sample.legacy, sample.prefix);
+    const x = Math.floor(bounds.x - pad), y = Math.floor(bounds.y - pad);
+    const rect = transformRectToWorldBounds({ x, y, width: Math.ceil(bounds.x + bounds.width + pad) - x,
+      height: Math.ceil(bounds.y + bounds.height + pad) - y }, sample.matrix);
+    if (!rect) return;
+    left = Math.min(left, Math.floor(rect.minX)); top = Math.min(top, Math.floor(rect.minY));
+    right = Math.max(right, Math.ceil(rect.maxX)); bottom = Math.max(bottom, Math.ceil(rect.maxY));
+  }
+  const rect = { x: left, y: top, width: right - left, height: bottom - top };
+  if (fitsOrderedEffects(rect, layer.visualEffects, stack)) return { id, rect, groups };
 }
