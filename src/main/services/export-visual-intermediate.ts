@@ -14,6 +14,16 @@ const maximumBytes = headerBytes + maxEntries * entryHeaderBytes + MAX_RAW_EXPOR
 const abandonedStagingMs = 60 * 60 * 1000;
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest();
 
+// Bump for changes to acting, colour or effects, not for unrelated builds.
+// The queue and the stricter renderer cache identity must agree on pixel routes.
+export function visualContract() {
+  return createHash('sha256').update(JSON.stringify(['stage-appearance-v1', process.versions.chrome?.split('.')[0],
+    process.env.PANDA_STAGE_EXPORT_DRAW_MODE, process.env.PANDA_STAGE_EXPORT_PNG_MODE,
+    process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET, process.env.PANDA_STAGE_EXPORT_DIRECT_PAINTER !== '0',
+    process.env.PANDA_STAGE_EXPORT_DIRECT_BATCH !== '0',
+  ])).digest('hex');
+}
+
 /** Vite gives the packaged hidden page content-addressed dependency URLs. Keep
  * unbundled/dev renderers, other Chromium builds, and alternate draw modes out
  * of each other's disk cache. */
@@ -43,8 +53,7 @@ export async function fingerprintPackagedVisualRenderer(
       return createHash('sha256').update(html).update(JSON.stringify([
         process.platform, process.arch, release(), process.versions.electron, process.versions.chrome,
         info.gpuDevice, drivers, capabilities, launchFlags,
-        process.env.PANDA_STAGE_EXPORT_DRAW_MODE, process.env.PANDA_STAGE_EXPORT_PNG_MODE,
-        process.env.PANDA_STAGE_EXPORT_DIRECT_TARGET,
+        visualContract(),
       ])).digest('hex');
     } finally { await file.close(); }
   } catch { return undefined; }

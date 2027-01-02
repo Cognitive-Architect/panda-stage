@@ -391,7 +391,9 @@ export function ExportQueueDialog({ onClose, currentProjectId, currentProjectRoo
                 button('下移', ArrowDown, { kind: 'move', jobId, before: following && following.state !== 'completed' && following.state !== 'cancelled' ? following.jobId : null })}
               {state === 'paused' && button('继续', Play, { kind: 'resume', jobId })}
               {(state === 'running' || state === 'queued') && button('暂停', Pause, { kind: 'pause', jobId })}
-              {retry && (item.snapshotId || item.sourceJobId) && button('按原版重试', RotateCcw, { kind: 'retry', jobId })}
+              {retry && (item.snapshotId || item.sourceJobId) && (item.reason === 'VISUAL_ENGINE_CHANGED'
+                ? button('同意用新引擎续做原稿', RotateCcw, { kind: 'retry', jobId, acceptVisualChange: true })
+                : button('按原版重试', RotateCcw, { kind: 'retry', jobId }))}
               {retry && !item.snapshotId && item.actorDelivery && currentProjectRoot && prepareActorRetry && currentProjectId === item.projectId &&
                 button('按当前工程仅重试这一段', RotateCcw, () => void retryActor(item))}
               {state === 'completed' && (item.canReview || (item.review && item.format !== 'audio')) &&

@@ -97,6 +97,42 @@ function queueHarness() {
   };
 }
 
+it('retains the submitted cut and asks only for jobs whose visual contract changed', async () => {
+  const q = queueHarness(), old = order(), compatible = order();
+  q.setBusy(true);
+  await q.action({ kind: 'preferences', resumeOnStartup: true });
+  vi.stubEnv('PANDA_STAGE_EXPORT_DIRECT_PAINTER', process.env.PANDA_STAGE_EXPORT_DIRECT_PAINTER === '0' ? '1' : '0');
+  try {
+    await q.submit(old);
+    await tick();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  await q.submit(compatible);
+  await tick();
+  const disk = await q.store.load();
+  const stale = disk.items[0]!;
+  stale.state = 'running';
+  expect(stale.visualContract).not.toBe(disk.items[1]!.visualContract);
+  await q.store.save(disk);
+  q.snapshot.project.name = 'changed after submission';
+  await q.reopen();
+  q.setBusy(false);
+  await tick(600);
+  expect(q.started).toEqual([compatible.jobId]);
+  const held = (await q.page()).items.find(i => i.jobId === old.jobId)!;
+  expect(held).toMatchObject({ state: 'attention', reason: 'VISUAL_ENGINE_CHANGED', snapshotId: stale.snapshotId });
+  expect(held).not.toHaveProperty('visualContract');
+  expect(await q.control(old.jobId)).toMatchObject({ data: { recovery: expect.stringContaining('acceptVisualChange') } });
+  await expect(q.action({ kind: 'retry', jobId: old.jobId })).rejects.toThrow('VISUAL_ENGINE_CHANGED');
+  await q.action({ kind: 'retry', jobId: old.jobId, acceptVisualChange: true });
+  q.finish();
+  await tick();
+  expect(q.started).toEqual([compatible.jobId, old.jobId]);
+  expect(q.store.freeze).toHaveBeenCalledTimes(2);
+  expect((await q.store.load()).items[0]!.snapshotId).toBe(stale.snapshotId);
+});
+
 it('shows a publishing stem as committing before any pause or cancellation request', async () => {
   const q = queueHarness(), job = seriesOrder(randomUUID(), 0);
   const stem = { bus: 'dialogue' as const, durationMs: 1000, originMs: 0 };

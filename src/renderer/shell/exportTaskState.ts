@@ -30,6 +30,7 @@ const reasons: Record<string, string> = {
   PROJECT_SNAPSHOT_CHANGED: '工程已修改，请重新加入队列。',
   PROJECT_SESSION_CHANGED: '工程已切换，请回到原工程再试。',
   SUBMIT_AGAIN: '准备中断，请从工程重新提交。',
+  VISUAL_ENGINE_CHANGED: '画面引擎已变化或旧版信息不足，表演、色彩或效果可能不同。已保留原稿，请在导出队列选择使用新引擎或取消。',
   INTERRUPTED: '上次导出中断',
   FROZEN_INPUT_UNAVAILABLE: '快照素材已变化，请从工程重新提交。',
   SNAPSHOT_INCOMPATIBLE: '快照无法读取，请从工程重新提交。',
