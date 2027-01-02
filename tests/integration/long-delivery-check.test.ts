@@ -38,6 +38,11 @@ it('checks a 31s staged movie with audio once and still decodes all 744 frames',
     }
     expect(reads).toHaveBeenCalledTimes(4);
     expect(decoded).toBe(frames * 4);
+    const replaced = first.packets!.map((row, i) => i ? row : row.replace(/CRC32:.+$/u, 'CRC32:12345678'));
+    await expect(probeLongDelivery(signal, frames, full, async () => replaced, first.packets, async () => false))
+      .rejects.toThrow('画面样本');
+    const changing = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    await expect(probeLongDelivery(signal, frames, full, table, first.packets, changing)).rejects.toThrow('发生变化');
     const parallel = await adapter.checkMp4Revision(file, frames, 24, [0], undefined, signal, true);
     expect(parallel).toMatchObject({ decoded: true, candidate: { rows: first.packets } });
     expect(reads).toHaveBeenCalledTimes(5);

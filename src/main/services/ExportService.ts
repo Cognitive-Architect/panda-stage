@@ -393,7 +393,10 @@ export async function probeLongDelivery(signal: AbortSignal, frames: number, ful
   signal.throwIfAborted();
   if (checked.status === 'rejected') throw checked.reason;
   if (reuse && !await current()) throw Error('发布检查期间成片或检查工具发生变化，请重新导出。');
-  return { result: checked.value, packets: table.status === 'fulfilled' ? table.value : undefined };
+  const packets = table.status === 'fulfilled' ? table.value : undefined;
+  if (rows && !reuse && (!packets || rows.some((row, index) => row !== packets[index])))
+    throw Error('发布检查期间画面样本发生变化，未发布。');
+  return { result: checked.value, packets };
 }
 
 async function deliveryIdentity(file: string) {
@@ -2390,7 +2393,7 @@ export class ExportService {
         if (copied && publishedTool && publishedTool !== await probeIdentity()) result = await full();
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
-        inspectedSegments = revision?.candidate;
+        inspectedSegments = revision?.candidate?.rows === packets ? revision?.candidate : undefined;
         const proofEligible = Boolean(
           revision?.probe ||
           revision?.decoded ||
