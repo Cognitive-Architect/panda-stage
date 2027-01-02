@@ -5,7 +5,8 @@ afterPack: scripts/pack-volume-probe.cjs
 directories:
   output: release
 files:
-  - dist/**/*
+  # Gate receipts and local verification media in dist/ are not runtime inputs.
+  - dist/renderer/**/*
   - dist-electron/main/bundle.js
   - dist-electron/main/start-editor.js
   - dist-electron/main/autorig-worker.js
@@ -13,6 +14,14 @@ files:
   - package.json
   - scripts/panda-stage-bootstrap.cjs
   - scripts/windows-volume.cs
+  # Vite bundles these renderer-only modules. Keep their root notices.
+  - '!node_modules/{lucide-react,dockview-react}/dist/**/*'
+  - '!node_modules/lucide-react/*.d.mts'
+  - '!node_modules/react-dom/cjs/**/*'
+  # Development artifacts, alternate source trees and demo images only.
+  - '!node_modules/ag-psd/{.v8-cache,src,dist-es}/**/*'
+  - '!node_modules/imagetracerjs/{docimages,testimages}/**/*'
+  - '!node_modules/zod/src/**/*'
   - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/**/*'
   - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*'
   - '!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**/*'
