@@ -1304,9 +1304,9 @@ async function initialize(): Promise<void> {
   // V2-R1 Static Snapshot (Issue #287).  The render session reuses the
   // existing FLA inspection session to obtain source bytes (same
   // sessionId), and delegates rasterization to a sandboxed window.
-  const flaSessionSourceLookup = {
+  const sourceLookupFor = (imports: FlaImportService) => ({
     getSource: (sessionId: string) => {
-      const session = flaImportService.getSession(sessionId);
+      const session = imports.getSession(sessionId);
       if (!session) return null;
       const { sourceBytes } = session;
       const { basename, sha256 } = session.ir.source;
@@ -1323,7 +1323,8 @@ async function initialize(): Promise<void> {
         hydrateMedia: session.hydrateMedia,
       };
     },
-  };
+  });
+  const flaSessionSourceLookup = sourceLookupFor(flaImportService);
   const flaRasterizer = createResvgFlaRasterizer({ fallback: flaSnapshotWindowManager });
   const flaSnapshotSession = new FlaStaticSnapshotRenderSession({
     rasterizer: flaRasterizer,
@@ -1601,7 +1602,24 @@ async function initialize(): Promise<void> {
       projectService);
     const footReferenceVideo = flaEmbeddedVideoService;
     let footReferenceModel: LocalOnnxRuntimeService | undefined;
+    // Native pose work is independent; only text/filter fallbacks share the single browser window.
+    let actorBrowser = Promise.resolve();
     episodeProduction = new EpisodeProductionService({ flaImportService,
+      createActorSession: () => {
+        const imports = flaImportService.forkActorSession();
+        const rasterizer = createResvgFlaRasterizer({ fallback: {
+          rasterize(input) {
+            const frame = actorBrowser.then(() => flaSnapshotWindowManager.rasterize(input));
+            actorBrowser = frame.then(() => undefined, () => undefined);
+            return frame;
+          },
+          cancel: id => flaSnapshotWindowManager.cancel(id),
+        } });
+        const renderSession = new FlaStaticSnapshotRenderSession({ rasterizer, sourceLookup: sourceLookupFor(imports) });
+        const preview = new FlaPartPreviewService({ flaImportService: imports, renderSession, rasterizer, wallTimeMs: 110000 });
+        return { flaImportService: imports, partPreviewService: preview, rasterizer,
+          close() { preview.close(); renderSession.close(); imports.close(); } };
+      },
       partPreviewService: new FlaPartPreviewService({ flaImportService, renderSession: flaSnapshotSession,
         rasterizer: flaRasterizer, wallTimeMs: 110000 }),
       rasterizer: flaRasterizer, audioProbe: ffmpegAdapter, productionCache });

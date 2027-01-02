@@ -185,7 +185,7 @@ it('applies existing local shelf grants to the real whole-episode command and ch
       await writeFile(path.join(payload.directory, '0.wav'), wave);
       allowedChild.emit('close', 0);
       await vi.waitFor(async () => expect(await run('episode.produce', { operationId: allowedId, sessionId, action: { kind: 'status' } }))
-        .toMatchObject({ data: { status: 'failed', message: '测试仅验收素材接线。' } }));
+        .toMatchObject({ data: { status: 'failed', message: '演员装配未完成：a。未发布整集。', failedActors: ['a'] } }));
       const retained = imported.find(row => row.name === 'selected.png');
       expect(retained).toMatchObject({ digest: createHash('sha256').update(png).digest('hex') });
       expect(retained?.source).not.toBe(original);

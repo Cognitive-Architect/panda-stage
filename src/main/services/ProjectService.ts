@@ -291,22 +291,23 @@ export class ProjectService {
    * @param templateRoot - Optional source template directory.
    * @returns The freshly created project document.
    */
-  async publishEpisode(parent: string, project: Project, staging: string, receipt: string, commitGuard: () => void = () => {}, onOwnedDirectory?: (check: () => void) => void,
+  async publishEpisode(parent: string, project: Project, staging: string, receipt: string | ((project: Project) => string), commitGuard: () => void = () => {}, onOwnedDirectory?: (check: () => void) => void,
     publication?: EpisodePublicationEvidence): Promise<ProjectDocument> {
     const root = this.resolveNewProjectRoot(parent, project.name);
     return this.writeNewProject(root, () => ProjectSchema.parse(project), staging,
       { requireAllAssets: true, commitGuard: publication ? () => { commitGuard(); publication.ledger.assertFinalizedFiles(); } : commitGuard,
         writeGuard: commitGuard, onOwnedDirectory, ledger: publication?.ledger, publication,
-        verifyCopy: async () => {
+        verifyCopy: async normalized => {
+          const payload = typeof receipt === 'string' ? receipt : receipt(normalized);
           const receiptPath = path.join(root, 'episode-receipt.json');
-          if (!publication) { await writeFile(receiptPath, receipt, { flag: 'wx' }); return; }
+          if (!publication) { await writeFile(receiptPath, payload, { flag: 'wx' }); return; }
           commitGuard();
           const handle = await open(receiptPath, 'wx', 0o600);
           try {
             publication.ledger.trackFile(receiptPath, await handle.stat({ bigint: true }));
-            commitGuard(); await handle.writeFile(receipt, 'utf8'); await handle.sync();
+            commitGuard(); await handle.writeFile(payload, 'utf8'); await handle.sync();
           } finally { await handle.close(); }
-          publication.ledger.finalizeDocument(receiptPath, receipt);
+          publication.ledger.finalizeDocument(receiptPath, payload);
         } });
   }
 

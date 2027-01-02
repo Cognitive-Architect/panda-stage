@@ -1,3 +1,8 @@
+import { ActorPosePreviewRequired, FlaGraphicInstanceCommitService } from '../../src/main/services/FlaGraphicInstanceCommitService';
+import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { evaluateFlaGraphicVisual, isFlaGraphicDefinition } from '../../src/domain';
 import { stableRenderTargetId } from '../../src/main/services/fla-static-snapshot-svg-builder';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -393,6 +398,37 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         const color = ['#FF0000', '#00AA00', '#0000FF'][index % 3]!;
         expect(exposure.svg.toUpperCase()).toContain('FILL="' + color + '"');
       }
+      expect(result.batch.structure?.frames).toHaveLength(count);
+      if (count === 60) {
+        // Simulate an exhausted aggregate node budget after the first pose.
+        const service = new ProjectService();
+        const doc = await service.create(path.join(dir, 'pending.pandastage'), { name: '待确认' });
+        const commit = new FlaGraphicInstanceCommitService({
+          projectService: service, partPreviewService: part, getCurrentProjectSnapshot: () => null,
+        });
+        const tree = result.batch.structure!;
+        vi.spyOn(part, 'buildGraphicDefinitionFrameBatch').mockResolvedValueOnce({ ok: true,
+          batch: { ...result.batch, structure: { ...tree, frames: tree.frames.slice(0, 1) } } });
+        const error: unknown = await service.transact(doc.projectRoot, transaction => commit.stageActorPose(
+          transaction, doc.project, { sessionId, planId: preview.planId, generation: 1,
+            poseIdentity: preview.poseIdentity, unitId }, {})).catch((cause: unknown) => cause);
+        if (!(error instanceof ActorPosePreviewRequired)) throw Error('Missing director preview');
+        expect(error.preview).toMatchObject({ symbol: 'pose', frameIndex: 1, frameCount: 60,
+          sourceSha256: inspected.ir.source.sha256 });
+        expect((await service.openReadOnly(doc.projectRoot)).project.animations).toHaveLength(0);
+        flaImportService.releaseSession(sessionId);
+        const fresh = await flaImportService.inspectSource(sourcePath, crypto.randomUUID(), undefined, undefined, undefined,
+          { singlePassStructure: true, actorSymbols: ['pose'] });
+        if (!fresh.ok) throw Error(fresh.error.message);
+        const catalog = await renderSession.catalog(fresh.sessionId, { directoryFor: { search: 'pose', offset: 0 } });
+        if (!catalog.ok) throw Error(catalog.message);
+        const target = catalog.directory?.items.find(item => item.target.renderTargetId === error.preview.candidateId)?.target;
+        if (!target) throw Error('Preview target no longer available');
+        const rendered = await renderSession.preview({ format: 'fla-static-snapshot-preview', version: 1,
+          requestId: crypto.randomUUID(), sessionId: fresh.sessionId, target: { ...target, selectedFrameIndex: error.preview.frameIndex } });
+        if (!rendered.ok) throw Error(rendered.error.message);
+        expect(rendered.sha256).toMatch(/^[a-f0-9]{64}$/u);
+      }
       if (count === 4) {
         // Scale the budget to this fixture instead of inflating a 256 MiB actor.
         const original = FLA_IMPORT_LIMITS.maxSourceBytes;
@@ -438,6 +474,12 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       return session?.sourceBytes ? { ...session, bytes: session.sourceBytes, sha256: session.ir.source.sha256,
         basename: session.ir.source.basename, media: session.ir.media } : null;
     } } });
+    const forks = [flaImportService.forkActorSession(), flaImportService.forkActorSession()];
+    try {
+      const inspections = await Promise.all(forks.map(service => service.inspectSource(sourcePath,
+        crypto.randomUUID(), undefined, undefined, undefined, { singlePassStructure: true, actorSymbols: ['pose'] })));
+      expect(inspections.map(row => row.ok)).toEqual([true, true]);
+    } finally { for (const service of forks) service.close(); }
     // Model an expensive first pose without sleeping through the plan lifetime.
     const partPreviewService = new FlaPartPreviewService({ flaImportService, rasterizer, renderSession,
       now: () => new Date(Date.now() - 179_000) });
@@ -449,15 +491,28 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     extra.file('LIBRARY/不屑.xml', (await extra.file('LIBRARY/开心.xml')!.async('string')).replaceAll('开心', '不屑'));
     await writeFile(extraFaceLibraryPath, await extra.generateAsync({ type: 'uint8array' }));
     for (const alias of ['sis_stand', 'unfamiliar', 'backFirst']) {
+      const writes = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically');
+      try {
       const actor = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer, flaImportService, partPreviewService,
-        name: '陌生演员', poses: alias === 'backFirst' ? { rear: 'turn', front: 'pose' } : { [alias]: 'pose', alternate: 'turn' },
+        name: '陌生演员', deferPublication: alias === 'unfamiliar', poses: alias === 'backFirst' ? { rear: 'turn', front: 'pose' } : { [alias]: 'pose', alternate: 'turn' },
         ...(alias === 'backFirst' && { poseViews: { rear: 'back' as const, front: 'front' as const },
           calibrationProfile: { version: 1 as const, poseOverrides: { front: { offsetX: 4, offsetY: 0, scaleMultiplier: 1 } } } }),
         projectRoot: path.join(dir, alias + '.pandastage'),
         expressionLibraryCache, extraFaceLibraryPath, expressionNames: ['f_smug', '张口'] });
+      if (alias === 'unfamiliar') {
+        expect((await new ProjectService().openReadOnly(actor.projectRoot)).project.characters).toHaveLength(0);
+        const published = await new ProjectService().publishEpisode(dir, { ...actor.project, name: '正式演员' },
+          actor.projectRoot, normalized => createHash('sha256').update(stableReceiptJson(normalized)).digest('hex'), actor.assertPrepared);
+        const reopened = await new ProjectService().openReadOnly(published.projectRoot);
+        expect(await readFile(path.join(published.projectRoot, 'episode-receipt.json'), 'utf8')).toBe(
+          createHash('sha256').update(stableReceiptJson(reopened.project)).digest('hex'));
+        actor.projectRoot = published.projectRoot;
+      }
+      expect(writes.mock.calls.filter(([, json]) => JSON.parse(json).characters?.length === 1)).toHaveLength(1);
       expect(previews.mock.calls.map(([request]) => (request as { generation: number }).generation)).toEqual([1, 2]);
       previews.mockClear();
       expect(actor.project.animations).toHaveLength(2);
+      expect(actor.revision).toBe(1);
       expect(actor.expressionIds.f_smug).toBeTruthy();
       expect(actor.expressionIds['张口']).toBeTruthy();
       const character = actor.project.characters[0]!;
@@ -477,8 +532,39 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       expect(actor.receipt.inspection).toMatchObject({ parser: 'saxes', symbolCount: 2, fallback: false });
       expect(actor.receipt.drawing?.vectors).toBeGreaterThan(0);
       expect(actor.receipt.drawing?.reused).toBeGreaterThan(0);
+      const reopened = (await new ProjectService().openReadOnly(actor.projectRoot)).project;
+      expect(reopened.assets.filter(item => item.kind === 'image' && item.flaGraphicFrame)).toHaveLength(0);
+      for (const animation of reopened.animations) {
+        if (!isFlaGraphicDefinition(animation)) throw Error('Expected editable poses');
+        for (const frame of animation.frames) {
+          expect(frame.drawMode).toBe('structure');
+          expect(frame.assetId).toBeUndefined();
+          expect(frame.sha256).toBeUndefined();
+          const visual = evaluateFlaGraphicVisual({ definition: animation, frameOrdinal: frame.ordinal, mode: 'instance' });
+          expect(visual?.structureFrame?.ordinal).toBe(frame.ordinal);
+          expect(visual?.resourceAssetIds.length).toBeGreaterThan(0);
+          for (const id of visual!.resourceAssetIds) {
+            const asset = reopened.assets.find(item => item.id === id)!;
+            const stored = await readFile(path.join(actor.projectRoot, asset.relativePath));
+            expect(createHash('sha256').update(stored).digest('hex')).toBe(asset.sha256);
+          }
+        }
+      }
       expect(actor.receipt.sampledPeakRssBytes).toBeGreaterThanOrEqual(actor.receipt.endRssBytes!);
+      } finally { writes.mockRestore(); }
     }
+    // The alternate pose has one drawable leaf: it imports as an editable
+    // Graphic, but cannot form an independently operable adaptive actor.
+    const pendingRoot = path.join(dir, 'pending.pandastage');
+    const pending = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer,
+      flaImportService, partPreviewService, name: '单件演员', poses: { rear: 'turn' }, projectRoot: pendingRoot })
+      .catch((cause: unknown) => cause);
+    if (!(pending instanceof ActorPosePreviewRequired)) throw Error('Missing single-part pose preview');
+    expect(pending.preview).toMatchObject({ symbol: 'turn', frameIndex: 0, frameCount: 1,
+      sourceSha256: createHash('sha256').update(await readFile(sourcePath)).digest('hex') });
+    const unpublished = (await new ProjectService().openReadOnly(pendingRoot)).project;
+    expect(unpublished.characters).toHaveLength(0);
+    expect(unpublished.animations).toHaveLength(0);
     partPreviewService.close();
   });
 

@@ -118,6 +118,15 @@ export class FlaImportService {
     this.defaultSinglePassStructure = options?.singlePassStructure ?? false;
   }
 
+  private parserOwner?: FlaImportService;
+
+  /** Independent inspections, one Main IPC owner for the compatibility window. */
+  forkActorSession(): FlaImportService {
+    const child = new FlaImportService(this.parserWindowManager, { singlePassStructure: this.defaultSinglePassStructure });
+    child.parserOwner = this.parserOwner ?? this;
+    return child;
+  }
+
   private async inspectActor(preflight: FlaPreflightResult, roots: readonly string[] | undefined, signal: AbortSignal) {
     const deadline = new AbortController();
     const expire = () => deadline.abort(new FlaParserOperationError('PARSER_TIMEOUT', 'FLA structure parser timed out'));
@@ -183,8 +192,8 @@ export class FlaImportService {
       if (useSinglePass) {
         try {
           active.stage = 'parser';
-          const parsed = await this.runParser(() =>
-            this.inspectActor(preflight, inspectOptions?.actorSymbols, abortController.signal));
+          const inspect = () => this.inspectActor(preflight, inspectOptions?.actorSymbols, abortController.signal);
+          const parsed = await (this.parserOwner ? inspect() : this.runParser(inspect));
           ir = parsed.ir;
           actorSource = parsed.actorSource;
           inspectOptions?.onSample?.('parse', parsed.rssBytes);
@@ -375,6 +384,7 @@ export class FlaImportService {
 
   // The existing parser window accepts one operation at a time.
   private runParser<T>(start: () => Promise<T>): Promise<T> {
+    if (this.parserOwner) return this.parserOwner.runParser(start);
     const result = this.parserTail.then(start);
     this.parserTail = result.then(() => undefined, () => undefined);
     return result;
@@ -577,6 +587,6 @@ export class FlaImportService {
     this.active = null;
     for (const sessionId of [...this.sessions.keys()]) this.releaseSession(sessionId);
     this.sessionReleasedListeners.clear();
-    this.parserWindowManager.close();
+    if (!this.parserOwner) this.parserWindowManager.close();
   }
 }

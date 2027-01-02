@@ -15,6 +15,7 @@ import { EpisodeRequirementGapSchema, EpisodeShotGapSchema } from '../../shared/
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
+import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareEpisodeCast } from './EpisodeCompileCast';
 import { parseScriptPerformanceInput } from '../../domain/scene/scriptPerformanceInput';
@@ -25,18 +26,24 @@ import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { AssetImportService } from './AssetImportService';
 import { MediaInspectionService } from './MediaInspectionService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
-import type { EpisodeCompileRecoveryStore, RejectedPreparation } from '../ipc/desktop-automation-production-recovery';
+import type { ActorDraft, PartialEpisode, EpisodeCompileRecoveryStore, RejectedPreparation } from '../ipc/desktop-automation-production-recovery';
 import { isInsideDirectory } from './project-asset-path';
 import { z } from 'zod';
 import type { AudioMetadataProbe } from './AssetMetadataService';
+import { ActorPosePreviewRequired } from './FlaGraphicInstanceCommitService';
 import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor, type MissingEpisodeExpression } from './episode-timeline';
 
 type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & {
+  createActorSession?: () => Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & { close(): void };
   audioProbe: AudioMetadataProbe & Partial<Pick<FFmpegAdapter, 'prepareDialogueAudio' | 'prepareDialogueAudioBatch' | 'decodeMouthPosePcm'>>;
   productionCache?: ProductionCacheManager;
 };
 type Progress = { status: 'running' | 'failed' | 'completed' | 'cancelled'; phase: string; projectRoot?: string; projectId?: string;
+  actorDrafts?: { role: string; folder: string }[]; failedActors?: string[]; partialDraft?: { folder: string; shots: string[] };
+  actorPreviews?: Array<{ role: string } & ActorPosePreviewRequired['preview']>;
+  throughPublicationMs?: number;
+  preservedDrafts?: { role: string; folder: string }[];
   receiptPath?: string; shotCount?: number; message?: string; operationId?: string;
   delivery?: 'editable-project' | 'editable-project-with-gaps'; saveStatus?: 'saved'; next?: string;
   gaps?: CompileGaps; cleanupPending?: true; preparedMedia?: RejectedPreparation['preparedMedia'] };
@@ -83,7 +90,9 @@ const compileReceiptSchema = z.object({ version: z.literal(2), hash: z.string().
 type Submission = Extract<EpisodeProductionRequest['action'], { kind: 'submit' }>;
 type CompileSubmission = Extract<EpisodeCompileCreateRequest['action'], { kind: 'submit' }>;
 type LegacyAdmission = {
-  destination: string; replayOnly: boolean; observedExisting: boolean;
+  retainActors: (records: ActorDraft[]) => Promise<void>;
+  partialEpisode?: PartialEpisode;
+  actorDrafts?: ActorDraft[]; destination: string; replayOnly: boolean; observedExisting: boolean;
   operationId: string; projectId?: string; bindProject: (projectId: string) => Promise<void>;
 };
 const pathKey = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
@@ -538,11 +547,26 @@ export class EpisodeProductionService {
   private activeExecution?: Promise<void>;
   get pendingExecution() { return this.activeExecution; }
 
-  private jobs = new Map<string, { hash: string; progress: Progress; compile?: boolean; cancel?: boolean; controller?: AbortController; scope?: CompileScope }>();
+  private jobs = new Map<string, { sources?: readonly string[]; hash: string; progress: Progress; compile?: boolean; cancel?: boolean; controller?: AbortController; scope?: CompileScope }>();
   constructor(private readonly services: Services) {}
 
   private compileAdmission = new ProjectOperationCoordinator();
   private pendingCompile?: { operationId: string; confirmed: boolean };
+
+  /** A job is not a standing grant to its original sources. Never disclose a
+   * preview candidate to a later status reader after access was withdrawn. */
+  private visibleProgress(job: { progress: Progress; sources?: readonly string[] }, access: Access): Progress {
+    const progress = { ...job.progress };
+    if (!progress.actorPreviews) return progress;
+    try {
+      if (!job.sources) throw new EpisodeAccessDenied(4);
+      for (const file of job.sources) {
+        assertLexicalEpisodeSource(access, file);
+        if (!access.canOperate(file, 4)) throw new EpisodeAccessDenied(4);
+      }
+    } catch { delete progress.actorPreviews; }
+    return progress;
+  }
 
   run(request: EpisodeProductionRequest, access: Access) {
     // One native production owner: a legacy submit must not start while a
@@ -572,7 +596,7 @@ export class EpisodeProductionService {
     return this.compileAdmission.runExclusive('episode.compile', async () => {
       const live = this.jobs.get(operationId);
       if (live && (live.compile || live.hash !== hash)) return conflict;
-      if (live?.progress.status === 'running') return live.progress;
+      if (live?.progress.status === 'running') return this.visibleProgress(live, access);
       let checkpoint;
       try { checkpoint = await recovery.read(operationId); }
       catch { return { status: 'failed', message: '原制作单身份无法核对，请勿重复提交。' }; }
@@ -603,7 +627,8 @@ export class EpisodeProductionService {
           throw error;
         }
         return this.runJob(request, access, undefined, recovery, {
-          destination, replayOnly, observedExisting: exists, operationId, projectId: checkpoint?.projectId,
+          retainActors: records => recovery.setLegacyRetryable(operationId, hash, destination, false, records),
+          destination, replayOnly, partialEpisode: checkpoint?.partialEpisode, actorDrafts: checkpoint?.actorDrafts, observedExisting: exists, operationId, projectId: checkpoint?.projectId,
           bindProject: projectId => recovery.bindProject(operationId, hash, destination, projectId, 'legacy'),
         });
       } catch (error) {
@@ -724,12 +749,12 @@ export class EpisodeProductionService {
     if (action.kind === 'cancel') {
       const accepted = job?.progress.status === 'running' && job.progress.phase !== '交付' && job.progress.phase !== '保存缺项回执';
       if (accepted && job) { job.cancel = true; job.controller?.abort(); }
-      return job ? { ...job.progress, cancelAccepted: accepted } : { status: 'unknown' };
+      return job ? { ...this.visibleProgress(job, access), cancelAccepted: accepted } : { status: 'unknown' };
     }
-    if (action.kind !== 'submit') return job?.progress ?? { status: 'unknown' };
+    if (action.kind !== 'submit') return job ? this.visibleProgress(job, access) : { status: 'unknown' };
     const hash = createHash('sha256').update(JSON.stringify(action)).digest('hex');
     if (job && job.hash !== hash) return { status: 'conflict', message: '此编号已用于另一份制作单。' };
-    if (job?.progress.status === 'running') return job.progress;
+    if (job?.progress.status === 'running') return this.visibleProgress(job, access);
     if (compile && job?.progress.cleanupPending && job.progress.status !== 'completed')
       return { status: 'failed', cleanupPending: true, message: '本次操作有未核实残留，请先核对原操作。' };
     if (compile && (job?.progress.status === 'cancelled' || job?.progress.preparedMedia)) return job.progress;
@@ -740,7 +765,11 @@ export class EpisodeProductionService {
       try { scope = job?.scope ?? preparedScope ?? pinCompileScope(request.action, access); scope.assertGrant(access, 4); scope.assertGrant(access, 5); scope.assertCurrent(); }
       catch (error) { return { status: 'failed', message: error instanceof EpisodeAccessDenied ? error.message : new OwnedDirectoryChangedError().message }; }
     }
-    const admitted = { hash, progress, compile, cancel: false, scope, controller: new AbortController() };
+    const sources = request.name === 'episode.produce' && request.action.kind === 'submit'
+      ? [request.action.sheet.faceLibraryPath, ...Object.values(request.action.sheet.media),
+        ...request.action.sheet.cast.flatMap(row => [row.sourcePath, ...(row.extraFaceLibraryPath ? [row.extraFaceLibraryPath] : [])])]
+      : undefined;
+    const admitted = { sources, hash, progress, compile, cancel: false, scope, controller: new AbortController() };
     this.jobs.set(operationId, admitted);
     const execute = request.name === 'episode.compile' && request.action.kind === 'submit'
       ? this.compileMixed(request.action, hash, operationId, progress, access, scope!, admitted.controller.signal, recovery!)
@@ -769,7 +798,7 @@ export class EpisodeProductionService {
         // crash, a previous output, or an uncertain publication stays closed.
         try {
           if (!destinationExists(legacy.destination))
-            await recovery.setLegacyRetryable(operationId, hash, legacy.destination, true);
+            await recovery.setLegacyRetryable(operationId, hash, legacy.destination, true, legacy.actorDrafts, legacy.partialEpisode);
         } catch { /* The durable admission remains non-retryable. */ }
       }
       if (denial instanceof EpisodeCancelled) {
@@ -794,7 +823,7 @@ export class EpisodeProductionService {
       if (this.activeExecution === settled) this.activeExecution = undefined;
     });
     this.activeExecution = settled;
-    return { ...progress };
+    return this.visibleProgress(admitted, access);
   }
 
   private async compileMixed(action: CompileSubmission, hash: string, operationId: string, progress: Progress, access: Access, scope: CompileScope, cancellation: AbortSignal, recovery: EpisodeCompileRecoveryStore) {
@@ -1195,11 +1224,11 @@ export class EpisodeProductionService {
   }
 
   private async produce({ parentDirectory, sheet }: Submission, hash: string, progress: Progress, access: Access, legacy?: LegacyAdmission) {
-    const assertOutput = (parent: string) => {
+    const assertOutput = (parent: string, name = sheet.name) => {
       // The parent holds the temporary assembly while the new project is being made.
       if (!access.canOperate(parent, 5) || !access.canOperate(parent, 4) ||
-          (!access.canOperate(path.join(parent, sheet.name + '.pandastage'), 5, undefined, true) ||
-          !access.canOperate(path.join(parent, sheet.name + '.pandastage'), 4, undefined, true)))
+          (!access.canOperate(path.join(parent, name + '.pandastage'), 5, undefined, true) ||
+          !access.canOperate(path.join(parent, name + '.pandastage'), 4, undefined, true)))
         throw new EpisodeAccessDenied(5);
     };
     const assertLexicalSource = (source: string) => assertLexicalEpisodeSource(access, source);
@@ -1300,19 +1329,28 @@ export class EpisodeProductionService {
         assertAccess, assertProductionSource, { assembly });
       const cast = new Map<string, EpisodeActor>();
       const actors = [];
-      for (const row of sheet.cast) {
-        assertAccess();
-        progress.phase = '装配 ' + row.name;
-        const actor = await assembleT01Actor({ ...this.services, ...row, cacheOwner: owner, faceLibraryPath: sheet.faceLibraryPath,
-          expressionNames: [...new Set(sheet.shots.flatMap(shot => shot.actors.flatMap(placement =>
-            placement.role === row.role && placement.expression ? [placement.expression] : [])))],
-          projectRoot: path.join(staging, randomUUID() + '.pandastage'), assertSourceAccess: assertProductionSource });
+      const castStart = performance.now();
+      const guardDraft = (name: string) => {
+        assertAccess(); assertOutput(parentDirectory, name); if (parent !== parentDirectory) assertOutput(parent, name);
+      };
+      const { results, assertCurrent } = await prepareCast(sheet, this.services, owner, parent, staging, assertAccess,
+        assertProductionSource, progress, guardDraft, legacy);
+      const guardMerge = () => { assertAccess(); assertCurrent(); };
+      guardMerge();
+      const castPreparedMs = Math.round(performance.now() - castStart);
+      for (const [index, result] of results.entries()) {
+        if (!result) continue;
+        const { actor, recovered } = result;
+        const row = sheet.cast[index]!;
         assertAccess();
         for (const asset of actor.project.assets) {
           const relativePath = 'assets/' + asset.id + path.extname(asset.relativePath);
           const srcPath = path.join(actor.projectRoot, asset.relativePath);
           const dstPath = path.join(projectRoot, relativePath);
-          try {
+          if (recovered) {
+            if (!asset.sha256) throw Error('找回的演员素材缺少身份');
+            await copyScopedSelectedSource(srcPath, dstPath, assertProductionSource, assertAccess, { expectedSha256: asset.sha256 });
+          } else try {
             await link(srcPath, dstPath);
           } catch {
             await copyFile(srcPath, dstPath);
@@ -1323,7 +1361,7 @@ export class EpisodeProductionService {
         project.animations.push(...actor.project.animations);
         project.voiceProfiles.push(...actor.project.voiceProfiles);
         cast.set(row.role, actor);
-        actors.push({ ...actor.receipt, role: row.role, characterId: actor.characterId, actionIds: actor.actionIds,
+        actors.push({ ...actor.receipt, recovered, role: row.role, characterId: actor.characterId, actionIds: actor.actionIds,
           expressionIds: actor.expressionIds, mouthPartId: actor.mouthPartId });
       }
       progress.phase = '排镜';
@@ -1332,8 +1370,113 @@ export class EpisodeProductionService {
         backgroundColor: '#0a141100', strokeColor: '#0B0B10', textColor: '#FFF9E2' });
       const missingExpressions: MissingEpisodeExpression[] = [];
       const missingMouths: { shot: string; role: string }[] = [];
+      guardMerge();
+      if (progress.failedActors?.length) {
+        const missing = new Set(progress.failedActors);
+        const ready = sheet.shots.flatMap((shot, index) => missing.has(shot.speaker) ||
+          shot.actors.some(placement => missing.has(placement.role)) ? [] : [index]);
+        if (legacy && ready.length && !legacy.partialEpisode) {
+          const subset = { ...sheet, shots: ready.map(index => sheet.shots[index]!) };
+          project.shots = episodeTimeline(project, subset, cast, media, ready.map(index => voices[index]!),
+            item => missingExpressions.push(item), item => missingMouths.push(item));
+          const id = randomUUID(), name = '可拍分镜草稿-' + id;
+          const shots = subset.shots.map(shot => shot.id);
+          const receipt = JSON.stringify({ partial: true, failedActors: progress.failedActors, shots,
+            projectId: project.id, mapping: subset.shots.map((shot, index) => ({ key: shot.id, id: project.shots[index]!.id,
+              bgm: stableReceiptJson(project.shots[index]!.audioClips.filter(clip => clip.role === 'bgm')) })),
+            missingMouths, missingExpressions });
+          await new ProjectService().publishEpisode(parent, { ...project, name }, projectRoot, receipt,
+            () => { guardDraft(name); assertCurrent(); });
+          legacy.partialEpisode = { id, digest: digestActor(receipt) };
+          progress.partialDraft = { folder: name + '.pandastage', shots };
+        }
+        throw Error('演员装配未完成：' + progress.failedActors.join('、') + '。未发布整集。');
+      }
       project.shots = episodeTimeline(project, sheet, cast, media, voices, item => missingExpressions.push(item),
         item => missingMouths.push(item));
+      // The checkpoint binds the exact original draft receipt, not merely a
+      // filename. Reuse independent shots and their local media by stable ID.
+      const partialPins: (() => void)[] = [];
+      if (legacy?.partialEpisode) {
+        const previous = path.join(parent, '可拍分镜草稿-' + legacy.partialEpisode.id + '.pandastage');
+        const read = async (file: string) => readScopedSelectedSourceBytes(path.join(previous, file),
+          assertProductionSource, MAX_EPISODE_REUSE_JSON_BYTES);
+        const priorReceipt = await read('episode-receipt.json');
+        const priorFile = await read('project.json');
+        if (digestActor(priorReceipt.bytes) !== legacy.partialEpisode.digest) throw Error('分镜草稿回执有变化，请先核对原草稿。');
+        const mapping = JSON.parse(priorReceipt.bytes.toString('utf8')) as { projectId: string; mapping: { key: string; id: string; bgm?: string }[] };
+        const previousProject = (await new ProjectService().openReadOnly(previous, priorFile.bytes)).project;
+        if (mapping.projectId !== previousProject.id) throw Error('分镜草稿身份已变化。');
+        partialPins.push(priorReceipt.assertCurrentSync, priorFile.assertCurrentSync, pinOwnedDirectory(previous));
+        const previousBgm = new Map<string, string | undefined>();
+        for (const item of mapping.mapping) {
+          const index = sheet.shots.findIndex(shot => shot.id === item.key);
+          const shot = previousProject.shots.find(row => row.id === item.id);
+          const closure = shot && projectShotAssetClosure(previousProject, shot.id);
+          if (index < 0 || !shot || !closure || closure.issueCount) throw Error('分镜草稿引用变化，请先核对原草稿。');
+
+          const speakers = new Set([sheet.shots[index]!.speaker, ...sheet.shots[index]!.actors.map(actor => actor.role)]);
+          for (const role of speakers) {
+            const actor = cast.get(role);
+            // An actor that was replaced cannot silently inherit the old shot.
+            if (actor && !previousProject.characters.some(character =>
+              character.id === actor.characterId && JSON.stringify(character) === JSON.stringify(
+                project.characters.find(current => current.id === actor.characterId))))
+              throw Error('分镜草稿演员身份变化，请核对原草稿。');
+          }
+          const dialogue = shot.dialogues[0];
+          const audio = dialogue && shot.audioClips.find(clip => clip.id === dialogue.audioClipId);
+          if (!dialogue || !audio) throw Error('分镜草稿原录音变化，请核对原草稿。');
+          if (dialogue.voiceProfileId && !project.voiceProfiles.some(row => row.id === dialogue.voiceProfileId)) {
+            const profile = previousProject.voiceProfiles.find(row => row.id === dialogue.voiceProfileId);
+            if (!profile) throw Error('分镜草稿声音身份变化，请核对原草稿。');
+            project.voiceProfiles.push(profile);
+          }
+          for (const assetId of closure.assetIds) {
+            const asset = previousProject.assets.find(row => row.id === assetId);
+            const existing = project.assets.find(row => row.id === assetId);
+            if (!asset?.sha256 || (existing && existing.sha256 !== asset.sha256)) throw Error('分镜草稿素材身份冲突。');
+            const src = path.join(previous, asset.relativePath);
+            const proof = await verifyScopedSelectedSourceDigest(src, assertProductionSource, asset.sha256);
+            if (!proof.matches) throw Error('分镜草稿素材有变化。');
+            partialPins.push(proof.assertCurrentSync);
+            if (!existing) {
+              const relativePath = 'assets/' + asset.id + path.extname(asset.relativePath);
+              await copyScopedSelectedSource(src, path.join(projectRoot, relativePath), assertProductionSource, assertAccess, { expectedSha256: asset.sha256 });
+              project.assets.push({ ...asset, relativePath });
+            }
+          }
+          for (const style of previousProject.subtitleStyles) if (!project.subtitleStyles.some(row => row.id === style.id))
+            project.subtitleStyles.push(style);
+          project.shots[index] = shot; voices[index] = audio.assetId; previousBgm.set(shot.id, item.bgm);
+        }
+        // The full sequence has changed; recompute *only* generated BGM
+        // spans from the actual preceding finished shots. Preserve every
+        // other clip and manually adjusted shot. Never discard edited BGM.
+        let musicTime = 0;
+        for (const shot of project.shots) {
+          const bgm = shot.audioClips.filter(clip => clip.role === 'bgm');
+          if (!bgm.length) continue;
+          const first = bgm[0]!;
+          const asset = project.assets.find(row => row.id === first.assetId);
+          if (asset?.kind !== 'audio' || !asset.durationMs) throw Error('分镜草稿背景音乐缺少原件。');
+          const duration = asset.durationMs;
+          if (first.offsetMs === musicTime % duration) {
+            musicTime += bgm.reduce((sum, clip) => sum + clip.endMs - clip.startMs, 0);
+            continue;
+          }
+          if (previousBgm.has(shot.id) && previousBgm.get(shot.id) !== stableReceiptJson(bgm))
+            throw Error('分镜草稿背景音乐有手调，请核对原稿。');
+          const replacement: typeof bgm = [];
+          for (let cursor = 0; cursor < shot.durationMs;) {
+            const offsetMs = musicTime % duration;
+            const span = Math.min(shot.durationMs - cursor, duration - offsetMs);
+            replacement.push({ ...first, id: randomUUID(), startMs: cursor, endMs: cursor + span, offsetMs });
+            musicTime += span; cursor += span;
+          }
+          shot.audioClips = [...shot.audioClips.filter(clip => clip.role !== 'bgm'), ...replacement];
+        }
+      }
       const shots = project.shots.map((shot, index) => ({
         key: sheet.shots[index]!.id, shotId: shot.id, dialogueId: shot.dialogues[0]!.id, voiceId: voices[index],
         voiceRequestOrdinal: requestOrdinals[index]!,
@@ -1341,15 +1484,17 @@ export class EpisodeProductionService {
         layers: shot.layers.map(layer => layer.id),
       }));
       const receipt = { hash, operationId: legacy?.operationId, projectId: project.id, actors,
+        castTiming: { castPreparedMs, throughMergeMs: Math.round(performance.now() - castStart),
+          freshActorSumMs: actors.reduce((total, actor) => total + (actor.recovered ? 0 : actor.elapsedMs), 0) },
         ...(missingMouths.length && { missingMouths }),
         ...(missingExpressions.length && { missingExpressions }), voice: sheet.voice, media: Object.fromEntries(media),
         voiceBatch: { source: 'windows-sapi', locale: 'zh-CN', format: 'wav', lineCount: sheet.shots.length,
           requestCount, reusedLineCount: sheet.shots.length - requestCount }, shots };
       const document = JSON.stringify(receipt, null, 2);
-      assertAccess();
+      guardMerge(); for (const pin of partialPins) pin();
       progress.phase = '交付';
       let assertPublished: (() => void) | undefined;
-      const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, document, assertAccess,
+      const saved = await new ProjectService().publishEpisode(parent, project, projectRoot, document, () => { guardMerge(); for (const pin of partialPins) pin(); },
         check => { assertPublished = check; });
       // The receipt carries the operation ID across a lost acknowledgement.
       // Bind only published projects, so a pre-publication failure can retry.
@@ -1357,7 +1502,7 @@ export class EpisodeProductionService {
       assertOutput(parentDirectory); assertOutput(parent);
       if (!assertPublished) throw new OwnedDirectoryChangedError();
       assertPublished();
-      Object.assign(progress, { status: 'completed',
+      Object.assign(progress, { status: 'completed', throughPublicationMs: Math.round(performance.now() - castStart),
           phase: missingMouths.length ? '排镜完成，部分镜头待补口型，详见回执' : missingExpressions.length ? '完工，' + missingExpressions.length + ' 处表情沿用角色默认外观，详见回执' : '完工',
           projectRoot: saved.projectRoot,
         projectId: project.id, receiptPath, shotCount: shots.length });
@@ -1365,4 +1510,141 @@ export class EpisodeProductionService {
       await rm(staging, { recursive: true, force: true }).catch(() => undefined);
     }
   }
+}
+
+type PreparedActor = Awaited<ReturnType<typeof assembleT01Actor>>;
+type CastResult = { actor: PreparedActor; recovered: boolean };
+function withActorPublicationTiming(receipt: PreparedActor['receipt'], publicationMs: number): PreparedActor['receipt'] {
+  return { ...receipt, elapsedMs: receipt.elapsedMs + publicationMs, ...(receipt.timings && { timings: {
+    ...receipt.timings, saveMs: receipt.timings.saveMs + publicationMs, totalMs: receipt.timings.totalMs + publicationMs,
+  } }) };
+}
+const draftName = (id: string) => '演员草稿-' + id;
+const digestActor = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+
+/** The existing operation checkpoint, not a file found by scanning, vouches
+ * for an exact actor receipt. A changed original is a fresh assembly; an
+ * edited draft is never overwritten or silently substituted for the original. */
+async function prepareCast(sheet: EpisodeSheet, services: Services, owner: string, parent: string, staging: string,
+  guard: () => void, assertSource: NonNullable<EpisodeCastInput['assertSourceAccess']>, progress: Progress,
+  guardDraft: (name: string) => void, legacy?: LegacyAdmission) {
+  const results: (CastResult | undefined)[] = [];
+  const witnesses: (() => void)[] = [];
+  const failed: string[] = [];
+  const retained = new Map(legacy?.actorDrafts?.map(draft => [draft.index, draft]));
+  const restore = async (draft: ActorDraft): Promise<PreparedActor | undefined> => {
+    const projectRoot = path.join(parent, draftName(draft.id) + '.pandastage');
+    assertSource(projectRoot, true);
+    const check = pinOwnedDirectory(projectRoot);
+    const pins = [check];
+    const read = async (name: string) => {
+      check();
+      const file = await readScopedSelectedSourceBytes(path.join(projectRoot, name), assertSource, MAX_EPISODE_REUSE_JSON_BYTES);
+      check(); pins.push(file.assertCurrentSync);
+      return file.bytes;
+    };
+    const bytes = await read('episode-receipt.json');
+    if (digestActor(bytes) !== draft.digest) throw Error('演员草稿回执已变化');
+    const { actor, projectDigest } = JSON.parse(bytes.toString('utf8')) as {
+      actor: Omit<PreparedActor, 'delta' | 'project' | 'projectRoot' | 'assertPrepared'>; projectDigest: string;
+    };
+    const row = sheet.cast[draft.index]!;
+    const paths = [row.sourcePath, sheet.faceLibraryPath, row.extraFaceLibraryPath];
+    for (const [index, digest] of [actor.receipt.sourceSha256, ...(actor.receipt.faceSourceHashes ?? [])].entries()) {
+      if (!paths[index]) return;
+      const source = await verifyScopedSelectedSourceDigest(paths[index]!, assertSource, digest);
+      if (!source.matches) return;
+      pins.push(source.assertCurrentSync);
+    }
+    const { project } = await new ProjectService().openReadOnly(projectRoot, await read('project.json'));
+    check(); guard();
+    if (digestActor(stableReceiptJson(project)) !== projectDigest && digestActor(JSON.stringify(project)) !== projectDigest) throw Error('演员草稿有新编辑，请核对后再排镜。');
+    const { assets, animations, characters, voiceProfiles } = project;
+    for (const asset of assets) {
+      if (!asset.sha256) return;
+      const file = await verifyScopedSelectedSourceDigest(path.join(projectRoot, asset.relativePath), assertSource, asset.sha256);
+      if (!file.matches) return;
+      pins.push(file.assertCurrentSync);
+    }
+    for (const pin of pins) pin();
+    witnesses.push(...pins);
+    if (draft.publicationMs !== undefined) {
+      actor.receipt = withActorPublicationTiming(actor.receipt, draft.publicationMs);
+    }
+    return { ...actor, projectRoot, project, delta: { assets, animations, characters, voiceProfiles } };
+  };
+  const updateProgress = () => {
+    progress.actorDrafts = [...retained.values()].sort((a, b) => a.index - b.index).map(({ index, id }) =>
+      ({ role: sheet.cast[index]!.role, folder: draftName(id) + '.pandastage' }));
+  };
+  async function retain(index: number, result: PreparedActor) {
+    if (!legacy) return;
+    const { project, projectRoot, revision, characterId, actionIds, expressionIds, mouthPartId, poses, receipt } = result;
+    const actor = { revision, characterId, actionIds, expressionIds, mouthPartId, poses, receipt };
+    const id = randomUUID();
+    const snapshot = { ...project, name: draftName(id) };
+    let payload = '';
+    const started = performance.now();
+    await new ProjectService().publishEpisode(parent, snapshot, projectRoot, normalized => {
+      payload = JSON.stringify({ actor, projectDigest: digestActor(stableReceiptJson(normalized)) });
+      return payload;
+    }, () => { guardDraft(snapshot.name); result.assertPrepared?.(); });
+    const publicationMs = Math.round(performance.now() - started);
+    result.receipt = withActorPublicationTiming(receipt, publicationMs);
+    retained.set(index, { index, id, digest: digestActor(payload), publicationMs });
+    legacy.actorDrafts = [...retained.values()];
+    await legacy.retainActors(legacy.actorDrafts);
+    updateProgress();
+  }
+  let next = 0;
+  async function worker() {
+    while (next < sheet.cast.length) {
+      const index = next++, row = sheet.cast[index]!;
+      try {
+        guard();
+        progress.phase = '装配 ' + row.name;
+        const draft = retained.get(index);
+        if (draft) {
+          const prior = await restore(draft).catch(error => {
+            if (error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied) throw error;
+            return undefined;
+          });
+          if (prior) { results[index] = { actor: prior, recovered: true }; updateProgress(); continue; }
+          // Never replace a missing, damaged or edited result in place. Leave
+          // the old folder for the director and rebuild this one role only.
+          (progress.preservedDrafts ??= []).push({ role: row.role, folder: draftName(draft.id) + '.pandastage' });
+          retained.delete(index);
+          if (legacy) legacy.actorDrafts = [...retained.values()];
+          updateProgress();
+        }
+        const session = services.createActorSession?.();
+        try {
+          const actor = await assembleT01Actor({ ...services, ...session, ...row, cacheOwner: owner, deferPublication: Boolean(session && legacy),
+            faceLibraryPath: sheet.faceLibraryPath, expressionNames: [...new Set(sheet.shots.flatMap(shot => shot.actors.flatMap(
+              placement => placement.role === row.role && placement.expression ? [placement.expression] : [])))],
+            projectRoot: path.join(staging, randomUUID() + '.pandastage'), assertSourceAccess: assertSource });
+          if (services.createActorSession) await retain(index, actor);
+          results[index] = { actor, recovered: false };
+        } finally { session?.close(); }
+      } catch (error) {
+        if (error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied) throw error;
+        if (error instanceof ActorPosePreviewRequired) {
+          guard(); assertSource(row.sourcePath, false);
+          (progress.actorPreviews ??= []).push({ role: row.role, ...error.preview });
+        }
+        failed.push(row.role);
+      }
+    }
+  }
+  // Wait for both independent inspectors before allowing staging cleanup.
+  const workers = await Promise.allSettled(Array.from({ length: services.createActorSession ? 2 : 1 }, worker));
+  for (const outcome of workers) if (outcome.status === 'rejected') throw outcome.reason;
+  guard();
+  if (failed.length) {
+    progress.failedActors = sheet.cast.filter(row => failed.includes(row.role)).map(row => row.role);
+    if (!services.createActorSession) for (const [index, result] of results.entries()) {
+      if (result && !result.recovered) await retain(index, result.actor);
+    }
+  }
+  return { results, assertCurrent() { for (const witness of witnesses) witness(); } };
 }

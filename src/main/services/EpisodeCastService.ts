@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  CharacterService, ProjectSchema, classifyActorPoseBuckets, evaluateFlaGraphicVisual, isFlaGraphicDefinition,
+  CharacterService, classifyActorPoseBuckets, evaluateFlaGraphicVisual, isFlaGraphicDefinition,
   type AdaptivePartsCharacter, type Project,
 } from '../../domain';
 import { flaShapeIrToEditableRegions } from '../../domain/fla-shape-ir';
@@ -21,8 +21,10 @@ import {
 
 import type { FlaImportService } from './FlaImportService';
 import type { FlaGraphicBatchFallback, FlaPartPreviewService } from './FlaPartPreviewService';
-import { FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitService';
+import { ActorPosePreviewRequired, FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitService';
 import { ProjectService } from './ProjectService';
+import { pinSavedFlaImageAsset, savedFlaImagePinsAreLocal, savedFlaImagePinsStillCurrent, type FlaSavedImagePin } from './fla-commit-primitives';
+import { HashService } from './HashService';
 import { prepareEpisodeActorParts, UnsplittableActorPose } from './episode-actor-parts';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
 import { stableRenderTargetId } from './fla-static-snapshot-svg-builder';
@@ -34,6 +36,8 @@ import {
 
 export interface EpisodeCastInput {
   projectRoot: string;
+  /** Final assembly is published by the enclosing Main actor-draft owner. */
+  deferPublication?: boolean;
   name: string;
   sourcePath: string;
   faceLibraryPath: string;
@@ -108,59 +112,53 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
     let plan = await previewPlan(1);
     const original = await projectService.create(projectRoot, { name: input.name });
     let project = original.project;
-    let revision = 0;
     const commit = new FlaGraphicInstanceCommitService({
-      projectService, partPreviewService, getCurrentProjectSnapshot: root => root === original.projectRoot
-        ? { project, revision, openInstanceId: 1 } : null,
+      projectService, partPreviewService, getCurrentProjectSnapshot: () => null,
     });
     const graphicActions: { name: string; animationId: string }[] = [];
-    for (const [alias, symbol] of Object.entries(input.poses)) {
-      // Slow poses can outlive one preview. Re-plan on the same inspected
-      // session between poses, without reviving a cancelled or replaced plan.
-      // Committing the generated assets checks the plan again after drawing.
-      // Reserve a batch for drawing and another for validating and saving.
-      if (graphicActions.length && Date.parse(plan.expiresAt) - Date.now() <= 2 * FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs) {
-        if (!partPreviewService.getPlan(plan.planId, sessionId, plan.generation)) throw Error('导入计划已失效');
-        plan = await previewPlan(plan.generation + 1);
+    await projectService.transact(original.projectRoot, async transaction => {
+      for (const [alias, symbol] of Object.entries(input.poses)) {
+        // Slow poses can outlive one preview. Re-plan on the same inspected
+        // session between poses, without reviving a cancelled or replaced plan.
+        // Committing the generated assets checks the plan again after drawing.
+        // Reserve a batch for drawing and another for validating and saving.
+        if (graphicActions.length && Date.parse(plan.expiresAt) - Date.now() <= 2 * FLA_PART_PREVIEW_LIMITS.maxBatchWallTimeMs) {
+          if (!partPreviewService.getPlan(plan.planId, sessionId, plan.generation)) throw Error('导入计划已失效');
+          plan = await previewPlan(plan.generation + 1);
+        }
+        const unit = plan.units.find(row => row.sourceSymbolId === symbol);
+        if (!unit) throw Error('缺少姿势：' + symbol);
+        const artwork: typeof candidates[number]['artwork'] = [];
+        const response = await commit.stageActorPose(transaction, project,
+          { sessionId, planId: plan.planId, generation: plan.generation, poseIdentity: plan.poseIdentity, unitId: unit.unitId },
+          { sampleSingleHeldFrameZero: true, onActorDrawing: result => {
+            if (result.sampled) sampled.push(symbol);
+            drawing.vectors += result.vectors;
+            drawing.svgFallbacks += result.svgFallbacks;
+            drawing.rasterizedFrames += result.rasterizedFrames;
+            drawing.reused += result.reused;
+            for (const { sourceRef, vector } of result.isolated) if (vector) artwork.push({ sourceRef, vector });
+          } },
+        );
+        sample('pose');
+        project = response.project;
+        graphicActions.push({ name: alias, animationId: response.animationId });
+        const definition = project.animations.find(item => item.id === response.animationId);
+        if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) continue;
+        const view = input.poseViews?.[alias] ?? (/背影|背对|背面|^back$/iu.test(symbol) ? 'back'
+          : /侧脸|侧面|profile/iu.test(symbol) ? 'profile' : undefined);
+        if (view === 'back' || view === 'covered') originalFaces.add(alias);
+        const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' });
+        const located = visual && !originalFaces.has(alias) && nativeActionFaceFromVisual(visual, project.assets);
+        let rank = 0;
+        if (located && visual && prepareNativeActionLayers(visual, located.path)) {
+          const visibility = nativeFaceRegion(visual, located, definition.structure)?.a ?? 0;
+          rank = (input.referencePose === alias ? 10 : Object.hasOwn(input.calibrationProfile?.poseOverrides ?? {}, alias) ? 8 :
+            view === 'mouth-covered' ? 1 : view === 'profile' ? 2 : view === 'front' ? 6 : 4) + visibility;
+        }
+        candidates.push({ alias, animationId: definition.id, rank, artwork });
       }
-      const unit = plan.units.find(row => row.sourceSymbolId === symbol);
-      if (!unit) throw Error('缺少姿势：' + symbol);
-      const artwork: typeof candidates[number]['artwork'] = [];
-      const response = await commit.commit(
-        {
-          format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot: original.projectRoot,
-          projectId: project.id, baseRevision: revision, openInstanceId: 1, startTimeMs: 0,
-          plan: { sessionId, planId: plan.planId, generation: plan.generation, poseIdentity: plan.poseIdentity, unitId: unit.unitId },
-        },
-        { sampleSingleHeldFrameZero: true, onActorDrawing: result => {
-          if (result.sampled) sampled.push(symbol);
-          drawing.vectors += result.vectors;
-          drawing.svgFallbacks += result.svgFallbacks;
-          drawing.rasterizedFrames += result.rasterizedFrames;
-          drawing.reused += result.reused;
-          for (const { sourceRef, vector } of result.isolated) if (vector) artwork.push({ sourceRef, vector });
-        } },
-      );
-      if (!response.ok) throw Error(symbol + '：' + response.error.code + ' ' + response.error.message);
-      sample('pose');
-      project = response.project;
-      revision = response.savedRevision;
-      graphicActions.push({ name: alias, animationId: response.animationId });
-      const definition = project.animations.find(item => item.id === response.animationId);
-      if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) continue;
-      const view = input.poseViews?.[alias] ?? (/背影|背对|背面|^back$/iu.test(symbol) ? 'back'
-        : /侧脸|侧面|profile/iu.test(symbol) ? 'profile' : undefined);
-      if (view === 'back' || view === 'covered') originalFaces.add(alias);
-      const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' });
-      const located = visual && !originalFaces.has(alias) && nativeActionFaceFromVisual(visual, project.assets);
-      let rank = 0;
-      if (located && visual && prepareNativeActionLayers(visual, located.path)) {
-        const visibility = nativeFaceRegion(visual, located, definition.structure)?.a ?? 0;
-        rank = (input.referencePose === alias ? 10 : Object.hasOwn(input.calibrationProfile?.poseOverrides ?? {}, alias) ? 8 :
-          view === 'mouth-covered' ? 1 : view === 'profile' ? 2 : view === 'front' ? 6 : 4) + visibility;
-      }
-      candidates.push({ alias, animationId: definition.id, rank, artwork });
-    }
+    });
     // Choose the assembly basis independently of the sheet order, including
     // when an otherwise good reference has only one unsplittable drawing.
     let basis: typeof candidates[number] | undefined;
@@ -191,14 +189,24 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
       basis = candidate;
       break;
     }
-    if (!basis) throw Error('没有可拆的底稿');
+    if (!basis) {
+      const preferred = candidates[0];
+      const definition = preferred && project.animations.find(item => item.id === preferred.animationId);
+      if (definition && isFlaGraphicDefinition(definition) && definition.source.renderTargetId &&
+          definition.source.sha256 === sourceSha256 && definition.source.sourceLibraryItemName) {
+        throw new ActorPosePreviewRequired({ kind: 'fla.inspect.preview', sourceSha256,
+          candidateId: definition.source.renderTargetId, symbol: definition.source.sourceLibraryItemName,
+          frameIndex: definition.frames[0]!.sourceFrameIndex, frameCount: definition.frames.length });
+      }
+      throw Error('没有可拆的底稿');
+    }
     const first = project.characters[0];
     if (first?.mode === 'adaptive-parts') for (const action of first.actions ?? []) {
       if (!('kind' in action) && originalFaces.has(action.name)) action.preserveOriginalFace = true;
     }
     if (first?.mode === 'adaptive-parts') drawing.editableParts = first.parts.filter(part =>
       part.visualSource?.kind === 'fla-graphic' && part.visualSource.regionVector).length;
-    return { project, revision, sourceSha256, sampled, inspectionInfo, drawing, basis: { alias: basis.alias, animationId: basis.animationId }, originalFaces };
+    return { project, sourceSha256, sampled, inspectionInfo, drawing, basis: { alias: basis.alias, animationId: basis.animationId }, originalFaces };
   } finally {
     partPreviewService.invalidateSession(sessionId);
     flaImportService.releaseSession(sessionId);
@@ -210,6 +218,7 @@ export interface EpisodeCastReceipt {
   readonly sourceSha256: string;
   readonly sampledFirstFrame: string[];
   readonly referencePose?: string;
+  readonly faceSourceHashes?: readonly string[];
   readonly needsFaceCalibration?: boolean;
   readonly partCount: number;
   readonly elapsedMs: number;
@@ -245,7 +254,7 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     sampledPeakRssBytes = Math.max(sampledPeakRssBytes, rssBytes);
     stages[stage] = performance.now();
   };
-  const { project, revision, sourceSha256, sampled, inspectionInfo, drawing, basis, originalFaces } = await importPoses(input, service, sample);
+  const { project, sourceSha256, sampled, inspectionInfo, drawing, basis, originalFaces } = await importPoses(input, service, sample);
   sample('assembled');
   const posesDone = performance.now();
   const actor = project.characters[0];
@@ -265,9 +274,10 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     throw Error('校准对应的演员原件已改变，请重新确认：' + input.name);
   }
   const faceStart = performance.now();
+  const faceSourceHashes: string[] = [];
   const { mouthPartId, expressionIds, needsFaceCalibration, missing } = originalFaces.has(basis.alias)
     ? { mouthPartId: undefined, expressionIds: {}, needsFaceCalibration: true, missing: ['脸底'] }
-    : await installFace(input, project, actor, basis.alias, basis.animationId);
+    : await installFace(input, project, actor, basis.alias, basis.animationId, faceSourceHashes);
   sample('face');
   const faceDone = performance.now();
   const poseBuckets = classifyActorPoseBuckets(actor.parts, {
@@ -291,7 +301,22 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     poseLayers[name] = prepared ? { ...prepared.counts, dynamicCount: prepared.counts.dynamicCount + Number(!!mouthPartId) } : 'original';
   }
   const saveStart = performance.now();
-  const saved = await service.save(input.projectRoot, ProjectSchema.parse(project), revision + 1);
+  const hashes = new HashService();
+  const pins: FlaSavedImagePin[] = [];
+  for (const asset of project.assets) {
+    const pin = asset.kind === 'image' && asset.sha256 &&
+      await pinSavedFlaImageAsset(input.projectRoot, project, { assetId: asset.id, sha256: asset.sha256 }, hashes);
+    if (!pin) throw Error('装配素材已变化，未提交演员');
+    pins.push(pin);
+  }
+  if (!await savedFlaImagePinsAreLocal(pins)) throw Error('装配素材不在本机');
+  const assertPrepared = () => {
+    if (!savedFlaImagePinsStillCurrent(pins)) throw Error('装配素材已变化，未提交演员');
+    input.assertSourceAccess?.(input.sourcePath, false);
+  };
+  assertPrepared();
+  const saved = input.deferPublication ? { project, projectRoot: input.projectRoot }
+    : await service.transact(input.projectRoot, transaction => transaction.save(project, 1, assertPrepared));
   const saveDone = performance.now();
   const endRssBytes = process.memoryUsage.rss();
   sample('save', endRssBytes);
@@ -299,7 +324,7 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
   const receipt: EpisodeCastReceipt = {
     name: input.name,
     sourceSha256,
-    sampledFirstFrame: sampled,
+    sampledFirstFrame: sampled, faceSourceHashes,
     ...(actor.faceBinding && { referencePose: basis.alias }),
     ...(needsFaceCalibration && { needsFaceCalibration }),
     partCount: actor.parts.length,
@@ -328,11 +353,11 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     rssScope: 'process-at-assembly-stages',
     elapsedMs: Math.round(saveDone - start),
   };
-  return { project: saved.project, projectRoot: saved.projectRoot, revision: revision + 1, characterId: actor.id,
+  return { project: saved.project, projectRoot: saved.projectRoot, revision: 1, ...(input.deferPublication && { assertPrepared }), characterId: actor.id,
     actionIds, expressionIds, mouthPartId, poses, delta: { assets, animations, characters, voiceProfiles }, receipt };
 }
 
-async function installFace(input: EpisodeCastInput, project: Project, actor: AdaptivePartsCharacter, firstPoseKey: string, animationId: string) {
+async function installFace(input: EpisodeCastInput, project: Project, actor: AdaptivePartsCharacter, firstPoseKey: string, animationId: string, faceSourceHashes: string[]) {
   const definition = project.animations.find(item => item.id === animationId);
   if (!definition || !isFlaGraphicDefinition(definition)) throw Error('缺少脸底所在动作');
   const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' });
@@ -375,6 +400,7 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
     cacheOwner: input.cacheOwner ?? project.id,
     assertSourceAccess: input.assertSourceAccess,
   });
+  faceSourceHashes.push(coreExpressions.sourceSha256);
   for (const entry of Object.values(coreExpressions.images)) {
     images[entry.key] = await attachImage(entry);
   }
@@ -436,6 +462,7 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
       cacheOwner: input.cacheOwner ?? project.id,
       assertSourceAccess: input.assertSourceAccess,
     });
+    faceSourceHashes.push(extraExpressions.sourceSha256);
     missing.push(...extraExpressions.missing);
     for (const entry of Object.values(extraExpressions.images)) images[entry.key] = await attachImage(entry);
   }

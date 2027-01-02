@@ -2915,9 +2915,9 @@ export class FlaPartPreviewService {
             },
           );
           structure = capture(capturedFrames.length);
-          // A long cycle may exhaust the aggregate structure budget. Keep
-          // the original editable first pose instead of losing it too.
-          if (!structure && capturedFrames.length > 1 && !anyFrameHasPartialFidelityFeatures && !hasFilteredLayer) {
+          // A fresh actor must keep the entire action editable or return a
+          // preview candidate. Only legacy imports retain a first-pose fallback.
+          if (!actorPass && !structure && capturedFrames.length > 1 && !anyFrameHasPartialFidelityFeatures && !hasFilteredLayer) {
             if (!needsCoverage) shapeCoverage.clear();
             structure = capture(1);
           }
