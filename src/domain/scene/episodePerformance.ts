@@ -8,6 +8,14 @@ import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { newRecordingVoiceProfileHash } from '../selectors/dialogueVoiceProfile';
 import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { DialogueService } from '../services/DialogueService';
+import {
+  DEFAULT_MOUTH_POSE_MODE,
+  buildUnifiedRecordingSpeechSteps,
+  resolveStoryMouthException,
+  segmentsToSpeechSteps,
+  type MouthPoseRuleMode,
+  type PendingMouthAnalysisEntry,
+} from '../services/MouthPoseRuleService';
 import { preserveShotTakes, forkShotTakeSet } from '../services/ShotTakeService';
 import { lastValidFrameTime } from '../timeline/frame-grid';
 import type { ScriptPerformancePlan } from './scriptPerformancePlanner';
@@ -36,9 +44,32 @@ function planCamera(project: Project, shot: Shot, direction: Direction): Shot['c
   return { mode: 'manual', keys: [...keysToWrite] };
 }
 
+function lineRequiresExplicitMouth(
+  row: EpisodeCompileMixedSheet['shots'][number],
+  lineId: string,
+  ordinal: number | undefined,
+  speakerLayerId: string | undefined,
+): boolean {
+  return (row.requirements ?? []).some((req) => {
+    if (!req.required) return false;
+    if (req.kind === 'speech') {
+      const target = req.edit?.line;
+      if (!target) return true;
+      return typeof target === 'string' ? target === lineId : target.ordinal === ordinal;
+    }
+    if (req.kind === 'mouth') {
+      const target = req.edit?.layer;
+      if (!target) return true;
+      return typeof target === 'string' ? target === speakerLayerId : true;
+    }
+    return false;
+  });
+}
+
 /** Only newly created shots, before Genesis captures its editable baseline. */
 export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: EpisodeCompileMixedSheet,
-  levels: SpeechLevels | undefined, problems: { shotKey?: string; message: string }[]): ScriptPerformancePlan {
+  levels: SpeechLevels | undefined, problems: { shotKey?: string; message: string }[],
+  pendingMouthAnalysis?: PendingMouthAnalysisEntry[]): ScriptPerformancePlan {
   const project = plan.candidateProject;
   if (!project || sheet.operation !== 'create') return plan;
   const rows = new Map(plan.blocks.map((block, i) => [block.scene.createdShotId, i]));
@@ -48,6 +79,7 @@ export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: Epis
     if (index === undefined) return shot;
     const row = sheet.shots[index]!;
     const direction = row.performance ?? {};
+    const mouthMode: MouthPoseRuleMode = direction.mouthMode ?? DEFAULT_MOUTH_POSE_MODE;
     if (direction.mode === 'protected') return { ...shot, preservePerformance: true as const };
     if (direction.mode === 'thought' && row.requirements?.some(r => r.kind === 'speech')) {
       problems.push({ shotKey: row.key, message: '整镜心声要求与明确说话要求冲突，请明确选择。' });
@@ -92,14 +124,42 @@ export function applyEpisodePerformance(plan: ScriptPerformancePlan, sheet: Epis
         return declared && line.audioClipId && line.voiceProfileId !== thought.voiceProfileId
           ? { ...thought, recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, thought) } : thought;
       }
+      if (resolveStoryMouthException(shot, line, speaker?.id).exempt) return line;
       if (continuous || !ordinarySpeech(line)) return line;
       if (!line.audioClipId) return { ...line, speechSteps: { kind: 'temporary' } };
       const voice = resolveDialogueVoice(shot, line, id => project.assets.find(a => a.id === id));
-      const samples = levels?.[ordinals.get(line.id) ?? -1];
-      if (!voice?.asset.sha256 || !samples?.length || samples.length > 90000 ||
-        samples.some((s, i) => s.timeMs !== i * 40 || !Number.isFinite(s.level))) return line;
-      const steps = samples.map(({ level }) => level <= 0 ? '0' : level < .72 ? '1' : '2').join('');
-      return { ...line, speechSteps: { kind: 'recording', sha256: voice.asset.sha256, steps } };
+      const ordinal = ordinals.get(line.id);
+      const samples = ordinal !== undefined ? levels?.[ordinal] : undefined;
+      if (!voice?.asset.sha256 || !voice.asset.durationMs) return line;
+      const unified = samples?.length
+        ? buildUnifiedRecordingSpeechSteps({
+          sha256: voice.asset.sha256,
+          durationMs: voice.asset.durationMs,
+          energyLevels: samples,
+          mode: mouthMode,
+        })
+        : undefined;
+      if (unified) return { ...line, speechSteps: unified };
+      // When analysis ran for this batch (levels map was provided) but this
+      // playable recording could not be reliably analyzed: keep audio, play
+      // temporary mouth animation, and record it in the pending list.
+      if (levels !== undefined) {
+        pendingMouthAnalysis?.push({
+          shotKey: row.key,
+          shotId: shot.id,
+          dialogueId: line.id,
+          ...(ordinal !== undefined ? { ordinal } : {}),
+          audioAssetId: voice.asset.id,
+          sha256: voice.asset.sha256,
+          reason: 'analysis-unavailable',
+          requiresMouth: lineRequiresExplicitMouth(row, line.id, ordinal, speaker?.id),
+        });
+        return {
+          ...line,
+          speechSteps: { kind: 'temporary', reason: 'analysis-unavailable', sha256: voice.asset.sha256 },
+        };
+      }
+      return line;
     });
     return { ...shot, dialogues, ...(camera && { camera }), ...((continuous || unresolvedProtection || protectedLayers.size > 0) && { preservePerformance: true as const }) };
   });
@@ -128,20 +188,23 @@ type Analyze = (data: { assetId: string; sha256: string; durationMs: number }) =
 
 /** A recording grid is always indexed from source zero, including leading rests. */
 export function recordingSpeechSteps(segments: MouthPoseAnalysisResponse, durationMs: number) {
-  if (!segments?.length || segments.some((s, i) => s.startMs !== (segments[i - 1]?.endMs ?? 0) ||
-      s.endMs <= s.startMs) || segments.at(-1)?.endMs !== durationMs) return;
-  return segments.map(s => (s.category === 'wide' ? '2' : ['open', 'round'].includes(s.category) ? '1' : '0')
-    .repeat(Math.ceil(s.endMs / 40) - Math.ceil(s.startMs / 40))).join('');
+  return segmentsToSpeechSteps(segments, durationMs);
 }
 
 /** Apply the exact preview to the reviewed snapshot; callers guard project instance and revision. */
-export async function previewSpeechConversion(project: Project, shotIds: string[], push: boolean, analyze: Analyze) {
+export async function previewSpeechConversion(
+  project: Project,
+  shotIds: string[],
+  push: boolean,
+  analyze: Analyze,
+  mode: MouthPoseRuleMode = DEFAULT_MOUTH_POSE_MODE,
+) {
   const selected = new Set(shotIds);
   const changed: string[] = [];
   const skipped: { id: string; reason: string }[] = [];
   const replacements = new Map<string, Shot>();
   const sets = [...project.shotTakes ?? []];
-  const analyzed = new Map<string, string>();
+  const analyzed = new Map<string, NonNullable<ReturnType<typeof buildUnifiedRecordingSpeechSteps>>>();
   for (const shot of project.shots) {
     if (!selected.has(shot.id)) continue;
     const reason = protectedShot(project, shot) ?? (push && shot.camera ? '保留原机位' : undefined);
@@ -156,11 +219,16 @@ export async function previewSpeechConversion(project: Project, shotIds: string[
       let steps = analyzed.get(asset.sha256);
       if (!steps) {
         const segments = await analyze({ assetId: asset.id, sha256: asset.sha256, durationMs: asset.durationMs });
-        steps = recordingSpeechSteps(segments, asset.durationMs);
+        steps = buildUnifiedRecordingSpeechSteps({
+          sha256: asset.sha256,
+          durationMs: asset.durationMs,
+          segments,
+          mode,
+        });
         if (!steps) break;
         analyzed.set(asset.sha256, steps);
       }
-      dialogues.push({ ...line, speechSteps: { kind: 'recording', sha256: asset.sha256, steps } });
+      dialogues.push({ ...line, speechSteps: steps });
     }
     if (dialogues.length !== shot.dialogues.length) {
       skipped.push({ id: shot.id, reason: '配音未能完整分析' });

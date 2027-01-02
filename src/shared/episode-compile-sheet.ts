@@ -68,6 +68,7 @@ export const EpisodeCompileMixedSheetSchema = z.strictObject({
     scene: GenesisSceneOverridesSchema.valueType.optional(),
     performance: z.strictObject({
       mode: z.enum(['ordinary', 'thought', 'continuous', 'protected']).optional(),
+      mouthMode: z.enum(['open-close', 'energy', 'acoustic']).optional(),
       camera: z.enum(['still', 'push', 'slow-push', 'punch', 'setup']).optional(),
       durationMs: z.int().positive().optional(), zoom: z.number().gt(1).max(2).optional(),
     }).refine(d => !(d.mode === 'protected' && d.camera) &&

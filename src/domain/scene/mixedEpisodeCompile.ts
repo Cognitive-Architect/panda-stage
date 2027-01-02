@@ -19,6 +19,7 @@ import { isNarratorDialogue } from '../models/dialogue';
 import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { assertShotEditable } from '../models/shotFinal';
 import { applyEpisodePerformance, type SpeechLevels } from './episodePerformance';
+import type { PendingMouthAnalysisEntry } from '../services/MouthPoseRuleService';
 import { planScriptPerformance, resolveStagedSpeakers } from './scriptPerformancePlanner';
 import { parseScriptSceneInput } from './scriptPerformanceInput';
 import { applyGenesisScriptUpdate, captureGenesisScriptSource, genesisScriptUpdateCandidateBase, genesisUsesDirectorBaseline, planGenesisScriptUpdate } from './genesisScriptUpdate';
@@ -387,7 +388,8 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   const rawMapped = plan?.blocks.length === sheet.shots.length ? plan : undefined;
   // A performance instruction can fail locally without invalidating the script.
   const performanceProblems: typeof problems = [];
-  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, performanceProblems);
+  const pendingMouthAnalysis: PendingMouthAnalysisEntry[] = [];
+  const mapped = rawMapped && applyEpisodePerformance(rawMapped, sheet, speechLevels, performanceProblems, pendingMouthAnalysis);
   if (plan && !mapped) problems.push({ message: '正式剧本解析的镜头数量与制作单不一致。' });
   let updatePlan: EpisodeUpdatePlan | undefined;
   const planUpdate = (selected = update?.selected) => {
@@ -761,7 +763,8 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
     .filter(cut => localUpdate?.contentChangedShotIds.includes(cut.shotId))
     .map(({ id, shotId }) => ({ sequenceId: sequence.id, occurrenceId: id, shotId })));
   const order = localUpdate?.order ?? (sheet.shotOrder && { keys: sheet.shotOrder, status: 'unavailable' as const });
-  const complete = contentComplete && order?.status !== 'conflict' && order?.status !== 'unavailable' && move?.receipt.status !== 'conflict';
+  const hasRequiredMouthGap = pendingMouthAnalysis.some(item => item.requiresMouth);
+  const complete = contentComplete && !hasRequiredMouthGap && order?.status !== 'conflict' && order?.status !== 'unavailable' && move?.receipt.status !== 'conflict';
   const previewIndex = sheet.shots.findIndex(row => row.key === sheet.previewShotKey);
   const previewBlocked = previewIndex >= 0 && !!shots[previewIndex] && hasRestriction(shots[previewIndex]!);
   const previewProject = finalProject;
@@ -776,7 +779,7 @@ export function planMixedEpisodeSheet(project: Project, sheet: EpisodeCompileMix
   return {
     receipt: { status: 'planned', version: 2, source: sheet.source, operation: sheet.operation,
       productionMode: sheet.productionMode, executionSupported: !!localUpdate, complete, strictReady: sheet.productionMode === 'strict' && complete,
-      shots, problems, catalogSummary, ...(updateRows ? { updateRows } : {}), ...(order && { order }),
+      shots, problems, catalogSummary, ...(pendingMouthAnalysis.length ? { pendingMouthAnalysis } : {}), ...(updateRows ? { updateRows } : {}), ...(order && { order }),
       ...(move && { occurrenceMove: move.receipt }),
       ...(previewBlocked ? { previewBlockedReason: 'restricted-material' } : {}),
       authorization: sheet.authorizationRefs.map(reference => ({ reference, status: 'unverified' })),

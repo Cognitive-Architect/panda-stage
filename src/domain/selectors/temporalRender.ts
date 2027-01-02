@@ -9,6 +9,7 @@ import type {
 } from '../evaluate-shot-at-time';
 import { audioClipSourceTimeMs } from '../audio-contract';
 import { resolveMouthPoseEvent } from '../services/mouthPoses';
+import { isMouthOccludedByReviewMark } from '../services/MouthPoseRuleService';
 import { compatibleMouthOpenings, independentMouthPair, isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
 import type { AudioClip, CharacterPartVisualSource, FlaGraphicDefinition, ImageAsset, Layer, Project, Shot } from '../models';
 import { selectDialoguePerformanceBySpeakerLayer } from './dialogue-speaker';
@@ -426,8 +427,13 @@ function steppedOpening({ line, voice }: FrameDialoguePerformance extends Readon
   const data = line.speechSteps;
   if (!data || line.speechPerformance || line.speechArrangement || line.voiceSplice) return;
   if (!voice) return data.kind === 'temporary' && !line.audioClipId ? (timeMs - line.startMs) % 320 < 160 ? 1 : 0 : undefined;
-  if (data.kind !== 'recording' || voice.asset.sha256 !== data.sha256) return;
   if (voice.clip.muted || voice.clip.volume === 0) return 0;
+  if (data.kind === 'temporary') {
+    return data.reason === 'analysis-unavailable' && data.sha256 === voice.asset.sha256
+      ? (timeMs - voice.clip.startMs) % 320 < 160 ? 1 : 0
+      : undefined;
+  }
+  if (voice.asset.sha256 !== data.sha256) return;
   return Number(data.steps[Math.floor(audioClipSourceTimeMs(voice.clip, timeMs) / 40)] ?? 0);
 }
 
@@ -447,13 +453,14 @@ function projectResolvedMouth(
   const fallbackOpenLayers = new Set<string>();
   const openings = new Map<string, number>();
   for (const [layerId, performance] of activeByLayer) {
+    if (isMouthOccludedByReviewMark(shot, layerId, timeMs)) continue;
     const opening = steppedOpening(performance, timeMs);
     if (opening !== undefined) openings.set(layerId, opening);
   }
   for (const [layerId, { line, voice }] of activeByLayer) {
     // Explicitly timed silent dialogue can rehearse with the existing
     // open/closed art. Do not reinterpret older legacy/no-source projections.
-    if (isAutomaticSpeechDisabled(line) || (!voice && (line.audioClipId || !line.audioDurationMode) && !openings.has(layerId))) continue;
+    if (isAutomaticSpeechDisabled(line) || isMouthOccludedByReviewMark(shot, layerId, timeMs) || (!voice && (line.audioClipId || !line.audioDurationMode) && !openings.has(layerId))) continue;
     const startMs = voice?.clip.startMs ?? line.startMs;
     const silence = voice && dialogueSilence?.[voice.asset.id];
     if (line.voiceSplice && voice && silence?.sha256 === voice.asset.sha256 && silence?.intervals.some(([start, end]) => {

@@ -1048,6 +1048,9 @@ export class EpisodeProductionService {
         const clip = creation.project.shots.find(shot => shot.id === row?.shotId)?.audioClips.find(clip => clip.id === row?.audioClipId);
         if (clip?.assetId !== assetId) throw new EpisodeCompileRejected('指定录音未能绑定到正式对白。');
       }
+      for (const line of plan.receipt.pendingMouthAnalysis ?? []) {
+        if (line.ordinal !== undefined && !pendingMouthAnalysis.includes(line.ordinal)) pendingMouthAnalysis.push(line.ordinal);
+      }
       const complete = plan.receipt.complete && !missingAudio && !failedMedia.length;
       const sourceCandidates = (ids?: readonly string[]) => {
         if (!ids || !cast) return {};

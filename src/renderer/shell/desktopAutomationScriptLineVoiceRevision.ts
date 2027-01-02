@@ -7,6 +7,11 @@ import { preserveShotTakes } from '../../domain/services/ShotTakeService';
 import { DialogueService } from '../../domain/services/DialogueService';
 import { resolveDialogueSpeakerLayer } from '../../domain/selectors/dialogue-speaker';
 import { applyMouthPoseDraft, selectMouthPoseGeneration } from '../../domain/services/mouthPoses';
+import {
+  MouthAnalysisUnavailableError,
+  resolveMouthAnalysisWithFallback,
+  type MouthPoseRuleMode,
+} from '../../domain/services/MouthPoseRuleService';
 import { assertUnchangedVoiceParticleDependencies, planScriptLineVoiceRevision, planShortScriptLineVoiceAlternative, scriptLineVoiceTimingImpact, type ScriptLineVoiceRevisionInput, type ScriptLineVoiceMode } from '../../domain/scene/scriptLineVoiceRevision';
 import { prepareRecordingSteps } from '../features/dialogue/recordingSpeechSteps';
 import { readClipOnset } from '../features/dialogue/clipOnset';
@@ -21,11 +26,23 @@ export type ScriptLineSubtitleOpening = 'keep' | 'onset';
 /** Both human and Agent audition/adoption use the same native read, analysis,
  * formal Dialogue transaction and explicit mode. Candidate work stays read-only. */
 export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSnapshot, input: ScriptLineVoiceRevisionInput,
-  mode: ScriptLineVoiceMode, subtitleOpening: ScriptLineSubtitleOpening, api: NativeAudio, live: () => boolean, requestId: string) {
+  mode: ScriptLineVoiceMode, subtitleOpening: ScriptLineSubtitleOpening, api: NativeAudio, live: () => boolean, requestId: string,
+  options?: { allowUnanalyzedAudition?: boolean; mouthMode?: MouthPoseRuleMode }) {
   if (!live()) throw new Error('工程已变化，请重新预览改稿影响。');
   const sourceShot = snapshot.project.shots.find(row => row.id === input.shotId);
-  const pending = prepareRecordingSteps(snapshot, sourceShot, input.dialogueId, input.assetId, api);
-  const steps = pending && await pending;
+  let mouthAnalysisStatus: 'analyzed' | 'fallback' | 'unavailable' = 'analyzed';
+  let steps: Awaited<ReturnType<typeof prepareRecordingSteps>>;
+  try {
+    const pending = prepareRecordingSteps(snapshot, sourceShot, input.dialogueId, input.assetId, api, options?.mouthMode);
+    steps = pending && await pending;
+  } catch (error) {
+    if (options?.allowUnanalyzedAudition && error instanceof MouthAnalysisUnavailableError) {
+      mouthAnalysisStatus = 'unavailable';
+      steps = undefined;
+    } else {
+      throw error;
+    }
+  }
   if (!live()) throw new Error('工程已变化，请重新预览改稿影响。');
   const plan = planScriptLineVoiceRevision(snapshot.project, input, steps);
   const choice = plan.choices.find(row => row.mode === mode);
@@ -64,24 +81,44 @@ export async function prepareScriptLineVoiceCandidate(snapshot: EditorProjectSna
       startMs: clip.startMs, endMs: clip.endMs };
     const source = selectMouthPoseGeneration(candidate, requested);
     const selection = { ...requested, ...source.audio };
-    const analyzed = await api.analyzeMouthPoses({ projectRoot: snapshot.projectRoot, assetId: source.asset.id,
-      sha256: source.sha256, requestId, sourceStartMs: source.sourceStartMs, durationMs: source.audio.endMs - source.audio.startMs });
+    const primaryMode: MouthPoseRuleMode = options?.mouthMode ?? 'acoustic';
+    const analyzed = await resolveMouthAnalysisWithFallback(primaryMode, (analysisMode) =>
+      api.analyzeMouthPoses({
+        projectRoot: snapshot.projectRoot,
+        assetId: source.asset.id,
+        sha256: source.sha256,
+        requestId,
+        mode: analysisMode,
+        sourceStartMs: source.sourceStartMs,
+        durationMs: source.audio.endMs - source.audio.startMs,
+      }),
+    );
     if (!live()) throw new Error('工程或选择已变化，未采纳新录音。');
-    if (!analyzed?.length) throw new Error('新录音口型分析不可用，保留旧录音和手修。');
-    const segments = analyzed.map(row => ({ category: row.category, startMs: source.audio.startMs + row.startMs,
-      endMs: source.audio.startMs + row.endMs })).filter(row => row.endMs > row.startMs);
-    candidate = applyMouthPoseDraft(candidate, selection, segments, () => crypto.randomUUID());
-    mouthPoseCount = candidate.shots.find(row => row.id === input.shotId)!.timelineEvents.filter(row => row.type === 'mouth-pose' && row.origin === 'generated' && row.dialogueId === input.dialogueId).length;
+    if (!analyzed.ok) {
+      if (options?.allowUnanalyzedAudition) {
+        mouthAnalysisStatus = 'unavailable';
+      } else {
+        throw new MouthAnalysisUnavailableError('新录音口型分析不可用，保留旧录音和手修。', analyzed.attemptedModes);
+      }
+    } else {
+      if (analyzed.fellBack) mouthAnalysisStatus = 'fallback';
+      const segments = analyzed.segments.map(row => ({ category: row.category, startMs: source.audio.startMs + row.startMs,
+        endMs: source.audio.startMs + row.endMs })).filter(row => row.endMs > row.startMs);
+      candidate = applyMouthPoseDraft(candidate, selection, segments, () => crypto.randomUUID());
+      mouthPoseCount = candidate.shots.find(row => row.id === input.shotId)!.timelineEvents.filter(row => row.type === 'mouth-pose' && row.origin === 'generated' && row.dialogueId === input.dialogueId).length;
+    }
   }
   assertUnchangedVoiceParticleDependencies(snapshot.project, originalShot, candidate.shots.find(row => row.id === input.shotId)!);
   // The Main analyzer works on a private verified copy. Its completion alone
   // cannot prove either original source path still has the accepted bytes.
   await verifyCurrentAudioPins(snapshot, pins, api, live);
   if (!live()) throw new Error('工程已变化，未采纳新录音。');
-  return { project: candidate, pins, scopeKey: scriptLineVoiceCandidateScope(snapshot.project, input, mode, subtitleOpening), receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
+  const auditionOnly = mouthAnalysisStatus === 'unavailable';
+  return { project: candidate, pins, auditionOnly, mouthAnalysisStatus, scopeKey: scriptLineVoiceCandidateScope(snapshot.project, input, mode, subtitleOpening), receipt: { shotId: plan.shotId, dialogueId: plan.dialogueId, target: plan.target, mode, assetId: plan.assetId,
     recordingTiming: choice.recordingTiming, dialogueTiming: choice.dialogueTiming,
     subtitleTiming: { startMs: subtitleStartMs, endMs: choice.subtitleTiming.endMs },
-    borrowTail: choice.borrowTail, extension: choice.extension, timingImpact: scriptLineVoiceTimingImpact(snapshot.project, candidate, input.shotId, input.dialogueId), soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount } };
+    borrowTail: choice.borrowTail, extension: choice.extension, timingImpact: scriptLineVoiceTimingImpact(snapshot.project, candidate, input.shotId, input.dialogueId), soundChanges: choice.soundChanges, unassociatedSounds: plan.unassociatedSounds, mouth: plan.mouth, mouthPoseCount,
+    ...(auditionOnly ? { auditionOnly: true as const, mouthAnalysisStatus } : {}) } };
 }
 
 /** Match only the formal author input, not command/request envelopes. Normalize
@@ -238,8 +275,8 @@ export async function prepareScriptLineVoiceComparison(snapshot: EditorProjectSn
   ];
   for (const candidate of candidates) {
     try {
-      const prepared = await prepareScriptLineVoiceCandidate(snapshot, candidate.input, candidate.mode, subtitleOpening, api, live, requestId);
-      variants.push({ id: candidate.id, label: candidate.label, project: preserveShotTakes(snapshot.project, prepared.project), prepared });
+      const prepared = await prepareScriptLineVoiceCandidate(snapshot, candidate.input, candidate.mode, subtitleOpening, api, live, requestId, { allowUnanalyzedAudition: true });
+      variants.push({ id: candidate.id, label: prepared.auditionOnly ? candidate.label + '（仅试听·口型未分析）' : candidate.label, project: preserveShotTakes(snapshot.project, prepared.project), prepared });
     } catch (error) {
       // A broken alternate is not a reason to take away an otherwise legal
       // selected take (or the original). It is not a playable variant.
@@ -287,13 +324,19 @@ export async function prepareScriptLineVoiceComparison(snapshot: EditorProjectSn
     }) };
   const geometry: EditorialPreviewGeometry = { width: initial.project.width, height: initial.project.height, fit: 'contain',
     startTimeMs: window.startMs, startPaused: true, readOnlySource: snapshot.project, soundAudition, validateSoundAudition };
-  const adoption = variants.flatMap(({ id, prepared }) => prepared ? [{ id, prepared, auditionKey: crypto.randomUUID(),
+  const adoption = variants.flatMap(({ id, prepared }) => prepared && !prepared.auditionOnly ? [{ id, prepared, auditionKey: crypto.randomUUID(),
     pins: windows.find(row => row.id === id)!.pins }] : []);
   return { project: initial.project, geometry, receipt: initial.prepared?.receipt, adoption,
     audition: { initialId, variants: soundAudition.variants.map(({ id, label, window, project }) => {
-      const prepared = variants.find(row => row.id === id)?.prepared?.receipt;
+      const variantEntry = variants.find(row => row.id === id);
+      const prepared = variantEntry?.prepared?.receipt;
+      const adoptionEntry = adoption.find(row => row.id === id);
       return { id, label, window, shotDurationMs: project.shots.find(shot => shot.id === input.shotId)!.durationMs,
-        ...(prepared ? { auditionKey: adoption.find(row => row.id === id)!.auditionKey, mode: prepared.mode, assetId: prepared.assetId, dialogueTiming: prepared.dialogueTiming, recordingTiming: prepared.recordingTiming, timingImpact: prepared.timingImpact }
+        ...(prepared ? {
+          ...(adoptionEntry ? { auditionKey: adoptionEntry.auditionKey } : {}),
+          ...(variantEntry?.prepared?.auditionOnly ? { auditionOnly: true as const, mouthAnalysisStatus: variantEntry.prepared.mouthAnalysisStatus } : {}),
+          mode: prepared.mode, assetId: prepared.assetId, dialogueTiming: prepared.dialogueTiming, recordingTiming: prepared.recordingTiming, timingImpact: prepared.timingImpact,
+        }
           : { assetId: plan.oldAssetId, dialogueTiming: plan.oldTiming, recordingTiming: plan.oldRecording }) };
     }),
       shortRecording, unavailable } };

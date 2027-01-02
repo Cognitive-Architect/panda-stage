@@ -22,6 +22,7 @@ export * from './CharacterBoneService';
 export * from './CharacterVectorSkinService';
 export * from './CharacterMotionMappingService';
 export * from './MouthCueEventService';
+export * from './MouthPoseRuleService';
 export * from './LayerService';
 export * from './PositionProjectService';
 export * from './ShotService';
