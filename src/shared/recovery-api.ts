@@ -120,7 +120,14 @@ export const OpenedTrackRequestSchema = z.strictObject({
   resume: z.strictObject({ project: ProjectSchema, revision: RevisionSchema, dirty: z.literal(true) }).optional(),
 });
 export type OpenedTrackRequest = z.infer<typeof OpenedTrackRequestSchema>;
-export const TrackRequestSchema = z.union([OpenedTrackRequestSchema, AutosaveTrackRequestSchema]);
+export const TrackRequestSchema = z.union([OpenedTrackRequestSchema, AutosaveTrackRequestSchema,
+  z.strictObject({ reconnect: z.literal(true), acceptedToken: z.uuid().optional() })]);
+const ReconnectedSessionSchema = z.strictObject({
+  projectRoot: FileSystemPathSchema, project: ProjectSchema, saved: ProjectSchema,
+  openInstanceId: z.int().positive(), revision: RevisionSchema, savedRevision: RevisionSchema,
+  dirty: z.boolean(), updateToken: z.uuid(), history: z.string().max(8 * 1024 * 1024).optional(),
+});
+export type ReconnectedSession = z.infer<typeof ReconnectedSessionSchema>;
 export const AutosaveUpdateRequestSchema = AutosaveTrackRequestSchema;
 export const AUTOSAVE_MAX_SHOT_REPLACEMENTS = 32;
 export const AutosaveShotUpdateRequestSchema = z.strictObject({
@@ -135,6 +142,7 @@ export const AutosaveShotUpdateRequestSchema = z.strictObject({
   dirty: z.boolean(),
   updatedAt: IsoDateTimeSchema,
   editingContext: RecoveryEditingContextSchema.optional(),
+  historyStep: z.strictObject({ action: z.enum(['edit', 'undo', 'redo']), label: z.string().max(1024) }).optional(),
   metadata: RecoveryMetadataSchema.optional(),
   replacements: z.array(z.union([z.strictObject({
     index: z.number().int().nonnegative(),
@@ -200,7 +208,7 @@ export const RecoveryProtectedCopyResponseSchema = z.discriminatedUnion('ok', [
 ]);
 
 export const TrackResponseSchema = z.discriminatedUnion('ok', [
-  z.strictObject({ ok: z.literal(true), opened: z.strictObject({
+  z.strictObject({ ok: z.literal(true), reconnected: ReconnectedSessionSchema.optional(), opened: z.strictObject({
     openInstanceId: z.int().positive(), updateToken: z.uuid(), candidate: RecoveryCandidateSchema.nullable(),
     unreadableOnly: z.int().positive().optional(),
   }).optional() }),

@@ -94,6 +94,11 @@ export function registerRecoveryIpcHandlers(
         recoveryInvoke.autosaveTrack.channel,
       );
       const request = recoveryInvoke.autosaveTrack.request.parse(rawRequest);
+      if ('reconnect' in request) {
+        return recoveryInvoke.autosaveTrack.response.parse({
+          ok: true, reconnected: dependencies.autosaveService.reconnectEditor(request.acceptedToken),
+        });
+      }
       try {
         if ('openToken' in request) {
           return await runExclusive(request.projectRoot, async () => {

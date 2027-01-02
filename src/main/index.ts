@@ -320,6 +320,17 @@ async function createApplicationWindows(): Promise<void> {
 
 function bindEditorWindow(window: BrowserWindow, painted = false): void {
   mainWindow = window;
+  // A renderer crash is not an instruction to close a Project or stop jobs.
+  // Reload at most once without a successful load, never during explicit quit.
+  let reloading = false;
+  window.webContents.on('render-process-gone', (_event, details) => {
+    if (quitting || mainWindow !== window || window.isDestroyed() || reloading ||
+        !['crashed', 'killed', 'oom', 'abnormal-exit'].includes(details.reason)) return;
+    reloading = true;
+    autosaveService?.disconnectEditor();
+    window.webContents.once('did-finish-load', () => { reloading = false; });
+    window.webContents.reload();
+  });
   const warm = () => {
     if (mainWindow !== window || quitting) return;
     arsenalForeground.activity();

@@ -123,6 +123,13 @@ export class ProjectSessionController {
     return this.snapshot;
   }
 
+  reconnect(input: import('../../../shared/recovery-api').ReconnectedSession): ProjectSessionSnapshot {
+    if (this.generation || this.transferring || this.snapshot.trackedProjectRoot) throw Error('当前会话已变化。');
+    this.store.reconnect(input);
+    this.snapshot = { trackedProjectRoot: input.projectRoot, recoveryCandidate: null };
+    return this.snapshot;
+  }
+
   async switchProject(
     rawProjectRoot: string,
     automation?: AutomationProjectSwitchGuard,

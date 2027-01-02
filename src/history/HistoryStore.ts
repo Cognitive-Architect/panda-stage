@@ -1,5 +1,5 @@
 import { ProjectCommand } from './commands/ProjectCommand';
-import { ProjectSchema, type Project } from '../domain/models/project';
+import { ProjectSchema, tryParseProjectEdit, type Project } from '../domain/models/project';
 import { sameSerializedValue } from '../shared/json-value-equality';
 import type {
   ExecuteHistoryOptions,
@@ -40,6 +40,29 @@ export class HistoryStore {
 
   readonly getSnapshot = (): HistorySnapshot => this.snapshot;
 
+  private transition?: 'edit' | 'undo' | 'redo';
+
+  /** Only an adjacent, already-applied formal history step can accompany a
+   * shot delta. Never transport callbacks or infer actions from equal content. */
+  describeTransition(before: Project, after: Project) {
+    const action = this.transition;
+    if (!action) return;
+    const command = (action === 'undo' ? this.redoStack : this.undoStack).at(-1)?.command;
+    if (!(command instanceof ProjectCommand) || command.label.length > 1024 ||
+        command.before !== (action === 'undo' ? after : before) ||
+        command.after !== (action === 'undo' ? before : after)) return;
+    return { action, label: command.label };
+  }
+
+  /** Validate the actual edge before moving the retained history cursor. */
+  replayAccepted(action: 'undo' | 'redo', before: Project, after: Project): boolean {
+    const command = (action === 'undo' ? this.undoStack : this.redoStack).at(-1)?.command;
+    if (!(command instanceof ProjectCommand) ||
+        !sameSerializedValue(before, action === 'undo' ? command.after : command.before) ||
+        !sameSerializedValue(after, action === 'undo' ? command.before : command.after)) return false;
+    return action === 'undo' ? this.undo() : this.redo();
+  }
+
   /** Read a potential Undo result without replaying any command or selection effects. */
   projectBeforeUndo(depth: number): ProjectCommand['before'] | undefined {
     if (!Number.isInteger(depth) || depth < 1) return;
@@ -47,7 +70,7 @@ export class HistoryStore {
     return command instanceof ProjectCommand ? command.before : undefined;
   }
 
-  /** Only for pre-upgrade drafts. Capture data, never command callbacks or another project file. */
+  /** For pre-upgrade drafts and renderer handoff. Capture data, never command callbacks or another project file. */
   trialHistory(project: Project, saved?: Project): string | undefined {
     const collect = (stack: HistoryEntry[], undo: boolean) => {
       const steps: string[] = [];
@@ -159,7 +182,7 @@ export class HistoryStore {
               Object.assign(draft, { [value[0]]: [...array.slice(0, start), ...replacement, ...array.slice(start + count)] });
             } else Object.assign(draft, { [value[0]]: value[1] });
           }
-          const next = ProjectSchema.parse(draft);
+          const next = tryParseProjectEdit(current, draft) ?? ProjectSchema.parse(draft);
           if (next.id !== project.id || next.createdAt !== project.createdAt) throw Error();
           const command = new ProjectCommand(step.label, undo ? next : current, undo ? current : next, apply);
           current = next;
@@ -220,6 +243,7 @@ export class HistoryStore {
       }
     }
     this.redoStack.length = 0;
+    this.transition = 'edit';
     this.emit();
   }
 
@@ -229,6 +253,7 @@ export class HistoryStore {
     entry.command.undo();
     this.undoStack.pop();
     this.redoStack.push(entry);
+    this.transition = 'undo';
     this.emit();
     return true;
   }
@@ -239,6 +264,7 @@ export class HistoryStore {
     entry.command.redo();
     this.redoStack.pop();
     this.undoStack.push(entry);
+    this.transition = 'redo';
     this.emit();
     return true;
   }
@@ -249,6 +275,7 @@ export class HistoryStore {
     }
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.transition = undefined;
     this.emit();
   }
 

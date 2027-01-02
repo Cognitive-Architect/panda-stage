@@ -1,3 +1,5 @@
+import { HistoryStore } from '../../history/HistoryStore';
+import { ProjectCommand } from '../../history/commands/ProjectCommand';
 import { areJsonValuesEqual } from '../../shared/json-value-equality';
 import { tryParseProjectEdit } from '../../domain/models/project';
 import { mapShotOffsets } from '../../shared/export-types';
@@ -86,6 +88,8 @@ function recoveryRoot(session: AutosaveSession): string {
 }
 
 interface AutosaveSession {
+  readonly history: HistoryStore;
+  disconnected?: boolean;
   projectRoot: string;
   project: Project;
   saved: SavedVersion;
@@ -214,18 +218,26 @@ export class AutosaveService {
   private trackValidated(request: AutosaveTrackRequest): void {
     const projectRoot = path.resolve(request.projectRoot);
     const existing = this.sessionAt(projectRoot);
+    if ([...this.sessions.values()].some(other => other.disconnected)) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, '请先接回原会话。');
+    }
     if (existing) {
       this.applyUpdate(existing, request);
       return;
     }
 
     const stopped = this.stoppedEditor;
-    this.stoppedEditor = undefined;
     const rollback = stopped && stopped.projectRoot === projectRoot && stopped.openInstanceId === request.openInstanceId &&
       stopped.saved.project.id === request.project.id && stopped.saved.revision <= request.revision;
     const saved = rollback ? stopped.saved : savedVersion(projectRoot, request);
     if (saved.directory) saved.pinRecovery ??= this.recoveryService.editorOwner?.(saved.directory.root);
+    if (saved.directory && [...this.sessions.values()].some(other => other.saved.directory &&
+        this.paths.same(other.saved.directory.root, saved.directory!.root))) {
+      throw new RecoveryServiceError('RECOVERY_CONTEXT_CHANGED', projectRoot, '同一工程已从另一位置打开，请先接回原会话。');
+    }
+    this.stoppedEditor = undefined;
     const session: AutosaveSession = {
+      history: new HistoryStore(),
       releaseRecovery: saved.pinRecovery?.(),
       projectRoot,
       project: request.project,
@@ -468,7 +480,16 @@ export class AutosaveService {
     });
     if (!project) throw stale();
 
-    this.applyUpdate(session, { ...request, project });
+    const before = session.project;
+    const step = request.historyStep;
+    this.applyUpdate(session, { ...request, project }, true);
+    // Keep the existing immutable objects, not an additional full snapshot per
+    // edit. Missing revisions break the history chain, never the current draft.
+    const history = session.history;
+    if (!step || request.revision !== request.baseRevision + 1) history.clear();
+    else if (step.action === 'edit') {
+      history.recordApplied(new ProjectCommand(step.label, before, project, () => {}));
+    } else if (!history.replayAccepted(step.action, before, project)) history.clear();
     return session.updateToken;
   }
 
@@ -726,6 +747,37 @@ export class AutosaveService {
     return null;
   }
 
+  /** One renderer died. Only offer an unambiguous, already accepted Main
+   * session to its replacement. Opening, trial and damaged owners stay guarded. */
+  disconnectEditor(): void {
+    if (this.sessions.size !== 1) return;
+    const session = this.sessions.values().next().value!;
+    if (session.openToken && !session.saved.recoveryOnly && !session.discarding &&
+        session.openInstanceId !== null) session.disconnected = true;
+  }
+
+  reconnectEditor(acceptedToken?: string): import('../../shared/recovery-api').ReconnectedSession | undefined {
+    if (this.sessions.size !== 1) return;
+    const session = this.sessions.values().next().value!;
+    if (!session.disconnected || session.discarding || session.openInstanceId === null ||
+        session.saved.revision > session.revision || session.saved.recoveryOnly ||
+        !this.paths.same(recoveryRoot(session), realpathSync.native(session.projectRoot))) return;
+    this.recoveryService.assertTrialOwner(session.projectRoot);
+    // Read-only and retryable until this renderer actually accepts the
+    // response. The existing per-update token pins the exact instance/revision.
+    if (acceptedToken !== undefined) {
+      if (acceptedToken !== session.updateToken) throw Error('原会话已更新，请重新接手。');
+      session.disconnected = false;
+      return;
+    }
+    return {
+      projectRoot: session.projectRoot, project: session.project, saved: session.saved.project,
+      openInstanceId: session.openInstanceId, revision: session.revision, savedRevision: session.saved.revision,
+      dirty: session.dirty, updateToken: session.updateToken,
+      history: session.history.trialHistory(session.project, session.saved.project),
+    };
+  }
+
   /** The native close guard has synchronized the single current editor. Never
    * choose another tracked root when the current instance is ambiguous. */
   getSingleTrackedProjectSnapshot(): AutosaveTrackRequest | null {
@@ -869,6 +921,7 @@ export class AutosaveService {
       return;
     }
     session.updateToken = randomUUID();
+    if (revision !== session.revision) session.history.clear();
     session.project = project;
     syncEditorLeases(session, false);
     session.revision = revision;
@@ -890,6 +943,7 @@ export class AutosaveService {
     }
     session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
     session.updateToken = randomUUID();
+    session.history.clear();
     session.project = request.project;
     session.revision = request.revision;
     syncEditorLeases(session, request.dirty);
@@ -919,6 +973,7 @@ export class AutosaveService {
   private applyUpdate(
     session: AutosaveSession,
     request: AutosaveTrackRequest,
+    incremental = false,
   ): void {
     if (session.project.id !== request.project.id) {
       throw new Error(
@@ -959,6 +1014,7 @@ export class AutosaveService {
       session.saved.writeEpoch = (session.saved.writeEpoch ?? 0) + 1;
     }
     if (!sameContent || session.openInstanceId !== previousInstanceId) session.updateToken = randomUUID();
+    if (!sameContent && !incremental) session.history.clear();
     if (!sameContent) session.project = request.project;
     syncEditorLeases(session, request.dirty);
     session.editingContext = request.editingContext;

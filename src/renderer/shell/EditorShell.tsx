@@ -352,6 +352,7 @@ export type EditorShellRestoreResult =
     };
 
 interface SessionController {
+  reconnect?(input: import('../../shared/recovery-api').ReconnectedSession): ProjectSessionSnapshot;
   getSnapshot(): ProjectSessionSnapshot;
   switchProject(projectRoot: string, automation?: AutomationProjectSwitchGuard): Promise<ProjectSessionSnapshot>;
   switchRecentProject(
@@ -427,6 +428,15 @@ export class EditorShellSession {
 
   getSnapshot(): ProjectSessionSnapshot {
     return this.controller.getSnapshot();
+  }
+
+  reconnect(input: import('../../shared/recovery-api').ReconnectedSession) {
+    if (!this.controller.reconnect) throw Error('当前窗口无法接回会话。');
+    const result = this.controller.reconnect(input);
+    this.lastAutosaveSnapshot = this.store.getSnapshot()!;
+    this.lastAutosaveBaseline = { snapshot: this.lastAutosaveSnapshot,
+      token: input.updateToken, instanceId: input.openInstanceId };
+    return result;
   }
 
   activateAutosaveErrors(
@@ -513,7 +523,9 @@ export class EditorShellSession {
         const patch = buildAutosaveShotUpdate(this.lastAutosaveBaseline, snapshot, openInstanceId);
         if (patch) {
           try {
-            const response = await this.autosaveApi.updateShots({ ...patch, ...(editingContext ? { editingContext } : {}) });
+            const historyStep = this.store.history.describeTransition(this.lastAutosaveBaseline.snapshot.project, snapshot.project);
+            const response = await this.autosaveApi.updateShots({ ...patch, ...(historyStep && { historyStep }),
+              ...(editingContext ? { editingContext } : {}) });
             if (response.ok) return response;
           } catch {
             // An absent method or a lost acknowledgement is safe to
@@ -1489,6 +1501,17 @@ export function EditorShell(): React.JSX.Element {
   }>({ phase: 'idle', revision: null });
   const [requestedPage, setRequestedPage] =
     useState<EditorShellPage>('project-center');
+  useEffect(() => {
+    if (editorProjectStore.getSnapshot() || !window.pandaStage?.autosave?.track) return;
+    void Promise.resolve(window.pandaStage.autosave.track({ reconnect: true })).then(response => {
+      if (!mountedRef.current || !response?.ok || !response.reconnected || editorProjectStore.getSnapshot()) return;
+      setSessionSnapshot(session.reconnect(response.reconnected));
+      setRequestedPage('editor');
+      return window.pandaStage.autosave.track({ reconnect: true, acceptedToken: response.reconnected.updateToken });
+    }).catch(() => {
+      if (mountedRef.current && !editorProjectStore.getSnapshot()) setStatus('暂时无法接回原会话，请核对恢复稿。');
+    });
+  }, [session]);
   const [flaCharacterRecoveryRecord, setFlaCharacterRecoveryRecord] = useState(
     () => readPendingFlaCharacterCreateRecord(),
   );

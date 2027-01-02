@@ -321,6 +321,24 @@ export class EditorProjectStore {
     this.nextProjectInstanceId = Math.max(this.nextProjectInstanceId, id);
   }
 
+  /** Restore only into a new renderer. The Main-held saved version, not the
+   * latest disk read, remains the comparison point for Undo and pending saves. */
+  reconnect(input: import('../../shared/recovery-api').ReconnectedSession): void {
+    this.assertNoProjectOperation();
+    if (this.snapshot || this.nextProjectInstanceId || input.savedRevision > input.revision ||
+        input.project.id !== input.saved.id || input.project.createdAt !== input.saved.createdAt ||
+        (!input.dirty && !sameSerializedValue(input.project, input.saved))) {
+      throw Error('工程已切换，请重新接手。');
+    }
+    this.history.clear();
+    this.nextProjectInstanceId = this.activeProjectInstanceId = input.openInstanceId;
+    this.savedProject = input.saved;
+    this.lastSavedRevision = input.savedRevision;
+    this.snapshot = { projectRoot: input.projectRoot, project: input.project, revision: input.revision, dirty: input.dirty };
+    if (input.history) this.history.restoreTrial(input.project, input.history, next => this.applyHistoryProject(next), input.saved);
+    this.emit();
+  }
+
   open(projectRoot: string, rawProject: Project, upgradedFrom?: EditorProjectSnapshot, recoveryOnly = false): void {
     this.assertNoProjectOperation();
     if (upgradedFrom && (this.snapshot !== upgradedFrom || !sameSerializedValue(upgradedFrom.project, rawProject)))
