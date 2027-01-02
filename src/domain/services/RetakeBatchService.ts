@@ -212,6 +212,8 @@ export function detectManualMouthCollisions(
   newSteps?: RecordingSteps,
 ): RetakeManualMouthCollision[] {
   if (!newSteps || newSteps.kind !== 'recording') return [];
+  const speaker = resolveDialogueSpeakerLayer(shot, line);
+  if (!speaker) return [];
   const collisions: RetakeManualMouthCollision[] = [];
   const checkWindow = (
     eventId: string,
@@ -627,7 +629,7 @@ export function planRetakeBatch(
 ): RetakeBatchPlan {
   input = selectedRetakeInput(input);
   const confirmedCollisionIds = new Set(input.confirmManualMouthCollisionIds ?? []);
-  const confirmedLines = new Map<string, string>();
+  const confirmedLines = new Set<string>();
   const allConflicts: RetakeBatchConflict[] = [];
   const lineReports: RetakeBatchLineReport[] = [];
   const seenDialogueIds = new Set<string>();
@@ -841,7 +843,8 @@ export function planRetakeBatch(
     // Check stepped-speech missing steps if line requires recordingSteps
     const manualClose = manualClosedMouthWindows(evalProject, shot, line, clip.startMs, clipEndMs).length > 0;
     const performance = steps?.get(row.dialogueId) ?? steps?.get(row.assetId);
-    const stress = steps?.get('stress:' + row.dialogueId) ?? (performance?.mode === 'open-close' ? undefined : performance);
+    const stress = steps?.get('stress:' + row.dialogueId) ??
+      (performance?.mode === 'energy' || !performance?.mode ? performance : undefined);
     if (audioOk && !speaker?.locked && ((line.speechSteps && !performance) || (manualClose && !stress))) {
       pushConflict('corrupt-or-missing-audio', '阶梯对白缺少新录音口型分析结果，保留原口型和配音。');
     }
@@ -856,7 +859,7 @@ export function planRetakeBatch(
       // A persistent rest cue may cover several lines. A single event confirmation
       // cannot approve a different line as a side effect.
       if (confirmedLines.has(c.eventId)) return true;
-      confirmedLines.set(c.eventId, row.dialogueId);
+      confirmedLines.add(c.eventId);
       return false;
     });
     for (const collision of unresolvedMouthCollisions) {

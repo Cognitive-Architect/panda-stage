@@ -203,13 +203,17 @@ describe('#2753 batch retake conflict aggregation, subtitle & manual-mouth prese
 
     // Include the real command parser, preflight and history, with only native audio I/O substituted.
     const reads: string[] = [];
+    const modes: string[] = [];
     vi.stubGlobal('window', { pandaStage: { assets: {
       getAudioInfo: async ({ assetId }: { assetId: string }) => {
         reads.push(assetId);
         return { ok: assetId !== corruptAudio.id, byteLength: 1 };
       },
       readAudio: async ({ assetId }: { assetId: string }) => ({ ok: true, assetId, bytes: new Uint8Array(1) }),
-      analyzeMouthPoses: async () => [{ startMs: 0, endMs: 1000, category: 'wide' }],
+      analyzeMouthPoses: async ({ mode }: { mode: string }) => {
+        modes.push(mode);
+        return [{ startMs: 0, endMs: 1000, category: mode === 'open-close' ? 'open' : 'wide' }];
+      },
     } } });
     vi.stubGlobal('OfflineAudioContext', class { async decodeAudioData() { return { length: 48000, sampleRate: 48000 }; } });
     const preview = vi.fn<Parameters<typeof executeDesktopAutomation>[1]>(() => true);
@@ -217,7 +221,7 @@ describe('#2753 batch retake conflict aggregation, subtitle & manual-mouth prese
       const sessionId = randomUUID();
       const request = DesktopAutomationRendererRequestSchema.parse({
         requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 5000,
-        command: { name: 'episode.retake', expectedRevision: before.revision, lines,
+        command: { name: 'episode.retake', expectedRevision: store.getSnapshot()!.revision, lines,
           session: { sessionId, instanceId: store.getProjectInstanceId(), projectId: project.id }, ...extra },
       });
       if (request.command.name !== 'episode.retake') throw Error('wrong command');
@@ -247,6 +251,22 @@ describe('#2753 batch retake conflict aggregation, subtitle & manual-mouth prese
     expect(store.getSnapshot()!.project.shots.slice(0, 3)).toEqual(project.shots.slice(0, 3));
     expect(store.undo()).toBe(true);
     expect(store.getSnapshot()!.project).toEqual(project);
+
+    const shared = ProjectSchema.parse({ ...project, shots: project.shots.map((shot, i) => i < 2 ? shot : {
+      ...shot, dialogues: shot.dialogues.map(d => ({ ...d, speechSteps: {
+        ...makeSteps(oldAudio.sha256, calmSteps), mode: i === 3 ? 'open-close' : 'energy',
+      } })),
+    }) });
+    store.open('C:/tmp/retake-shared.pandastage', shared);
+    modes.length = 0;
+    reads.length = 0;
+    const reusedAudio = [lines[3]!, { ...lines[2]!, assetId: validNewAudio.id }];
+    expect(await dispatch({ mode: 'plan', lines: reusedAudio })).toMatchObject({ ok: true, data: {
+      conflicts: [{ kind: 'manual-mouth-collision', dialogueId: lines[2]!.dialogueId }],
+      auditionableDialogueIds: [lines[3]!.dialogueId],
+    } });
+    expect(modes).toEqual(['open-close', 'energy']);
+    expect(reads).toEqual([validNewAudio.id]);
   });
 
   it('AC2: preserves non-colliding independent subtitles & manual mouth cues on equal-length retake; compares only real stress-vs-manual-close collisions and keeps formal project intact on cancel', () => {
