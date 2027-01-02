@@ -1758,7 +1758,7 @@ it('isolates single-line WAV analysis failure without affecting valid lines or r
       if (sha256 === failDigest) return Promise.reject(new Error('corrupt line analysis'));
       return origPrepare.call(this, source, sha256, assertCurrent, signal, options);
     });
-    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, lines, accept) => {
+    const render = vi.spyOn(localSpeech, 'renderLocalSpeech').mockImplementation(async (_, _lines, accept) => {
       await accept(0, voicedA);
       await accept(1, voicedB);
     });
