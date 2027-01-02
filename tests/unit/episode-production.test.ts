@@ -24,8 +24,9 @@ function setup(contextualVoices = false) {
   const cast = new Map([['a', { characterId: IDS.character, expressionIds: {}, poses: {
     stand: { actionId: crypto.randomUUID(), width: 400, height: 800, bounds: { x: 0, y: 0, width: 400, height: 800 } },
   } }]]);
-  return { sheet, project, run: (id = voice, report?: Parameters<typeof episodeTimeline>[5]) =>
-    episodeTimeline(project, sheet, cast, new Map([['bg', IDS.assetBg]]), [id, id], report) };
+  return { sheet, project, run: (id = voice, report?: Parameters<typeof episodeTimeline>[5],
+    mouth?: Parameters<typeof episodeTimeline>[6]) =>
+    episodeTimeline(project, sheet, cast, new Map([['bg', IDS.assetBg]]), [id, id], report, mouth) };
 }
 
 it('keeps the actor and other shots when only an expression is missing and reports the exact placement', () => {
@@ -69,4 +70,16 @@ it('headless episode shot authoring retains contextual choice and declared recor
   expect(thought!.dialogues[0]).toMatchObject({ voiceProfileId: project.voiceProfiles.at(-1)!.id, voiceProfileInherits: true, voiceContext: 'thought',
     autoSpeechDisabled: true, recordedVoiceProfileHash: expect.stringMatching(/^[a-f0-9]{64}$/) });
   expect(thought!.dialogues[0]!.recordedVoiceProfileHash).not.toBe(spoken!.dialogues[0]!.recordedVoiceProfileHash);
+});
+
+it('flags a missing mouth only in spoken front shots, keeping covered mouths and thoughts still', () => {
+  const { sheet, run } = setup();
+  const gaps: unknown[] = [];
+  sheet.cast[0]!.poseViews = { stand: 'front' };
+  run(undefined, undefined, problem => gaps.push(problem));
+  expect(gaps).toEqual([{ shot: '0', role: 'a' }]);
+  sheet.cast[0]!.poseViews.stand = 'mouth-covered';
+  const covered = run(undefined, undefined, problem => gaps.push(problem));
+  expect(covered[0]!.dialogues[0]).toMatchObject({ autoSpeechDisabled: true, text: '开饭了' });
+  expect(gaps).toHaveLength(1);
 });

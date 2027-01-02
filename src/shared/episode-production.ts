@@ -23,6 +23,8 @@ const shot = z.strictObject({
 export const EpisodeSheetSchema = z.strictObject({
   version: z.literal(1), name: ProjectNameSchema, voice: key, faceLibraryPath: file,
   cast: z.array(z.strictObject({ role: key, name: key, sourcePath: file,
+    referencePose: key.optional(),
+    poseViews: z.record(key, z.enum(['front', 'profile', 'back', 'covered', 'mouth-covered'])).optional(),
     calibrationProfile: ActorFaceCalibrationProfileSchema.optional(),
     extraFaceLibraryPath: file.optional(), poses: z.record(key, key) })).min(1),
   media: z.record(key, file), music: key.optional(), shots: z.array(shot).min(1),

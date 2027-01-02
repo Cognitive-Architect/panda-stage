@@ -110,7 +110,7 @@ export function projectNativeActionFace(
   bakedAction?: BakedCharacterAction,
 ): { parts: LayerVisualPart[]; calibrationTarget?: Omit<NativeFaceFrameOffset, 'offsetX' | 'offsetY'> } | undefined {
   const graphic = action.flaGraphic;
-  if (!graphic?.structureFrame) return;
+  if (!graphic?.structureFrame || bakedAction?.preserveOriginalFace) return;
   const actionSource = action.parts[0]?.source;
   const sameFrame = (part: LayerVisualPart | undefined) =>
     actionSource?.kind === 'animation-frame' && part?.source.kind === 'adaptive-part-fla-graphic' &&

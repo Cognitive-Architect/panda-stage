@@ -1331,7 +1331,9 @@ export class EpisodeProductionService {
       Object.assign(project.subtitleStyles[0]!, { fontSize: 40, strokeWidth: 7, maxWidth: 1600,
         backgroundColor: '#0a141100', strokeColor: '#0B0B10', textColor: '#FFF9E2' });
       const missingExpressions: MissingEpisodeExpression[] = [];
-      project.shots = episodeTimeline(project, sheet, cast, media, voices, item => missingExpressions.push(item));
+      const missingMouths: { shot: string; role: string }[] = [];
+      project.shots = episodeTimeline(project, sheet, cast, media, voices, item => missingExpressions.push(item),
+        item => missingMouths.push(item));
       const shots = project.shots.map((shot, index) => ({
         key: sheet.shots[index]!.id, shotId: shot.id, dialogueId: shot.dialogues[0]!.id, voiceId: voices[index],
         voiceRequestOrdinal: requestOrdinals[index]!,
@@ -1339,6 +1341,7 @@ export class EpisodeProductionService {
         layers: shot.layers.map(layer => layer.id),
       }));
       const receipt = { hash, operationId: legacy?.operationId, projectId: project.id, actors,
+        ...(missingMouths.length && { missingMouths }),
         ...(missingExpressions.length && { missingExpressions }), voice: sheet.voice, media: Object.fromEntries(media),
         voiceBatch: { source: 'windows-sapi', locale: 'zh-CN', format: 'wav', lineCount: sheet.shots.length,
           requestCount, reusedLineCount: sheet.shots.length - requestCount }, shots };
@@ -1355,7 +1358,7 @@ export class EpisodeProductionService {
       if (!assertPublished) throw new OwnedDirectoryChangedError();
       assertPublished();
       Object.assign(progress, { status: 'completed',
-          phase: missingExpressions.length ? '完工，' + missingExpressions.length + ' 处表情沿用角色默认外观，详见回执' : '完工',
+          phase: missingMouths.length ? '排镜完成，部分镜头待补口型，详见回执' : missingExpressions.length ? '完工，' + missingExpressions.length + ' 处表情沿用角色默认外观，详见回执' : '完工',
           projectRoot: saved.projectRoot,
         projectId: project.id, receiptPath, shotCount: shots.length });
     } finally {

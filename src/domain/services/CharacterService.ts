@@ -1469,6 +1469,8 @@ export class CharacterService {
       id: existing?.id ?? this.createId(),
       name: parsedName.data,
       animationId: draft.animationId,
+      ...(existing?.animationId === draft.animationId && existing.preserveOriginalFace
+        ? { preserveOriginalFace: true } : {}),
       ...(existing?.animationId === draft.animationId && existing.nativeFaceFrameOffsets
         ? { nativeFaceFrameOffsets: existing.nativeFaceFrameOffsets } : {}),
       placement: CharacterActionPlacementSchema.parse(

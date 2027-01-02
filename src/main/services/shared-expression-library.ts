@@ -25,7 +25,7 @@ export interface CachedExpressionImage {
 export interface SharedExpressionLoadResult {
   readonly sourceSha256: string;
   readonly images: Readonly<Record<string, CachedExpressionImage>>;
-  readonly mouthPoses: Readonly<Partial<Record<'闭口' | '张口', CachedExpressionImage>>>;
+  readonly mouthPoses: Readonly<Partial<Record<'闭口' | '张口' | '大张口', CachedExpressionImage>>>;
   readonly missing: readonly string[];
 }
 
@@ -265,6 +265,7 @@ export class SharedExpressionLibraryCache {
     const images: Record<string, CachedExpressionImage> = Object.create(null);
     const mouthPoses: Record<string, CachedExpressionImage> = Object.create(null);
     const missing: string[] = [];
+    let single: Fragment | undefined;
     const render = async (target: typeof images, key: string, fragment: Fragment, box: string, width: number, height: number) => {
       options.signal?.throwIfAborted();
       target[key] = await this.rasterizeFragment({
@@ -282,26 +283,33 @@ export class SharedExpressionLibraryCache {
       const frames: FaceFrame[] = [];
       const needMouth = core && !mouthPoses['闭口'];
       const last = keys.reduce((highest, index) => Math.max(highest, index), 0);
-      for (const selectedFrameIndex of new Set(needMouth ? [0, last] : [last])) {
+      // Sample a bounded number of actual exposure changes, not held frames.
+      const exposures = [...new Set(keys)].sort((a, b) => a - b);
+      const sample = exposures.length <= 8 ? exposures :
+        Array.from({ length: 8 }, (_, i) => exposures[Math.floor((exposures.length - 1) * i / 7)]!);
+      for (const selectedFrameIndex of new Set(needMouth ? [0, ...sample, last] : [last])) {
         options.signal?.throwIfAborted();
         const item = await buildSvgForRenderTarget(library.bytes, {
           kind: 'graphic-symbol', sourceLibraryItemName, userLabel, selectedFrameIndex, frameCount,
           renderTargetId: stableRenderTargetId(library.bytes, ['graphic-symbol', sourceLibraryItemName, userLabel].join('\0')),
           compatibility: ['degraded'],
         }, undefined, library.displaySource);
-        if (item.ok) frames.push(faceFragments(item.svg));
+        frames.push(item.ok ? faceFragments(item.svg) : {});
       }
-      const mouths = frames.flatMap(frame => frame.mouth ? [frame.mouth] : [])
+      const mouths = [...new Map(frames.flatMap(({ mouth }) => mouth ? [[mouth.nodes, mouth] as const] : [])).values()]
         .sort((a, b) => a.bounds.height - b.bounds.height);
-      if (needMouth && mouths.length > 1 && mouths[0]!.nodes !== mouths[1]!.nodes) {
+      if (needMouth && mouths.length === 1 && exposures.length === 1) single ??= mouths[0];
+      if (needMouth && mouths.length > 1) {
         const box = viewport(extent(mouths));
         await render(mouthPoses, '闭口', mouths[0]!, box, 144, 76);
-        await render(mouthPoses, '张口', mouths[1]!, box, 144, 76);
+        await render(mouthPoses, '张口', mouths[Math.floor(mouths.length / 2)]!, box, 144, 76);
+        if (mouths.length > 2) await render(mouthPoses, '大张口', mouths.at(-1)!, box, 144, 76);
       }
       const eyes = frames.at(-1)?.eyes;
       if (eyes) await render(images, name, eyes, viewport(eyes.bounds), 264, 164);
       else missing.push(name);
     }
+    if (core && !mouthPoses['闭口'] && single) await render(mouthPoses, '闭口', single, viewport(single.bounds), 144, 76);
     if (core && !mouthPoses['闭口']) missing.push('口型');
     const result: SharedExpressionLoadResult = { sourceSha256: library.sourceSha256, images, mouthPoses, missing };
     this.putBundle(bundleKey, result);

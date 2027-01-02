@@ -7,6 +7,8 @@ import type { EpisodeSheet } from '../../shared/episode-production';
 
 export type EpisodeActor = {
   characterId: string;
+  mouthPartId?: string;
+  receipt?: { poseLayers?: Record<string, object | 'original'> };
   expressionIds: Record<string, string>;
   poses: Record<string, {
     actionId: string; width: number; height: number;
@@ -18,7 +20,8 @@ export type EpisodeActor = {
 export type MissingEpisodeExpression = { shot: string; role: string; expression: string };
 
 export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map<string, EpisodeActor>,
-  media: Map<string, string>, voices: string[], reportMissing?: (entry: MissingEpisodeExpression) => void): Shot[] {
+  media: Map<string, string>, voices: string[], reportMissing?: (entry: MissingEpisodeExpression) => void,
+  reportMouth?: (entry: { shot: string; role: string }) => void): Shot[] {
   const assets = new Map(project.assets.map(asset => [asset.id, asset]));
   const style = project.subtitleStyles[0];
   if (!style) throw Error('工程缺少字幕样式');
@@ -52,6 +55,7 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
     }
     const backgroundLayerId = image(row.background, 960, 540, 1080, 1920);
     let speakerLayerId: string | null = null;
+    let mouthCovered = false;
     for (const pl of row.actors) {
       if (pl.overlay) {
         image(pl.overlay, pl.x, pl.floor, pl.height, undefined, true);
@@ -74,7 +78,14 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
       const y = pl.floor - ((bounds.y + bounds.height - pose.height / 2) * placement.scale + placement.offsetY) * scale;
       const layerId = layer(pl.role, { kind: 'character', characterId: actor.characterId,
         ...(expressionId ? { expressionId } : {}) }, x, y, scale);
-      if (pl.role === row.speaker) speakerLayerId = layerId;
+      if (pl.role === row.speaker) {
+        speakerLayerId = layerId;
+        const view = sheet.cast.find(c => c.role === pl.role)?.poseViews?.[pl.pose];
+        mouthCovered = view === 'mouth-covered';
+        const original = actor.receipt?.poseLayers?.[pl.pose] === 'original';
+        if (!row.thought && !mouthCovered && view !== 'back' && view !== 'covered' &&
+            (original ? view === 'front' : !actor.mouthPartId)) reportMouth?.({ shot: row.id, role: pl.role });
+      }
       timelineEvents.push({ id: randomUUID(), type: 'character-action', layerId, actionId: pose.actionId,
         startMs: 0, endMs: durationMs });
     }
@@ -121,7 +132,7 @@ export function episodeTimeline(project: Project, sheet: EpisodeSheet, cast: Map
         text: row.thought ? '（心声）' + row.text : row.text, subtitleStyleId: style.id,
         ...(row.spokenText && { spokenText: row.spokenText }),
         ...(row.autoSpeedupDisabled && { autoSpeedupDisabled: true }), ...(row.isPunchline && { isPunchline: true }),
-        subtitleStyleInherits: true, audioDurationMode: 'auto', autoSpeechDisabled: !!row.thought,
+        subtitleStyleInherits: true, audioDurationMode: 'auto', autoSpeechDisabled: !!row.thought || mouthCovered,
         ...(character ? { characterId: character.id, voiceProfileId, voiceProfileInherits: true, speakerLayerId,
           ...(row.thought ? { voiceContext: 'thought', voiceContextSuppressedSpeech: true } : {}),
           recordedVoiceProfileHash: newRecordingVoiceProfileHash(project, { characterId: character.id, voiceProfileId }) }

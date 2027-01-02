@@ -1,3 +1,5 @@
+import type { EpisodeSheet } from '../../shared/episode-production';
+import { nativeFaceRegion } from '../../domain/selectors/nativeFaceRegion';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -18,10 +20,10 @@ import {
 } from '../../domain/services/actorFaceCalibration';
 
 import type { FlaImportService } from './FlaImportService';
-import type { FlaPartPreviewService } from './FlaPartPreviewService';
+import type { FlaGraphicBatchFallback, FlaPartPreviewService } from './FlaPartPreviewService';
 import { FlaGraphicInstanceCommitService } from './FlaGraphicInstanceCommitService';
 import { ProjectService } from './ProjectService';
-import { prepareEpisodeActorParts } from './episode-actor-parts';
+import { prepareEpisodeActorParts, UnsplittableActorPose } from './episode-actor-parts';
 import type { FlaStaticSnapshotRasterizer } from './fla-static-snapshot-render-session';
 import { stableRenderTargetId } from './fla-static-snapshot-svg-builder';
 import { FLA_PART_PREVIEW_LIMITS } from '../../shared/fla-part-preview-api';
@@ -38,6 +40,8 @@ export interface EpisodeCastInput {
   extraFaceLibraryPath?: string;
   expressionNames?: readonly string[];
   poses: Record<string, string>;
+  referencePose?: string;
+  poseViews?: EpisodeSheet['cast'][number]['poseViews'];
   calibrationProfile?: ActorFaceCalibrationProfile;
   productionCache?: import('./ProductionCacheManager').ProductionCacheManager;
   cacheOwner?: string;
@@ -84,7 +88,8 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
   const { sessionId, inspectionInfo, sourceSha256 } = await inspectActorSourceSinglePass(input, sample);
   const sampled: string[] = [];
   const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0, rasterizedFrames: 0 };
-  const baseRegions = new Map<string, FlaEditableShapeRegion>();
+  const candidates: { alias: string; animationId: string; rank: number; artwork: Pick<FlaGraphicBatchFallback, 'sourceRef' | 'vector'>[] }[] = [];
+  const originalFaces = new Set<string>();
   try {
     const session = flaImportService.getSession(sessionId);
     if (!session?.sourceBytes) throw Error('原件会话已失效');
@@ -120,6 +125,7 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
       }
       const unit = plan.units.find(row => row.sourceSymbolId === symbol);
       if (!unit) throw Error('缺少姿势：' + symbol);
+      const artwork: typeof candidates[number]['artwork'] = [];
       const response = await commit.commit(
         {
           format: 'fla-graphic-instance-commit', version: 1, requestId: randomUUID(), projectRoot: original.projectRoot,
@@ -132,17 +138,7 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
           drawing.svgFallbacks += result.svgFallbacks;
           drawing.rasterizedFrames += result.rasterizedFrames;
           drawing.reused += result.reused;
-          // The base actor is split from pose zero only. Preserve complete
-          // multi-paint shapes as artwork rather than extracting a single fill.
-          if (!graphicActions.length) for (const art of result.isolated) {
-            if (art.vector?.regions.length !== 1) continue;
-            const region = art.vector.regions[0]!;
-            if (region.fill.kind !== 'solid' || region.fill.opacity !== 1 || region.strokes.length ||
-                !region.contours.length || !region.contours.every(c => c.closed)) continue;
-            const [editable] = flaShapeIrToEditableRegions(art.vector);
-            const parsed = FlaEditableShapeRegionSchema.safeParse({ ...editable, sourceShapeRef: art.sourceRef });
-            if (parsed.success) baseRegions.set(art.sourceRef, parsed.data);
-          }
+          for (const { sourceRef, vector } of result.isolated) if (vector) artwork.push({ sourceRef, vector });
         } },
       );
       if (!response.ok) throw Error(symbol + '：' + response.error.code + ' ' + response.error.message);
@@ -150,18 +146,59 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
       project = response.project;
       revision = response.savedRevision;
       graphicActions.push({ name: alias, animationId: response.animationId });
+      const definition = project.animations.find(item => item.id === response.animationId);
+      if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) continue;
+      const view = input.poseViews?.[alias] ?? (/背影|背对|背面|^back$/iu.test(symbol) ? 'back'
+        : /侧脸|侧面|profile/iu.test(symbol) ? 'profile' : undefined);
+      if (view === 'back' || view === 'covered') originalFaces.add(alias);
+      const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' });
+      const located = visual && !originalFaces.has(alias) && nativeActionFaceFromVisual(visual, project.assets);
+      let rank = 0;
+      if (located && visual && prepareNativeActionLayers(visual, located.path)) {
+        const visibility = nativeFaceRegion(visual, located, definition.structure)?.a ?? 0;
+        rank = (input.referencePose === alias ? 10 : Object.hasOwn(input.calibrationProfile?.poseOverrides ?? {}, alias) ? 8 :
+          view === 'mouth-covered' ? 1 : view === 'profile' ? 2 : view === 'front' ? 6 : 4) + visibility;
+      }
+      candidates.push({ alias, animationId: definition.id, rank, artwork });
     }
-    const base = project.animations.find(item => item.id === graphicActions[0]?.animationId);
-    if (!base || !isFlaGraphicDefinition(base) || !base.structure) throw Error('没有可拆的底稿');
-    const parts = await prepareEpisodeActorParts({
-      project, definition: base, name: input.name, poses: input.poses, sourceSha256, baseRegions,
-      owner: input.cacheOwner ?? project.id, productionCache: input.productionCache,
-    });
-    project = new CharacterService().createAdaptiveParts(project, { ...parts, graphicActions });
+    // Choose the assembly basis independently of the sheet order, including
+    // when an otherwise good reference has only one unsplittable drawing.
+    let basis: typeof candidates[number] | undefined;
+    for (const candidate of candidates.sort((a, b) => b.rank - a.rank)) {
+      const definition = project.animations.find(item => item.id === candidate.animationId);
+      if (!definition || !isFlaGraphicDefinition(definition)) continue;
+      // Extract editable contours only for the chosen assembly basis.
+      const regions = new Map<string, FlaEditableShapeRegion>();
+      for (const art of candidate.artwork) {
+        if (art.vector?.regions.length !== 1) continue;
+        const region = art.vector.regions[0]!;
+        if (region.fill.kind !== 'solid' || region.fill.opacity !== 1 || region.strokes.length ||
+            !region.contours.length || !region.contours.every(c => c.closed)) continue;
+        const [editable] = flaShapeIrToEditableRegions(art.vector);
+        const parsed = FlaEditableShapeRegionSchema.safeParse({ ...editable, sourceShapeRef: art.sourceRef });
+        if (parsed.success) regions.set(art.sourceRef, parsed.data);
+      }
+      const parts = await prepareEpisodeActorParts({
+        project, definition, name: input.name, poses: input.poses, sourceSha256, baseRegions: regions,
+        referenceSymbol: input.poses[candidate.alias]!,
+        owner: input.cacheOwner ?? project.id, productionCache: input.productionCache,
+      }).catch(error => {
+        if (error instanceof UnsplittableActorPose) return undefined;
+        throw error;
+      });
+      if (!parts) continue;
+      project = new CharacterService().createAdaptiveParts(project, { ...parts, graphicActions });
+      basis = candidate;
+      break;
+    }
+    if (!basis) throw Error('没有可拆的底稿');
     const first = project.characters[0];
+    if (first?.mode === 'adaptive-parts') for (const action of first.actions ?? []) {
+      if (!('kind' in action) && originalFaces.has(action.name)) action.preserveOriginalFace = true;
+    }
     if (first?.mode === 'adaptive-parts') drawing.editableParts = first.parts.filter(part =>
       part.visualSource?.kind === 'fla-graphic' && part.visualSource.regionVector).length;
-    return { project, revision, sourceSha256, sampled, inspectionInfo, drawing };
+    return { project, revision, sourceSha256, sampled, inspectionInfo, drawing, basis: { alias: basis.alias, animationId: basis.animationId }, originalFaces };
   } finally {
     partPreviewService.invalidateSession(sessionId);
     flaImportService.releaseSession(sessionId);
@@ -172,6 +209,7 @@ export interface EpisodeCastReceipt {
   readonly name: string;
   readonly sourceSha256: string;
   readonly sampledFirstFrame: string[];
+  readonly referencePose?: string;
   readonly needsFaceCalibration?: boolean;
   readonly partCount: number;
   readonly elapsedMs: number;
@@ -207,7 +245,7 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     sampledPeakRssBytes = Math.max(sampledPeakRssBytes, rssBytes);
     stages[stage] = performance.now();
   };
-  const { project, revision, sourceSha256, sampled, inspectionInfo, drawing } = await importPoses(input, service, sample);
+  const { project, revision, sourceSha256, sampled, inspectionInfo, drawing, basis, originalFaces } = await importPoses(input, service, sample);
   sample('assembled');
   const posesDone = performance.now();
   const actor = project.characters[0];
@@ -227,7 +265,9 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     throw Error('校准对应的演员原件已改变，请重新确认：' + input.name);
   }
   const faceStart = performance.now();
-  const { mouthPartId, expressionIds, needsFaceCalibration, missing } = await installFace(input, project, actor);
+  const { mouthPartId, expressionIds, needsFaceCalibration, missing } = originalFaces.has(basis.alias)
+    ? { mouthPartId: undefined, expressionIds: {}, needsFaceCalibration: true, missing: ['脸底'] }
+    : await installFace(input, project, actor, basis.alias, basis.animationId);
   sample('face');
   const faceDone = performance.now();
   const poseBuckets = classifyActorPoseBuckets(actor.parts, {
@@ -235,14 +275,18 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
   });
   const poseLayers: NonNullable<EpisodeCastReceipt['poseLayers']> = {};
   const face = actor.parts.find(p => p.partId === actor.faceBinding?.targetPartId)?.visualSource;
-  let reference: ReturnType<typeof nativeActionFaceFromVisual>;
+  const faceDefinition = project.animations.find(item => item.id === basis.animationId);
+  const faceVisual = faceDefinition && isFlaGraphicDefinition(faceDefinition) &&
+    evaluateFlaGraphicVisual({ definition: faceDefinition, frameOrdinal: 0, mode: 'instance' });
+  const reference = faceVisual && face?.kind === 'fla-graphic'
+    ? nativeActionFaceFromVisual(faceVisual, project.assets, undefined, face.nodePath) : undefined;
   for (const [name, pose] of Object.entries(poses)) {
+    if (originalFaces.has(name)) { poseLayers[name] = 'original'; continue; }
     const definition = project.animations.find(item => item.id === pose.animationId);
     if (!definition || !isFlaGraphicDefinition(definition)) continue;
     const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' });
     const boundPath = face?.kind === 'fla-graphic' && face.animationId === pose.animationId ? face.nodePath : undefined;
     const located = visual && nativeActionFaceFromVisual(visual, project.assets, reference, boundPath);
-    if (located && boundPath) reference = located;
     const prepared = visual && located && prepareNativeActionLayers(visual, located.path, !actor.faceBinding?.keepBase);
     poseLayers[name] = prepared ? { ...prepared.counts, dynamicCount: prepared.counts.dynamicCount + Number(!!mouthPartId) } : 'original';
   }
@@ -256,6 +300,7 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     name: input.name,
     sourceSha256,
     sampledFirstFrame: sampled,
+    ...(actor.faceBinding && { referencePose: basis.alias }),
     ...(needsFaceCalibration && { needsFaceCalibration }),
     partCount: actor.parts.length,
     poseLayers,
@@ -287,8 +332,8 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     actionIds, expressionIds, mouthPartId, poses, delta: { assets, animations, characters, voiceProfiles }, receipt };
 }
 
-async function installFace(input: EpisodeCastInput, project: Project, actor: AdaptivePartsCharacter) {
-  const definition = project.animations[0];
+async function installFace(input: EpisodeCastInput, project: Project, actor: AdaptivePartsCharacter, firstPoseKey: string, animationId: string) {
+  const definition = project.animations.find(item => item.id === animationId);
   if (!definition || !isFlaGraphicDefinition(definition)) throw Error('缺少脸底所在动作');
   const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, mode: 'instance' });
   const native = visual && nativeActionFaceFromVisual(visual, project.assets);
@@ -333,11 +378,11 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   for (const entry of Object.values(coreExpressions.images)) {
     images[entry.key] = await attachImage(entry);
   }
-  const { 闭口: closed, 张口: opened } = coreExpressions.mouthPoses;
-  const mouth = closed && opened ? { closed: await attachImage(closed), open: await attachImage(opened) } : undefined;
+  const { 闭口: closed, 张口: opened, 大张口: wide } = coreExpressions.mouthPoses;
+  const mouth = closed ? { closed: await attachImage(closed), open: opened && await attachImage(opened),
+    wide: wide && await attachImage(wide) } : undefined;
 
   // A pose name is an alias chosen by the sheet author, not an actor identity.
-  const firstPoseKey = Object.keys(input.poses)[0];
   const autoFitted = visual
     ? fitActorFaceCalibration({ visual, assets: project.assets, poseKey: firstPoseKey })
     : undefined;
@@ -364,13 +409,14 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
       restTransform, sourceRestTransform: { ...restTransform }, visible: true,
     });
     actor.parts.forEach((part, i) => { part.drawOrder = i; });
-    const rest = randomUUID(), open = randomUUID(), target = { kind: 'mouth' as const, partId: mouthPartId };
+    const rest = randomUUID(), open = mouth.open ? randomUUID() : rest, largest = mouth.wide ? randomUUID() : open, target = { kind: 'mouth' as const, partId: mouthPartId };
     actor.mouthPoseSet = {
       poses: [
         { id: rest, name: '闭口', target, source: { kind: 'image', assetId: mouth.closed } },
-        { id: open, name: '张口', target, source: { kind: 'image', assetId: mouth.open } },
+        ...(mouth.open ? [{ id: open, name: '张口', target, source: { kind: 'image' as const, assetId: mouth.open } }] : []),
+        ...(mouth.wide ? [{ id: largest, name: '大张口', target, source: { kind: 'image' as const, assetId: mouth.wide } }] : []),
       ],
-      driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open, closed: rest, wide: open, round: open },
+      driveMode: 'mouth-poses', restPoseId: rest, analyzerMapping: { rest, open, closed: rest, wide: largest, round: open },
     };
   }
   const anchorRect = { x: x0 - 5 * scale, y: y0 - 5 * scale, width: 132 * scale, height: 82 * scale };

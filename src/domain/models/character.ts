@@ -735,6 +735,7 @@ export const BakedCharacterActionSchema = z.object({
   animationId: IdSchema,
   placement: CharacterActionPlacementSchema,
   borrowedAction: BorrowedCharacterActionSchema.optional(),
+  preserveOriginalFace: z.literal(true).optional(),
   nativeFaceFrameOffsets: z.array(NativeFaceFrameOffsetSchema).max(256)
     .refine(rows => new Set(rows.map(row => JSON.stringify([row.frameOrdinal, row.targetPartId, row.targetPath]))).size === rows.length,
       'Native face calibration must use distinct exposure and binding identities.').optional(),
