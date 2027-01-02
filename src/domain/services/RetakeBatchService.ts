@@ -17,6 +17,7 @@ import {
 } from './EditorialOccurrenceTake';
 import { upsertExpressionEventAtTime } from './ExpressionEventService';
 import { MOUTH_POSE_FRAME_MS } from './MouthPoseRuleService';
+import { planAutoSpeedupForLine } from './incrementalVoicePolicy';
 import { ShotService } from './ShotService';
 
 export type RetakeTarget =
@@ -38,6 +39,7 @@ export interface RetakeLineInput {
   readonly text: string;
   readonly assetId: string;
   readonly allowExtend?: boolean;
+  readonly pausePolicy?: 'borrow' | 'tighten';
   readonly target?: RetakeTarget;
   readonly headPartIds?: readonly string[];
   readonly listener?: RetakeListenerCue;
@@ -97,6 +99,7 @@ export interface RetakeBatchLineReport {
   readonly auditionable: boolean;
   readonly preservedIndependentSubtitle: boolean;
   readonly preservedManualMouthEventIds: readonly string[];
+  readonly timing?: RehearsedTiming;
   readonly mouthCollisions: readonly RetakeManualMouthCollision[];
   readonly conflicts: readonly RetakeBatchConflict[];
 }
@@ -109,6 +112,7 @@ export interface RetakeLineReceipt {
   readonly previousAssetId?: string;
   readonly durationMs?: number;
   readonly extension?: number;
+  readonly timing?: RehearsedTiming;
   readonly tailMs?: number;
   readonly thought?: boolean;
   readonly speakerLayerId?: string | null;
@@ -210,6 +214,7 @@ export function detectManualMouthCollisions(
   clipStartMs: number,
   clipEndMs: number,
   newSteps?: RecordingSteps,
+  playbackRate = 1,
 ): RetakeManualMouthCollision[] {
   if (!newSteps || newSteps.kind !== 'recording') return [];
   const speaker = resolveDialogueSpeakerLayer(shot, line);
@@ -224,14 +229,15 @@ export function detectManualMouthCollisions(
     const overlapStart = Math.max(winStartMs, clipStartMs);
     const overlapEnd = Math.min(winEndMs, clipEndMs);
     if (overlapEnd <= overlapStart) return;
-    const firstFrame = Math.floor((overlapStart - clipStartMs) / MOUTH_POSE_FRAME_MS);
-    const lastFrame = Math.ceil((overlapEnd - clipStartMs) / MOUTH_POSE_FRAME_MS);
+    const frameMs = MOUTH_POSE_FRAME_MS / playbackRate;
+    const firstFrame = Math.floor((overlapStart - clipStartMs) / frameMs);
+    const lastFrame = Math.ceil((overlapEnd - clipStartMs) / frameMs);
     let stressStart: number | null = null;
     let stressEnd = 0;
     for (let f = Math.max(0, firstFrame); f < Math.min(newSteps.steps.length, lastFrame); f++) {
       if (newSteps.steps[f] === '2') {
-        const frameStart = clipStartMs + f * MOUTH_POSE_FRAME_MS;
-        const frameEnd = Math.min(overlapEnd, frameStart + MOUTH_POSE_FRAME_MS);
+        const frameStart = clipStartMs + Math.ceil(f * frameMs);
+        const frameEnd = Math.min(overlapEnd, clipStartMs + Math.ceil((f + 1) * frameMs));
         if (stressStart === null) stressStart = Math.max(overlapStart, frameStart);
         stressEnd = Math.max(stressEnd, frameEnd);
       }
@@ -283,6 +289,81 @@ function hasIndependentSubtitle(line: Dialogue, clip: { startMs: number; endMs: 
     line.startMs !== clip.startMs ||
     line.endMs !== clip.endMs,
   );
+}
+
+interface RehearsedTiming {
+  startMs: number;
+  endMs: number;
+  playbackRate: number;
+  extensionMs: number;
+  conflict?: string;
+}
+
+/** Reserve each pause once, in performance order, even if the request is reversed.
+ * Unselected dialogue always occupies its original time. */
+function arrangeRetakes(project: Project, rows: readonly RetakeLineInput[], durations?: ReadonlyMap<string, number>) {
+  const planned = new Map<string, RehearsedTiming>();
+  for (const shotId of new Set(rows.map(r => r.shotId))) {
+    const group = rows.filter(r => r.shotId === shotId && !r.target);
+    if (group.length < 2 && !group[0]?.pausePolicy) continue;
+    const shot = project.shots.find(s => s.id === shotId);
+    if (!shot || describeScriptLineVoiceTarget(project, shotId).occurrences.length > 1) continue;
+    const ordered = shot.dialogues.filter(d => d.endMs > d.startMs).sort((a, b) => a.startMs - b.startMs);
+    let occupiedUntil = 0;
+    for (const [i, line] of ordered.entries()) {
+      const row = group.find(r => r.dialogueId === line.id);
+      const clip = shot.audioClips.find(c => c.id === line.audioClipId);
+      const natural = row && durations?.get(row.assetId);
+      if (!row || !clip || !natural || hasIndependentSubtitle(line, clip) || clip.assetId === row.assetId) {
+        occupiedUntil = Math.max(occupiedUntil, line.endMs, clip?.endMs ?? 0);
+        continue;
+      }
+      const next = ordered[i + 1];
+      const slot = line.endMs - line.startMs;
+      const extra = Math.max(0, natural - slot);
+      const borrow = row.pausePolicy === 'borrow' ? Math.max(0, (next?.startMs ?? shot.durationMs) - line.endMs) : 0;
+      const advance = row.pausePolicy === 'tighten' && i > 0
+        ? Math.min(extra, Math.max(0, line.startMs - occupiedUntil)) : 0;
+      const startMs = line.startMs - advance;
+      const fit = planAutoSpeedupForLine({
+        naturalDurationMs: natural, slotBudgetMs: slot, availableSlackMs: borrow + advance,
+        autoSpeedupDisabled: line.autoSpeedupDisabled, isPunchline: line.isPunchline,
+        isThought: line.voiceContext === 'thought', existingPlaybackRate: clip.playbackRate,
+        isManualEdited: Boolean(line.voiceSplice || clip.offsetMs || line.autoSpeechDisabled),
+      });
+      const canExtend = row.allowExtend && !next;
+      const rate = !canExtend && fit.kind === 'auto-speedup' ? fit.playbackRate : 1;
+      const endMs = startMs + Math.round(natural / rate);
+      const extensionMs = canExtend ? Math.max(0, endMs - line.endMs - borrow) : 0;
+      let conflict: string | undefined;
+      const changed = startMs !== line.startMs || endMs !== line.endMs;
+      if (changed && (line.isPunchline || shot.dialogueAnchors?.some(a => a.dialogueId === line.id &&
+          (a.edge === 'start' ? startMs !== line.startMs : endMs !== line.endMs)))) {
+        conflict = '本句的笑点或表演锚点需要保持原位，请核对时长。';
+      } else if (endMs > line.endMs + borrow + extensionMs) {
+        conflict = next ? '原时段不足，请确认可借用的停顿或缩短录音。'
+          : '原时段不足，请选择借用尾部、收紧前段停顿或确认延镜。';
+      } else if (changed) {
+        const enters = (a: number, b: number) => (startMs < line.startMs && a < line.startMs && b > startMs) ||
+          (endMs > line.endMs && a < endMs && b > line.endMs);
+        const crosses = (t: number) => (startMs <= t && t < line.startMs) ||
+          (Math.min(line.endMs, endMs) <= t && t < Math.max(line.endMs, endMs));
+        if (startMs < occupiedUntil || (next && endMs > next.startMs) ||
+            ordered.some(d => d.id !== line.id && d.subtitleWindow && enters(d.subtitleWindow.startMs, d.subtitleWindow.endMs)) ||
+            shot.timelineMarkers?.some(m => crosses(m.timeMs)) ||
+            shot.effectCues?.some(c => crosses(c.lastDriverMs) || c.lockedAudioClipIds?.includes(clip.id) ||
+              (c.driver.kind === 'dialogue' && c.driver.id === line.id)) ||
+            shot.timelineEvents.some(e => (e.type === 'character-action' || e.type === 'expression') &&
+              ((e.type === 'character-action' && shot.layers.some(l => l.id === e.layerId && l.locked) && enters(e.startMs, e.endMs)) ||
+                crosses(e.startMs) || (e.type === 'character-action' && crosses(e.endMs) && e.endMs !== shot.durationMs)))) {
+          conflict = '拟用停顿内已有对白、字幕、表演或节拍标记，请保留原位。';
+        }
+      }
+      planned.set(line.id, { startMs, endMs, playbackRate: rate, extensionMs, conflict });
+      occupiedUntil = Math.max(occupiedUntil, conflict ? line.endMs : endMs);
+    }
+  }
+  return planned;
 }
 
 function addReaction(
@@ -337,6 +418,7 @@ function applyValidatedLines(
   steps?: ReadonlyMap<string, RecordingSteps>,
   visiting?: (row: RetakeLineInput) => void,
 ): RetakeBatchResult {
+  const timing = arrangeRetakes(base, command.lines, decoded);
   let project = base;
   const dialogue = new DialogueService();
   const lines = new Map<string, RetakeLineReceipt>();
@@ -491,13 +573,16 @@ function applyValidatedLines(
       throw Error('独立字幕对白的非等时换录存在字幕时间冲突，请先核对独立字幕范围。');
     }
 
-    const clipEndMs = clip.startMs + ms;
+    const placement = timing.get(dialogueId);
+    if (placement?.conflict) throw Error(placement.conflict);
+    const startMs = placement?.startMs ?? clip.startMs;
+    const clipEndMs = placement?.endMs ?? clip.startMs + ms;
     if ((scope.occurrences.length > 1 || input.target?.kind === 'shared') && clipEndMs !== clip.endMs) {
       throw Error('共享演法换录须保留出场时序；改时请使用完整换录时间方案。');
     }
 
-    const endMs = independentSubtitle ? line.endMs : line.startMs + ms;
-    const extension = independentSubtitle ? 0 : Math.max(0, endMs - line.endMs);
+    const endMs = independentSubtitle ? line.endMs : clipEndMs;
+    const extension = placement?.extensionMs ?? (independentSubtitle ? 0 : Math.max(0, endMs - line.endMs));
     if (extension) {
       if (!input.allowExtend || shot.dialogues.some((d) => d.id !== dialogueId && d.endMs > line.endMs)) {
         throw Error('长录音需要确认延镜或先安排后续对白。');
@@ -524,7 +609,7 @@ function applyValidatedLines(
       };
     }
 
-    const manualIdsBefore = collectManualMouthEventIds(shot, line, clip.startMs, clipEndMs);
+    const manualIdsBefore = collectManualMouthEventIds(shot, line, startMs, clipEndMs);
     project = dialogue.update(project, { shotId, dialogueId, text });
     project = dialogue.bindAudio(project, {
       shotId,
@@ -532,7 +617,8 @@ function applyValidatedLines(
       assetId,
       sourceStartMs: 0,
       sourceEndMs: ms,
-      recordingStartMs: clip.startMs,
+      recordingStartMs: startMs,
+      fitPlaybackRate: placement?.playbackRate,
       durationPolicy: independentSubtitle ? 'keep' : 'adjust',
       preserveClipSettings: true,
       recordingSteps: steps?.get(dialogueId) ?? steps?.get(assetId),
@@ -568,9 +654,9 @@ function applyValidatedLines(
     const updatedClip = after.audioClips.find((c) => c.id === updated.audioClipId);
     if (
       !updatedClip ||
-      updatedClip.startMs !== clip.startMs ||
+      updatedClip.startMs !== startMs ||
       updatedClip.endMs !== clipEndMs ||
-      updated.startMs !== line.startMs ||
+      updated.startMs !== (independentSubtitle ? line.startMs : startMs) ||
       updated.endMs !== endMs
     ) {
       throw Error('无法保留整句录音。');
@@ -584,6 +670,7 @@ function applyValidatedLines(
       assetId,
       previousAssetId: clip.assetId,
       durationMs: ms,
+      ...(placement && { timing: placement }),
       extension,
       tailMs: after.durationMs - Math.max(endMs, clipEndMs),
       thought: line.voiceContext === 'thought' || !!line.autoSpeechDisabled,
@@ -628,6 +715,7 @@ export function planRetakeBatch(
   steps?: ReadonlyMap<string, RecordingSteps>,
 ): RetakeBatchPlan {
   input = selectedRetakeInput(input);
+  const timing = arrangeRetakes(base, input.lines, decoded);
   const confirmations = input.confirmManualMouthCollisions ?? [];
   const allConflicts: RetakeBatchConflict[] = [];
   const lineReports: RetakeBatchLineReport[] = [];
@@ -809,7 +897,9 @@ export function planRetakeBatch(
     const independentSubtitle = hasIndependentSubtitle(line, clip);
     const oldClipDurationMs = clip.endMs - clip.startMs;
     const effectiveMs = audioOk && ms ? ms : oldClipDurationMs;
-    const clipEndMs = clip.startMs + effectiveMs;
+    const placement = timing.get(row.dialogueId);
+    const startMs = placement?.startMs ?? clip.startMs;
+    const clipEndMs = placement?.endMs ?? clip.startMs + effectiveMs;
 
     if (audioOk && independentSubtitle && effectiveMs !== oldClipDurationMs) {
       pushConflict(
@@ -832,7 +922,8 @@ export function planRetakeBatch(
         pushConflict('timing-conflict', '共享演法换录须保留出场时序；改时请使用完整换录时间方案。');
       }
       const extension = independentSubtitle ? 0 : Math.max(0, line.startMs + effectiveMs - line.endMs);
-      if (extension > 0) {
+      if (placement?.conflict) pushConflict('timing-conflict', placement.conflict);
+      else if (!placement && extension > 0) {
         if (!row.allowExtend || shot.dialogues.some((d) => d.id !== row.dialogueId && d.endMs > line.endMs)) {
           pushConflict('timing-conflict', '长录音需要确认延镜或先安排后续对白。');
         }
@@ -840,7 +931,7 @@ export function planRetakeBatch(
     }
 
     // Check stepped-speech missing steps if line requires recordingSteps
-    const manualClose = manualClosedMouthWindows(evalProject, shot, line, clip.startMs, clipEndMs).length > 0;
+    const manualClose = manualClosedMouthWindows(evalProject, shot, line, startMs, clipEndMs).length > 0;
     const performance = steps?.get(row.dialogueId) ?? steps?.get(row.assetId);
     const stress = steps?.get('stress:' + row.dialogueId) ??
       (performance?.mode === 'energy' || !performance?.mode ? performance : undefined);
@@ -849,9 +940,9 @@ export function planRetakeBatch(
     }
 
     // Detect ONLY real manual closed-mouth vs new stress collisions
-    const manualEventIds = collectManualMouthEventIds(shot, line, clip.startMs, clipEndMs);
+    const manualEventIds = collectManualMouthEventIds(shot, line, startMs, clipEndMs);
     const mouthCollisions = audioOk
-      ? detectManualMouthCollisions(evalProject, shot, line, clip.startMs, clipEndMs, stress)
+      ? detectManualMouthCollisions(evalProject, shot, line, startMs, clipEndMs, stress, placement?.playbackRate)
       : [];
     // A persistent rest cue can cover multiple lines. Each comparison is a separate decision.
     const unresolvedMouthCollisions = mouthCollisions.filter(c =>
@@ -876,6 +967,7 @@ export function planRetakeBatch(
       dialogueId: row.dialogueId,
       assetId: row.assetId,
       status: isLineValid ? 'valid' : 'conflict',
+      ...(placement && { timing: placement }),
       auditionable: isLineValid,
       preservedIndependentSubtitle: independentSubtitle && !lineConflicts.some((c) => c.kind === 'subtitle-collision'),
       preservedManualMouthEventIds,

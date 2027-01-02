@@ -145,14 +145,15 @@ type AuditionWindow = OccurrenceSoundAuditionPlan['window'];
 /** Use the formal candidate's actual affected members, not a guessed number of
  * milliseconds around the audio onset. The same neighboring line identities
  * are compared in all versions, with their real (possibly moved) ends. */
-function voiceComparisonWindows(snapshot: Project, sourceId: string, shotId: string, dialogueId: string,
+export function voiceComparisonWindows(snapshot: Project, sourceId: string | undefined, shotId: string, dialogueId: string | string[],
   variants: { id: string; project: Project; prepared?: PreparedVoice }[]) {
   const originalShot = snapshot.shots.find(row => row.id === shotId)!;
-  const dialogueIds = new Set([dialogueId]);
+  const grouped = Array.isArray(dialogueId);
+  const dialogueIds = new Set(grouped ? dialogueId : [dialogueId]);
   const audioIds = new Set<string>();
   const eventIds = new Set<string>();
   const pauses: AuditionWindow[] = [];
-  let extendsShot = false, coversShortfall = false;
+  let extendsShot = false, coversShortfall = grouped && variants.some(v => v.project.shots.find(s => s.id === shotId)?.durationMs !== originalShot.durationMs);
   for (const { prepared } of variants) {
     if (!prepared) continue;
     const { borrowTail, soundChanges, extension, timingImpact } = prepared.receipt;
@@ -217,9 +218,9 @@ function voiceComparisonWindows(snapshot: Project, sourceId: string, shotId: str
       ...eventRanges, ...pauses,
     ];
     if (!ranges.length) throw new Error('没有可核对的对白时段。');
-    const startMs = Math.max(0, Math.min(...ranges.map(row => row.startMs)));
+    const startMs = Math.max(0, Math.min(...ranges.map(row => row.startMs)) - (grouped ? 500 : 0));
     const compareShotEnd = coversShortfall || !!variant.prepared?.receipt.extension || (extendsShot && variant.id === 'original');
-    const endMs = Math.min(shot.durationMs, compareShotEnd ? shot.durationMs : Math.max(...ranges.map(row => row.endMs)));
+    const endMs = Math.min(shot.durationMs, compareShotEnd ? shot.durationMs : Math.max(...ranges.map(row => row.endMs)) + (grouped ? 500 : 0));
     return { variant, shot, clips, startMs, endMs };
   });
   // Keep complete SFX tails that actually overlap the comparison's dialogue
