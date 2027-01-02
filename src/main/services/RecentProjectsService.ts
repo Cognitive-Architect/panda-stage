@@ -9,6 +9,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { hydrateProjectFile } from './project-structure-files';
 import { migrateProject } from '../../domain';
 import {
   ProjectDocumentSchema,
@@ -249,7 +250,7 @@ export class RecentProjectsService {
 
     try {
       const serialized = await readFile(projectFilePath, 'utf8');
-      const project = migrateProject(JSON.parse(serialized));
+      const project = migrateProject(await hydrateProjectFile(entry.projectRoot, JSON.parse(serialized)));
       if (fingerprint && racyClean) {
         this.recordStatusCache(cacheKey, fingerprint, project.id);
       } else {

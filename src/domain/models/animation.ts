@@ -251,12 +251,13 @@ const FlaGraphicSourceSchema = z
 /**
  * One FLA Graphic Definition frame. Media framing is optional at the shape
  * level so a native Definition can honestly have no baked frame asset; the
- * latest-definition refinement requires it for every external Definition.
+ * latest-definition refinement requires it unless a structure owns the frame.
  */
 const FlaGraphicFrameSchema = z
   .object({
     ordinal: z.number().int().nonnegative(),
     sourceFrameIndex: z.number().int().nonnegative(),
+    drawMode: z.enum(['structure', 'local-fallback', 'cropped']).optional(),
     assetId: IdSchema.optional(),
     sha256: Sha256Schema.optional(),
     sourceViewport: z
@@ -321,7 +322,12 @@ function validateLatestFlaGraphicDefinition(
       });
     }
     definition.frames.forEach((frame, index) => {
-      if (!frame.assetId || !frame.sha256) {
+      if (frame.drawMode === 'structure') {
+        if (frame.assetId !== undefined || !definition.structure?.frames.some(row => row.ordinal === frame.ordinal)) {
+          context.addIssue({ code: 'custom', path: ['frames', index, 'drawMode'],
+            message: 'A direct Graphic frame requires its structure ordinal and must omit the media pair.' });
+        }
+      } else if (!frame.assetId || !frame.sha256) {
         context.addIssue({
           code: 'custom',
           path: ['frames', index, 'assetId'],
@@ -354,7 +360,7 @@ function validateLatestFlaGraphicDefinition(
     return;
   }
   definition.frames.forEach((frame, index) => {
-    if (frame.assetId !== undefined || frame.sha256 !== undefined) {
+    if (frame.assetId !== undefined || frame.sha256 !== undefined || (frame.drawMode && frame.drawMode !== 'structure')) {
       context.addIssue({
         code: 'custom',
         path: ['frames', index, 'assetId'],

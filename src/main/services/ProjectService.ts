@@ -48,6 +48,7 @@ import { resolveProjectAssetPath } from './project-asset-path';
 import type { RecoveryProtectedCopyRequest } from '../../shared/recovery-api';
 import type { DesktopProjectHandoffWorkbenchRequest } from '../../shared/desktop-automation-api';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
+import { encodeProjectFile, hasStructureFiles, hydrateProjectFile } from './project-structure-files';
 import { ProjectSnapshotEncoder } from './project-snapshot-encoder';
 import { claimLocalProfileLease } from './local-profile-lease';
 import type { EditorSaveOwner } from './AutosaveService';
@@ -89,6 +90,8 @@ export type ProjectSaveSource = 'explicit-save' | 'transaction';
 type SaveBase = { project: Project; version: string | undefined; owner?: EditorSaveOwner | null };
 
 export interface ProjectServiceOptions {
+  /** Select the new disk layout only for newly created projects. */
+  structureFiles?: boolean;
   fileSystem?: ProjectFileSystemService;
   castNewSeriesEpisode?: (document: ProjectDocument, template: Project, recognizedDefault: boolean) => Promise<ProjectDocument>;
   now?: () => Date;
@@ -180,10 +183,13 @@ export class ProjectService {
   private readonly getTrackedUpdateToken: ProjectServiceOptions['getTrackedUpdateToken'];
   private readonly borrowSaveOwner: ProjectServiceOptions['borrowSaveOwner'];
   private readonly canRestorePortableDependency: ProjectServiceOptions['canRestorePortableDependency'];
+  private readonly structureFiles: boolean;
+  private readonly separated = new WeakSet<Project>();
   private readonly trackedSaveEncoder = new ProjectSnapshotEncoder();
   private lastTrackedWrite?: { root: string; version: string; project: Project };
 
   constructor(options: ProjectServiceOptions = {}) {
+    this.structureFiles = options.structureFiles ?? false;
     this.fileSystem = options.fileSystem ?? new ProjectFileSystemService();
     this.now = options.now ?? (() => new Date());
     this.createId = options.createId ?? randomUUID;
@@ -310,7 +316,7 @@ export class ProjectService {
     return this.coordinator.runExclusive(source, async () => {
       let template: Project;
       try {
-        template = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+        template = migrateProject(await hydrateProjectFile(source, JSON.parse(await this.fileSystem.readProjectFile(source))));
       } catch (error) {
         throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
       }
@@ -364,7 +370,7 @@ export class ProjectService {
     const source = this.pathService.resolve(rawTemplateRoot);
     if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION))
       throw new ProjectServiceError('INVALID_TEMPLATE', source, '请指定已有 Panda Stage 系列模板。');
-    const project = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+    const project = migrateProject(await hydrateProjectFile(source, JSON.parse(await this.fileSystem.readProjectFile(source))));
     if (project.seriesTemplate?.kind !== 'template') throw new ProjectServiceError('INVALID_TEMPLATE', source, '此目录不是版本化系列模板。');
     return project;
   }
@@ -386,7 +392,7 @@ export class ProjectService {
     return this.coordinator.runExclusive(source, async () => {
       let template: Project;
       try {
-        template = migrateProject(JSON.parse(await this.fileSystem.readProjectFile(source)));
+        template = migrateProject(await hydrateProjectFile(source, JSON.parse(await this.fileSystem.readProjectFile(source))));
       } catch (error) {
         throw new ProjectServiceError('INVALID_TEMPLATE', source, '无法读取模板，请选择有效的 Panda Stage 模板。', { cause: error });
       }
@@ -677,7 +683,7 @@ export class ProjectService {
   }
 
   private async writeNewProject(projectRoot: string, snapshot: () => Project, copyFrom?: string,
-    options?: { requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
+    options?: { structureFiles?: boolean; requireAllAssets: boolean; commitGuard: () => void; verifyCopy?: (snapshot: Project) => Promise<void>;
       allowMissingAsset?: (relativePath: string) => boolean; writeGuard?: () => void; onOwnedDirectory?: (check: () => void) => void; ledger?: OwnedTreeLedger; publication?: EpisodePublicationEvidence }): Promise<ProjectDocument> {
     options?.writeGuard?.();
     let assertOwned: (() => void) | undefined;
@@ -700,9 +706,16 @@ export class ProjectService {
       guard?.();
       await options?.verifyCopy?.(project);
       guard?.();
+      let verify: (() => void) | undefined;
+      const separated = options?.structureFiles ?? this.structureFiles;
+      const text = separated
+        ? await encodeProjectFile(projectRoot, project, guard ?? options?.commitGuard, undefined, options?.ledger, check => { verify = check; })
+        : this.serialize(project);
       if (guard) await this.fileSystem.writeProjectFileAtomically(projectRoot,
-        this.serialize(project), () => { assertOwned?.(); options!.commitGuard(); }, undefined, guard, assertOwned, options?.ledger);
-      else await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project), options?.commitGuard);
+        text, () => { assertOwned?.(); options!.commitGuard(); verify?.(); }, undefined, guard, assertOwned, options?.ledger);
+      else await this.fileSystem.writeProjectFileAtomically(projectRoot, text,
+        verify ? () => { options?.commitGuard(); verify?.(); } : options?.commitGuard);
+      if (separated) this.separated.add(project);
       options?.ledger?.assertFinalizedFiles();
       return this.document(projectRoot, project);
     } catch (error) {
@@ -757,7 +770,8 @@ export class ProjectService {
 
     try {
       const sourceVersion = detectSchemaVersion(input);
-      const project = migrateProject(input);
+      const project = migrateProject(await hydrateProjectFile(projectRoot, input));
+      if (hasStructureFiles(input)) this.separated.add(project);
       this.assertNoCompositionProjection(projectRoot, project);
       return this.document(projectRoot, project, sourceVersion);
     } catch (error) {
@@ -941,7 +955,7 @@ export class ProjectService {
       const { project: previous, version, owner } = base;
       const liveRoot = editorRoot ?? projectRoot;
       if (owner && !areJsonValuesEqual(previous, owner.project)) throw this.diskChanged(projectRoot);
-      const serialized = tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project);
+      const separated = this.separated.has(previous);
       // Pin I/O to the physical directory. All local instances and aliases share
       // the short replacement lease, including writers without an editor.
       const physicalRoot = await realpath(projectRoot);
@@ -959,9 +973,15 @@ export class ProjectService {
       });
       let installedVersion: string | undefined;
       try {
+        let verify: (() => void) | undefined;
+        const serialized = separated
+          ? await encodeProjectFile(physicalRoot, project, () => { checkOwner(); commitGuard?.(); },
+            tracked ? this.trackedSaveEncoder : undefined, undefined, check => { verify = check; })
+          : tracked ? this.trackedSaveEncoder.encode(project) : this.serialize(project);
         await this.fileSystem.writeProjectFileAtomically(physicalRoot, serialized, () => {
           commitGuard?.();
           checkOwner();
+          verify?.();
           if (!version || !this.fileSystem.matchesProjectVersion(physicalRoot, version) ||
             (!this.pathService.same(liveRoot, physicalRoot) && !this.fileSystem.matchesProjectVersion(liveRoot, version)))
             throw this.diskChanged(projectRoot);
@@ -970,6 +990,7 @@ export class ProjectService {
           installedVersion = installed;
           base.version = installed;
           base.project = project;
+          if (separated) this.separated.add(project);
           if (tracked) this.lastTrackedWrite = { root: projectRoot, version: installed, project };
         });
       } finally {

@@ -9,6 +9,7 @@ import {
   migrateProject,
   type Project,
 } from '../../domain';
+import { hydrateProjectFile } from './project-structure-files';
 import { readShotTake } from '../../domain/services/RehearsalChanges';
 import { upgradeV48ShotMotion } from '../../domain/migrations/shot-motion-v48';
 import {
@@ -489,9 +490,9 @@ export class RecoveryService {
       }
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
-      const current = baseFormalSha256 && migrateProject(JSON.parse(
+      const current = baseFormalSha256 && migrateProject(await hydrateProjectFile(projectRoot, JSON.parse(
         await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)),
-      ));
+      )));
       if (candidate.savedAtMs <= formalModifiedAtMs || (current && this.formalChanged(baseFormalSha256, current))) {
         throw new RecoveryServiceError(
           'RECOVERY_STALE',
@@ -580,7 +581,7 @@ export class RecoveryService {
         throw error;
       });
       if (existing && (existing.candidate.project.shotTakes?.length || existing.candidate.project.shotFinals?.length)) {
-        const formal = migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
+        const formal = migrateProject(await hydrateProjectFile(projectRoot, JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)))));
         if (hasUnsettledImportantVersion(existing.candidate.project, formal)) {
           throw new Error('This snapshot contains a named or finalized version not proved retained in the formal project. Keep the recovery or save the important version before cleanup.');
         }
@@ -618,7 +619,7 @@ export class RecoveryService {
       RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId);
     if (!targets.length) return new Set();
     const formal = options?.formalProject
-      ?? migrateProject(JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot))));
+      ?? migrateProject(await hydrateProjectFile(projectRoot, JSON.parse(await this.fileSystem.readText(this.fileSystem.projectFilePath(projectRoot)))));
     if (formal.id !== projectId) throw new Error('Formal project identity changed before recovery cleanup.');
     return this.cleanupRecoveriesAgainst(projectRoot, targets, formal);
   }
