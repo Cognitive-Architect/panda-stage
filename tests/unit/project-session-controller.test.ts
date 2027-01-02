@@ -74,7 +74,7 @@ interface Harness {
   controller: ProjectSessionController;
   store: EditorProjectStore;
   writeRecovery: ReturnType<typeof vi.fn>;
-  open: ReturnType<typeof vi.fn>;
+  open: ReturnType<typeof vi.fn<(root: string) => Promise<unknown>>>;
   openRecent: ReturnType<typeof vi.fn>;
   track: ReturnType<typeof vi.fn>;
   stop: ReturnType<typeof vi.fn>;

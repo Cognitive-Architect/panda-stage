@@ -13,7 +13,7 @@ export const RecoveryMetadataSchema = z.strictObject({
   exportPreferences: fields.exportPreferences,
   directorPreferences: fields.directorPreferences,
   projectDefaults: fields.projectDefaults,
-}).refine(value => Object.keys(value).length > 0 && !Object.values(value).includes(undefined));
+}).refine(value => Object.keys(value).length > 0 && Object.values(value).every(item => item !== undefined));
 
 export function recoveryMetadataChanges(before: Project, next: Project) {
   const changes: z.infer<typeof RecoveryMetadataSchema> = {};
