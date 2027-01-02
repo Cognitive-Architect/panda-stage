@@ -1,3 +1,5 @@
+import { fitsOrderedEffects } from './effectsDirectCanvas';
+import { needsLayerEffectBackdrop } from '../layerVisualEffects';
 import { buildCoverageMaskClips } from '../../../domain/selectors/coverageMaskGeometry';
 import type { CameraView, EvaluatedPinWarpMesh } from '../../../domain';
 import { buildFlaGraphicSignature } from '../../../shared/stage/fla-graphic-signature';
@@ -36,7 +38,7 @@ export interface DirectPaintModelCheck {
  * Determine whether a StageRenderModel can be painted directly by the headless
  * DirectStagePainter with full pixel fidelity. Native layered FLA Graphic parts,
  * FLA Graphic layers (without pinWarp), and character-prop occlusion splits are
- * supported directly; exotic features (effect stacks, coverage masks, temporal
+ * supported directly; exotic features (unresolved coverage, temporal
  * history trails, particle batches, nested groups, editorial transitions) cleanly
  * fall back to Konva on a per-segment basis.
  */
@@ -57,13 +59,20 @@ export function canDirectPaintModel(
     if (options.hasExplicitBackground && layer.visualEffects?.blend && layer.visualEffects.blend !== 'normal') {
       return { supported: false, reason: 'explicit-background-blend' };
     }
-    if (layer.effectStack && layer.effectStack.length > 0) {
-      return { supported: false, reason: 'effect-stack' };
-    }
-    if (layer.visual?.adjustedEffects && layer.visual.adjustedEffects.length > 0) {
-      return { supported: false, reason: 'adjusted-effects' };
-    }
-    if (layer.adjustments && layer.adjustments.length > 0) {
+    const ordered = layer.visual?.adjustedEffects ?? layer.effectStack;
+    if (ordered?.length) {
+      if (!layer.visual || layer.visual.flaGraphic || layer.visual.explicitCompositionCrop ||
+          layer.render.isBackground || layer.pinWarp ||
+          !fitsOrderedEffects(layer.visual.combinedLocalBounds, layer.visualEffects, ordered) || ordered.some(e =>
+            e.coverage && typeof Path2D === 'undefined' ||
+            e.settings.kind === 'shadow' && !Number.isFinite(e.settings.strength))) {
+        return { supported: false, reason: 'effect-stack' };
+      }
+      if (needsLayerEffectBackdrop(ordered) &&
+          (options.hasExplicitBackground || layer.visualEffects && !['normal', 'add'].includes(layer.visualEffects.blend))) {
+        return { supported: false, reason: 'backdrop-combination' };
+      }
+    } else if (layer.adjustments?.length) {
       return { supported: false, reason: 'adjustments' };
     }
     if (layer.historyGroups && layer.historyGroups.length > 0) {
@@ -142,5 +151,6 @@ export function buildLocalEffectsCacheKey(
     ? [Boolean(layer.visual.explicitCompositionCrop), layer.visual.compositionCrop]
     : null;
   const layerFlaKey = buildFlaGraphicSignature(layer.visual?.flaGraphic);
-  return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds, layerFlaKey]);
+  return JSON.stringify([layer.id, parts, fx, pinWarp, headKey, cropKey, layer.visual?.combinedLocalBounds,
+    layerFlaKey, layer.visual?.adjustedEffects ?? layer.effectStack]);
 }

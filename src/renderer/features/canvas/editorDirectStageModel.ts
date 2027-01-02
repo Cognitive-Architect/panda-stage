@@ -188,16 +188,6 @@ export function buildEditorDirectStagePlan(
     if (visual.history && visual.history.length > 0) {
       return { supported: false, reason: 'history-groups' };
     }
-    if (evaluated.effectStack && evaluated.effectStack.length > 0) {
-      return { supported: false, reason: 'effect-stack' };
-    }
-    if (visual.adjustedEffects && visual.adjustedEffects.length > 0) {
-      return { supported: false, reason: 'adjusted-effects' };
-    }
-    if (evaluated.adjustments && evaluated.adjustments.length > 0) {
-      return { supported: false, reason: 'adjustments' };
-    }
-
     const layerSourceKeys = input.visualSourceKeysByLayer?.get(layer.id);
     if (visual.flaGraphic) {
       if (evaluated.pinWarp) {

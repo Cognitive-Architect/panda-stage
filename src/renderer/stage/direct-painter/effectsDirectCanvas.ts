@@ -1,3 +1,5 @@
+import type { EvaluatedLayerEffect } from '../../../domain/models/layerEffectStack';
+import { applySpatialEffects, layerEffectPadding, needsLayerEffectBackdrop, processOrderedLayerEffects } from '../layerVisualEffects';
 import type { LayerVisualEffects } from '../../../domain/models/layerVisualEffects';
 import type { VisualLocalRect } from '../../../domain';
 import type { PinWarpScratchCanvasFactory } from '../pinWarpCanvas';
@@ -73,6 +75,15 @@ function tintSurface(ctx: DirectCanvas2D, color: string, width: number, height: 
 const MAX_LOCAL_CACHE_EDGE = 4_096;
 const MAX_LOCAL_CACHE_PIXELS = 4_194_304;
 const DEFAULT_EFFECTS_POOL_MAX_BYTES = 48 * 1024 * 1024;
+
+export function fitsOrderedEffects(bounds: VisualLocalRect, effects: LayerVisualEffects | undefined,
+  stack: readonly EvaluatedLayerEffect[]) {
+  const pad = layerEffectPadding(effects, stack);
+  const width = Math.ceil(bounds.x + bounds.width + pad) - Math.floor(bounds.x - pad);
+  const height = Math.ceil(bounds.y + bounds.height + pad) - Math.floor(bounds.y - pad);
+  return width > 0 && height > 0 && width <= MAX_LOCAL_CACHE_EDGE &&
+    height <= MAX_LOCAL_CACHE_EDGE && width * height <= MAX_LOCAL_CACHE_PIXELS;
+}
 
 export class DirectEffectsResourcePool {
   private readonly lru = new Map<string, { readonly bitmap: CachedEffectBitmap; readonly bytes: number }>();
@@ -167,11 +178,14 @@ export class DirectEffectsResourcePool {
     effects: LayerVisualEffects | undefined,
     drawLocal: (ctx: DirectCanvas2D) => void,
     scale = 1,
+    stack: readonly EvaluatedLayerEffect[] = [],
+    destination?: DirectCanvas2D,
   ): CachedEffectBitmap | null {
-    const existing = this.get(key);
+    const readsBelow = needsLayerEffectBackdrop(stack);
+    const existing = readsBelow ? undefined : this.get(key);
     if (existing) return existing;
 
-    const pad = directEffectPadding(effects);
+    const pad = layerEffectPadding(effects, stack);
     const offsetX = Math.floor(bounds.x - pad);
     const offsetY = Math.floor(bounds.y - pad);
     const width = Math.ceil(bounds.x + bounds.width + pad) - offsetX;
@@ -179,6 +193,34 @@ export class DirectEffectsResourcePool {
     if (width <= 0 || height <= 0) return null;
 
     const spatial = hasSpatialVisualEffects(effects);
+    if (stack.length) {
+      if (!fitsOrderedEffects(bounds, effects, stack)) throw new Error('Ordered effects exceed surface budget');
+      // Match the legacy local cache (1:1 effect space) and sample the actual
+      // lower layers on every blended draw, not a cached previous backdrop.
+      const output = createDirectSurface(width, height);
+      output.ctx.save();
+      output.ctx.translate(-offsetX, -offsetY);
+      drawLocal(output.ctx);
+      output.ctx.restore();
+      const image = output.ctx.getImageData(0, 0, width, height);
+      const local = { ...bounds, x: bounds.x - offsetX, y: bounds.y - offsetY };
+      let below: ImageData | undefined;
+      if (readsBelow) {
+        if (!destination) throw new Error('Missing effect backdrop');
+        const inverse = destination.getTransform().translate(offsetX, offsetY).inverse();
+        if (!Number.isFinite(inverse.a)) return null;
+        const scratch = this.borrowScratch(1, width, height);
+        scratch.ctx.setTransform(inverse);
+        scratch.ctx.drawImage(destination.canvas, 0, 0);
+        below = scratch.ctx.getImageData(0, 0, width, height);
+      }
+      if (effects && spatial) applySpatialEffects(image, effects, local);
+      processOrderedLayerEffects(image, stack, local, { x: offsetX, y: offsetY }, below);
+      output.ctx.putImageData(image, 0, 0);
+      const result = { canvas: output.canvas, offsetX, offsetY, width, height };
+      if (!readsBelow) this.set(key, result);
+      return result;
+    }
     if (!spatial || !effects) {
       const requestedScale = Number.isFinite(scale) && scale > 0 ? Math.min(4, Math.max(0.25, scale)) : 1;
       const safeScale = Math.min(

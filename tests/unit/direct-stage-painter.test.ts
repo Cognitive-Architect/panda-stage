@@ -4,6 +4,8 @@ import {
   buildLocalEffectsCacheKey,
   type DirectPaintModelCheck,
 } from '../../src/renderer/stage/direct-painter/canDirectPaint';
+import { orderedEffectDefaults } from '../../src/domain/models/layerEffectStack';
+import { DirectEffectsResourcePool } from '../../src/renderer/stage/direct-painter/effectsDirectCanvas';
 import { buildDirectFrameSignature } from '../../src/renderer/stage/direct-painter/frameSignature';
 import { DirectStagePainter } from '../../src/renderer/stage/direct-painter/DirectStagePainter';
 import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -80,6 +82,40 @@ describe('Phase 2: DirectStagePainter capability gate and decoupled effect cache
       painter.dispose();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('keys ordered effects by evaluated order and samples lower artwork on each blended draw', () => {
+    const { model } = buildSampleModel();
+    const owner = model.layers.find(l => !l.render.isBackground)!;
+    const stack = ['outline', 'shadow', 'grade', 'glow'].map(id => ({
+      id, settings: orderedEffectDefaults[id as keyof typeof orderedEffectDefaults],
+    }));
+    owner.effectStack = stack;
+    expect(canDirectPaintModel(model).supported).toBe(true);
+    const huge = { ...owner, visual: { ...owner.visual!, combinedLocalBounds: { x: 0, y: 0, width: 4096, height: 1 } } };
+    expect(canDirectPaintModel({ ...model, layers: [huge] }).supported).toBe(false);
+    const prior = buildDirectFrameSignature(model, null, []);
+    const local = buildLocalEffectsCacheKey(owner, null);
+    owner.effectStack = [...stack].reverse();
+    expect(buildDirectFrameSignature(model, null, [])).not.toBe(prior);
+    expect(buildLocalEffectsCacheKey(owner, null)).not.toBe(local);
+    const pool = new DirectEffectsResourcePool();
+    const draw = vi.fn();
+    const noop = () => {};
+    const context = { save: noop, restore: noop, translate: noop, setTransform: noop,
+      clearRect: noop, drawImage: draw, putImageData: noop,
+      getImageData: () => ({ data: new Uint8ClampedArray([255, 255, 255, 255]), width: 1, height: 1 }) };
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(public width: number, public height: number) {}
+      getContext() { return context; }
+    });
+    try {
+      const destination = { canvas: {}, getTransform: () => ({ translate: () => ({ inverse: () => ({ a: 1 }) }) }) };
+      const paint = () => pool.renderAndCacheLocal('same owner', { x: 0, y: 0, width: 1, height: 1 }, undefined,
+        noop, 1, [{ id: 'blend', settings: orderedEffectDefaults.blend }], destination as unknown as CanvasRenderingContext2D);
+      expect(paint()).not.toBe(paint());
+      expect(draw.mock.calls).toEqual([[destination.canvas, 0, 0], [destination.canvas, 0, 0]]);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('decouples local visual-effect cache keys from outer transform, opacity, and camera motion', () => {

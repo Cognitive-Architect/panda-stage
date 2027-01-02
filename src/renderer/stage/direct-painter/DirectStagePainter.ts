@@ -80,7 +80,7 @@ function plainBitmapPart(layer: StageRenderLayer) {
   const { render, parts, visual } = layer;
   const part = parts[0];
   if (!render.visible || render.opacity !== 1 || visual?.kind !== 'ordinary-image' ||
-      layer.coverageMask || layer.visualEffects || visual.compositionCrop || visual.headGroup ||
+      layer.coverageMask || layer.visualEffects || layer.effectStack?.length || visual.adjustedEffects?.length || visual.compositionCrop || visual.headGroup ||
       layer.historyGroups?.length || !part || parts.length !== 1 || !part.render.visible || part.render.opacity !== 1 ||
       part.bitmapSkin || part.flaGraphic || part.nestedGroup || part.compositionClips?.length || part.particleBatch ||
       resolvePinWarpDrawPlan(layer, visual, { isBackground: render.isBackground }).kind !== 'plain') return;
@@ -1112,8 +1112,9 @@ export class DirectStagePainter {
     }
 
     const fx = layer.visualEffects;
+    const stack = layer.visual.adjustedEffects ?? layer.effectStack;
     const needsLocalCache =
-      Boolean(fx) ||
+      Boolean(fx || stack?.length) ||
       (visibleParts.length > 1 && render.opacity < 1);
     const cacheLayerId = cacheLayerIdOverride ?? layer.id;
 
@@ -1126,7 +1127,7 @@ export class DirectStagePainter {
       const preserveFeatherBounds = Boolean(fx?.feather && fx.feather > 0);
       const tightBounds = pinWarp
         ? pinWarpMeshDrawBounds(pinWarp)
-        : preserveFeatherBounds
+        : preserveFeatherBounds || stack?.length
           ? layer.visual.combinedLocalBounds
           : this.computeTightPartsBounds(visibleParts, targetCacheScale, layer.visual.headGroup) ?? layer.visual.combinedLocalBounds;
       const cacheKey = cacheLayerIdOverride
@@ -1134,7 +1135,7 @@ export class DirectStagePainter {
         : `s${targetCacheScale}:${buildLocalEffectsCacheKey({ ...layer, parts: visibleParts }, pinWarp)}`;
       const cached = this.effectsPool.renderAndCacheLocal(cacheKey, tightBounds, fx, (localCtx) => {
         this.paintPartsLocal(localCtx, layer, visibleParts, pinWarp, cacheLayerId, false, targetCacheScale);
-      }, targetCacheScale);
+      }, targetCacheScale, stack, ctx);
       if (cached) {
         ctx.globalAlpha *= render.opacity;
         if (fx?.blend && fx.blend !== 'normal') {

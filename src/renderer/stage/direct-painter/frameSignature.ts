@@ -31,6 +31,7 @@ export function buildDirectFrameSignature(
       resolveLayerCameraTransform(layer, camera ?? undefined, model.width, model.height),
       layer.parentSpace,
       layer.visualEffects,
+      layer.visual?.adjustedEffects ?? layer.effectStack,
       pinWarp,
       // Background and structural compatibility paint the first part even
       // when its own visibility is false. Include all parts in source order.

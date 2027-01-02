@@ -33,20 +33,27 @@ function localCanvas(width: number, height: number): CanvasRenderingContext2D {
   return context;
 }
 
-function tint(context: CanvasRenderingContext2D, color: string): void {
+function pixelCanvas(width: number, height: number) {
+  if (typeof document !== 'undefined') return localCanvas(width, height);
+  const context = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+  if (!context) throw new Error('无法预览图层效果。');
+  return context;
+}
+
+function tint(context: ReturnType<typeof pixelCanvas>, color: string): void {
   context.globalCompositeOperation = 'source-in';
   context.fillStyle = color;
   context.fillRect(0, 0, context.canvas.width, context.canvas.height);
   context.globalCompositeOperation = 'source-over';
 }
 
-function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, bounds: Rect): void {
+export function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, bounds: Rect): void {
   const { width, height } = image;
-  const subject = localCanvas(width, height);
+  const subject = pixelCanvas(width, height);
   subject.putImageData(image, 0, 0);
   if (effects.silhouette) tint(subject, effects.silhouette);
   if (effects.feather > 0) {
-    const mask = localCanvas(width, height);
+    const mask = pixelCanvas(width, height);
     mask.filter = `blur(${effects.feather / 2}px)`;
     mask.fillStyle = '#ffffff';
     mask.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
@@ -54,9 +61,9 @@ function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, boun
     subject.drawImage(mask.canvas, 0, 0);
     subject.globalCompositeOperation = 'source-over';
   }
-  const composition = localCanvas(width, height);
+  const composition = pixelCanvas(width, height);
   if (effects.glow.radius > 0) {
-    const glow = localCanvas(width, height);
+    const glow = pixelCanvas(width, height);
     glow.filter = `blur(${effects.glow.radius}px)`;
     glow.drawImage(subject.canvas, 0, 0);
     glow.filter = 'none';
@@ -64,7 +71,7 @@ function applySpatialEffects(image: ImageData, effects: LayerVisualEffects, boun
     composition.drawImage(glow.canvas, 0, 0);
   }
   if (effects.outline.radius > 0) {
-    const outline = localCanvas(width, height);
+    const outline = pixelCanvas(width, height);
     const alpha = subject.getImageData(0, 0, width, height);
     applyOutlineAlpha(alpha, effects.outline.radius);
     outline.putImageData(alpha, 0, 0);
@@ -105,9 +112,9 @@ function pathGlow(image: ImageData, settings: Extract<LayerEffectSettings, { kin
   const lengths = points.slice(1).map((point, index) => Math.hypot(point.x - points[index]!.x, point.y - points[index]!.y));
   let remaining = lengths.reduce((sum, length) => sum + length, 0) * settings.progress;
   if (remaining <= 0) return;
-  const surface = localCanvas(image.width, image.height);
+  const surface = pixelCanvas(image.width, image.height);
   surface.putImageData(image, 0, 0);
-  const core = localCanvas(image.width, image.height);
+  const core = pixelCanvas(image.width, image.height);
   core.strokeStyle = settings.color;
   core.lineWidth = settings.width;
   core.lineJoin = 'round'; core.lineCap = 'round';
@@ -121,7 +128,7 @@ function pathGlow(image: ImageData, settings: Extract<LayerEffectSettings, { kin
     if (remaining <= 0) break;
   }
   core.stroke();
-  const glow = localCanvas(image.width, image.height);
+  const glow = pixelCanvas(image.width, image.height);
   if (settings.radius > 0) {
     glow.filter = `blur(${settings.radius}px)`;
     glow.drawImage(core.canvas, 0, 0);
@@ -151,16 +158,16 @@ function nextSpatialPass(image: ImageData, settings: LayerEffectSettings, bounds
     return;
   }
   const { width, height } = image;
-  const source = localCanvas(width, height);
+  const source = pixelCanvas(width, height);
   source.putImageData(image, 0, 0);
-  const out = localCanvas(width, height);
+  const out = pixelCanvas(width, height);
   switch (settings.kind) {
     case 'grade':
       out.filter = `hue-rotate(${settings.hue}deg) saturate(${settings.saturation}) brightness(${settings.brightness}) contrast(${settings.contrast})`;
       out.drawImage(source.canvas, 0, 0);
       break;
     case 'shadow': {
-      const shadow = localCanvas(width, height);
+      const shadow = pixelCanvas(width, height);
       shadow.filter = `blur(${settings.radius}px)`;
       shadow.drawImage(source.canvas, settings.x, settings.y);
       shadow.filter = 'none';
@@ -205,9 +212,9 @@ export function processOrderedLayerEffects(image: ImageData, stack: readonly Eva
   for (const entry of stack) {
     const underlay = temporal?.get(entry.id);
     if (underlay) {
-      const foreground = localCanvas(image.width, image.height);
+      const foreground = pixelCanvas(image.width, image.height);
       foreground.putImageData(image, 0, 0);
-      const combined = localCanvas(image.width, image.height);
+      const combined = pixelCanvas(image.width, image.height);
       const raster = backdropCanvas && underlay.renderWithBackdrop
         ? underlay.renderWithBackdrop(backdropCanvas, origin) : underlay.canvas;
       combined.drawImage(raster, underlay.rect.x - origin.x, underlay.rect.y - origin.y);
@@ -218,7 +225,7 @@ export function processOrderedLayerEffects(image: ImageData, stack: readonly Eva
     if (!entry.coverage) { nextSpatialPass(image, entry.settings, bounds, backdrop); continue; }
     const { local, clip } = entry.coverage;
     if (clip.empty || !clip.paths.length || typeof Path2D === 'undefined') continue;
-    const mask = localCanvas(image.width, image.height);
+    const mask = pixelCanvas(image.width, image.height);
     mask.setTransform(local.a, local.b, local.c, local.d, local.tx - origin.x, local.ty - origin.y);
     mask.fill(new Path2D(clip.paths.map(row => row.d).join(' ')), clip.fillRule);
     const coverage = mask.getImageData(0, 0, image.width, image.height).data;
