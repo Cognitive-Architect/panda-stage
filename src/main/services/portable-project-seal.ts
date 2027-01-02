@@ -497,6 +497,51 @@ export async function inspectPortableManagedPage(root: string, current: Project,
  * original sealed asset and latest saved catalog must still agree. No target
  * filename is supplied by the caller; an existing file is never replaced.
  * The source file may be assembled from verified source chunks offline. */
+async function prepareAssetParent(canonical: string, parts: string[]) {
+  let parent = canonical;
+  // Validate each existing ancestor before creating the next. Never traverse
+  // a redirected asset directory, including on platforms without O_NOFOLLOW.
+  for (const part of parts.slice(0, -1)) {
+    parent = path.join(parent, part);
+    await mkdir(parent).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; });
+    const info = await lstat(parent);
+    if (!info.isDirectory() || info.isSymbolicLink() || key(await realpath(parent)) !== key(parent)) throw denied();
+  }
+  return parent;
+}
+
+/** Inspect only paths named by the authenticated manifest. Recheck bytes while copying. */
+export async function portableDelivery(packagePath: string, seal: PortableContent) {
+  const files: ManagedAsset[] = [];
+  const source = path.dirname(packagePath);
+  if (seal.splitManifest && seal.managed.size) {
+    const read = await createPortableManagedReadCache(source, seal);
+    for (const item of seal.managed.values()) {
+      const actual = await read(item);
+      if (actual.state === 'missing') continue;
+      if (actual.sha256 !== item.sha256 || actual.byteCount !== item.byteCount) throw denied();
+      files.push(item);
+    }
+  }
+  return {
+    missingManagedFiles: seal.managed.size - seal.entries.size - files.length,
+    async copyDetached(destination: string) {
+      if (!files.length) return;
+      const root = await canonicalDirectory(source);
+      const target = await canonicalDirectory(destination);
+      for (const item of files) {
+        const parts = portableParts(item.relativePath);
+        await prepareAssetParent(target, parts);
+        const output = await open(path.join(target, ...parts), 'wx');
+        try {
+          const actual = await scanPortableFile(root, parts, item.byteCount, undefined, output);
+          if (actual.sha256 !== item.sha256 || actual.byteCount !== item.byteCount) throw denied();
+        } finally { await output.close(); }
+      }
+    },
+  };
+}
+
 export async function restorePortableManagedAsset(root: string, current: Project, base: PortableContent,
   assetId: string, assetFile: string, guard: () => Promise<void>, assertIdle: () => void) {
   if (!base.splitManifest || !path.isAbsolute(assetFile)) throw denied();
@@ -509,15 +554,7 @@ export async function restorePortableManagedAsset(root: string, current: Project
   await guard();
   const canonical = await canonicalDirectory(root);
   const parts = portableParts(item.relativePath);
-  let parent = canonical;
-  // Validate each existing ancestor before creating the next. Never traverse
-  // a redirected asset directory, including on platforms without O_NOFOLLOW.
-  for (const part of parts.slice(0, -1)) {
-    parent = path.join(parent, part);
-    await mkdir(parent).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; });
-    const info = await lstat(parent);
-    if (!info.isDirectory() || info.isSymbolicLink() || key(await realpath(parent)) !== key(parent)) throw denied();
-  }
+  const parent = await prepareAssetParent(canonical, parts);
   const directoryIdentity = (stat: BigIntStats) => stat.isDirectory() && !stat.isSymbolicLink() && stat.ino !== 0n
     ? [stat.dev, stat.ino, stat.birthtimeNs].join(':') : undefined;
   const parentIdentity = directoryIdentity(await lstat(parent, { bigint: true }));

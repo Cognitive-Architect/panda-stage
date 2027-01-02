@@ -7,7 +7,7 @@ import { planSeriesEpisode, planSeriesTemplate, seriesSlotValues } from '../../d
 import { readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
-import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
+import { canonicalPortableProjectRoot, comparePortableDependencies, createPortableManagedReadCache, inspectPortableManagedPage, inspectPortableProgress, portableDelivery, portableManagedManifestPage, readPortableManagedAssetChunk, restorePortableManagedAsset, readPortableProjectSeal, readPortableProjectSealChunk, readPortableReceiveReceipt, retainPortableReceiveReceipt } from './portable-project-seal';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import { areJsonValuesEqual } from '../../shared/json-value-equality';
@@ -745,12 +745,12 @@ export class ProjectService {
     const seal = await readPortableProjectSeal(packagePath, sha256);
     const { entries, managed, splitManifest, project, progress, originProjectId, sealedProjectId, revision } = seal;
     const identity = { originProjectId, sealedProjectId, revision, sha256 };
-    const missingManagedFiles = managed.size - entries.size;
+    const { missingManagedFiles } = await portableDelivery(packagePath, seal);
     return { ...identity, purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
       assetFiles: managed.size, shotCount: project.shots.length,
       creativeKnowledge: portableCreativeKnowledge(project, project),
       missingManagedFiles, dependencyState: missingManagedFiles ? 'missing-until-explicitly-restored' : 'sealed-assets-present',
-      ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: 'sealed-manifest-digest-only',
+      ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: missingManagedFiles === managed.size ? 'sealed-manifest-digest-only' : 'verified-managed-files',
         managedManifest: portableManagedManifestPage(seal, assetOffset) }),
       productionState: progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false,
       ...(progress && { sourceProgress: progress }) };
@@ -766,7 +766,7 @@ export class ProjectService {
 
   async receivePortableCopy(request: ReceiveRequest, receiveId?: string) {
     const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
-    const missingManagedFiles = sealed.managed.size - sealed.entries.size;
+    const { missingManagedFiles, copyDetached } = await portableDelivery(request.packagePath, sealed);
     if (missingManagedFiles && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
     const parent = await realpath(request.parentDirectory);
     const destination = this.resolveNewProjectRoot(parent, request.projectName);
@@ -785,6 +785,7 @@ export class ProjectService {
               throw Error('Receiving asset directory was redirected.');
             await writeFile(file, bytes, { flag: 'wx' });
           }
+          await copyDetached(destination);
           await retainPortableReceiveReceipt(destination, snapshot.id, request.packagePath, request.sha256,
             receiveId && receiveRequestDigest(request, receiveId, destination, snapshot.id));
         },

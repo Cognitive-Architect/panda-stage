@@ -654,8 +654,8 @@ it('receives the native split manifest without pretending missing dependencies a
   expect(manifest.length).toBeLessThan(8 * 1024 * 1024);
   expect(JSON.parse(manifest.toString())).toMatchObject({ version: 2, entries: [{ relativePath: 'project.json' }],
     managed: assets.map((asset, index) => ({ relativePath: asset.relativePath, sha256: asset.sha256, byteCount: [large, small][index]!.length })) });
-  expect(await projects.inspectPortableCopy(sourcePackage, sha256)).toMatchObject({ format: 'split-manifest', assetFiles: 2, purpose: 'editable-handoff', authorization: 'not-established', missingManagedFiles: 2,
-    embeddedAssetFiles: 0, mediaEvidence: 'sealed-manifest-digest-only' });
+  expect(await projects.inspectPortableCopy(sourcePackage, sha256)).toMatchObject({ format: 'split-manifest', assetFiles: 2, purpose: 'editable-handoff', authorization: 'not-established', missingManagedFiles: 0,
+    embeddedAssetFiles: 0, mediaEvidence: 'verified-managed-files' });
   const localPackage = join(receiverParent, 'incoming.json');
   await writeFile(localPackage, manifest);
   const request = { packagePath: localPackage, sha256, parentDirectory: receiverParent, projectName: 'SplitReceiver' };
@@ -724,6 +724,22 @@ it('receives the native split manifest without pretending missing dependencies a
   await expect(projects.restorePortableDependency({ ...restore, projectRoot: redirected.projectRoot,
     projectId: redirected.projectId })).rejects.toThrow();
   expect(existsSync(join(outside, 'source-0.wav'))).toBe(false);
+  // Detached media can be delivered beside the manifest, including a partial delivery.
+  const [bigFile, smallFile] = assets.map(asset => join(receiverParent, asset.relativePath)) as [string, string];
+  await mkdir(dirname(bigFile), { recursive: true });
+  await writeFile(smallFile, small);
+  expect(await projects.inspectPortableCopy(localPackage, sha256)).toMatchObject({ missingManagedFiles: 1 });
+  const partial = await projects.receivePortableCopy({ ...request, projectName: 'Partial', allowMissing: true });
+  expect(partial.missingManagedFiles).toBe(1);
+  expect(await readFile(join(partial.projectRoot, assets[1]!.relativePath))).toEqual(small);
+  await writeFile(bigFile, large);
+  await writeFile(smallFile, Buffer.alloc(small.length));
+  await expect(projects.receivePortableCopy({ ...request, projectName: 'Altered' })).rejects.toThrow();
+  await writeFile(smallFile, small);
+  const complete = await projects.receivePortableCopy({ ...request, projectName: 'Complete', allowMissing: false });
+  expect(complete.missingManagedFiles).toBe(0);
+  expect((await readFile(join(complete.projectRoot, assets[0]!.relativePath))).equals(large)).toBe(true);
+  expect(await readFile(join(complete.projectRoot, assets[1]!.relativePath))).toEqual(small);
   // Authenticated strict command surface, no arbitrary destination parameter.
   const sessionId = randomUUID();
   expect(DesktopAutomationSocketCommandSchema.safeParse({ name: 'project.handoff', sessionId,
