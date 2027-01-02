@@ -39,6 +39,32 @@ export interface DirectPaintFrameOptions {
   readonly occlusionSplit?: CharacterPropOcclusionSplit | null;
 }
 
+interface DialogueFrame {
+  base: string;
+  parts: { key: string; left: number; top: number; right: number; bottom: number }[];
+}
+
+function dialogueDamage(before: DialogueFrame | undefined, after: DialogueFrame, width: number, height: number) {
+  if (before?.base !== after.base) return;
+  let left = width, top = height, right = 0, bottom = 0;
+  for (let i = 0; i < Math.max(before.parts.length, after.parts.length); i++) {
+    const old = before.parts[i], next = after.parts[i];
+    if (old?.key === next?.key) continue;
+    for (const part of [old, next]) if (part) {
+      left = Math.min(left, Math.floor(part.left) - 2);
+      top = Math.min(top, Math.floor(part.top) - 2);
+      right = Math.max(right, Math.ceil(part.right) + 2);
+      bottom = Math.max(bottom, Math.ceil(part.bottom) + 2);
+    }
+  }
+  left = Math.max(0, left);
+  top = Math.max(0, top);
+  right = Math.min(width, right);
+  bottom = Math.min(height, bottom);
+  if (left >= right || top >= bottom) return null;
+  if ((right - left) * (bottom - top) < width * height * .6) return { left, top, right, bottom };
+}
+
 interface MotionPlane extends VisualLocalRect {
   readonly context: OffscreenCanvasRenderingContext2D;
   readonly count: number;
@@ -402,6 +428,76 @@ class WebGL2PinWarpAccelerator {
  * can unify with standalone product preview once parity is proven.
  */
 export class DirectStagePainter {
+  // Only opt in for canvases owned exclusively by this painter. Never reuse
+  // pixels from a borrowed scratch canvas, a lost context or a failed draw.
+  constructor(private readonly retainPixels = false) {}
+  private retained?: DialogueFrame;
+  private destination?: DirectCanvasSurface;
+  private invalidate = () => { this.retained = undefined; };
+  private exactParts = false;
+
+  private dialogueFrame(ctx: DirectCanvas2D, model: StageRenderModel, options: DirectPaintFrameOptions,
+    pixelRatio: number): DialogueFrame | undefined {
+    if (!this.retainPixels || !ctx.getTransform || options.motionScene ||
+        options.occlusionSplit?.frontOverlaysAfterPropId.size || options.occlusionSplit?.hiddenPartIdsByCharacterId.size ||
+        ctx.isContextLost?.() || !model.layers.some(l => l.parts.some(p => p.characterPartId) ||
+          l.visual?.kind === 'composite-character')) return;
+    const settings = { ...options, occlusionSplit: undefined };
+    const roots: unknown[] = [model.shotId, model.width, model.height, settings];
+    const parts: DialogueFrame['parts'] = [];
+    for (const layer of model.layers) {
+      const { render, visual } = layer;
+      if (!render.visible || render.opacity <= 0) continue;
+      if (!visual || layer.visualEffects || layer.pinWarp || layer.historyGroups?.length || layer.coverageMask ||
+          layer.effectStack?.length || visual.adjustedEffects?.length || render.opacity !== 1) return;
+      const projection = resolveLayerCameraTransform(layer, options.camera ?? undefined, model.width, model.height);
+      if (!projection) return;
+      const graphic = buildFlaGraphicSignature(visual.flaGraphic);
+      if (graphic === undefined || visual.flaGraphic?.resourceAssetIds.some(id => !this.hasAsset(id))) return;
+      roots.push([layer.id, render, projection, layer.parentSpace, visual.kind, graphic,
+        visual.headGroup, visual.explicitCompositionCrop, visual.compositionCrop]);
+      if (render.isBackground || graphic) {
+        roots.push(layer.parts.map(p => [p.id, p.asset.id, p.asset.sha256, p.sourceUrl, p.render]));
+        if (layer.parts.some(p => !this.hasPartAssets(p))) return;
+        continue;
+      }
+      ctx.save();
+      try {
+        ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        const view = options.directOutput;
+        if (view) {
+          ctx.translate(view.x, view.y);
+          ctx.scale(view.scale, view.scale);
+        }
+        applyLayerTransform(ctx, projection, layer);
+        const { a, b, c, d, e, f } = ctx.getTransform();
+        const head = visual.headGroup;
+        const preview = !view && options.previewRasterScale && options.previewRasterScale > 0 &&
+          options.previewRasterScale < 1 ? options.previewRasterScale : 1;
+        const scale = quantizeTargetCacheScale(preview * Math.max(
+          Math.abs((projection.scaleX ?? 1) * render.scaleX), Math.abs((projection.scaleY ?? 1) * render.scaleY)), preview < 1);
+        for (const part of layer.parts) {
+          if (!part.render.visible || part.render.opacity <= 0) continue;
+          if (part.bitmapSkin || part.nestedGroup || part.particleBatch || part.compositionClips?.length ||
+              !this.hasPartAssets(part) || buildFlaGraphicSignature(part.flaGraphic) === undefined) return;
+          const bounds = this.computePartLocalBounds(part, scale,
+            head?.partIds.includes(part.id) ? visualHeadGroupRenderTransform(head) : null);
+          if (bounds === 'empty') continue;
+          if (!bounds) return;
+          const x = a * bounds.x + c * bounds.y + e, y = b * bounds.x + d * bounds.y + f;
+          const left = x + Math.min(0, a * bounds.width) + Math.min(0, c * bounds.height);
+          const top = y + Math.min(0, b * bounds.width) + Math.min(0, d * bounds.height);
+          const right = x + Math.max(0, a * bounds.width) + Math.max(0, c * bounds.height);
+          const bottom = y + Math.max(0, b * bounds.width) + Math.max(0, d * bounds.height);
+          if (!Number.isFinite(left + top + right + bottom)) return;
+          parts.push({ key: JSON.stringify([layer.id, part.characterPartId, buildSinglePartRunKey(part)]),
+            left, top, right, bottom });
+        }
+      } finally { ctx.restore(); }
+    }
+    return { base: JSON.stringify(roots), parts };
+  }
+
   private mediaGeneration = 0;
   private background?: { image: CanvasImageSource; key: string; surface?: OffscreenCanvas };
   private readonly imagesByAssetId = new Map<string,
@@ -443,6 +539,7 @@ export class DirectStagePainter {
   private releaseAsset(assetId: string): void {
     const asset = this.imagesByAssetId.get(assetId);
     if (!asset) return;
+    this.invalidate();
     if (this.background?.image === asset.image) this.background = undefined;
     this.imagesByAssetId.delete(assetId);
     this.imageSourceMap.delete(assetId);
@@ -664,13 +761,52 @@ export class DirectStagePainter {
         : 1;
     const backingWidth = Math.max(1, Math.round(outWidth * pixelRatio));
     const backingHeight = Math.max(1, Math.round(outHeight * pixelRatio));
+    if (this.retainPixels && target !== this.destination) {
+      this.destination?.removeEventListener?.('contextrestored', this.invalidate);
+      this.destination = target;
+      target.addEventListener?.('contextrestored', this.invalidate);
+      this.invalidate();
+    }
     if (target.width !== backingWidth || target.height !== backingHeight) {
+      this.invalidate();
       target.width = backingWidth;
       target.height = backingHeight;
     }
     const ctx = target.getContext('2d', { willReadFrequently: false }) as DirectCanvas2D | null;
     if (!ctx) throw new Error('DirectStagePainter: target canvas has no 2D context.');
 
+    const before = this.retained;
+    this.invalidate();
+    const next = this.dialogueFrame(ctx, model, options, pixelRatio);
+    const damage = next && dialogueDamage(before, next, backingWidth, backingHeight);
+    if (damage === null) {
+      this.retained = next;
+      return;
+    }
+    this.exactParts = Boolean(next);
+    try {
+      this.paintContents(ctx, model, options, pixelRatio, damage);
+      this.retained = next;
+    } catch (error) {
+      // A failed image, mask or effect can leave a stack of nested clips.
+      // Reset the entire drawing state before a later request can reuse it.
+      target.width = backingWidth;
+      throw error;
+    }
+  }
+
+  private paintContents(ctx: DirectCanvas2D, model: StageRenderModel, options: DirectPaintFrameOptions,
+    pixelRatio: number, damage: ReturnType<typeof dialogueDamage>): void {
+    const directOutput = options.directOutput ?? null;
+    const outWidth = directOutput?.width ?? model.width;
+    const outHeight = directOutput?.height ?? model.height;
+    if (damage) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.beginPath();
+      ctx.rect(damage.left, damage.top, damage.right - damage.left, damage.bottom - damage.top);
+      ctx.clip();
+    }
     ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'source-over';
@@ -793,6 +929,7 @@ export class DirectStagePainter {
       ctx.fillText('PANDA STAGE · 1920 × 1080', 42, 36 + textBaselineOffset(ctx, 24));
       ctx.restore();
     }
+    if (damage) ctx.restore();
   }
 
   // The output clip stays on the destination. Cache only the projected
@@ -990,7 +1127,9 @@ export class DirectStagePainter {
       }
     } else {
       ctx.globalAlpha *= render.opacity;
-      const allowStaticRun = render.opacity === 1;
+      // A local precomposite can round differently from the original
+      // parts. Never switch representations inside a retained surface.
+      const allowStaticRun = render.opacity === 1 && !this.exactParts;
       this.paintPartsLocal(ctx, layer, visibleParts, pinWarp, cacheLayerId, allowStaticRun, targetCacheScale);
     }
     ctx.restore();
@@ -1275,6 +1414,7 @@ export class DirectStagePainter {
   }
 
   clearCaches(retainEffects = false): void {
+    this.invalidate();
     this.clearBackground();
     if (!retainEffects) {
       this.effectsPool.clear();
@@ -1284,6 +1424,8 @@ export class DirectStagePainter {
   }
 
   dispose(): void {
+    this.destination?.removeEventListener?.('contextrestored', this.invalidate);
+    this.destination = undefined;
     this.mediaGeneration++;
     this.clearCaches();
     this.webglPinWarp.dispose();

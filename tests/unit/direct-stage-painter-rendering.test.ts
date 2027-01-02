@@ -710,3 +710,43 @@ it('retries an incompatible encoded hold as ordinary CFR within that GOP, withou
   expect(await send({ type: 'encode-segment', jobId, segment: { segmentIndex: 2, frames: frames(5) } }))
     .toMatchObject({ type: 'segment-failed', fallbackReason: 'decoder-config-changed' });
 });
+
+
+it('keeps an exclusive dialogue surface and repaints both old and new hand positions under foreground art', () => {
+  const { model, assetId } = singleImageModel();
+  const base = model.layers[0]!;
+  const painter = new DirectStagePainter(true);
+  painter.setAssetBitmap(assetId, bitmap() as unknown as ImageBitmap);
+  const { canvas, ctx } = frameTarget();
+  const rect = vi.fn();
+  let matrix = { a: 1, d: 1, b: 0, c: 0, e: 0, f: 0 };
+  const stack: typeof matrix[] = [];
+  Object.assign(ctx, { rect, getTransform: () => matrix,
+    setTransform: (a: number,b: number,c: number,d: number,e: number,f: number) => { matrix = {a,b,c,d,e,f}; },
+    save: () => stack.push({ ...matrix }), restore: () => { matrix = stack.pop()!; },
+    translate: (x: number,y: number) => { matrix.e += x * matrix.a; matrix.f += y * matrix.d; },
+    scale: (x: number,y: number) => { matrix.a *= x; matrix.d *= y; } });
+  const actor = { ...base, render: { ...base.render, x: 400, y: 50, rotationDeg: 0, opacity: 1, scaleX: -1, scaleY: 1 },
+    parts: [0, 20, 40, 60, 80].map((x, i) => ({ ...base.parts[0]!, id: String(i), characterPartId: String(i),
+      render: { ...base.parts[0]!.render, width: 20, height: 20, x, y: 0, offsetX: 0, offsetY: 0,
+        scaleX: 1, scaleY: 1, rotationDeg: 0 } })) };
+  const shot = { ...model, layers: [actor] };
+  painter.paintFrame(canvas, shot);
+  actor.parts[2]!.render.x = 70;
+  painter.paintFrame(canvas, shot);
+  expect(rect).toHaveBeenCalledWith(308, 48, 54, 24);
+  const reset = vi.fn();
+  Object.defineProperty(canvas, 'width', { get: () => model.width, set: reset });
+  actor.parts[2]!.render.x = 85;
+  ctx.drawImage.mockImplementationOnce(() => { throw new Error('decode failed'); });
+  expect(() => painter.paintFrame(canvas, shot)).toThrow('decode failed');
+  expect(reset).toHaveBeenCalledWith(model.width);
+  rect.mockClear();
+  painter.paintFrame(canvas, shot);
+  expect(rect).not.toHaveBeenCalled();
+  rect.mockClear();
+  painter.setAssetBitmap(assetId, bitmap() as unknown as ImageBitmap);
+  painter.paintFrame(canvas, shot);
+  expect(rect).not.toHaveBeenCalled();
+  painter.dispose();
+});

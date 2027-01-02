@@ -197,7 +197,7 @@ let currentViewport: DirectExportViewport | null = null;
 const pskipCapabilityCache = new Map<string, boolean>();
 const shotCache = new Map<string, ShotDerivedCache>();
 const loadedFontKeys = new Set<string>();
-const painter = new DirectStagePainter();
+const painter = new DirectStagePainter(true);
 let surface: OffscreenCanvas | null = null;
 let motionRaster: ReturnType<typeof createMotionRaster>;
 

@@ -54,7 +54,7 @@ export interface DirectFormalPaintResult {
  * unsupported feature (coverage masks, effect stacks, transitions, FLA graphics).
  */
 export class DirectFormalSession {
-  private readonly painter = new DirectStagePainter();
+  private readonly painter = new DirectStagePainter(true);
   private canvas: HTMLCanvasElement | null = null;
   private request: ExportLoadFormalRequest | null = null;
   private assetUrls: StageAssetUrlMap = {};

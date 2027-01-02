@@ -1088,7 +1088,7 @@ export function StageRenderer({
     }
     const canvas = directCanvasRef.current;
     if (!canvas || !displayModel || (!displayReady && !committedFrame)) return;
-    const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
+    const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter(true));
     const borrowed = borrowedImagesRef.current;
     const scopeKey = `${project.id}:${displayModel.shotId}`;
     if (borrowed.scopeKey !== scopeKey) {

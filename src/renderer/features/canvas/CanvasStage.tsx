@@ -3161,7 +3161,7 @@ export function CanvasStage({
     if (directPlaybackActive && directCanvas && directStagePlan) {
       if (konvaCanvas) delete konvaCanvas.dataset.stageContent;
       directCanvas.dataset.stageContent = 'true';
-      const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter());
+      const painter = directPainterRef.current ?? (directPainterRef.current = new DirectStagePainter(true));
       const controller = adaptivePreviewQualityRef.current!;
       const directPixelRatio = controller.resolvePixelRatio(fullPixelRatio, adaptiveContext);
       const previewRasterScale = controller.resolveRasterScale(adaptiveContext);
