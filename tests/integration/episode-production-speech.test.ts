@@ -36,7 +36,7 @@ function wave(ordinal: number) {
   return bytes;
 }
 
-it('uses exact local speech requests once and maps their native recordings to each shot on reopened delivery', async () => {
+async function productionScenario(mode: 'baseline' | 'partial' | 'damaged') {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-episode-speech-'));
   const sources = path.join(directory, 'sources'), output = path.join(directory, 'output');
   await mkdir(sources); await mkdir(output);
@@ -62,8 +62,19 @@ it('uses exact local speech requests once and maps their native recordings to ea
       name: input.name, expressions: [{ name: '默认', assetId }],
     });
     const characterId = project.characters[0]!.id;
+    const animationId = randomUUID(), actionId = randomUUID(), sha256 = createHash('sha256').update(png).digest('hex');
+    project.animations.push({ id: animationId, name: input.name + '站姿', durationMs: 100,
+      source: { basename: 'actor.png', sha256, renderTargetId: 'pose', targetKind: 'unknown', targetName: '站姿',
+        startFrameIndex: 0, endFrameIndex: 0, sourceFps: 10, canvas: { width: 1, height: 1 },
+        anchor: { x: 0, y: 0 }, documentCanvas: { width: 1, height: 1 } },
+      frames: [{ ordinal: 0, sourceFrameIndex: 0, assetId, sha256, sourceViewport: { x: 0, y: 0, width: 1, height: 1 },
+        offset: { x: 0, y: 0 }, startMs: 0, durationMs: 100, createdBySequenceImport: false }] });
+    project.characters[0]!.actions = [{ id: actionId, name: '站', animationId,
+      placement: { offsetX: 0, offsetY: 0, scale: 1 } }];
     const { assets, animations, characters, voiceProfiles } = project;
-    return { project, projectRoot: created.projectRoot, revision: 0, characterId, actionIds: {}, expressionIds: {}, poses: {}, mouthPartId: randomUUID(),
+    return { project, projectRoot: created.projectRoot, revision: 0, characterId, actionIds: { stand: actionId }, expressionIds: { 默认: project.characters[0]!.expressions![0]!.id },
+      poses: { stand: { animationId, actionId, width: 1, height: 1, bounds: { x: 0, y: 0, width: 1, height: 1 },
+        placement: { scale: 1, offsetX: 0, offsetY: 0 } } }, mouthPartId: randomUUID(),
       receipt: { name: input.name, sourceSha256: createHash('sha256').update('synthetic actor source').digest('hex'), sampledFirstFrame: [], partCount: 0, elapsedMs: 0 },
       delta: { assets, animations, characters, voiceProfiles } };
   });
@@ -101,6 +112,7 @@ it('uses exact local speech requests once and maps their native recordings to ea
       cast: ['a', 'b'].map(role => ({ name: '角色' + role, role, sourcePath: source, poses: { stand: '站' } })),
       media: { bg: background }, shots: variants.map((row, index) => ({ ...row, id: String(index), title: '镜' + index,
         pauseMs: 250, background: 'bg', actors: [], camera: [{ at: 0, zoom: 1, x: 960, y: 540 }] })) };
+    if (mode === 'baseline') {
     // Same approved parent after restart: the unchanged clip survives, only the new reading is synthesized.
     const cacheOptions = { rootDir: path.join(directory, 'voice-cache'), allowTempDirForTests: true };
     const render = async (spokenText: string, scope: string) => {
@@ -129,7 +141,7 @@ it('uses exact local speech requests once and maps their native recordings to ea
     const status = () => connection!.run('episode.produce', { operationId, sessionId: connection!.sessionId, action: { kind: 'status' } });
     await submit();
     await vi.waitFor(async () => expect((await status()).data.status).not.toBe('running'), { timeout: 6000 });
-    expect((await status()).data).toMatchObject({ status: 'completed', shotCount: 7 });
+    expect((await status()).data, JSON.stringify((await status()).data)).toMatchObject({ status: 'completed', shotCount: 7 });
     expect(payloads).toHaveLength(1);
     expect(payloads[0]!.lines).toEqual(variants.slice(0, 4).map(row => ({ text: row.text, ...row.voice }))
       .concat({ text: '另文', ...shared.voice }));
@@ -244,12 +256,18 @@ it('uses exact local speech requests once and maps their native recordings to ea
       expect(payloads).toHaveLength(4);
     } finally { lateMove.mockRestore(); }
 
-    await connection.stop(); parallel = true; connection = await start();
+    return;
+    }
+    parallel = true; connection = await start();
     const retryId = randomUUID();
     const music = path.join(sources, 'music.wav');
     await writeFile(music, wave(3));
-    const retrySheet = { ...sheet, name: '分人续做', music: 'music', media: { ...sheet.media, music },
-      shots: [sheet.shots[1]!, sheet.shots[0]!] };
+    const onlyA = path.join(sources, 'onlyA.png');
+    await writeFile(onlyA, await readFile('tests/fixtures/assets/熊猫 图片.png'));
+    const retrySheet = { ...sheet, name: '分人续做', music: 'music', media: { ...sheet.media, music, onlyA },
+      shots: [{ ...sheet.shots[1]!, id: '0', actors: [{ role: 'b', pose: 'stand', expression: '默认', x: 960, floor: 540, height: 100 }] },
+        { ...sheet.shots[0]!, background: 'onlyA', actors: [{ role: 'a', pose: 'stand', expression: '默认', x: 960, floor: 540, height: 100 }] }] };
+    if (mode === 'partial') {
     const retry = (action: object) => connection!.run('episode.produce', {
       operationId: retryId, sessionId: connection!.sessionId, action,
     });
@@ -263,7 +281,8 @@ it('uses exact local speech requests once and maps their native recordings to ea
         status: 'running', actorDrafts: [{ role: 'a' }],
       }), { timeout: 6000 });
     } finally { release(); }
-    await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+    await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data,
+      JSON.stringify((await retry({ kind: 'status' })).data)).toMatchObject({
       status: 'failed', failedActors: ['b'], actorDrafts: [{ role: 'a' }], partialDraft: { shots: ['0'] },
       actorPreviews: [{ role: 'b', kind: 'fla.inspect.preview', sourceSha256: 'a'.repeat(64), symbol: '站',
         candidateId: 'stand', frameIndex: 0, frameCount: 30 }],
@@ -286,14 +305,52 @@ it('uses exact local speech requests once and maps their native recordings to ea
     const draft = await new ProjectService().openReadOnly(path.join(output, folder));
     expect(draft.project.characters[0]!.name).toBe('角色a');
     await connection.stop(); connection = await start(); failSecond = false;
+    const priorPayloadCount = payloads.length;
+    // The original file used only by the already completed shot is now absent.
+    // The saved approved local copy remains part of the partial project.
+    const movedOnlyA = path.join(sources, 'moved-onlyA.png');
+    await rename(onlyA, movedOnlyA);
+    await shelf.setAgentAccess(sources, { level: 3 });
+    await submitRetry();
+    await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+      status: 'failed', message: 'AGENT_ACCESS_REQUIRED_L4',
+    }));
+    expect(payloads.length).toBe(priorPayloadCount);
+    await shelf.setAgentAccess(sources, { level: 4 });
+    await writeFile(music, wave(4));
+    await submitRetry();
+    await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+      status: 'failed', message: '分镜草稿与待拍镜头共用素材版本不同，请核对原稿。',
+    }), { timeout: 6000 });
+    expect((await readdir(output)).includes(retrySheet.name + '.pandastage')).toBe(false);
+    await writeFile(music, wave(3));
+    const animation = edited.animations.find((row: { id: string }) => row.id === ready.project.animations[0]!.id);
+    expect(animation).toBeDefined();
+    const originalName = animation.name;
+    animation.name = '导演改动作';
+    await writeFile(partialFile, JSON.stringify(edited));
+    await submitRetry();
+    await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+      status: 'failed', message: '分镜草稿动作结构或共享覆写有变化，请核对原稿。',
+    }), { timeout: 6000 });
+    expect(JSON.parse(await readFile(partialFile, 'utf8')).animations[0].name).toBe('导演改动作');
+    animation.name = originalName;
+    await writeFile(partialFile, JSON.stringify(edited));
+    const resumePayloadCount = payloads.length;
     await submitRetry();
     await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
       status: 'completed',
     }), { timeout: 6000 });
     expect(cast.mock.calls.map(([input]) => input.name)).toEqual(['角色a', '角色b', '角色b']);
+    expect(payloads.slice(resumePayloadCount).flatMap(row => row.lines)).toHaveLength(1);
+    expect(payloads.at(-1)!.lines[0]!.text).toBe(retrySheet.shots[0]!.text);
+    await rename(movedOnlyA, onlyA);
     const final = await new ProjectService().openReadOnly(path.join(output, retrySheet.name + '.pandastage'));
     expect(final.project.characters.map(c => c.name)).toEqual(['角色a', '角色b']);
     expect(final.project.characters[0]!.id).toBe(draft.project.characters[0]!.id);
+    expect(final.project.shots[0]!.dialogues[0]!.characterId).toBe(final.project.characters[1]!.id);
+    expect(final.project.shots[1]!.dialogues[0]!.characterId).toBe(final.project.characters[0]!.id);
+    expect(final.project.shots[0]!.id).not.toBe(ready.project.shots[0]!.id);
     expect(final.project.shots[1]!.id).toBe(ready.project.shots[0]!.id);
     expect(final.project.shots[1]!.name).toBe('导演手改');
     expect(final.project.shots[1]!.audioClips[0]!.assetId).toBe(ready.project.shots[0]!.audioClips[0]!.assetId);
@@ -304,6 +361,8 @@ it('uses exact local speech requests once and maps their native recordings to ea
     if (musicDuration?.kind !== 'audio') throw Error('missing BGM');
     expect(nextBgm[0]!.offsetMs).toBe(priorBgm.reduce((sum, clip) => sum + clip.endMs - clip.startMs, 0) % musicDuration.durationMs!);
     expect((await retry({ kind: 'status' })).data.throughPublicationMs).toBeGreaterThanOrEqual(0);
+    return;
+    }
     const interrupted = randomUUID();
     const damaged = (action: object) => connection!.run('episode.produce', { operationId: interrupted,
       sessionId: connection!.sessionId, action });
@@ -323,9 +382,15 @@ it('uses exact local speech requests once and maps their native recordings to ea
     }), { timeout: 6000 });
     expect(await readFile(broken, 'utf8')).toBe('damaged');
     expect((await readdir(output)).includes('草稿缺件.pandastage')).toBe(false);
-    expect((await damaged({ kind: 'status' })).data.message).toContain('分镜草稿演员身份变化');
+    expect((await damaged({ kind: 'status' })).data.message).toContain('分镜草稿动作结构或共享覆写有变化');
   } finally {
     await connection?.stop(); shelf.close(); cast.mockRestore(); locality.mockRestore(); speech.spawn.mockReset();
     await rm(directory, { recursive: true, force: true });
   }
-});
+}
+it('uses exact local speech requests once and maps their native recordings to each shot on reopened delivery',
+  () => productionScenario('baseline'));
+it('reuses only finished shots with duplicate labels, exact source versions and preserved director edits',
+  () => productionScenario('partial'));
+it('preserves a damaged prior actor and refuses to silently rebind its completed shot',
+  () => productionScenario('damaged'));

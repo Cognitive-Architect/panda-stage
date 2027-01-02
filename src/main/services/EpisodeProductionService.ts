@@ -16,7 +16,7 @@ import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateReques
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
-import { projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
+import { collectProjectResourceClosure, projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareEpisodeCast } from './EpisodeCompileCast';
 import { parseScriptPerformanceInput } from '../../domain/scene/scriptPerformanceInput';
 import { ProjectService } from './ProjectService';
@@ -1325,10 +1325,77 @@ export class EpisodeProductionService {
       progress.phase = '本机配音';
       const assembly = await new ProjectService().createAt(staging, 'Assembly', { name: sheet.name });
       const owner = cacheOwner(dest, assembly.project.id);
-      const { recordings, requestOrdinals, requestCount } = await speak(sheet, staging, this.services.productionCache, assertAccess, owner);
+      const partialPins: (() => void)[] = [];
+      const partialCheckpoint = legacy?.partialEpisode;
+      const partial = partialCheckpoint ? await (async () => {
+        const previous = path.join(parent, '可拍分镜草稿-' + partialCheckpoint.id + '.pandastage');
+        const read = async (file: string) => readScopedSelectedSourceBytes(path.join(previous, file),
+          assertProductionSource, MAX_EPISODE_REUSE_JSON_BYTES);
+        const priorReceipt = await read('episode-receipt.json');
+        const priorFile = await read('project.json');
+        if (digestActor(priorReceipt.bytes) !== partialCheckpoint.digest) throw Error('分镜草稿回执有变化，请先核对原草稿。');
+        const mapping = JSON.parse(priorReceipt.bytes.toString('utf8')) as { projectId: string; media?: Record<string, string>; missingExpressions?: MissingEpisodeExpression[]; missingMouths?: { shot: string; role: string }[]; mapping: { index?: number; key: string; id: string; bgm?: string; voiceRequestOrdinal?: number }[] };
+        const previousProject = (await new ProjectService().openReadOnly(previous, priorFile.bytes)).project;
+        if (mapping.projectId !== previousProject.id) throw Error('分镜草稿身份已变化。');
+        partialPins.push(priorReceipt.assertCurrentSync, priorFile.assertCurrentSync, pinOwnedDirectory(previous));
+        return { previous, previousProject, mapping };
+      })() : undefined;
+      const retainedIndices = new Set<number>();
+      const retainedShotIds = new Set<string>();
+      const retainedIndexByShot = new Map<string, number>();
+      for (const item of partial?.mapping.mapping ?? []) {
+        const matches = sheet.shots.flatMap((row, index) => row.id === item.key ? [index] : []);
+        // New receipts pin original order, not a non-unique author label.
+        // An old receipt without an ordinal is valid only if its key is unique.
+        const index = item.index ?? (matches.length === 1 ? matches[0] : undefined);
+        if (index === undefined || !Number.isInteger(index) || sheet.shots[index]?.id !== item.key ||
+            retainedIndices.has(index) || retainedShotIds.has(item.id))
+          throw Error('分镜草稿索引变化或重名歧义，请核对原稿。');
+        retainedIndices.add(index); retainedShotIds.add(item.id); retainedIndexByShot.set(item.id, index);
+      }
+      for (const pin of partialPins) pin();
+      const pendingIndices = sheet.shots.flatMap((_, index) => retainedIndices.has(index) ? [] : [index]);
+      const pendingShots = pendingIndices.map(index => sheet.shots[index]!);
+      // Original authorization is rechecked throughout; retained physical
+      // copies do not require the now-offline original's bytes.
+      const mediaKeys = (rows: typeof pendingShots) => new Set(rows.flatMap(row => [
+        row.background, row.image, row.prop, row.soundIn, row.soundOut,
+        ...(row.silence ? [] : [sheet.music]), ...row.actors.map(actor => actor.overlay)].filter(key => !!key)));
+      const needed = mediaKeys(pendingShots);
+      const retainedKeys = mediaKeys([...retainedIndices].map(index => sheet.shots[index]!));
+      if (partial && [...needed].some(key => key && retainedKeys.has(key) && !partial.mapping.media?.[key]))
+        throw Error('旧分镜草稿缺少共用素材版本证明，请核对原稿。');
+      const pendingSheet = partial ? { ...sheet, shots: pendingShots,
+        media: Object.fromEntries(Object.entries(sheet.media).filter(([key]) => needed.has(key))) } : sheet;
+
+      const { recordings, requestOrdinals: pendingOrdinals, requestCount } = pendingShots.length
+        ? await speak(pendingSheet, staging, this.services.productionCache, assertAccess, owner)
+        : { recordings: [], requestOrdinals: [], requestCount: 0 };
       progress.phase = '导入和测量';
-      const { projectRoot, project, voices, media } = await importMedia(staging, sheet, recordings, this.services.audioProbe,
+      const { projectRoot, project, voices: pendingVoices, media } = await importMedia(staging, pendingSheet, recordings, this.services.audioProbe,
         assertAccess, assertProductionSource, { assembly });
+      if (partial) {
+        const retainedAssets = new Set(partial.mapping.mapping.flatMap(item => {
+          const closure = projectShotAssetClosure(partial.previousProject, item.id);
+          if (!closure || closure.issueCount) throw Error('分镜草稿引用变化，请先核对原稿。');
+          return [...closure.assetIds];
+        }));
+        for (const [key, currentId] of media) {
+          const oldId = partial.mapping.media?.[key];
+          // Only compare keys present in the retained shot closure. A key
+          // imported during the first batch but never used is not frozen.
+          if (!oldId || !retainedAssets.has(oldId)) continue;
+          const oldAsset = partial.previousProject.assets.find(row => row.id === oldId);
+          const currentAsset = project.assets.find(row => row.id === currentId);
+          if (!oldAsset?.sha256 || oldAsset.sha256 !== currentAsset?.sha256)
+            throw Error('分镜草稿与待拍镜头共用素材版本不同，请核对原稿。');
+        }
+      }
+      const voices: string[] = [], requestOrdinals: number[] = [];
+      for (const [position, index] of pendingIndices.entries()) {
+        voices[index] = pendingVoices[position]!;
+        requestOrdinals[index] = pendingOrdinals[position]!;
+      }
       const cast = new Map<string, EpisodeActor>();
       const actors = [];
       const castStart = performance.now();
@@ -1384,7 +1451,7 @@ export class EpisodeProductionService {
           const id = randomUUID(), name = '可拍分镜草稿-' + id;
           const shots = subset.shots.map(shot => shot.id);
           const receipt = JSON.stringify({ partial: true, failedActors: progress.failedActors, shots,
-            projectId: project.id, mapping: subset.shots.map((shot, index) => ({ key: shot.id, id: project.shots[index]!.id,
+            projectId: project.id, media: Object.fromEntries(media), mapping: subset.shots.map((shot, index) => ({ index: ready[index]!, key: shot.id, id: project.shots[index]!.id, voiceRequestOrdinal: requestOrdinals[ready[index]!],
               bgm: stableReceiptJson(project.shots[index]!.audioClips.filter(clip => clip.role === 'bgm')) })),
             missingMouths, missingExpressions });
           await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, { ...project, name }, projectRoot, receipt,
@@ -1394,29 +1461,28 @@ export class EpisodeProductionService {
         }
         throw Error('演员装配未完成：' + progress.failedActors.join('、') + '。未发布整集。');
       }
-      project.shots = episodeTimeline(project, sheet, cast, media, voices, item => missingExpressions.push(item),
-        item => missingMouths.push(item));
+      const preparedShots = episodeTimeline(project, pendingSheet, cast, media, pendingVoices,
+        item => missingExpressions.push(item), item => missingMouths.push(item));
+      project.shots = [];
+      for (const [position, index] of pendingIndices.entries()) project.shots[index] = preparedShots[position]!;
       // The checkpoint binds the exact original draft receipt, not merely a
       // filename. Reuse independent shots and their local media by stable ID.
-      const partialPins: (() => void)[] = [];
-      if (legacy?.partialEpisode) {
-        const previous = path.join(parent, '可拍分镜草稿-' + legacy.partialEpisode.id + '.pandastage');
-        const read = async (file: string) => readScopedSelectedSourceBytes(path.join(previous, file),
-          assertProductionSource, MAX_EPISODE_REUSE_JSON_BYTES);
-        const priorReceipt = await read('episode-receipt.json');
-        const priorFile = await read('project.json');
-        if (digestActor(priorReceipt.bytes) !== legacy.partialEpisode.digest) throw Error('分镜草稿回执有变化，请先核对原草稿。');
-        const mapping = JSON.parse(priorReceipt.bytes.toString('utf8')) as { projectId: string; mapping: { key: string; id: string; bgm?: string }[] };
-        const previousProject = (await new ProjectService().openReadOnly(previous, priorFile.bytes)).project;
-        if (mapping.projectId !== previousProject.id) throw Error('分镜草稿身份已变化。');
-        partialPins.push(priorReceipt.assertCurrentSync, priorFile.assertCurrentSync, pinOwnedDirectory(previous));
+      if (partial) {
+        const { previous, previousProject, mapping } = partial;
+        missingExpressions.push(...(mapping.missingExpressions ?? []));
+        missingMouths.push(...(mapping.missingMouths ?? []));
         const previousBgm = new Map<string, string | undefined>();
         for (const item of mapping.mapping) {
-          const index = sheet.shots.findIndex(shot => shot.id === item.key);
+          const index = retainedIndexByShot.get(item.id);
           const shot = previousProject.shots.find(row => row.id === item.id);
-          const closure = shot && projectShotAssetClosure(previousProject, shot.id);
-          if (index < 0 || !shot || !closure || closure.issueCount) throw Error('分镜草稿引用变化，请先核对原草稿。');
+          const closure = shot && collectProjectResourceClosure(previousProject, [{ kind: 'whole-shot', id: shot.id }]);
+          if (index === undefined || !shot || !closure || closure.issues.length) throw Error('分镜草稿引用变化，请先核对原草稿。');
 
+          for (const definition of closure.animations) {
+            const current = project.animations.find(row => row.id === definition.id);
+            if (!current || stableReceiptJson(current) !== stableReceiptJson(definition))
+              throw Error('分镜草稿动作结构或共享覆写有变化，请核对原稿。');
+          }
           const speakers = new Set([sheet.shots[index]!.speaker, ...sheet.shots[index]!.actors.map(actor => actor.role)]);
           for (const role of speakers) {
             const actor = cast.get(role);
@@ -1450,7 +1516,12 @@ export class EpisodeProductionService {
           }
           for (const style of previousProject.subtitleStyles) if (!project.subtitleStyles.some(row => row.id === style.id))
             project.subtitleStyles.push(style);
-          project.shots[index] = shot; voices[index] = audio.assetId; previousBgm.set(shot.id, item.bgm);
+          project.shots[index] = shot; voices[index] = audio.assetId;
+          requestOrdinals[index] = item.voiceRequestOrdinal ?? 0;
+          previousBgm.set(shot.id, item.bgm);
+        }
+        for (const [key, id] of Object.entries(mapping.media ?? {})) {
+          if (!media.has(key) && project.assets.some(asset => asset.id === id)) media.set(key, id);
         }
         // The full sequence has changed; recompute *only* generated BGM
         // spans from the actual preceding finished shots. Preserve every
@@ -1481,7 +1552,7 @@ export class EpisodeProductionService {
       }
       const shots = project.shots.map((shot, index) => ({
         key: sheet.shots[index]!.id, shotId: shot.id, dialogueId: shot.dialogues[0]!.id, voiceId: voices[index],
-        voiceRequestOrdinal: requestOrdinals[index]!,
+        voiceRequestOrdinal: requestOrdinals[index]!, ...(retainedIndices.has(index) && { reusedRetainedShot: true }),
         audioMs: shot.dialogues[0]!.endMs - shot.dialogues[0]!.startMs, durationMs: shot.durationMs,
         layers: shot.layers.map(layer => layer.id),
       }));
