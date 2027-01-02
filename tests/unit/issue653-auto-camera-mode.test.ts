@@ -61,7 +61,7 @@ describe('Issue #653 persistent automatic Camera mode', () => {
 
   it('has Camera ready before auto-play can begin with the first active Dialogue', () => {
     expect(preview).toContain("prepareShotCamera(project, shot, autoCameraEnabled ? 'speaker-focus' : 'static')");
-    expect(preview).toContain('cameraPlan?.(activeShotTimeMs)');
+    expect(preview).toContain('cameraPlan?.(sampledShotTimeMs)');
     expect(preview).toContain('camera={camera}');
     expect(preview).toContain('shouldStartProductPreviewAutoplay({');
     expect(preview).toContain("{ type: 'play' },");
