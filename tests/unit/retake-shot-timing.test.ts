@@ -33,10 +33,11 @@ function scene(firstMs = 600, secondMs = 1400, withCuts = false) {
   store.open('C:/tmp/rehearsal.pandastage', project);
   const session = { sessionId: randomUUID(), instanceId: store.getProjectInstanceId(), projectId: project.id };
   const snapshot = () => store.getSnapshot()!;
-  const play = (mode: 'plan' | 'apply', options: object[] = [], audition = false) => executeDesktopAutomation({
+  const play = (mode: 'plan' | 'apply', options: object[] = [], audition = false, firstOnly = false) => executeDesktopAutomation({
     ...DesktopAutomationRendererRequestSchema.parse({ requestId: randomUUID(), sessionId: session.sessionId,
       appVersion: 'test', deadlineMs: Date.now() + 5000, command: {
         session, expectedRevision: snapshot().revision, name: 'episode.retake', mode,
+        ...(firstOnly && { selectedDialogueIds: [lines[0]!.dialogueId] }),
         ...(audition && { auditionDialogueId: lines[1]!.dialogueId }),
         lines: lines.map((line, i) => ({ ...line, ...options[i] })).reverse(),
       } }),
@@ -87,6 +88,24 @@ it('keeps the original start and the new pause, and only speeds up within the pi
   expect(play('apply')).toMatchObject({ ok: true, data: { durationDeltaMs: 0 } });
   expect(shot().dialogues.map(d => [d.startMs, d.endMs])).toEqual([[500, 1100], [1900, 2900]]);
   expect(shot().audioClips[1]).toMatchObject({ playbackRate: 1.05, preservePitch: true });
+});
+
+it('keeps the viable pitch fit when another line conflicts or is left unselected', () => {
+  const { play, shot } = scene(1040, 1200);
+  const second = shot().audioClips[1];
+  expect(play('plan')).toMatchObject({ ok: true, data: { conflicts: [{ kind: 'timing-conflict' }],
+    auditionableDialogueIds: [shot().dialogues[0]!.id] } });
+  expect(play('apply', [], false, true).ok).toBe(true);
+  expect(shot().audioClips[0]).toMatchObject({ playbackRate: 1.04, preservePitch: true });
+  expect(shot().audioClips[1]).toEqual(second);
+});
+
+it('honours clip-level speed opt-out and the actual voice start of a neighbour with independent subtitles', () => {
+  const { play } = scene(1040, 1000);
+  store.editProject(p => ({ ...p, shots: p.shots.map(s => ({ ...s, audioClips: s.audioClips.map((c, i) => i
+    ? { ...c, startMs: 1500, endMs: 2500 } : { ...c, autoSpeedupDisabled: true }) })) }), '独立录音');
+  expect(play('plan', [{ pausePolicy: 'borrow' }])).toMatchObject({ ok: true, data: {
+    conflicts: [{ kind: 'timing-conflict' }] } });
 });
 
 it('collects independent subtitle and punchline conflicts without altering the shot', () => {

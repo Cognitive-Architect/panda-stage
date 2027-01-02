@@ -301,13 +301,15 @@ interface RehearsedTiming {
 
 /** Reserve each pause once, in performance order, even if the request is reversed.
  * Unselected dialogue always occupies its original time. */
-function arrangeRetakes(project: Project, rows: readonly RetakeLineInput[], durations?: ReadonlyMap<string, number>) {
+export function arrangeRetakes(project: Project, rows: readonly RetakeLineInput[], durations?: ReadonlyMap<string, number>,
+  original: readonly RetakeLineInput[] = rows) {
   const planned = new Map<string, RehearsedTiming>();
   for (const shotId of new Set(rows.map(r => r.shotId))) {
     const group = rows.filter(r => r.shotId === shotId && !r.target);
-    if (group.length < 2 && !group[0]?.pausePolicy) continue;
+    if (!group.length || (!group[0]?.pausePolicy && original.filter(r => r.shotId === shotId && !r.target).length < 2)) continue;
     const shot = project.shots.find(s => s.id === shotId);
     if (!shot || describeScriptLineVoiceTarget(project, shotId).occurrences.length > 1) continue;
+    const cuts = project.editorialSequences?.flatMap(seq => seq.occurrences.filter(o => o.shotId === shotId));
     const ordered = shot.dialogues.filter(d => d.endMs > d.startMs).sort((a, b) => a.startMs - b.startMs);
     let occupiedUntil = 0;
     for (const [i, line] of ordered.entries()) {
@@ -321,13 +323,16 @@ function arrangeRetakes(project: Project, rows: readonly RetakeLineInput[], dura
       const next = ordered[i + 1];
       const slot = line.endMs - line.startMs;
       const extra = Math.max(0, natural - slot);
-      const borrow = row.pausePolicy === 'borrow' ? Math.max(0, (next?.startMs ?? shot.durationMs) - line.endMs) : 0;
+      const nextClip = next && shot.audioClips.find(c => c.id === next.audioClipId);
+      const freeUntil = Math.min(next?.startMs ?? shot.durationMs, nextClip?.startMs ?? shot.durationMs,
+        next?.subtitleWindow?.startMs ?? shot.durationMs);
+      const borrow = row.pausePolicy === 'borrow' ? Math.max(0, freeUntil - line.endMs) : 0;
       const advance = row.pausePolicy === 'tighten' && i > 0
         ? Math.min(extra, Math.max(0, line.startMs - occupiedUntil)) : 0;
       const startMs = line.startMs - advance;
       const fit = planAutoSpeedupForLine({
         naturalDurationMs: natural, slotBudgetMs: slot, availableSlackMs: borrow + advance,
-        autoSpeedupDisabled: line.autoSpeedupDisabled, isPunchline: line.isPunchline,
+        autoSpeedupDisabled: line.autoSpeedupDisabled || clip.autoSpeedupDisabled, isPunchline: line.isPunchline,
         isThought: line.voiceContext === 'thought', existingPlaybackRate: clip.playbackRate,
         isManualEdited: Boolean(line.voiceSplice || clip.offsetMs || line.autoSpeechDisabled),
       });
@@ -348,7 +353,10 @@ function arrangeRetakes(project: Project, rows: readonly RetakeLineInput[], dura
           (endMs > line.endMs && a < endMs && b > line.endMs);
         const crosses = (t: number) => (startMs <= t && t < line.startMs) ||
           (Math.min(line.endMs, endMs) <= t && t < Math.max(line.endMs, endMs));
-        if (startMs < occupiedUntil || (next && endMs > next.startMs) ||
+        const independentVoice = shot.audioClips.some(c => c.id !== clip.id && c.role === 'dialogue' &&
+          !planned.has(ordered.find(d => d.audioClipId === c.id)?.id ?? '') && enters(c.startMs, c.endMs));
+        if (independentVoice || cuts?.some(c => startMs < c.sourceInMs || endMs > c.sourceOutMs) ||
+            startMs < occupiedUntil || (next && endMs > next.startMs) ||
             ordered.some(d => d.id !== line.id && d.subtitleWindow && enters(d.subtitleWindow.startMs, d.subtitleWindow.endMs)) ||
             shot.timelineMarkers?.some(m => crosses(m.timeMs)) ||
             shot.effectCues?.some(c => crosses(c.lastDriverMs) || c.lockedAudioClipIds?.includes(clip.id) ||
@@ -417,8 +425,9 @@ function applyValidatedLines(
   decoded?: ReadonlyMap<string, number>,
   steps?: ReadonlyMap<string, RecordingSteps>,
   visiting?: (row: RetakeLineInput) => void,
+  original = command.lines,
 ): RetakeBatchResult {
-  const timing = arrangeRetakes(base, command.lines, decoded);
+  const timing = arrangeRetakes(base, command.lines, decoded, original);
   let project = base;
   const dialogue = new DialogueService();
   const lines = new Map<string, RetakeLineReceipt>();
@@ -714,8 +723,9 @@ export function planRetakeBatch(
   decoded?: ReadonlyMap<string, number>,
   steps?: ReadonlyMap<string, RecordingSteps>,
 ): RetakeBatchPlan {
+  const original = input.lines;
   input = selectedRetakeInput(input);
-  const timing = arrangeRetakes(base, input.lines, decoded);
+  const timing = arrangeRetakes(base, input.lines, decoded, original);
   const confirmations = input.confirmManualMouthCollisions ?? [];
   const allConflicts: RetakeBatchConflict[] = [];
   const lineReports: RetakeBatchLineReport[] = [];
@@ -986,7 +996,7 @@ export function planRetakeBatch(
         return applyValidatedLines(base, {
           ...input, lines: remaining,
           mode: comparison || allConflicts.length ? 'plan' : input.mode,
-        }, checkAsset, decoded, steps, row => { current = row; });
+        }, checkAsset, decoded, steps, row => { current = row; }, original);
       } catch (error) {
         const { shotId, dialogueId, assetId } = current;
         const conflict: RetakeBatchConflict = {

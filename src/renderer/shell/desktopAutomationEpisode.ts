@@ -1,4 +1,4 @@
-import { manualClosedMouthWindows } from '../../domain/services/RetakeBatchService';
+import { arrangeRetakes, manualClosedMouthWindows } from '../../domain/services/RetakeBatchService';
 import type { Project } from '../../domain/models/project';
 import { recordingPermission } from '../../domain/models/eventSound';
 import { isAutomaticSpeechDisabled } from '../../domain/models/speechPerformance';
@@ -130,6 +130,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
       lengths.set(assetId, Math.min(ms, asset.durationMs));
     } catch { if (!live()) return changed(); if (!inspecting) return unavailable(); }
   }
+  const timing = command.name === 'episode.retake' ? arrangeRetakes(snapshot.project, retakes, lengths, command.lines) : undefined;
   // Decode once per recording. Mouth mode and authored closures belong to each dialogue.
   for (const { shotId, dialogueId, assetId, target } of retakes) {
     const duration = lengths.get(assetId);
@@ -140,7 +141,9 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
       const line = shot?.dialogues.find(d => d.id === dialogueId);
       const clip = shot?.audioClips.find(c => c.id === line?.audioClipId);
       if (!shot || !line || !clip || clip.assetId === assetId) continue;
-      const manual = manualClosedMouthWindows(snapshot.project, shot, line, clip.startMs, clip.startMs + duration);
+      const placement = timing?.get(dialogueId);
+      const manual = manualClosedMouthWindows(snapshot.project, shot, line, placement?.startMs ?? clip.startMs,
+        placement?.endMs ?? clip.startMs + duration);
       const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets, undefined, energy.get(assetId));
       if (analysis) steps.set(dialogueId, await analysis);
       if (!live()) return changed();

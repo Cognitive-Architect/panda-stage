@@ -1060,6 +1060,7 @@ export class DialogueService {
       endMs: timing.endMs,
       offsetMs,
       volume,
+      ...(previousSettings?.autoSpeedupDisabled !== undefined && { autoSpeedupDisabled: previousSettings.autoSpeedupDisabled }),
       ...(rate !== 1 && { playbackRate: rate, preservePitch: true }),
     };
     const nextAudioClips = existingClip
