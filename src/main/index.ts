@@ -146,9 +146,14 @@ import { createFlaStaticSnapshotBitmapMediaLookup } from './services/fla-static-
 
 let mainWindow: BrowserWindow | null = null;
 let quitting = false;
+const arsenalForeground = new ArsenalForegroundActivity();
 const hiddenWindowManager = new HiddenWindowManager({
   formalReuseIdleMs: 10 * 60_000,
-  canKeepRetake: () => freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
+  canKeepRetake: () =>
+    !quitting &&
+    process.env.PANDA_STAGE_EXPORT_RETAKE_REUSE !== '0' &&
+    arsenalForeground.foregroundWork() !== 'playback' &&
+    freemem() > ADAPTIVE_IDLE_MEMORY_START_BYTES,
 });
 const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
 // These managers stay windowless until a fresh movie segment needs them.
@@ -163,7 +168,6 @@ let exportPreparationService: ExportPreparationService | null = null;
 let productionQueue: ExportQueue | undefined;
 let releaseQueueProfile: (() => void) | undefined;
 let idleRendering: IdleRenderService | undefined;
-const arsenalForeground = new ArsenalForegroundActivity();
 function recordForegroundInteraction() {
   idleRendering?.activity();
   arsenalForeground.activity();

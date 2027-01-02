@@ -407,7 +407,7 @@ export class ExportService {
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly completedOutputPaths = new Map<string, string>();
   private readonly listeners = new Set<JobListener>();
-  private foregroundRequest?: { priority: ForegroundRenderPriority; requestedAt: number; grant: () => Promise<void> };
+  private foregroundRequest?: { priority: ForegroundRenderPriority; requestedAt: number; grant: () => Promise<void> | undefined };
   private foregroundTurn?: Promise<void>;
   private activatingExport = false;
   private get foregroundOwnsRenderer(): boolean { return !!this.foregroundTurn; }
@@ -688,6 +688,10 @@ export class ExportService {
       this.foregroundRequest = { priority, requestedAt: performance.now(), grant: () => {
         signal.removeEventListener('abort', abort);
         this.foregroundRequest = undefined;
+        if (signal.aborted) {
+          reject(signal.reason);
+          return undefined;
+        }
         this.foregroundTurn = new Promise<void>(finished => {
           let released = false;
           resolve(() => {
@@ -695,6 +699,7 @@ export class ExportService {
             released = true;
             this.foregroundTurn = undefined;
             finished();
+            this.notifyRendererAvailable();
           });
         });
         return this.foregroundTurn;
@@ -2574,12 +2579,15 @@ export class ExportService {
       const foregroundYield: ExportExecutionWork['foregroundYield'] = {
         resumedTurns: 0, requestWaitMs: 0, foregroundHoldMs: 0, resumePreparationMs: 0,
       };
-      const yieldToObservation = (mayYieldEarly = false) => {
-        if (!this.foregroundRequest || !rendererPrepared) return;
+      const canYieldToObservation = (mayYieldEarly = false) => {
+        if (!this.foregroundRequest || !rendererPrepared) return false;
         const firstTurn = idle ? !idleHasYielded : mayYieldEarly && this.foregroundRequest.priority !== 'batch-analysis';
-        if (!firstTurn && !idle && framesInTurn === 0) return;
+        if (!firstTurn && !idle && framesInTurn === 0) return false;
         const share = foregroundExportShares[this.foregroundRequest.priority];
-        if (!firstTurn && framesInTurn < share.frames && performance.now() - lastTurnStarted < share.ms) return;
+        return firstTurn || framesInTurn >= share.frames || performance.now() - lastTurnStarted >= share.ms;
+      };
+      const yieldToObservation = (mayYieldEarly = false) => {
+        if (!canYieldToObservation(mayYieldEarly)) return;
         this.throwIfCancelled(active);
         return (async () => {
           // Reuse the existing one-window lease across the actual transfer,
@@ -2848,7 +2856,7 @@ export class ExportService {
               media: ExportService.formalImageMedia(input.media),
               renderSettings: settings,
               streamSegments: this.renderer.supportsSegmentStreaming,
-              shouldYield: () => Boolean(this.foregroundRequest),
+              shouldYield: () => canYieldToObservation(lastDirectCompleted === 0),
               encodeDirectVideoBatch: this.renderer.encodeDirectVideoBatch.bind(this.renderer),
               ...(!idle && this.renderer.loadFormal && this.renderer.renderFrame ? {
                 renderFallbackSegment: async (spec, _reason, _profile, segSignal) => {

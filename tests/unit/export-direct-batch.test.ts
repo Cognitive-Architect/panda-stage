@@ -5,6 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { EncodedExportCheckpoint } from '../../src/main/services/export-encoded-checkpoint';
+import { ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import type { Project } from '../../src/domain';
 import {
   planMillisecondAlignedWebmGops,
@@ -674,6 +675,140 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
         memory.mockRestore();
       }
 
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses valid ProductionCacheManager segments after runtime window/worker teardown (#2740)', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'panda-prod-cache-survival-'));
+    try {
+      const samplePath = path.join(root, 'sample-unique.mp4');
+      await encodeBaselineUniqueFrames(samplePath, 2);
+      const sampleBytes = Uint8Array.from(await readFile(samplePath));
+      const parsed = parseMp4VideoFile(sampleBytes);
+      const packedChunks = Uint8Array.from(
+        parsed.samples.flatMap((s) => Array.from(sampleBytes.subarray(s.offset, s.offset + s.size))),
+      );
+      const chunkSizes = parsed.samples.map((s) => s.size);
+      const chunkFlags = parsed.samples.map((s) => (s.isSync ? 1 : 0));
+      const chunkRepeatCounts = [12, 12];
+
+      const shotId = '22222222-2222-4222-8222-222222222222';
+      const project = {
+        id: '00000000-0000-4000-8000-000000000098',
+        name: 'Production Cache Survival Test',
+        width: 320,
+        height: 180,
+        fps: 24,
+        shots: [{ id: shotId, name: 'Shot 1', durationMs: 1000, layers: [], dialogues: [], timelineEvents: [], audioClips: [] }],
+        assets: [],
+        characters: [],
+        subtitleStyles: [],
+      } as unknown as Project;
+      const layout: DirectBatchSegmentPlan[] = [{
+        segmentIndex: 0,
+        from: 0,
+        count: 24,
+        shotId,
+        name: 'segment-000.mp4',
+        cacheKey: 'survival-seg-0',
+        cacheable: true,
+        priority: false,
+        spec: {
+          segmentIndex: 0,
+          frames: Array.from({ length: 24 }, (_, k) => ({
+            frameIndex: k,
+            timeMs: Math.round((k * 1000) / 24),
+            shotId,
+            shotLocalTimeMs: Math.round((k * 1000) / 24),
+          })),
+        },
+      }];
+      const fakeInput = {
+        candidate: {
+          project,
+          cameraMode: 'static',
+          renderSettings: { width: 320, height: 180, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
+        },
+        media: [],
+      } as unknown as FrozenExportInput;
+
+      const productionCache = new ProductionCacheManager({ rootDir: path.join(root, 'prod-cache'), allowTempDirForTests: true });
+      const { mkdir } = await import('node:fs/promises');
+      const dir1 = path.join(root, 'j1');
+      const dir2 = path.join(root, 'j2');
+      await Promise.all([mkdir(dir1, { recursive: true }), mkdir(dir2, { recursive: true })]);
+
+      let encodeCalls = 0;
+      const encodeDirectVideoBatch = async (req: Parameters<Parameters<typeof runDirectWebCodecsBatch>[0]['encodeDirectVideoBatch']>[0]) => {
+        encodeCalls++;
+        return {
+          requestId: '00000000-0000-4000-8000-0000000000aa',
+          jobId: req.jobId,
+          ok: true as const,
+          workerCount: 1,
+          hardwareAccelerated: false,
+          codec: 'avc1.42001F',
+          paintMs: 2,
+          encodeMs: 4,
+          segments: req.segments.map((s) => ({
+            segmentIndex: s.segmentIndex,
+            avcC: Uint8Array.from(parsed.avcC),
+            hardwareAccelerated: false,
+            codec: 'avc1.42001F',
+            totalFrames: 24,
+            uniqueFrames: 2,
+            paintedFrames: 2,
+            chunks: packedChunks,
+            chunkSizes,
+            chunkFlags,
+            chunkRepeatCounts,
+          })),
+        };
+      };
+
+      const first = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-0000000000b1',
+        input: fakeInput,
+        layout,
+        directory: dir1,
+        outputPath: path.join(root, 'first.mp4'),
+        cacheOwner: 'owner-survival',
+        productionCache,
+        bitrateKbps: 1500,
+        solidClear: true,
+        media: [],
+        renderSettings: fakeInput.candidate.renderSettings,
+        encodeDirectVideoBatch,
+        fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal,
+        verifyRoute: () => true,
+      });
+      expect(first.status).toBe('completed');
+      expect(encodeCalls).toBe(1);
+
+      // Re-open production cache with a fresh manager (simulating runtime resource release / restart)
+      const reopenedCache = new ProductionCacheManager({ rootDir: path.join(root, 'prod-cache'), allowTempDirForTests: true });
+      const second = await runDirectWebCodecsBatch({
+        jobId: '00000000-0000-4000-8000-0000000000b2',
+        input: fakeInput,
+        layout,
+        directory: dir2,
+        outputPath: path.join(root, 'second.mp4'),
+        cacheOwner: 'owner-survival',
+        productionCache: reopenedCache,
+        bitrateKbps: 1500,
+        solidClear: true,
+        media: [],
+        renderSettings: fakeInput.candidate.renderSettings,
+        encodeDirectVideoBatch,
+        fs: { cleanupFinalOutputStaging: async () => undefined },
+        signal: new AbortController().signal,
+        verifyRoute: () => true,
+      });
+      expect(second).toMatchObject({ status: 'completed', encodedSegmentsReused: 1, encodedFramesReused: 24, paintedFrames: 0 });
+      expect(encodeCalls).toBe(1);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
 import {
   selectH264LevelHex,
   applyPngOffsets, type PngBatchMessage, type PngOffsetRequest,
@@ -106,7 +108,11 @@ async function rasterizeSvgToPngBytes(bytes: Uint8Array): Promise<Uint8Array | n
   }
 }
 
-function equalMediaBytes(a: Uint8Array, b: Uint8Array): boolean {
+function mediaSha256(bytes: Uint8Array): string {
+  return bytesToHex(sha256(bytes));
+}
+
+function equalFrameBytes(a: Uint8Array, b: Uint8Array): boolean {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
@@ -122,7 +128,7 @@ export class DirectBatchCoordinator {
   // successful PNG pool. Never assume a project-local asset ID denotes bytes.
   private pngMedia?: {
     projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
-    entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>;
+    entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer>; sha256: string }>;
   };
   private videoPool?: {
     jobId: string;
@@ -132,7 +138,7 @@ export class DirectBatchCoordinator {
     encoderConfig: DirectBatchWorkerEncoderConfig;
     project: NonNullable<ExportEncodeVideoBatchRequest['project']>;
     workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }>;
-    rawMediaByAsset: Map<string, { mimeType: string; bytes: Uint8Array }>;
+    rawMediaByAsset: Map<string, { mimeType: string; byteLength: number; sha256: string }>;
     workerMediaByAsset: Map<string, { assetId: string; mimeType: string; bytes: Uint8Array }>;
   };
   private readonly configCache = new Map<string, DirectBatchWorkerEncoderConfig | null>();
@@ -147,7 +153,23 @@ export class DirectBatchCoordinator {
     return next;
   }
 
+  private evictWorkersFromPools(targets: readonly Worker[], options: { video?: boolean; png?: boolean }): void {
+    if (options.video && this.videoPool) {
+      for (const worker of targets) this.videoPool.pool.delete(worker);
+      if (this.videoPool.pool.size === 0) this.videoPool = undefined;
+    }
+    if (options.png && this.pngMedia) {
+      for (const worker of targets) this.pngMedia.pool.delete(worker);
+      if (this.pngMedia.pool.size === 0) {
+        this.pngMedia = undefined;
+      } else if (this.workers[0] && !this.pngMedia.pool.has(this.workers[0])) {
+        delete this.pngMedia.request;
+      }
+    }
+  }
+
   private terminateWorkers(targets: readonly Worker[]): void {
+    this.evictWorkersFromPools(targets, { video: true, png: true });
     const targetSet = new Set(targets);
     for (const worker of targets) {
       worker.onmessage = null;
@@ -193,7 +215,6 @@ export class DirectBatchCoordinator {
   }
 
   private async encodeBatchInternal(request: ExportEncodeVideoBatchRequest, accept?: AcceptVideoSegment): Promise<ExportEncodeVideoBatchResult> {
-    this.pngMedia = undefined;
     const { requestId, jobId, renderSettings, bitrateKbps, segments } = request;
     if (this.cancelledJobs.has(jobId)) {
       this.cancelledJobs.delete(jobId);
@@ -254,8 +275,6 @@ export class DirectBatchCoordinator {
       }
     }
 
-    this.videoPool = undefined;
-
     const canReusePrevious =
       previous?.jobId === jobId &&
       request.previousRequestId !== undefined &&
@@ -272,10 +291,10 @@ export class DirectBatchCoordinator {
     }
 
     // Prepare worker-safe media (rasterize SVG once on main thread if present,
-    // reuse frozen workerMedia from continuation lineage, or diff byte-identical
+    // reuse frozen workerMedia from continuation lineage, or diff sha256-verified
     // assets across jobIds so warm workers retain decoded ImageBitmaps via retainIds).
     let workerMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }>;
-    const rawMediaByAsset = new Map<string, { mimeType: string; bytes: Uint8Array }>();
+    const rawMediaByAsset = new Map<string, { mimeType: string; byteLength: number; sha256: string }>();
     const workerMediaByAsset = new Map<string, { assetId: string; mimeType: string; bytes: Uint8Array }>();
     const reusableAssetIds: string[] = [];
     const deltaMedia: Array<{ assetId: string; mimeType: string; bytes: Uint8Array }> = [];
@@ -299,17 +318,22 @@ export class DirectBatchCoordinator {
           this.cancelledJobs.delete(jobId);
           return { requestId, jobId, ok: false, error: 'Job already cancelled.' };
         }
-        rawMediaByAsset.set(entry.assetId, { mimeType: entry.mimeType, bytes: entry.bytes });
+        const digest = mediaSha256(entry.bytes);
+        rawMediaByAsset.set(entry.assetId, {
+          mimeType: entry.mimeType,
+          byteLength: entry.bytes.byteLength,
+          sha256: digest,
+        });
         const prevRaw = previous?.rawMediaByAsset.get(entry.assetId);
         const prevPrepared = previous?.workerMediaByAsset.get(entry.assetId);
-        const isByteIdentical = Boolean(
+        const isDigestIdentical = Boolean(
           prevRaw &&
           prevPrepared &&
           prevRaw.mimeType === entry.mimeType &&
-          prevRaw.bytes.byteLength === entry.bytes.byteLength &&
-          equalMediaBytes(prevRaw.bytes, entry.bytes),
+          prevRaw.byteLength === entry.bytes.byteLength &&
+          prevRaw.sha256 === digest,
         );
-        if (isByteIdentical && prevPrepared) {
+        if (isDigestIdentical && prevPrepared) {
           workerMedia.push(prevPrepared);
           workerMediaByAsset.set(entry.assetId, prevPrepared);
           reusableAssetIds.push(entry.assetId);
@@ -362,6 +386,8 @@ export class DirectBatchCoordinator {
     }
     const workerCount = Math.max(1, Math.min(maxWorkers, segments.length));
     let pool = this.ensureWorkers(workerCount);
+    const previousPool = previous ? new Set(previous.pool) : undefined;
+    this.evictWorkersFromPools(pool, { png: true, video: true });
     this.activeJobId = jobId;
 
     const results: ExportEncodedVideoBatchSegment[] = [];
@@ -517,12 +543,12 @@ export class DirectBatchCoordinator {
 
           // A serial continuation from the same frozen Main invocation may
           // skip loading media again. Warm workers from a prior job retain
-          // byte-identical assets via retainIds; new workers load full media.
-          if (canReusePrevious && previous.encoderConfig === config && previous.pool.has(worker)) {
+          // digest-identical assets via retainIds; new workers load full media.
+          if (canReusePrevious && previous.encoderConfig === config && previousPool?.has(worker)) {
             dispatchNext(worker);
             continue;
           }
-          const canDeltaRetain = Boolean(previous && previous.pool.has(worker) && reusableAssetIds.length > 0);
+          const canDeltaRetain = Boolean(previous && previousPool?.has(worker) && reusableAssetIds.length > 0);
           worker.postMessage({
             type: 'init',
             jobId,
@@ -631,7 +657,7 @@ export class DirectBatchCoordinator {
     const runs: Array<{ bytes: Uint8Array; repeatCount: number }> = [];
     for (const frameBytes of frames) {
       const prev = runs[runs.length - 1];
-      if (prev && prev.bytes.byteLength === frameBytes.byteLength && equalMediaBytes(prev.bytes, frameBytes)) {
+      if (prev && prev.bytes.byteLength === frameBytes.byteLength && equalFrameBytes(prev.bytes, frameBytes)) {
         prev.repeatCount++;
       } else {
         runs.push({ bytes: frameBytes, repeatCount: 1 });
@@ -830,7 +856,6 @@ export class DirectBatchCoordinator {
 
   async encodePngBatch(message: PngBatchMessage): Promise<ExportEncodePngBatchResult> {
     return this.runSerialized(async () => {
-      this.videoPool = undefined;
       const isContinuation = 'previousRequestId' in message;
       const request = isContinuation ? applyPngOffsets(this.pngMedia?.request, message) : message;
       if (!request) return { ok: false, requestId: message.requestId, jobId: message.jobId,
@@ -896,14 +921,15 @@ export class DirectBatchCoordinator {
     const workerCount = Math.max(1, Math.min(maxWorkers, chunks.length));
     const pool = this.ensureWorkers(workerCount);
     const previous = this.pngMedia;
-    this.pngMedia = undefined;
+    const previousPool = previous ? new Set(previous.pool) : undefined;
+    this.evictWorkersFromPools(pool, { video: true, png: true });
     const singleWarmContinuation =
       continuation &&
       chunks.length === 1 &&
       pool.length === 1 &&
-      previous?.projectId === request.project.id && previous.pool.has(pool[0]!);
+      previous?.projectId === request.project.id && previousPool?.has(pool[0]!);
     const retainIds: string[] = [];
-    const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer> }>();
+    const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer>; sha256: string }>();
     let changed: typeof workerMedia = workerMedia;
     let reusable = false;
     if (singleWarmContinuation && previous) {
@@ -916,14 +942,15 @@ export class DirectBatchCoordinator {
     } else {
       const bounded = workerMedia.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024;
       changed = bounded ? workerMedia.filter(entry => {
+        const digest = mediaSha256(entry.bytes);
         const old = previous?.projectId === request.project.id ? previous.entries.get(entry.assetId) : undefined;
         if (old && old.mimeType === entry.mimeType && old.bytes.length === entry.bytes.length &&
-            equalMediaBytes(old.bytes, entry.bytes)) {
+            old.sha256 === digest) {
           retainIds.push(entry.assetId);
           entries.set(entry.assetId, old);
           return false;
         }
-        entries.set(entry.assetId, { ...entry, bytes: entry.bytes.slice() });
+        entries.set(entry.assetId, { ...entry, bytes: entry.bytes.slice(), sha256: digest });
         return true;
       }) : workerMedia;
       reusable = entries.size === workerMedia.length && retainIds.length > 0;
@@ -1048,7 +1075,7 @@ export class DirectBatchCoordinator {
               renderSettings: request.renderSettings,
               dialogueSilence: request.dialogueSilence,
               solidClear: request.solidClear,
-              ...(reusable && previous?.pool.has(worker)
+              ...(reusable && previousPool?.has(worker)
                 ? { media: changed, retainIds } : { media: workerMedia }),
               encoderConfig: null,
             } satisfies DirectBatchWorkerInMessage);

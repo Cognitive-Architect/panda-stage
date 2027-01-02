@@ -504,3 +504,263 @@ it('prepares only the stable native shot on the original clock while another sho
     await rm(dir, { recursive: true, force: true });
   }
 }, 15_000);
+
+it.each(['cancel-formal-during-observation', 'cancel-observation-during-formal'] as const)(
+  'isolates concurrent formal export and observation cancellation without deadlock or version mix-up (%s)',
+  async scenario => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-concurrent-cancel-'));
+    const root = path.join(dir, 'story.pandastage');
+    const width = 16, height = 16;
+    const png = encodeRgbaPng({ width, height, data: new Uint8Array(width * height * 4).fill(255) });
+    const base = buildProject();
+    const original = base.shots[0]!;
+    const layer = {
+      ...original.layers[1]!,
+      x: 40,
+      source: { kind: 'asset' as const, assetId: IDS.assetBg },
+      shotMotion: {
+        tracks: [{
+          target: { kind: 'layer' as const, layerId: original.layers[1]!.id },
+          property: 'transform.offsetX' as const,
+          keys: [0, 1458].map(timeMs => ({ timeMs, value: timeMs / 42, interpolationToNext: 'linear' as const })),
+        }],
+      },
+    };
+    const project = ProjectSchema.parse({
+      ...base,
+      characters: [],
+      voiceProfiles: [],
+      assets: [{
+        ...base.assets[0]!,
+        relativePath: 'assets/prop.png',
+        width,
+        height,
+        sha256: createHash('sha256').update(png).digest('hex'),
+      }],
+      shots: [{
+        ...original,
+        durationMs: 1500,
+        backgroundLayerId: null,
+        dialogues: [],
+        timelineEvents: [],
+        audioClips: [],
+        layers: [layer],
+      }],
+    });
+    await mkdir(path.join(root, 'assets'), { recursive: true });
+    await writeFile(path.join(root, 'assets', 'prop.png'), png);
+    editorProjectStore.open(root, project);
+    const getSnapshot = (candidateRoot: string) => {
+      const snapshot = editorProjectStore.getSnapshot();
+      return candidateRoot === root && snapshot
+        ? { ...snapshot, openInstanceId: editorProjectStore.getProjectInstanceId() }
+        : null;
+    };
+    const preparation = new ExportPreparationService({ getCurrentProjectSnapshot: getSnapshot });
+    const ffmpegPath = process.env.PANDA_STAGE_FFMPEG_PATH ?? (process.platform === 'win32'
+      ? path.resolve('node_modules/@ffmpeg-installer/win32-x64/ffmpeg.exe') : 'ffmpeg');
+    const ffmpeg = new FFmpegAdapter({
+      ffmpegPath,
+      ffprobePath: process.env.PANDA_STAGE_FFPROBE_PATH ?? (process.platform === 'win32'
+        ? path.resolve('node_modules/@ffprobe-installer/win32-x64/ffprobe.exe') : 'ffprobe'),
+    });
+
+    let loaded: ExportLoadFormalRequest | undefined;
+    let inFlight = false;
+    let formalJobId = '';
+    const cancelledRendererIds: string[] = [];
+    const formalCapturedFrames: number[] = [];
+    let formalFrame1Entered!: () => void;
+    let openFormalGate!: () => void;
+    const formalFrame1 = new Promise<void>(resolve => { formalFrame1Entered = resolve; });
+    const formalGate = new Promise<void>(resolve => { openFormalGate = resolve; });
+    let obsFrameEntered!: () => void;
+    let openObsGate!: () => void;
+    const obsFrameInFlight = new Promise<void>(resolve => { obsFrameEntered = resolve; });
+    const obsGate = new Promise<void>(resolve => { openObsGate = resolve; });
+
+    const renderer: FrameRenderer = {
+      loadProbe: async () => { throw Error('expected formal renderer'); },
+      loadFormal: async request => {
+        expect(inFlight).toBe(false);
+        loaded = request;
+        return { jobId: request.jobId, acknowledged: true };
+      },
+      releaseJob: id => {
+        expect(inFlight).toBe(false);
+        if (loaded?.jobId === id) loaded = undefined;
+      },
+      renderFrame: async request => {
+        expect(inFlight).toBe(false);
+        inFlight = true;
+        try {
+          expect(loaded?.jobId).toBe(request.jobId);
+          if (request.jobId === formalJobId) {
+            formalCapturedFrames.push(request.frameIndex);
+            if (formalCapturedFrames.length === 1) {
+              formalFrame1Entered();
+              await formalGate;
+            }
+            const x = loaded!.project.shots[0]!.layers[0]!.x;
+            const rgba = Uint8Array.from({ length: width * height * 4 }, (_, i) => [x, request.frameIndex % 255, 0, 255][i % 4]!);
+            return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data: rgba })) };
+          }
+          obsFrameEntered();
+          await obsGate;
+          if (cancelledRendererIds.includes(request.jobId)) {
+            throw new Error(`Export Job ${request.jobId}: hidden rendering cancelled.`);
+          }
+          const x = loaded!.project.shots[0]!.layers[0]!.x;
+          const rgba = Uint8Array.from({ length: width * height * 4 }, (_, i) => [x, 99, 0, 255][i % 4]!);
+          return { ...request, width, height, pngBytes: Uint8Array.from(encodeRgbaPng({ width, height, data: rgba })) };
+        } finally {
+          inFlight = false;
+        }
+      },
+      cancelJob: id => {
+        cancelledRendererIds.push(id);
+        return true;
+      },
+    };
+
+    const fs = new FileSystemService(dir, { inspectWindowsVolume: async () => ({ driveType: 'Fixed', fileSystem: 'NTFS' }) });
+    const formalService = new ExportService(renderer, fs, ffmpeg);
+    const observerService = new ExportService(renderer, fs);
+    const observation = createDesktopFrameObservationJobs(
+      observerService,
+      getSnapshot,
+      dir,
+      () => !formalService.reservesFrameRenderer(),
+      (signal, priority) => formalService.acquireForegroundRenderer(signal, priority),
+    );
+    const ipc = Object.assign(new EventEmitter(), { handle: vi.fn(), removeHandler: vi.fn() });
+    const senderFrame = { routingId: 4 };
+    const sender = {
+      id: 11,
+      mainFrame: senderFrame,
+      isLoadingMainFrame: () => false,
+      send: (_channel: string, raw: unknown) => {
+        const request = DesktopAutomationRendererRequestSchema.parse(raw);
+        const result = executeDesktopAutomation(request, () => false);
+        if (result.ok && request.command.name === 'query') {
+          result.data.desktopAvailability = {
+            hasProject: true,
+            dirty: false,
+            paused: false,
+            busy: false,
+            navigationBlocked: false,
+            lifecycleAvailable: true,
+            visualAvailable: true,
+          };
+        }
+        ipc.emit(IPC_CHANNELS.DESKTOP_AUTOMATION_RESPONSE, { sender, senderFrame }, { requestId: request.requestId, result });
+      },
+    };
+    const close = await startDesktopAutomation({
+      ipcMain: ipc as unknown as IpcMain,
+      cliFile: 'panda-live.cjs',
+      userData: dir,
+      appVersion: 'test',
+      frameObservation: observation,
+      getWindow: () => ({ isDestroyed: () => false, webContents: sender }) as unknown as BrowserWindow,
+    });
+
+    const obsJobId = randomUUID();
+    let handle: ReturnType<ExportService['startFormalExport']> | undefined;
+    try {
+      const snap = getSnapshot(root)!;
+      const context = { projectRoot: root, projectId: project.id, openInstanceId: snap.openInstanceId! };
+      const chosen = await preparation.selectOutput({ ...context, projectName: project.name }, path.join(dir, 'formal.mp4'));
+      if (chosen.status !== 'selected') throw Error(JSON.stringify(chosen));
+      const prepared = await preparation.prepare({
+        ...context,
+        selectionId: chosen.selectionId,
+        attemptId: randomUUID(),
+        project,
+        revision: snap.revision,
+        dirty: snap.dirty,
+        cameraMode: 'static',
+        output: { ...DEFAULT_EXPORT_OUTPUT_CONFIGURATION, width, height, audio: false },
+      });
+      if (prepared.status !== 'PREPARATION_READY') throw Error(JSON.stringify(prepared));
+      const snapshotId = prepared.candidate.snapshotId;
+      handle = formalService.startFormalExport(
+        await preparation.acquireCandidateForExport(snapshotId),
+        () => preparation.assertOutputTargetUnchanged(snapshotId),
+      );
+      formalJobId = handle.jobId;
+      await formalFrame1;
+
+      // Edit the live project AFTER formal export froze x=40 -> live revision now has x=188!
+      editorProjectStore.updateProject({
+        ...project,
+        shots: [{
+          ...project.shots[0]!,
+          layers: [{ ...project.shots[0]!.layers[0]!, x: 188 }],
+        }],
+      });
+      const edited = editorProjectStore.getSnapshot()!;
+
+      const descriptor = (await readdir(dir)).find(name => name.startsWith('desktop-automation-'))!;
+      const run = await desktopAutomationSocket(path.join(dir, descriptor));
+      const { session } = (await run('query', { target: { kind: 'project' } })).data;
+      const admitted = await run('observe.frames', {
+        session,
+        expectedRevision: edited.revision,
+        jobId: obsJobId,
+        shotId: project.shots[0]!.id,
+        samples: { kind: 'times', timesMs: [0] },
+        output: { width, height },
+      });
+      expect(admitted.data).toMatchObject({ status: 'running' });
+
+      // Release formal export frame 1 so it hands off the renderer to observation.
+      openFormalGate();
+      await obsFrameInFlight;
+
+      if (scenario === 'cancel-formal-during-observation') {
+        // Cancel formal export while observation owns the renderer!
+        expect(formalService.cancelJob(formalJobId)).toBe(true);
+        // Must NOT cancel observation's renderer job!
+        expect(cancelledRendererIds).toEqual([]);
+        await expect(handle.completion).rejects.toThrow();
+        expect(formalService.getJob(formalJobId)?.status).toBe('cancelled');
+
+        // Observation must complete cleanly with the edited revision (x=188)!
+        openObsGate();
+        await observation.whenSettled(obsJobId);
+        const obsStatus = (await run('job.status', { jobId: obsJobId })).data;
+        expect(obsStatus).toMatchObject({ status: 'completed', revision: edited.revision, completedFrames: 1 });
+        expect(decodeRgbaPng(await readFile(obsStatus.frames[0].path)).data[0]).toBe(188);
+      } else {
+        // Cancel observation while it owns the yielded foreground turn!
+        const cancelResp = await run('job.cancel', { jobId: obsJobId });
+        expect(cancelResp.data).toMatchObject({ accepted: true });
+        openObsGate();
+        await observation.whenSettled(obsJobId);
+        expect((await run('job.status', { jobId: obsJobId })).data).toMatchObject({ status: 'cancelled' });
+
+        // Formal export must resume and complete all 36 frozen frames (x=40) without version mix-up!
+        const result = await handle.completion;
+        expect(result.probe).toMatchObject({ frameCount: 36, width, height, hasAudio: false });
+        expect(formalCapturedFrames).toEqual(Array.from({ length: 36 }, (_, i) => i));
+        expect(cancelledRendererIds).not.toContain(formalJobId);
+      }
+      await preparation.finalizeCandidateExport(snapshotId);
+    } finally {
+      openFormalGate();
+      openObsGate();
+      observation.cancelActiveCapture();
+      if (handle) {
+        formalService.cancelJob(handle.jobId);
+        await handle.completion.catch(() => undefined);
+      }
+      await observation.whenSettled(obsJobId);
+      close();
+      editorProjectStore.clear();
+      await preparation.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
