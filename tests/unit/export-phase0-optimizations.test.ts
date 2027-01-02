@@ -129,6 +129,35 @@ describe('Phase 0 export optimizations', () => {
   });
 
   describe('0D: Multi-threaded WebM VP9 alpha encoding arguments', () => {
+    it('chooses only a proven alpha speed and refuses two inexact round trips', async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), 'panda-vp9-proof-'));
+      try {
+        const speeds: string[] = [];
+        const expected = createHash('md5').update(Uint8Array.from({ length: 256 }, (_, n) => n % 16 < 8 ? 0 : 255)).digest('hex');
+        let accept = false;
+        const runner: ProcessRunner = { run: async (_, args) => {
+          const ok = (stdout: string) => ({ code: 0, signal: null, stdout, stderr: '' });
+          if (args.includes('-version')) return ok('ffmpeg version 7.1');
+          if (args.includes('-encoders')) return ok(' V..... libvpx-vp9 VP9 encoder');
+          if (args.includes('-muxers')) return ok(' E webm WebM');
+          if (args.includes('alphaextract')) return ok('0, ' + (accept && speeds.at(-1) === '6' ? expected : '0'.repeat(32)));
+          speeds.push(args[args.indexOf('-cpu-used') + 1]!);
+          await writeFile(args.at(-1)!, new Uint8Array([1]), { flag: 'wx' });
+          return ok('');
+        } };
+        const adapter = new FFmpegAdapter({ runner });
+        await expect(adapter.ensureWebmAlpha(dir)).rejects.toThrow('透明通道');
+        expect(await readdir(dir)).toEqual([]);
+        accept = true;
+        await adapter.ensureWebmAlpha(dir);
+        await adapter.ensureWebmAlpha(dir);
+        await writeFile(path.join(dir, 'frame_000000.png'), new Uint8Array([1]));
+        await adapter.encodePngSequence({ framesDirectory: dir, outputPath: path.join(dir, 'final.webm'), fps: 24,
+          webmAlpha: true, quality: 'standard', overwrite: false });
+        expect(speeds).toEqual(['8', '6', '8', '6', '6']);
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    });
+
     it('passes row-mt, tile-columns, threads, deadline, and cpu-used while preserving yuva420p alpha flags', async () => {
       const tempRoot = await mkdtemp(path.join(tmpdir(), 'panda-vp9-args-'));
       try {

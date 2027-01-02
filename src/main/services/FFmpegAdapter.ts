@@ -3175,11 +3175,11 @@ export class FFmpegAdapter {
     await validation;
   }
 
-  private webmAlphaVerified = false;
+  private webmAlphaSpeed?: '8' | '6';
 
   /** Verify a real mixed-alpha encode/decode with this FFmpeg executable, not just a container tag. */
   async ensureWebmAlpha(workDirectory: string, signal?: AbortSignal): Promise<void> {
-    if (this.webmAlphaVerified) return;
+    if (this.webmAlphaSpeed) return;
     const outputPath = path.join(workDirectory, `alpha-check-${randomUUID()}.webm`);
     try {
       const size = 16;
@@ -3190,11 +3190,22 @@ export class FFmpegAdapter {
         data[pixel * 4] = 220;
         data[pixel * 4 + 3] = alpha[pixel]!;
       }
-      await this.encodePngStream({ outputPath, fps: 24, frameCount: 1, webmAlpha: true },
-        Readable.from([encodeRgbaPng({ width: size, height: size, data })]), signal);
-      const decoded = await this.verifyWebmAlphaDecode(outputPath, signal);
-      if (decoded !== createHash('md5').update(alpha).digest('hex')) throw new Error('alpha round trip changed pixel values');
-      this.webmAlphaVerified = true;
+      const expected = createHash('md5').update(alpha).digest('hex');
+      const png = encodeRgbaPng({ width: size, height: size, data });
+      // Some newer libvpx realtime speed-8 builds smear a hard alpha edge
+      // by 1–2 levels. Never accept a tolerance: recheck the exact same
+      // pixels at speed 6 and use that setting on subsequent alpha exports.
+      for (const alphaSpeed of ['8', '6'] as const) {
+        await this.encodeVideoStream({ outputPath, fps: 24, frameCount: 1, webmAlpha: true, alphaSpeed },
+          Readable.from([png]), signal);
+        const decoded = await this.verifyWebmAlphaDecode(outputPath, signal);
+        if (decoded === expected) {
+          this.webmAlphaSpeed = alphaSpeed;
+          return;
+        }
+        if (alphaSpeed === '8') await rm(outputPath);
+      }
+      throw new Error('alpha round trip changed pixel values');
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new Error('当前媒体工具无法保留 WebM 的透明通道；可关闭透明输出或改用 PNG 序列。', { cause: error });
@@ -3614,6 +3625,7 @@ export class FFmpegAdapter {
   }
 
   private async encodeVideoStream(request: {
+    alphaSpeed?: '8' | '6';
     outputPath: string; fps: number; frameCount: number; quality?: 'standard' | 'high' | 'compact'; webmAlpha?: true; h264Encoder?: HardwareH264Encoder; videoBitrateKbps?: number; independent?: true; preset?: 'faster' | 'superfast'; cavlc?: boolean; threads?: number;
   }, input: Readable, signal?: AbortSignal, rawVideo?: { width: number; height: number; rgb24?: boolean; pixelFormat?: 'rgba' | 'rgb24' | 'yuv420p' }): Promise<void> {
     const outputPath = path.resolve(request.outputPath);
@@ -3639,6 +3651,7 @@ export class FFmpegAdapter {
   }
 
   private buildEncodeArguments(request: {
+    alphaSpeed?: '8' | '6';
     framesDirectory: string;
     outputPath: string;
     fps: number;
@@ -3706,7 +3719,7 @@ export class FFmpegAdapter {
       webm ? 'libvpx-vp9' : request.h264Encoder ?? 'libx264',
       ...(webm ? [
         '-deadline', request.quality === 'high' ? 'good' : 'realtime',
-        '-cpu-used', request.quality === 'high' ? '3' : '8',
+        '-cpu-used', request.quality === 'high' ? '3' : request.webmAlpha ? request.alphaSpeed ?? this.webmAlphaSpeed ?? '8' : '8',
         '-row-mt', '1',
         '-tile-columns', '2',
         '-threads', String(request.threads ?? Math.min(8, Math.max(2, availableParallelism()))),
