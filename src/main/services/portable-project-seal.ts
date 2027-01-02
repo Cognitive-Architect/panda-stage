@@ -48,6 +48,7 @@ export async function canonicalPortableProjectRoot(root: string) { return canoni
 
 function assertPortable(value: unknown): void {
   if (typeof value === 'string' && /^(?:[A-Za-z]:[\\/]|[\\/]|file:)/iu.test(value)) throw denied();
+  if (value && typeof value === 'object' && 'missingOverrideFiles' in value && Array.isArray(value.missingOverrideFiles)) throw denied();
   if (Array.isArray(value)) value.forEach(assertPortable);
   else if (value && typeof value === 'object') Object.values(value).forEach(assertPortable);
 }

@@ -691,7 +691,7 @@ interface GraphicSelection {
 
 // Ownership references include parked takes, unused character actions and
 // retained events. Only the evaluator knows which visual a selected Shot uses.
-export function missingGraphicUses(project: Project, animationId: string, selection?: GraphicSelection): string[] {
+export function missingGraphicUses(project: Project, animationId: string, selection?: GraphicSelection, instanceId?: string): string[] {
   const uses = new Set<string>();
   const scope = selection?.scope;
   const nested = reachableCompositionShots(project, project.shots, selection?.outputLayerId, true);
@@ -715,7 +715,7 @@ export function missingGraphicUses(project: Project, animationId: string, select
         if (!layer.visible || layer.control ||
             (index < project.shots.length && selection?.outputLayerId && layer.id !== selection.outputLayerId)) continue;
         const owner = shot.layers.find(row => row.id === layer.id);
-        if (!owner) continue;
+        if (!owner || (instanceId && owner.id !== instanceId)) continue;
         const direct = owner.source.kind === 'animation' && owner.source.animationId === animationId;
         if (direct || layer.characterAction?.animationId === animationId ||
             owner.particleEmitter?.appearance?.kind === 'graphic' && owner.particleEmitter.appearance.animationId === animationId ||
@@ -727,6 +727,25 @@ export function missingGraphicUses(project: Project, animationId: string, select
     }
   }
   return [...uses];
+}
+
+export function missingGraphicOverrides(project: Project, selection?: GraphicSelection): { location: string; sha256: string }[] {
+  const issues: { location: string; sha256: string }[] = [];
+  const check = (files: { sha256: string }[] | undefined, animationId: string, layerId?: string) => {
+    if (!files) return;
+    const impacts = missingGraphicUses(project, animationId, selection, layerId);
+    if (impacts.length) for (const file of files) issues.push({ location: impacts.join('、'), sha256: file.sha256 });
+  };
+  for (const animation of project.animations) {
+    if ('missingOverrideFiles' in animation) check(animation.missingOverrideFiles, animation.id);
+  }
+  for (const shot of [...project.shots, ...reachableCompositionShots(project, project.shots, selection?.outputLayerId, true)]) {
+    for (const layer of shot.layers) {
+      const source = layer.source;
+      if (source.kind === 'animation') check(layer.missingOverrideFiles, source.animationId, layer.id);
+    }
+  }
+  return issues;
 }
 
 /**
@@ -772,6 +791,8 @@ export function evaluateExportPreparationSupport(
   }
 
   if (!options?.audioOnly) {
+    for (const missing of missingGraphicOverrides(project, options))
+      issues.push(issue(missing.location, '缺少元件覆写。', '从有效副本补回 structures/' + missing.sha256 + '.json 后重开工程。'));
     for (const animation of project.animations) {
       if (!('missingStructureFile' in animation) || !animation.missingStructureFile) continue;
       const impacts = missingGraphicUses(project, animation.id, options);

@@ -807,6 +807,9 @@ export function validateProjectReferences(
     };
 
     shot.layers.forEach((layer, layerIndex) => {
+      if (layer.missingOverrideFiles && (layer.source.kind !== 'animation' ||
+          layer.missingOverrideFiles.some(dep => layer[dep.type] !== undefined)))
+        addIssue(context, [...pathPrefix, 'layers', layerIndex, 'missingOverrideFiles'], '请先补回缺失的元件覆写。');
       if (layer.source.kind !== 'character') return;
       if (layer.characterBoneBasePose) {
         const character = characters.get(layer.source.characterId);

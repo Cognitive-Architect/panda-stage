@@ -30,7 +30,7 @@ import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './
 import { GraphicPaletteRecipeSchema } from '../graphic-palette';
 import { FlaGraphicInstanceShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
-import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
+import { FlaGraphicInstanceTransformOverridesSchema, missingOverrides } from './flaGraphicInstanceOverrides';
 import { CharacterPartInstanceVisualSchema, CharacterPartImageMappingSchema, SingleImageFramingSchema, RiglessCharacterAppearanceSchema, BorrowedRigSchema } from './character';
 import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
 import { CharacterActionEventSchema, CharacterPartAttachmentEventSchema } from './character-performance-event';
@@ -487,6 +487,7 @@ export const LayerSchema = z
     animationFirstFrame: FiniteNumberSchema.int().nonnegative().optional(),
     animationPlayback: AnimationPlaybackSchema.optional(),
     /** Sparse transforms authored on this Layer instance, never on its Definition. */
+    missingOverrideFiles: missingOverrides('flaGraphicInstanceTransformOverrides', 'flaGraphicInstanceShapeOverrides', 'flaGraphicInstanceTextOverrides'),
     flaGraphicInstanceTransformOverrides:
       FlaGraphicInstanceTransformOverridesSchema.optional(),
     flaGraphicInstanceShapeOverrides: FlaGraphicInstanceShapeOverridesSchema.optional(),

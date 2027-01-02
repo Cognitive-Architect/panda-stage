@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { characterActionGraphicFixture } from '../helpers/characterActionGraphicFixture';
 import { resolveExportScope } from '../../src/shared/export-types';
+import { separateProject } from '../../src/main/services/project-structure-files';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { sealPortableProject, publishPortableProjectSeal } from '../../src/main/services/portable-project-seal';
 import { evaluateExportPreparationSupport } from '../../src/domain/export-preparation';
@@ -106,7 +107,7 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     await writeFile(transferred, Buffer.concat(chunks));
     expect(await readdir(remote)).toEqual(['seal.json']);
     const requestCopy = { packagePath: transferred, sha256: seal.sha256,
-      parentDirectory: parent, projectName: 'Arrived', allowMissing: true };
+      parentDirectory: parent, projectName: 'Arrived', allowMissing: true as const };
     await expect(projects.receivePortableCopy(requestCopy)).rejects.toThrow();
     const page = (await projects.inspectPortableCopy(packagePath, seal.sha256)).managedManifest!;
     expect(page.assets).toHaveLength(0);
@@ -162,8 +163,34 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     await rename(overrideFile, overrideFile + '.bak');
     // Unrecoverable per-instance overrides must not become silent default geometry.
     // Recovery from an exact retained snapshot preserves the original edit.
-    await expect(projects.open(target)).rejects.toThrow();
+    const partial = (await projects.open(target)).project;
+    const affected = partial.shots[0]!.layers.find(layer => layer.id === placed.layerId)!;
+    expect(affected.missingOverrideFiles).toEqual([override]);
+    expect(() => new LayerService().updateFlaGraphicInstanceTransform(partial, first.shots[0]!.id, placed.layerId, 0,
+      [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 17, ty: -3 })).toThrow(override.sha256);
+    expect(evaluateExportPreparationSupport(partial, 'static', { imagesOnly: true })
+      .some(row => row.location.includes('First') && row.nextStep.includes(override.sha256))).toBe(true);
+    expect(evaluateExportPreparationSupport({ ...partial, shots: partial.shots.slice(1) }, 'static', { imagesOnly: true })
+      .some(row => row.problem.includes('缺少元件覆写'))).toBe(false);
+    const other = placeGraphicLayer(partial, partial.shots[1]!.id, graphic.id);
+    const changed = new LayerService().updateFlaGraphicInstanceTransform(other.project, partial.shots[1]!.id, other.layerId, 0,
+      [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 19, ty: -3 });
+    // An independently authored identical adjustment can supply the exact
+    // missing bytes in either traversal order, without two manifest entries.
+    const identical = new LayerService().updateFlaGraphicInstanceTransform(other.project, partial.shots[1]!.id, other.layerId, 0,
+      [...SOURCE_CIRCLE_PATH], { a: 1, b: 0, c: 0, d: 1, tx: 24, ty: -3 });
+    for (const order of [identical.shots, [...identical.shots].reverse()]) {
+      const packed = separateProject({ ...identical, shots: order });
+      expect(packed.manifest.structureFiles.dependencies.filter(dep => dep.sha256 === override.sha256)).toHaveLength(1);
+      expect(packed.files.get(override.sha256)?.materialize()).toEqual(await readFile(overrideFile + '.bak'));
+    }
+    await projects.save(target, changed, 2);
+    expect((await projects.open(target)).project.shots).toEqual(changed.shots);
     await rename(overrideFile + '.bak', overrideFile);
+    const restored = (await projects.open(target)).project;
+    expect(restored.shots[0]).toEqual(arrived.shots[0]);
+    expect(restored.shots[1]).toEqual(changed.shots[1]);
+    await projects.save(target, arrived, 3);
     await new RecoveryService().writeRecovery(target, arrived);
     await rename(overrideFile, overrideFile + '.bak');
     expect((await projects.open(target)).project).toEqual(arrived);

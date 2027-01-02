@@ -2264,6 +2264,8 @@ function resolveLayerVisualPartsBase(
       (candidate) => candidate.id === source.animationId,
     );
     if (animation && 'kind' in animation && animation.kind === 'fla-graphic') {
+      if (layer.missingOverrideFiles || animation.missingOverrideFiles)
+        return baseResult(evaluated, 'fla-graphic', null, [], null, { required: [], candidates: [], fallback: [] });
       const frameOrdinal =
         evaluated.animationFrame?.animationId === animation.id
           ? evaluated.animationFrame.frameOrdinal

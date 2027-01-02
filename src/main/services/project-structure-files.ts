@@ -29,18 +29,37 @@ export function hasStructureFiles(value: unknown): value is Record<string, unkno
 // Replace only known fields, never interpret user-provided object paths. Include
 // nested shots, templates, archived takes and workshop copies. Copy on change so
 // the tracked writer still reuses unrelated immutable fragments.
-function mapFields(input: unknown, map: (type: Dependency['type'], data: unknown) => unknown): unknown {
+function mapFields(input: unknown, map: (type: Dependency['type'], data: unknown) => unknown, encode = false): unknown {
   if (!input || typeof input !== 'object') return input;
   const row = input as Record<string, unknown>;
   let result = row;
+  if (encode && Array.isArray(row.missingOverrideFiles) && row.missingOverrideFiles.length && typeof row.missingOverrideFiles[0]?.sha256 === 'string') {
+    result = { ...row };
+    delete result.missingOverrideFiles;
+    for (const raw of row.missingOverrideFiles) {
+      const dep = Dependency.parse(raw);
+      if (dep.type === 'structure' || result[dep.type] !== undefined) throw fail();
+      result[dep.type] = map(dep.type, new MissingFile(dep));
+    }
+  }
   for (const key of Object.keys(row)) {
+    if (encode && key === 'missingOverrideFiles') continue;
     const value = row[key];
     if (!value || typeof value !== 'object') continue;
     const type = types.find(name => name === key);
     const next = type && (type !== 'structure' || row.kind === 'fla-graphic')
-      ? map(type, value) : mapFields(value, map);
+      ? map(type, value) : mapFields(value, map, encode);
     if (next === value) continue;
     if (result === row) result = Array.isArray(input) ? input.slice() as unknown as typeof row : { ...row };
+    if (next instanceof MissingFile && type !== 'structure') {
+      // Character rig subtrees can bind through several skin/pose owners.
+      // Do not silently drop an unresolved binding outside the Layer contract.
+      if (type === 'instanceTransformOverrides') throw Error('元件覆写缺失，请补回 structures/' + leaf(next.dep));
+      if (row.missingOverrideFiles !== undefined) throw fail();
+      delete result[key];
+      result.missingOverrideFiles = [...(result.missingOverrideFiles as Dependency[] ?? []), next.dep];
+      continue;
+    }
     Object.defineProperty(result, key, { value: next, writable: true, configurable: true, enumerable: true });
   }
   if (row.kind === 'fla-graphic' && result.structure instanceof MissingFile) {
@@ -122,8 +141,6 @@ export async function hydrateProjectFile(root: string, input: unknown, strict = 
   }
   if (absent.size) {
     for (const [sha, value] of await recoveredStructures(physical, project.id, absent)) values.set(sha, value);
-    for (const dep of dependencies) if (dep.type !== 'structure' && values.get(dep.sha256) instanceof MissingFile)
-      throw Error('元件覆写缺失，请补回 structures/' + leaf(dep));
   }
   checks.forEach(check => check());
   const used = new Set<number>();
@@ -149,20 +166,27 @@ export function separateProject(project: Project, owner?: ProjectSnapshotEncoder
   const dependencies: Dependency[] = [];
   const files = new Map<string, { index: number; materialize: () => Buffer }>();
   let total = 0;
-  const missing = new Map<string, number>();
+  const indexes = new Map<string, number>();
+  const indexOf = (dep: Dependency) => {
+    const existing = indexes.get(dep.sha256);
+    if (existing !== undefined) {
+      const prior = dependencies[existing]!;
+      if (prior.type !== dep.type || prior.length !== dep.length) throw fail();
+      return existing;
+    }
+    total += dep.length;
+    if (total > 512 * 1024 * 1024) throw fail();
+    indexes.set(dep.sha256, dependencies.length);
+    return dependencies.push(dep) - 1;
+  };
   const animations = project.animations.map(definition => {
     if (!('missingStructureFile' in definition) || !definition.missingStructureFile) return definition;
     const { missingStructureFile: dep, ...rest } = definition;
-    if (!missing.has(dep.sha256)) {
-      total += dep.length;
-      if (total > 512 * 1024 * 1024) throw fail();
-      missing.set(dep.sha256, dependencies.length);
-      dependencies.push(dep);
-    }
+    indexOf(dep);
     return { ...rest, structure: new MissingFile(dep) };
   });
-  const body = mapFields(missing.size ? { ...project, animations } : project, (type, value) => {
-    if (value instanceof MissingFile) return { structureFile: missing.get(value.dep.sha256) };
+  const body = mapFields(indexes.size ? { ...project, animations } : project, (type, value) => {
+    if (value instanceof MissingFile) return { structureFile: indexOf(value.dep) };
 
     if (!value || typeof value !== 'object') throw fail();
     const prior = current.get(value) ?? known?.get(value);
@@ -171,11 +195,9 @@ export function separateProject(project: Project, owner?: ProjectSnapshotEncoder
     const dep = encoded ? Dependency.parse({ type, version: 1, length: encoded.length, sha256: hash(encoded) }) : prior!;
     current.set(value, dep);
     const { sha256 } = dep;
-    if (missing.has(sha256)) throw fail();
+    const index = indexOf(dep);
     if (!files.has(sha256)) {
-      total += dep.length;
-      if (total > 512 * 1024 * 1024) throw fail();
-      files.set(sha256, { index: dependencies.length, materialize: () => {
+      files.set(sha256, { index, materialize: () => {
         if (encoded) return encoded;
         // A missing sidecar must be recreated from the verified value, not
         // silently accepted on the strength of a previous disk check.
@@ -183,10 +205,9 @@ export function separateProject(project: Project, owner?: ProjectSnapshotEncoder
         if (bytes.length !== dep.length || hash(bytes) !== sha256) throw fail();
         return bytes;
       } });
-      dependencies.push(dep);
     }
-    return { structureFile: files.get(sha256)!.index };
-  }) as Project;
+    return { structureFile: index };
+  }, true) as Project;
   const manifest = { ...body, structureFiles: Index.parse({ version: 1, dependencies }) };
   if (owner) drawingIdentities.set(owner, current);
   return { manifest, files };

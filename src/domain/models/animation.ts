@@ -1,3 +1,4 @@
+import { missingOverrides } from './flaGraphicInstanceOverrides';
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
 import { AssetKeywordsSchema, ImageAssetUsageSchema } from './asset';
@@ -399,6 +400,7 @@ export const AnimationDefinitionSchema = z
 /** Latest readable FLA Graphic Definition: native provenance plus optional persistent author usage & keywords. */
 export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .extend({
+    missingOverrideFiles: missingOverrides('flaGraphicSharedShapeOverrides'),
     flaGraphicSharedShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
     importProvenance: ResourceImportProvenanceSchema.optional(),
     sourceLayerEvidence: FlaGraphicSourceLayerEvidenceSchema.optional(),
@@ -412,6 +414,8 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .strict()
   .superRefine((definition, context) => {
     validateLatestFlaGraphicDefinition(definition, context);
+    if (definition.missingOverrideFiles && definition.flaGraphicSharedShapeOverrides)
+      context.addIssue({ code: 'custom', path: ['missingOverrideFiles'], message: '请先补回缺失的元件覆写。' });
     if (definition.sourceLayerEvidence && (definition.source.origin === 'native' ||
         definition.sourceLayerEvidence.rows.some(row => row.startFrame < definition.source.startFrameIndex ||
           row.endFrameExclusive > definition.source.endFrameIndex + 1))) {
