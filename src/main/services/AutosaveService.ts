@@ -473,9 +473,9 @@ export class AutosaveService {
   }
 
   async tick(rawProjectRoot: string): Promise<void> {
-    const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessionAt(projectRoot);
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session || session.discarding) return;
+    const projectRoot = session.projectRoot;
     if (!session.releaseLease || (session.dirty && !session.releaseDirtyLease)) syncEditorLeases(session, session.dirty);
     if (!session.importantCheckpoints.size && (!session.dirty || session.revision <= session.lastSavedRevision)) return;
     if (session.inFlight) return session.inFlight;
@@ -619,9 +619,9 @@ export class AutosaveService {
     expectedProjectId: string,
     options: { retainTracking?: boolean } = {},
   ): Promise<void | (() => void)> {
-    const projectRoot = path.resolve(rawProjectRoot);
-    const session = this.sessionAt(projectRoot);
+    const session = this.sessionAt(path.resolve(rawProjectRoot));
     if (!session) return;
+    const projectRoot = session.projectRoot;
     if (session.project.id !== expectedProjectId) {
       throw new RecoveryServiceError(
         'RECOVERY_PROJECT_MISMATCH',

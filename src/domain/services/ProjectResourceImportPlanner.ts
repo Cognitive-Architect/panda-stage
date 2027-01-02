@@ -907,10 +907,10 @@ function collectResourceClosure(
             issues.push(`${ruleLabel}引用了该角色不存在的表情（${missingExpression}）。${alternative}`);
           }
           if (rule.actionId) {
-            const action = character.actions?.find(candidate => candidate.id === rule.actionId);
+            const action: CharacterAction | undefined = character.actions?.find(candidate => candidate.id === rule.actionId);
             if (!action) {
               issues.push(`${ruleLabel}引用了该角色不存在的动作（${rule.actionId}）。${alternative}`);
-            } else if ('instanceScope' in action && action.instanceScope &&
+            } else if ('kind' in action && action.instanceScope &&
                 (purpose === 'import' || action.instanceScope.layerId !== rule.layerId)) {
               // The import's action map can fall back to a shared origin for
               // placements; doing that for an editable rule could change its behavior.
