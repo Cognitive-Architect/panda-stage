@@ -103,6 +103,9 @@ function operationErrorResponse(
 }
 
 export class FlaImportService {
+  private browserRequests = 0;
+  get parserWindowRequests() { return this.browserRequests; }
+
   private readonly parserWindowManager: FlaParserWindowManager;
   private readonly defaultSinglePassStructure: boolean;
   private readonly sessions = new Map<string, InspectionSession>();
@@ -212,6 +215,7 @@ export class FlaImportService {
             throw new FlaParserOperationError('USER_CANCELLED', 'FLA inspection was cancelled');
           }
           active.stage = 'parser';
+          this.browserRequests++;
           return this.parserWindowManager.inspect(request);
         });
         inspectOptions?.onSample?.('parse', process.memoryUsage.rss());
@@ -452,6 +456,7 @@ export class FlaImportService {
             this.assertSessionCurrent(session);
           }
         }
+        if (!decoded) this.browserRequests++;
         const media = decoded ? FlaBitmapMediaIRSchema.parse(decoded) : await this.parserWindowManager.hydrate({
           sessionId: operationId,
           mode: 'hydrate-raster',
@@ -493,6 +498,7 @@ export class FlaImportService {
   }
 
   private async decodeCompatibility(source: InspectionSession['workerSource'], sessionId: string, inspectionId = sessionId) {
+    this.browserRequests++;
     const decoded = await this.parserWindowManager.inspect({ sessionId, mode: 'raster-compatibility', source }, inspectionId);
     if (decoded.source.sha256 !== source.sha256 || decoded.source.byteLength !== source.byteLength ||
         decoded.source.basename !== source.basename) {

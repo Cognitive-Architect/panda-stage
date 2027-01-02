@@ -330,7 +330,7 @@ function validateLatestFlaGraphicDefinition(
       });
     }
     definition.frames.forEach((frame, index) => {
-      if (frame.drawMode === 'structure') {
+      if (frame.drawMode === 'structure' || (frame.drawMode === 'local-fallback' && !frame.assetId)) {
         if (frame.assetId !== undefined || !definition.missingStructureFile && !definition.structure?.frames.some(row => row.ordinal === frame.ordinal)) {
           context.addIssue({ code: 'custom', path: ['frames', index, 'drawMode'],
             message: 'A direct Graphic frame requires its structure ordinal and must omit the media pair.' });

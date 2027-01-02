@@ -1,3 +1,4 @@
+import { FLA_STATIC_TEXT_PLACEHOLDER_BASE64 } from '../../src/shared/fla-static-text';
 import { ActorPosePreviewRequired, FlaGraphicInstanceCommitService } from '../../src/main/services/FlaGraphicInstanceCommitService';
 import { stableReceiptJson } from '../../src/domain/scene/stable-receipt-json';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
@@ -369,7 +370,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     await expect(cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer })).rejects.toMatchObject({ code: 'MALFORMED_ARCHIVE' });
   });
 
-  it.each([4, 60])('keeps a looping child on a %i frame actor timeline even after a static opening', async count => {
+  it.each([2, 4, 60])('keeps a looping child on a %i frame actor timeline even after a static opening', async count => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-animate-'));
     tempDirs.push(dir);
     const sourcePath = path.join(dir, 'source.fla');
@@ -382,8 +383,25 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       '" duration="' + (count - start) + '"><elements><DOMSymbolInstance libraryItemName="child" symbolType="graphic" loop="loop"/></elements></DOMFrame>'));
     zip.file('LIBRARY/child.xml', child.replace(frame, ['#FF0000', '#00AA00', '#0000FF'].map((color, i) =>
       frame.replace('#FFDDCC', color).replace('index="0"', 'index="' + i + '"')).join('')));
+    const textRequests: string[] = [];
+    let snapshotRequests = 0;
+    if (count === 2) {
+      const source = await zip.file('LIBRARY/pose.xml')!.async('string');
+      zip.file('LIBRARY/pose.xml', source.replace('</layers>',
+        '<DOMLayer name="Sign"><frames><DOMFrame index="0" duration="2"><elements>' +
+        '<DOMStaticText width="100" height="30"><textRuns><DOMTextRun><characters>Hi</characters>' +
+        '<textAttrs><DOMTextAttrs size="18" fillColor="#111111"/></textAttrs></DOMTextRun></textRuns></DOMStaticText>' +
+        '</elements></DOMFrame></frames></DOMLayer></layers>'));
+    }
     await writeFile(sourcePath, await zip.generateAsync({ type: 'uint8array' }));
-    const rasterizer = createResvgFlaRasterizer();
+    const rasterizer = createResvgFlaRasterizer(count === 2 ? { fallback: { async rasterize(input) {
+      snapshotRequests++;
+      if (input.returnResolvedSvg) textRequests.push(input.svg);
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR/0AAAAASUVORK5CYII=';
+      const resolvedSvg = input.svg.replace(FLA_STATIC_TEXT_PLACEHOLDER_BASE64, png);
+      return { ...await createResvgFlaRasterizer().rasterize({ requestId: input.requestId, svg: resolvedSvg,
+        width: input.width, height: input.height, pixelCount: input.pixelCount }), resolvedSvg };
+    } } } : {});
     const flaImportService = new FlaImportService({ cancel: vi.fn() } as unknown as FlaParserWindowManager);
     const renderSession = new FlaStaticSnapshotRenderSession({ rasterizer, sourceLookup: { getSource(sessionId) {
       const session = flaImportService.getSession(sessionId);
@@ -412,6 +430,23 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         expect(exposure.svg.toUpperCase()).toContain('FILL="' + color + '"');
       }
       expect(result.batch.structure?.frames).toHaveLength(count);
+      if (count === 2) {
+        expect(flaImportService.parserWindowRequests).toBe(0);
+        expect(rasterizer.snapshotWindowRequests).toBe(snapshotRequests);
+        expect(textRequests.filter(svg => /#FF0000|#00AA00/iu.test(svg))).toHaveLength(1);
+        expect(result.batch.frames.every(frame => !frame.svg.includes(FLA_STATIC_TEXT_PLACEHOLDER_BASE64))).toBe(true);
+        const service = new ProjectService();
+        const doc = await service.create(path.join(dir, 'text.pandastage'), { name: '文字' });
+        const commit = new FlaGraphicInstanceCommitService({
+          projectService: service, partPreviewService: part, getCurrentProjectSnapshot: () => null,
+        });
+        const staged = await service.transact(doc.projectRoot, transaction => commit.stageActorPose(
+          transaction, doc.project, { sessionId, planId: preview.planId, generation: 1,
+            poseIdentity: preview.poseIdentity, unitId }, {}));
+        expect(staged.frameSvgBytes).toBe(0);
+        expect(staged.writtenFallbacks.text).toBe(1);
+        expect(staged.project.animations[0]!.frames).toMatchObject([{ drawMode: 'local-fallback' }, { drawMode: 'local-fallback' }]);
+      }
       if (count === 60) {
         // Simulate an exhausted aggregate node budget after the first pose.
         const service = new ProjectService();
@@ -538,6 +573,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       const open = character.mouthPoseSet!.poses.find(p => p.name === '张口')!;
       const eyes = character.expressions!.find(p => p.name === '张口')!;
       bindings.add(eyes.id);
+      if (!eyes.assetId) throw Error('Expected expression image');
       expressionAssets.add(eyes.assetId);
       expect(open.source).not.toMatchObject({ assetId: eyes.assetId });
       expect(character.parts.some(p => p.visualSource?.kind === 'fla-graphic' && p.visualSource.regionVector)).toBe(true);
@@ -550,6 +586,9 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         expect(actor.receipt.referencePose).toBe('front');
       } else expect(actor.project.animations[0]?.frames).toHaveLength(2);
       expect(actor.receipt.inspection).toMatchObject({ parser: 'saxes', symbolCount: 2, fallback: false });
+      expect(actor.receipt.windowRequests).toEqual({ parser: 0, snapshot: 0 });
+      expect(actor.receipt.drawing).toMatchObject({ frameSvgBytes: 0,
+        frames: { structure: 3, 'local-fallback': 0, cropped: 0 } });
       expect(actor.receipt.drawing?.vectors).toBeGreaterThan(0);
       expect(actor.receipt.drawing?.reused).toBeGreaterThan(0);
       const reopened = (await new ProjectService().openReadOnly(actor.projectRoot)).project;

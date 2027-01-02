@@ -120,7 +120,9 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
   const { projectRoot, flaImportService, partPreviewService } = input;
   const { sessionId, inspectionInfo, sourceSha256 } = await inspectActorSourceSinglePass(input, sample);
   const sampled: string[] = [];
-  const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0, rasterizedFrames: 0 };
+  const drawing = { vectors: 0, svgFallbacks: 0, reused: 0, editableParts: 0, rasterizedFrames: 0,
+    frameSvgBytes: 0, frames: { structure: 0, 'local-fallback': 0, cropped: 0 },
+    writtenFallbacks: {} as Record<string, number> };
   const candidates: { alias: string; animationId: string; rank: number; artwork: Pick<FlaGraphicBatchFallback, 'sourceRef' | 'vector'>[] }[] = [];
   const originalFaces = new Set<string>();
   try {
@@ -169,11 +171,15 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
             for (const { sourceRef, vector } of result.isolated) if (vector) artwork.push({ sourceRef, vector });
           } },
         );
+        drawing.frameSvgBytes += response.frameSvgBytes;
+        for (const [reason, count] of Object.entries(response.writtenFallbacks))
+          drawing.writtenFallbacks[reason] = (drawing.writtenFallbacks[reason] ?? 0) + count;
         sample('pose');
         project = response.project;
         graphicActions.push({ name: alias, animationId: response.animationId });
         const definition = project.animations.find(item => item.id === response.animationId);
         if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) continue;
+        for (const frame of definition.frames) drawing.frames[frame.drawMode ?? 'cropped']++;
         const view = input.poseViews?.[alias] ?? (/背影|背对|背面|^back$/iu.test(symbol) ? 'back'
           : /侧脸|侧面|profile/iu.test(symbol) ? 'profile' : undefined);
         if (view === 'back' || view === 'covered') originalFaces.add(alias);
@@ -267,7 +273,9 @@ export interface EpisodeCastReceipt {
     readonly totalMs: number;
   };
   readonly inspection?: { parser: string; symbolCount: number; recovered: boolean; fallback: boolean };
-  readonly drawing?: { vectors: number; svgFallbacks: number; reused: number; editableParts: number; rasterizedFrames?: number };
+  readonly windowRequests?: { parser: number; snapshot?: number };
+  readonly drawing?: { frames?: Record<'structure' | 'local-fallback' | 'cropped', number>;
+    writtenFallbacks?: Record<string, number>; frameSvgBytes?: number; vectors: number; svgFallbacks: number; reused: number; editableParts: number; rasterizedFrames?: number };
   readonly missingFaceParts?: readonly string[];
   readonly endRssBytes?: number;
   readonly sampledPeakRssBytes?: number;
@@ -276,6 +284,8 @@ export interface EpisodeCastReceipt {
 
 export async function assembleT01Actor(input: EpisodeCastInput) {
   const start = performance.now();
+  const parserStart = input.flaImportService.parserWindowRequests;
+  const snapshotStart = input.rasterizer.snapshotWindowRequests;
   const service = new ProjectService();
   let sampledPeakRssBytes = process.memoryUsage.rss();
   const stages: Record<string, number> = {};
@@ -395,6 +405,8 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
       totalMs: Math.round(saveDone - start),
     },
     inspection: inspectionInfo,
+    windowRequests: { parser: input.flaImportService.parserWindowRequests - parserStart,
+      ...(snapshotStart !== undefined && { snapshot: input.rasterizer.snapshotWindowRequests! - snapshotStart }) },
     drawing,
     ...(missing.length ? { missingFaceParts: missing } : {}),
     endRssBytes,

@@ -103,6 +103,7 @@ export interface FlaStaticSnapshotRasterizeOutput {
 }
 
 export interface FlaStaticSnapshotRasterizer {
+  readonly snapshotWindowRequests?: number;
   rasterize(input: FlaStaticSnapshotRasterizeInput): Promise<FlaStaticSnapshotRasterizeOutput>;
   /** Bounded per-request cancellation: terminate/reject pending raster work. */
   cancel(requestId: string): boolean;

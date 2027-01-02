@@ -34,10 +34,12 @@ export function createResvgFlaRasterizer(
   options: ResvgFlaRasterizerOptions = {},
 ): FlaStaticSnapshotRasterizer {
   const { fallback } = options;
+  let browserRequests = 0;
   const activeIds = new Set<string>();
   const cancelledIds = new Set<string>();
 
   return {
+    get snapshotWindowRequests() { return browserRequests; },
     async rasterize(input: FlaStaticSnapshotRasterizeInput): Promise<FlaStaticSnapshotRasterizeOutput> {
       if (cancelledIds.delete(input.requestId)) {
         throw new FlaStaticSnapshotRasterizerError('RENDER_CANCELLED', 'Rasterization cancelled.');
@@ -51,6 +53,7 @@ export function createResvgFlaRasterizer(
               'SVG requires browser rasterizer fallback, but none was configured.',
             );
           }
+          browserRequests++;
           return await fallback.rasterize(input);
         }
 
@@ -111,6 +114,7 @@ export function createResvgFlaRasterizer(
         } catch (error) {
           if (error instanceof FlaStaticSnapshotRasterizerError) throw error;
           if (fallback) {
+            browserRequests++;
             return await fallback.rasterize(input);
           }
           throw new FlaStaticSnapshotRasterizerError(
