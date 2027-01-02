@@ -368,9 +368,9 @@ it('retains only acknowledged, byte-identical PNG media on the same worker', asy
     }
   });
   const project = buildProject(), pool = new DirectBatchCoordinator();
-  const bytes = new Uint8Array([1]);
-  const capture = () => pool.encodePngBatch({
-    requestId: crypto.randomUUID(), jobId: crypto.randomUUID(), project, cameraMode: 'static',
+  let bytes = new Uint8Array([1]);
+  const capture = (jobId = crypto.randomUUID()) => pool.encodePngBatch({
+    requestId: crypto.randomUUID(), jobId, project, cameraMode: 'static',
     renderSettings: { width: 128, height: 128, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
     media: [{ assetId: IDS.assetBg, mimeType: 'image/png', bytes }],
     frames: [{ frameIndex: 0, timeMs: 0, shotId: project.shots[0]!.id, shotLocalTimeMs: 0 }],
@@ -384,6 +384,15 @@ it('retains only acknowledged, byte-identical PNG media on the same worker', asy
     await capture();
     expect(inits).toEqual([{ sent: [1], kept: [] }, { sent: [], kept: [IDS.assetBg] },
       { sent: [2], kept: [] }, { sent: [2], kept: [] }]);
+    const job = crypto.randomUUID();
+    bytes = new Uint8Array(8 * 1024 * 1024 + 1);
+    await capture(job);
+    await capture(job);
+    bytes[bytes.length - 1] = 3;
+    await capture(job);
+    await capture();
+    expect(inits.slice(4)).toEqual([{ sent: [0], kept: [] }, { sent: [], kept: [IDS.assetBg] },
+      { sent: [0], kept: [] }, { sent: [0], kept: [] }]);
   } finally { pool.dispose(); }
 });
 

@@ -1,3 +1,4 @@
+import { HashService } from './HashService';
 import { convertRgbaToI420 } from '../../shared/rgba-to-i420';
 import { frameIndexForTimeMs } from '../../domain/timeline/frame-grid';
 import { availableParallelism } from 'node:os';
@@ -1121,6 +1122,7 @@ export class ExportService {
           input.candidate.project.shots.length > 1 && ProjectSchema.safeParse(localProject).success;
         localShot = Boolean(local || project.shots.length === 1);
         const sourceProject = local ? localProject : this.pngSourceProject(input, localProject);
+        const hasher = new HashService();
         const cleanupPng = (fileName: string) =>
           rm(path.join(directory, prefix + fileName.slice('frame'.length)), { force: true });
         const encodeBatch = this.renderer.encodeDirectPngBatch.bind(this.renderer);
@@ -1142,6 +1144,15 @@ export class ExportService {
             Boolean(input.observationBatch && localShot && request.frames.length > 1)),
           writeFrame: writePng,
           cleanupFrame: cleanupPng,
+          verifyFrame: async (fileName, digest) => {
+            const file = path.join(directory, prefix + fileName.slice('frame'.length));
+            const info = await lstat(file).catch(error => {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            });
+            if (!info) return false;
+            if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw Error('PNG 暂存目标已变化。');
+            return (await hasher.hashFile(file, active.controller.signal)).hex === digest;
+          },
           signal: active.controller.signal,
           onProgress: (completed) => {
             record.completedFrames = Math.min(record.totalFrames, completed);
@@ -1192,7 +1203,7 @@ export class ExportService {
             fallbacks: [],
             renderedFrames: directPngResult.paintedFrames,
             discardedCaptures: 0,
-            visualReuseFrames: directPngResult.totalFrames - directPngResult.paintedFrames,
+            visualReuseFrames: Math.max(0, directPngResult.totalFrames - directPngResult.paintedFrames),
             checkpointFrames: 0,
             encodedReuseFrames: 0,
             repeatedSegmentFrames: 0,

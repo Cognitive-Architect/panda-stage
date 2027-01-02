@@ -1380,6 +1380,7 @@ export async function runDirectPngSequenceBatch(options: {
     signal?: AbortSignal,
   ) => Promise<ExportEncodePngBatchResult>;
   readonly writeFrame: (fileName: string, bytes: Uint8Array) => Promise<void>;
+  readonly verifyFrame?: (fileName: string, digest: string) => Promise<boolean>;
   readonly cleanupFrame?: (fileName: string) => Promise<void>;
   readonly observationPngs?: ReadonlyMap<number, Uint8Array>;
   readonly onObservationPng?: (frameIndex: number, bytes: Uint8Array) => void;
@@ -1397,7 +1398,12 @@ export async function runDirectPngSequenceBatch(options: {
 > {
   const startedAt = performance.now();
   const { frames, signal, encodeDirectPngBatch, writeFrame, cleanupFrame, onProgress } = options;
-  const CHUNK_SIZE = 128;
+  const rawBytes = options.renderSettings.width * options.renderSettings.height * 4;
+  const CHUNK_SIZE = Math.max(1, Math.min(128, Math.floor(Math.min(512 * 1024 ** 2, freemem() / 4) / rawBytes)));
+  const receipts = new Map<string, string>();
+  const digests = new WeakMap<Uint8Array, string>();
+  let retried = false;
+  let pending = frames;
   const WRITE_CONCURRENCY = 16;
   let completed = 0;
   let paintedFrames = 0;
@@ -1410,9 +1416,9 @@ export async function runDirectPngSequenceBatch(options: {
   };
 
   try {
-    for (let start = 0; start < frames.length; start += CHUNK_SIZE) {
+    for (let start = 0; start < pending.length; start += CHUNK_SIZE) {
       signal.throwIfAborted();
-      const slice = frames.slice(start, start + CHUNK_SIZE);
+      const slice = pending.slice(start, start + CHUNK_SIZE);
       // Full hits were already published by the observer. Only the missing
       // original indices go to the worker; rollback still covers every file.
       const cached = options.observationPngs;
@@ -1451,21 +1457,49 @@ export async function runDirectPngSequenceBatch(options: {
 
       // Concurrent bounded file writes reusing deduplicated PNG buffers.
       let cursor = 0;
+      let failed = false;
       const writers = Array.from({ length: Math.min(WRITE_CONCURRENCY, slice.length) }, async () => {
-        while (true) {
+        while (!failed) {
           signal.throwIfAborted();
           const idx = cursor++;
           if (idx >= slice.length) break;
           const entry = slice[idx]!;
           const bytes = cached?.get(entry.frameIndex) ?? unpacked.frameToPng.get(entry.frameIndex);
           if (!bytes) throw new Error(`Missing PNG bytes for frame ${entry.frameIndex}.`);
-          await writeFrame(entry.fileName, bytes);
+          try { await writeFrame(entry.fileName, bytes); }
+          catch (error) { failed = true; throw error; }
+          if (options.verifyFrame) {
+            const digest = digests.get(bytes) ?? createHash('sha256').update(bytes).digest('hex');
+            digests.set(bytes, digest);
+            receipts.set(entry.fileName, digest);
+          }
           writtenFiles.push(entry.fileName);
           options.onObservationPng?.(entry.frameIndex, bytes);
           completed++;
         }
       });
-      await Promise.all(writers);
+      const results = await Promise.allSettled(writers);
+      signal.throwIfAborted();
+      const failure = results.find(item => item.status === 'rejected');
+      if (failure) {
+        if (!failed || retried || !options.verifyFrame || !cleanupFrame) throw failure.reason;
+        retried = true;
+        // Recovery stays inside this invocation and the private staging folder.
+        // Drain first, then check only files we actually finished writing.
+        const missingFrames = [];
+        for (const frame of frames) {
+          signal.throwIfAborted();
+          const digest = receipts.get(frame.fileName);
+          if (digest && await options.verifyFrame(frame.fileName, digest)) continue;
+          if (digest) {
+            await cleanupFrame(frame.fileName);
+            completed--;
+          }
+          missingFrames.push(frame);
+        }
+        pending = missingFrames;
+        start = -CHUNK_SIZE;
+      }
       onProgress?.(completed);
     }
   } catch (error) {

@@ -814,3 +814,48 @@ describe('Phase 3B: Zero-copy Direct WebCodecs batch coordinator & P-Skip assemb
     }
   });
 });
+
+it('drains late writes and repairs only missing and damaged frames on a second batch write failure', async () => {
+  const { createHash } = await import('node:crypto');
+  const files = new Map<string, Uint8Array>();
+  let pending = 0, failed = false;
+  const calls: number[][] = [];
+  const frames = Array.from({ length: 132 }, (_, frameIndex) => ({
+    frameIndex, timeMs: frameIndex * 42, shotId: '11111111-1111-4111-8111-111111111111',
+    shotIndex: 0, shotStartMs: 0, shotLocalTimeMs: frameIndex * 42, fileName: String(frameIndex),
+  }));
+  const result = await runDirectPngSequenceBatch({
+    jobId: crypto.randomUUID(), project: { shots: [] } as unknown as Project, cameraMode: 'static',
+    renderSettings: { width: 128, height: 128, fps: 24, fit: 'fit', format: 'mp4', quality: 'standard', audio: false, transparent: false },
+    solidClear: true, media: [], frames,
+    encodeDirectPngBatch: async req => {
+      const indices = req.frames.map(f => f.frameIndex);
+      calls.push(indices);
+      return { requestId: crypto.randomUUID(), jobId: req.jobId, ok: true, paintedFrames: 1,
+        workerCount: 1, paintMs: 1, encodeMs: 1, frameIndices: indices,
+        frameUniqueMap: indices.map(() => 0), uniquePngs: new Uint8Array(16).fill(7), uniquePngSizes: [16] };
+    },
+    writeFrame: async (name, bytes) => {
+      if (!failed && name === '129') {
+        failed = true;
+        files.delete('2');
+        files.set('3', new Uint8Array(16));
+        throw Error('busy');
+      }
+      pending++;
+      if (failed) await new Promise<void>(resolve => setImmediate(resolve));
+      files.set(name, bytes);
+      pending--;
+    },
+    verifyFrame: async (name, sha) => {
+      expect(pending).toBe(0);
+      return files.has(name) && createHash('sha256').update(files.get(name)!).digest('hex') === sha;
+    },
+    cleanupFrame: async name => { files.delete(name); },
+    signal: new AbortController().signal,
+  });
+  expect(result.status).toBe('completed');
+  expect(calls[2]).toEqual([2, 3, 129]);
+  expect(files.size).toBe(132);
+  expect(files.get('3')![0]).toBe(7);
+});

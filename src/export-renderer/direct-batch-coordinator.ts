@@ -127,8 +127,8 @@ export class DirectBatchCoordinator {
   // One bounded, immutable comparison set shared by all workers in the last
   // successful PNG pool. Never assume a project-local asset ID denotes bytes.
   private pngMedia?: {
-    projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
-    entries: Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer>; sha256: string }>;
+    jobId: string; bounded: boolean; projectId: string; pool: Set<Worker>; request?: ExportEncodePngBatchRequest;
+    entries: Map<string, { mimeType: string; byteLength: number; sha256: string }>;
   };
   private videoPool?: {
     jobId: string;
@@ -931,9 +931,10 @@ export class DirectBatchCoordinator {
       pool.length === 1 &&
       previous?.projectId === request.project.id && previousPool?.has(pool[0]!);
     const retainIds: string[] = [];
-    const entries = new Map<string, DirectBatchWorkerInitMessage['media'][number] & { bytes: Uint8Array<ArrayBuffer>; sha256: string }>();
+    const entries = new Map<string, { mimeType: string; byteLength: number; sha256: string }>();
     let changed: typeof workerMedia = workerMedia;
     let reusable = false;
+    const bounded = workerMedia.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024;
     if (singleWarmContinuation && previous) {
       for (const [assetId, entry] of previous.entries) {
         retainIds.push(assetId);
@@ -942,19 +943,20 @@ export class DirectBatchCoordinator {
       changed = [];
       reusable = true;
     } else {
-      const bounded = workerMedia.reduce((n, m) => n + m.bytes.byteLength, 0) <= 8 * 1024 * 1024;
-      changed = bounded ? workerMedia.filter(entry => {
+      // Large sequences retain only identities, not another copy of the media.
+      // Restrict that optimization to consecutive batches of this exact job.
+      changed = workerMedia.filter(entry => {
         const digest = mediaSha256(entry.bytes);
         const old = previous?.projectId === request.project.id ? previous.entries.get(entry.assetId) : undefined;
-        if (old && old.mimeType === entry.mimeType && old.bytes.length === entry.bytes.length &&
+        if (old && (previous?.jobId === jobId || (bounded && previous?.bounded)) && old.mimeType === entry.mimeType && old.byteLength === entry.bytes.length &&
             old.sha256 === digest) {
           retainIds.push(entry.assetId);
           entries.set(entry.assetId, old);
           return false;
         }
-        entries.set(entry.assetId, { ...entry, bytes: entry.bytes.slice(), sha256: digest });
+        entries.set(entry.assetId, { mimeType: entry.mimeType, byteLength: entry.bytes.length, sha256: digest });
         return true;
-      }) : workerMedia;
+      });
       reusable = entries.size === workerMedia.length && retainIds.length > 0;
     }
     this.activeJobId = jobId;
@@ -1105,9 +1107,9 @@ export class DirectBatchCoordinator {
       }
 
       if (entries.size === workerMedia.length && entries.size) {
-        const keep = request.project.shots.length === 1 && request.media.every(m => m.mimeType !== 'image/svg+xml');
-        this.pngMedia = { projectId: request.project.id, pool: new Set(pool), entries,
-          ...(keep && { request: { ...request, media: request.media.map(m => ({ ...m, bytes: entries.get(m.assetId)!.bytes })) } }) };
+        const keep = request.project.shots.length === 1 && bounded && request.media.every(m => m.mimeType !== 'image/svg+xml');
+        this.pngMedia = { jobId, bounded, projectId: request.project.id, pool: new Set(pool), entries,
+          ...(keep && { request: { ...request, media: request.media.map(m => ({ ...m, bytes: m.bytes.slice() })) } }) };
       }
       doneChunks.sort((a, b) => a.chunkId - b.chunkId);
       const frameIndices: number[] = [];
