@@ -380,14 +380,15 @@ export class ProductionCacheManager {
     let dirty = false;
     const changed = () => { dirty = true; };
     const checkpoint = async () => {
-      if (!dirty) return;
+      const count = this.entries.size;
       await this.enforceBudget();
+      if (!dirty && count === this.entries.size) return;
       await this.persistIndex().catch(() => this.persistIndex());
       dirty = false;
     };
     return {
-      get: (query: Parameters<ProductionCacheManager['get']>[0]) => {
-        keys.add(query.key);
+      get: async (query: Parameters<ProductionCacheManager['get']>[0]) => {
+        await this.serializeMutation(async () => { keys.add(query.key); });
         return this.get(query, changed);
       },
       putMany: (items: Parameters<ProductionCacheManager['putMany']>[0]) => {
@@ -561,6 +562,7 @@ export class ProductionCacheManager {
     if (previewOnly && total - candidates.reduce((sum, rec) => sum + rec.sizeBytes, 0) > this.maxBytes) return false;
     for (const victim of candidates) {
       if (total <= this.maxBytes) break;
+      if ([...this.activeSegments].some(keys => keys.has(victim.key))) continue;
       try { this.evictedBytes += await this.removeObject(victim); } catch { continue; }
       total -= victim.sizeBytes;
       this.evictedCount += 1;

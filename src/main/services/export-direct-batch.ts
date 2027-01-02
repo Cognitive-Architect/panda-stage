@@ -747,9 +747,29 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
     const activeDispatchIntervals: Array<{ start: number; end: number }> = [];
     const activeSaveIntervals: Array<{ start: number; end: number }> = [];
 
+    const complete = (plan: DirectBatchSegmentPlan, slotIndex: number, digest?: string) => {
+      const row = rows[plan.segmentIndex]!;
+      row.retention = digest ? 'retained-written' : 'write-failed';
+      if (digest) options.verifiedSlot?.({
+        shotId: plan.shotId, key: plan.cacheKey, digest,
+        frames: plan.count, fromFrame: plan.from, slot: shared ? sharedSlot(plan.cacheKey) : slotIndex,
+      }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
+      if (digest && idle && !signal.aborted && verifyRoute()) {
+        onRetainedIdleSegment?.({
+          shotId: plan.shotId, fromFrame: plan.from,
+          endFrameExclusive: plan.from + plan.count, source: 'retained',
+        });
+      }
+    };
+    const pendingReceipts: Array<{ plan: DirectBatchSegmentPlan; digest?: string }> = [];
+    const commitSegments = async () => {
+      if (!shared || !task) return;
+      const saved = await task.checkpoint().then(() => true, () => false);
+      for (const item of pendingReceipts.splice(0)) complete(item.plan, -1, saved ? item.digest : undefined);
+    };
     const buffered: Array<{
       descriptor: ReturnType<typeof descriptor>; payload: Uint8Array;
-      stage: () => Promise<void>; complete: (digest?: string) => void;
+      stage: () => Promise<void>; plan: DirectBatchSegmentPlan;
     }> = [];
     let bufferedBytes = 0;
     const flushShared = () => {
@@ -759,7 +779,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
         // These independent MP4s already passed inspection. Cancellation
         // stops staging the movie but must not discard completed segments.
         const written = await task!.putMany(group).catch(() => []);
-        for (const [i, item] of group.entries()) item.complete(written[i]?.contentSha256);
+        for (const [i, item] of group.entries()) pendingReceipts.push({ plan: item.plan, digest: written[i]?.contentSha256 });
         for (const item of group) {
           if (signal.aborted) break;
           await item.stage();
@@ -871,36 +891,23 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
         const slotIndex = item.slot;
         const plan = item.plan;
         const stage = async () => {
-          if (!needsDiskStaging) return;
-          signal.throwIfAborted();
+          if (!needsDiskStaging || signal.aborted) return;
           await writeFile(segPath, segMp4);
           writtenSegmentPaths.add(segPath);
         };
-        const complete = (digest?: string) => {
-          row.retention = digest ? 'retained-written' : 'write-failed';
-          if (digest) options.verifiedSlot?.({
-            shotId: plan.shotId, key: plan.cacheKey, digest,
-            frames: plan.count, fromFrame: plan.from, slot: shared ? sharedSlot(plan.cacheKey) : slotIndex,
-          }, !signal.aborted && verifyRoute() ? 'written' : 'stale-write');
-          if (digest && idle && !signal.aborted && verifyRoute()) {
-            onRetainedIdleSegment?.({
-              shotId: plan.shotId, fromFrame: plan.from,
-              endFrameExclusive: plan.from + plan.count, source: 'retained',
-            });
-          }
-        };
         if (shouldRetain && shared) {
-          buffered.push({ descriptor: descriptor(plan), payload: segMp4, stage, complete });
+          buffered.push({ descriptor: descriptor(plan), payload: segMp4, stage, plan });
           bufferedBytes += segMp4.byteLength;
           if (idle || buffered.length >= 4 || pendingSaveBytes + bufferedBytes >= maxPendingSaveBytes) flushShared();
         } else {
           enqueueSaveTask(segMp4.byteLength, async () => {
+            if (signal.aborted) return;
             await stage();
             if (!shouldRetain || !privateCache) return;
             const slotDir = path.join(privateCache, String(slotIndex));
-            if (!await ownedFolder(slotDir)) return complete();
+            if (!await ownedFolder(slotDir)) return complete(plan, slotIndex);
             const checkpoint = new EncodedExportCheckpoint(slotDir, plan.cacheKey, SEGMENT_CACHE_BYTES, cacheOwner, plan.priority);
-            complete(await checkpoint.retainBytes(segMp4, signal).catch(() => false) ? checkpoint.verifiedDigest : undefined);
+            complete(plan, slotIndex, await checkpoint.retainBytes(segMp4, signal).catch(() => false) ? checkpoint.verifiedDigest : undefined);
           });
         }
       }
@@ -910,7 +917,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
     const checkpointBeforePause = async () => {
       if (shared && options.shouldYield?.()) {
         await drainPendingSaves();
-        await task!.checkpoint().catch(() => undefined);
+        await commitSegments();
       }
     };
 
@@ -1138,6 +1145,7 @@ async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch
         }
       }
       await drainPendingSaves();
+      await commitSegments();
       // Compute how much background save/retain time overlapped with worker batch dispatches.
       for (const saveSpan of activeSaveIntervals) {
         let overlapForSpan = 0;

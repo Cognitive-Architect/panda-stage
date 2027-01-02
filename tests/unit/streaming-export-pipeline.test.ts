@@ -403,6 +403,15 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
         if (resumed.status === 'completed') expect(resumed.encodedFramesReused).toBeGreaterThan(0);
         expect(await readFile(path.join(root, 'resumed.mp4'))).toEqual(Buffer.from(outBytes));
 
+        const failedIndex = new ProductionCacheManager({ rootDir: path.join(root, 'bad-index'), allowTempDirForTests: true });
+        vi.spyOn(failedIndex as unknown as { persistIndex(): Promise<void> }, 'persistIndex').mockRejectedValue(Error('disk full'));
+        const stillExported = await runDirectWebCodecsBatch({
+          ...sharedOptions, productionCache: failedIndex, outputPath: path.join(root, 'no-index.mp4'),
+        });
+        expect(stillExported.status).toBe('completed');
+        if (stillExported.status === 'completed')
+          expect(stillExported.segmentEvidence?.segments.every(row => row.retention === 'write-failed')).toBe(true);
+
         // Fail the first staging write with other segments already queued.
         const broken = path.join(root, 'write-error');
         await mkdir(path.join(broken, layout[3]!.name), { recursive: true });

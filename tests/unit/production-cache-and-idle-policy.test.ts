@@ -225,6 +225,16 @@ describe('#2710 machine-wide 5GB production cache, reopen/cross-episode reuse, a
     const reopened = open();
     for (const key of ['other', 'replacement']) expect((await reopened.get(item(key).descriptor)).hit).toBe(true);
     expect(reopened.getMetrics().entryCount).toBe(101);
+    const reader = manager.beginSegmentTask();
+    expect((await reader.get(item('other').descriptor)).hit).toBe(true);
+    manager.shareExportBudget(async () => ({ policy: { profile: 'balanced' }, reservedBytes: DEFAULT_PRODUCTION_CACHE_BYTES }));
+    await manager.setPolicy({ profile: 'balanced' });
+    expect(manager.getMetrics().entryCount).toBe(1);
+    await reader.finish();
+    expect(manager.getMetrics().entryCount).toBe(0);
+    const empty = open();
+    await empty.open();
+    expect(empty.getMetrics().entryCount).toBe(0);
   });
 
   it('retries a failed task index publication without rewriting the video payload', async () => {
