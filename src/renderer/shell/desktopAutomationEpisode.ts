@@ -36,8 +36,11 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
   const steps = new Map<string, RecordingSteps>();
+  const inspecting = command.name === 'episode.retake' && command.mode === 'plan' && (command.inspectBatch || command.auditionDialogueId);
+  const retakes = command.name === 'episode.retake'
+    ? command.lines.filter(row => !command.selectedDialogueIds || command.selectedDialogueIds.includes(row.dialogueId)) : [];
   if (command.name !== 'episode.compile') {
-    const lines = command.name === 'episode.retake' ? command.lines
+    const lines = command.name === 'episode.retake' ? retakes
       : command.name === 'dialogue.edit' ? (command.edit.kind === 'voice.bind'
         ? [{ shotId: command.shotId, dialogueId: command.dialogueId, assetId: command.edit.source.assetId, target: undefined }] : [])
       : command.rows.flatMap(row => row.existingDialogueId && row.manualAudioAssetId
@@ -48,19 +51,25 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
         const shot = target?.kind === 'occurrence' ? occurrenceTakeSource(snapshot.project, shotId, target).span.shot
           : snapshot.project.shots.find(s => s.id === shotId);
         if ('recordingFit' in command && shot?.dialogues.some(d => d.id === dialogueId && d.audioClipId)) continue;
-        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
+        const line = shot?.dialogues.find(d => d.id === dialogueId);
+        const speaker = line && shot && resolveDialogueSpeakerLayer(shot, line);
+        const compareManual = command.name === 'episode.retake' && speaker && shot?.timelineEvents.some(event =>
+          event.layerId === speaker.id && (event.type === 'mouth-cue' && event.state === 'rest' ||
+            event.type === 'mouth-pose' && event.origin === 'manual'));
+        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets,
+          compareManual && !line?.speechSteps ? 'energy' : undefined);
         if (!analysis) continue;
         steps.set(assetId, await analysis);
       } catch (error) {
         // Gap fitting reports unusable rows individually and applies the selection atomically.
-        if (command.name !== 'dialogue.schedule.plan' && command.name !== 'dialogue.schedule.apply')
+        if (!inspecting && command.name !== 'dialogue.schedule.plan' && command.name !== 'dialogue.schedule.apply')
           return { ok: false, code: 'COMMAND_FAILED', message: error instanceof Error ? error.message : '新录音分析失败。' };
       }
       if (!live()) return changed();
     }
     if (command.name !== 'episode.retake') return live() ? run(lengths, steps) : changed();
   }
-  const sources = command.name === 'episode.retake' ? command.lines : command.sheet.version === 1
+  const sources = command.name === 'episode.retake' ? retakes : command.sheet.version === 1
     ? [...command.sheet.lines, ...(command.sheet.sounds ?? [])] : undefined;
   if (!sources) return { ok: false, code: 'INVALID_REQUEST', message: '整集计划不读取或解码录音。' };
   for (const { assetId } of sources) {
@@ -68,22 +77,25 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
     const asset = snapshot.project.assets.find(a => a.id === assetId);
     const unavailable = (): DesktopAutomationResult => ({ ok: false, code: 'INVALID_REQUEST',
       message: '无法使用录音 ' + assetId + '，请检查素材文件、许可和时长。' });
-    if (asset?.kind !== 'audio' || !asset.durationMs || recordingPermission(snapshot.project, asset) === 'restricted') return unavailable();
-    if (!asset.sha256) return { ok: false, code: 'INVALID_REQUEST', message: '录音 ' + assetId + ' 缺少文件版本，请刷新素材后重试。' };
+    if (asset?.kind !== 'audio' || !asset.durationMs || recordingPermission(snapshot.project, asset) === 'restricted') { if (inspecting) continue; return unavailable(); }
+    if (!asset.sha256) {
+      if (inspecting) continue;
+      return { ok: false, code: 'INVALID_REQUEST', message: '录音 ' + assetId + ' 缺少文件版本，请刷新素材后重试。' };
+    }
     try {
       const query = { projectRoot: snapshot.projectRoot, assetId, sha256: asset.sha256 };
       const info = await assets.getAudioInfo(query);
       if (!live()) return changed();
-      if (!info.ok) return unavailable();
+      if (!info.ok) { if (inspecting) continue; return unavailable(); }
       const audio = await assets.readAudio({ ...query, expectedByteLength: info.byteLength });
       if (!live()) return changed();
-      if (!audio.ok || audio.bytes.byteLength !== info.byteLength) return unavailable();
+      if (!audio.ok || audio.bytes.byteLength !== info.byteLength) { if (inspecting) continue; return unavailable(); }
       const decoded = await new OfflineAudioContext(1, 1, 48000).decodeAudioData(Uint8Array.from(audio.bytes).buffer);
       if (!live()) return changed();
       const ms = Math.ceil(decoded.length * 1000 / decoded.sampleRate);
-      if (!ms || ms > asset.durationMs + 1) return unavailable();
+      if (!ms || ms > asset.durationMs + 1) { if (inspecting) continue; return unavailable(); }
       lengths.set(assetId, Math.min(ms, asset.durationMs));
-    } catch { return unavailable(); }
+    } catch { if (!live()) return changed(); if (!inspecting) return unavailable(); }
   }
   return live() ? run(lengths, steps) : changed();
 }

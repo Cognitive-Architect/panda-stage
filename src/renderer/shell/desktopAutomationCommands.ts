@@ -37,7 +37,7 @@ import { planShotArtworkReturn } from '../../domain/services/ShotArtworkReturnSe
 import { planAppearanceTurn } from '../../domain/services/AppearanceTurnService';
 import { cameraBorrowPlanDigest, planCameraBorrow } from '../../domain/services/CameraBorrowService';
 import type { RecordingSteps } from '../../domain/services/DialogueService';
-import { retakeEpisode } from './desktopAutomationRetake';
+import { inspectRetakeEpisode, previewRetakeLine, retakeEpisode } from './desktopAutomationRetake';
 import { mixedEpisodeUpdateOperationId, planMixedEpisodeSheet } from '../../domain/scene/mixedEpisodeCompile';
 import { compileEpisodeScene } from './desktopAutomationEpisode';
 import { captureEnsembleExchange } from '../../domain/actions/ensemble-exchange';
@@ -617,11 +617,31 @@ export function executeDesktopAutomation(request: MeasuredEditRequest & { readon
   try {
     editorProjectStore.assertProjectOperationIdle();
     if (command.name === 'episode.retake') {
+      if (command.auditionDialogueId && command.mode !== 'plan') return fail('INVALID_REQUEST', '试听只支持预演模式。');
+      if (command.mode === 'plan' && (command.inspectBatch || command.auditionDialogueId)) {
+        const inspected = inspectRetakeEpisode(
+          current.project,
+          command,
+          id => editorProjectStore.assertAssetNotDeleting(id),
+          request.episodeAudioMs,
+          request.recordingSteps,
+        );
+        if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换录已超时，未写入工程。');
+        return outcome(current.revision, {
+          status: inspected.canApplyWholeBatch ? 'planned' : 'conflicts',
+          canApplyWholeBatch: inspected.canApplyWholeBatch,
+          conflicts: inspected.conflicts,
+          ...(command.auditionDialogueId && { audition: previewRetakeLine(current, command, inspected, previewDraft) }),
+          auditionableDialogueIds: inspected.auditionableDialogueIds,
+          lineReports: inspected.lineReports,
+          ...(inspected.wholeBatchResult ? inspected.wholeBatchResult.receipt : {}),
+        });
+      }
       const result = retakeEpisode(current.project, command, id => editorProjectStore.assertAssetNotDeleting(id), request.episodeAudioMs, request.recordingSteps);
       if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换录已超时，未写入工程。');
       const preview = command.mode === 'plan';
       if (!preview && result.project !== current.project)
-        editorProjectStore.editProject(() => result.project, '整组换录');
+        editorProjectStore.editProject(() => result.project, command.selectedDialogueIds ? '采纳换录子集' : '整组换录');
       return outcome(current.revision, { status: preview ? 'planned' : result.project === current.project ? 'reused' : 'applied',
         ...result.receipt });
     }

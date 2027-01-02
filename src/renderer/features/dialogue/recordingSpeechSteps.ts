@@ -13,13 +13,13 @@ import type { PandaStageBridge } from '../../../shared/ipc/panda-stage-bridge';
 import { MAX_MOUTH_POSE_ANALYSIS_MS } from '../../../shared/mouth-pose-analysis-api';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 
-/** Use the same hash-pinned full-source unified rule as initial voicing; no work for legacy dialogue. */
+/** Use the same hash-pinned full-source unified rule as initial voicing; legacy lines may request a read-only comparison. */
 export function prepareRecordingSteps(snapshot: EditorProjectSnapshot, shot: Shot | undefined, dialogueId: string,
   assetId: string, api: Pick<PandaStageBridge['assets'], 'analyzeMouthPoses'>,
   requestedMode?: MouthPoseRuleMode): Promise<RecordingSteps> | undefined {
   const line = shot?.dialogues.find(d => d.id === dialogueId);
-  if (!shot || !line?.speechSteps) return;
-  const pending = line.speechSteps.kind === 'temporary' && line.speechSteps.reason === 'analysis-unavailable';
+  if (!shot || !line || (!line.speechSteps && !requestedMode)) return;
+  const pending = line.speechSteps?.kind === 'temporary' && line.speechSteps.reason === 'analysis-unavailable';
   if (!pending && shot.audioClips.some(c => c.id === line.audioClipId && c.assetId === assetId)) return;
   if (resolveDialogueSpeakerLayer(shot, line)?.locked) throw Error('说话实例已锁定，保留原口型和配音。');
   const asset = snapshot.project.assets.find(a => a.id === assetId);
@@ -28,7 +28,7 @@ export function prepareRecordingSteps(snapshot: EditorProjectSnapshot, shot: Sho
   const { sha256, durationMs } = asset;
   if (durationMs > MAX_MOUTH_POSE_ANALYSIS_MS) throw Error('阶梯口型需要不超过 120 秒的录音原件，请先另存短句。');
   const primaryMode: MouthPoseRuleMode = requestedMode ??
-    (line.speechSteps.kind === 'recording' ? line.speechSteps.mode : undefined) ?? DEFAULT_MOUTH_POSE_MODE;
+    (line.speechSteps?.kind === 'recording' ? line.speechSteps.mode : undefined) ?? DEFAULT_MOUTH_POSE_MODE;
   return resolveMouthAnalysisWithFallback(primaryMode, (mode) =>
     api.analyzeMouthPoses({
       projectRoot: snapshot.projectRoot,

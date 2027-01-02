@@ -1624,6 +1624,11 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
     inspectionSessionId: z.uuid(), soundId: FlaSoundImportRequestSchema.shape.soundId }),
   z.strictObject({ name: z.literal('episode.retake'), ...Scene, expectedRevision: TimeMsSchema,
     mode: z.enum(['plan', 'apply']),
+    inspectBatch: z.boolean().optional(),
+    auditionDialogueId: z.uuid().optional(),
+    comparisonEventId: z.uuid().optional(),
+    selectedDialogueIds: z.array(z.uuid()).min(1).max(50).optional(),
+    confirmManualMouthCollisionIds: z.array(z.uuid()).max(50).optional(),
     lines: z.array(z.strictObject({
       shotId: z.uuid(), dialogueId: z.uuid(), expectedText: z.string(), expectedAssetId: z.uuid(),
       text: z.string().trim().min(1).max(8000), assetId: z.uuid(), allowExtend: z.boolean().optional(),
