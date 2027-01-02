@@ -50,11 +50,13 @@ export class OwnedTreeLedger {
     return absolute;
   }
   trackDirectory(directory: string, check: () => void) { this.directories.set(this.local(directory), check); }
-  trackFile(file: string, identity: OwnedFileIdentity) {
+  trackFile(file: string, identity: OwnedFileIdentity, expected?: { digest: string; bytes: number }) {
     if (!identity.ino) throw new OwnedDirectoryChangedError();
     const absolute = this.local(file);
     this.files.set(absolute, identity);
-    this.finalized.delete(absolute); this.documents.delete(absolute);
+    this.finalized.delete(absolute);
+    if (expected) this.documents.set(absolute, expected);
+    else this.documents.delete(absolute);
   }
   forgetFile(file: string) {
     const absolute = this.local(file);
@@ -71,7 +73,7 @@ export class OwnedTreeLedger {
     }
     throw new OwnedDirectoryChangedError();
   }
-  assertFile(file: string) {
+  assertFile(file: string, rollback = false) {
     const absolute = this.local(file), pinned = this.files.get(absolute);
     if (!pinned) throw new OwnedDirectoryChangedError();
     this.checkAncestors(path.dirname(absolute));
@@ -80,7 +82,9 @@ export class OwnedTreeLedger {
         this.finalized.has(absolute) && this.finalized.get(absolute) !== selectedSourceVersion(current))
       throw new OwnedDirectoryChangedError();
     const document = this.documents.get(absolute);
-    if (document) this.assertDocument(absolute, current, document);
+    // Sidecars bind authored bytes before the first await after linking.
+    // Recheck on rollback, not on every intervening publication guard.
+    if (document && (rollback || !this.finalized.has(absolute))) this.assertDocument(absolute, current, document);
   }
   // Recovery JSON is small compared with media. Hash exactly the authored
   // bytes through a fixed fd, bounded by the already-known text length. A
@@ -112,7 +116,7 @@ export class OwnedTreeLedger {
     this.finalized.set(this.local(file), version);
     this.assertFile(file);
   }
-  assertFinalizedFiles() { for (const file of [...this.finalized.keys(), ...this.documents.keys()]) this.assertFile(file); }
+  assertFinalizedFiles() { for (const file of new Set([...this.finalized.keys(), ...this.documents.keys()])) this.assertFile(file); }
   /** Consume an exclusive private staging inode only. Link never overwrites
    * an unexpected target. Unsupported volumes use the verified copy path. */
   async transferFile(source: string, target: string, destination: OwnedTreeLedger, guard: () => void): Promise<boolean> {
@@ -142,13 +146,18 @@ export class OwnedTreeLedger {
     }
   }
 
+  get retainedDocument() {
+    const file = this.documents.keys().next().value;
+    return file && path.relative(this.root, file).split(path.sep).join('/');
+  }
+
   async cleanupWithin(directory = this.root): Promise<boolean> {
     const root = this.local(directory);
     let complete = true;
     for (const file of this.files.keys()) {
       if (!this.within(root, file)) continue;
       try {
-        this.assertFile(file);
+        this.assertFile(file, true);
         await unlink(file); this.forgetFile(file);
       } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { this.forgetFile(file); } else complete = false; }
     }

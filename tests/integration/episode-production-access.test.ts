@@ -498,3 +498,47 @@ it.each(['演员草稿', '可拍分镜草稿'])('only rolls back owned publicati
     expect(await readdir(root)).not.toContain('project.json');
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+it.each([true, false])('cancels before sidecar finalization, keeping only externally rewritten bytes (edit=%s)', async edit => {
+  const { existsSync, readdirSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { buildSourceGraphicFixture } = await import('../helpers/nativeGraphicProject');
+  const { isFlaGraphicDefinition } = await import('../../src/domain');
+  const { ProjectService } = await import('../../src/main/services/ProjectService');
+  const parent = realpathSync.native(await mkdtemp(path.join(tmpdir(), 'cancel-sidecar-')));
+  try {
+    const { project } = await new ProjectService().createAt(parent, 'private', { name: '交付' });
+    project.name = '交付';
+    project.animations = buildSourceGraphicFixture().project.animations;
+    const graphic = project.animations[0]!;
+    if (!isFlaGraphicDefinition(graphic)) throw Error();
+    const frame = graphic.frames[0]!;
+    delete frame.assetId;
+    delete frame.sha256;
+    frame.drawMode = 'structure';
+    const nodes = graphic.structure!.frames[0]!.layers[0]!.nodes;
+    nodes.splice(2);
+    for (const node of nodes) if (node.type === 'opaque') {
+      node.authored = 'native';
+      delete node.fallbackAssetId;
+    }
+    const root = path.join(parent, '交付.pandastage');
+    const directory = path.join(root, 'structures');
+    let leaf = '';
+    let changed: Buffer | undefined;
+    const publish = new ProjectService({ structureFiles: true }).publishEpisode(parent, project, parent, '{}', () => {
+      if (!existsSync(directory)) return;
+      leaf = readdirSync(directory).find(name => name.endsWith('.json')) ?? '';
+      if (!leaf) return;
+      const file = path.join(directory, leaf);
+      changed = Buffer.alloc(readFileSync(file).length, 32);
+      if (edit) writeFileSync(file, changed);
+      throw Error('取消');
+    });
+    await expect(publish).rejects.toThrow(edit ? '交付.pandastage' : '取消');
+    expect(leaf).toMatch(/\.json$/u);
+    if (edit) {
+      expect(await flaFiles.readFile(path.join(directory, leaf))).toEqual(changed);
+      await expect(publish).rejects.toThrow('structures/' + leaf);
+    } else expect(existsSync(root)).toBe(false);
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});

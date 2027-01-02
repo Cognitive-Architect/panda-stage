@@ -255,7 +255,7 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
       await output.sync();
       check(); owned();
       linkSync(scratch, file);
-      ledger?.trackFile(file, identity);
+      ledger?.trackFile(file, identity, { digest: dep.sha256, bytes: dep.length });
     } finally {
       await output.close();
       owned(); unlinkSync(scratch);

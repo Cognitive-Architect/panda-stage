@@ -896,7 +896,11 @@ export class ProjectService {
       return this.document(projectRoot, project);
     } catch (error) {
       if (options?.ledger) {
-        if (!await options.ledger.cleanupWithin(projectRoot)) throw new OwnedDirectoryChangedError('目标工程中有未知或未核实的残留，保留供核对。');
+        if (!await options.ledger.cleanupWithin(projectRoot)) {
+          const retained = options.ledger.retainedDocument;
+          throw new OwnedDirectoryChangedError(retained ? '目标工程中有未核实的文件，已保留供核对：' + retained :
+            '目标工程中有未知或未核实的残留，保留供核对。');
+        }
         throw error;
       }
       if (guard) {
