@@ -503,6 +503,15 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     } finally { part.close(); }
   });
 
+  it('allows a still-only role to fall back to its splittable basis without requiring an unused pose', () => {
+    const sheet = { shots: [{ id: '1', title: '1', text: 'A', speaker: 'A',
+      voice: { rate: 0, pitch: 0 }, pauseMs: 0, background: 'day', camera: [],
+      actors: [{ role: 'A', pose: 'front', overlay: 'still', x: 0, floor: 100, height: 50 }] }] };
+    const row = { name: '演员', role: 'A', sourcePath: 'source.fla', poses: { front: 'pose', rear: 'turn' } };
+    expect(episodePosePlan(sheet, row)).toEqual({ poses: { rear: 'turn', front: 'pose' }, optionalBasisOnly: true });
+    expect(episodePosePlan(sheet, { ...row, referencePose: 'front' }).poses).toEqual({ front: 'pose' });
+  });
+
   it('uses the scoped archive for real actor commits, keeping held frames and honoring the requested library binding across aliases', async () => {
     const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'panda-actor-')));
     tempDirs.push(dir);
@@ -546,7 +555,8 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
         name: '陌生演员', deferPublication: alias === 'unfamiliar', ...(alias === 'backFirst' ? { poses: { rear: 'turn', front: 'pose' } } :
           episodePosePlan({ shots: [alias, 'alternate'].map(pose => ({ id: pose, title: pose, text: 'A', speaker: 'A',
             voice: { rate: 0, pitch: 0 }, pauseMs: 0, background: 'day', camera: [],
-            actors: [{ role: 'A', pose, x: 0, floor: 100, height: 50 }] })) },
+            actors: [{ role: 'A', pose, x: 0, floor: 100, height: 50, ...(alias === 'unfamiliar' && { overlay: 'still' }) },
+              { role: 'A', pose: 'unused', overlay: 'substitute', x: 0, floor: 100, height: 50 }] })) },
           { name: '陌生演员', role: 'A', sourcePath, poses: { [alias]: 'pose', unused: 'missing', alternate: 'turn' } })),
         ...(alias === 'backFirst' && { poseViews: { rear: 'back' as const, front: 'front' as const },
           calibrationProfile: { version: 1 as const, poseOverrides: { front: { offsetX: 4, offsetY: 0, scaleMultiplier: 1 } } } }),

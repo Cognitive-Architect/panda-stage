@@ -46,6 +46,7 @@ export interface EpisodeCastInput {
   poses: Record<string, string>;
   /** Only episode-owned transient staging can retry with an extra foundation. */
   basisCandidates?: [string, string][];
+  optionalBasisOnly?: boolean;
   referencePose?: string;
   poseViews?: EpisodeSheet['cast'][number]['poseViews'];
   calibrationProfile?: ActorFaceCalibrationProfile;
@@ -60,14 +61,24 @@ export interface EpisodeCastInput {
 /** Keep the authored ordering of the used poses, including explicit
  * calibration references. A voice-only role still needs an assembly basis. */
 export function episodePosePlan(sheet: Pick<EpisodeSheet, 'shots'>, row: EpisodeSheet['cast'][number]) {
-  const used = new Set(sheet.shots.flatMap(shot =>
-    shot.actors.flatMap(actor => actor.role === row.role ? [actor.pose] : [])));
+  const used = new Set<string>();
+  const placeholders = new Set<string>();
+  for (const shot of sheet.shots) for (const actor of shot.actors) {
+    if (actor.role === row.role) (actor.overlay ? placeholders : used).add(actor.pose);
+  }
   if (row.referencePose) used.add(row.referencePose);
-  if (!used.size) return { poses: row.poses };
   for (const alias of used) if (!Object.hasOwn(row.poses, alias)) throw Error('缺少姿势：' + alias);
   const entries = Object.entries(row.poses);
   const preferred = (alias: string) => row.poseViews?.[alias] === 'front' ||
     Object.hasOwn(row.calibrationProfile?.poseOverrides ?? {}, alias);
+  if (!used.size) {
+    if (!placeholders.size) return { poses: row.poses };
+    // No authored action is required. Find an actual assembly basis among
+    // the alternatives; a missing alias must not veto another valid basis.
+    const candidates = entries.sort(([a], [b]) => Number(preferred(b)) - Number(preferred(a)) ||
+      Number(placeholders.has(a)) - Number(placeholders.has(b)));
+    return { poses: Object.fromEntries(candidates), optionalBasisOnly: true };
+  }
   return {
     poses: Object.fromEntries(entries.filter(([alias]) => used.has(alias))),
     basisCandidates: entries.filter(([alias]) => !used.has(alias))
@@ -97,7 +108,7 @@ async function inspectActorSourceSinglePass(input: EpisodeCastInput, sample: Sta
     undefined,
     undefined,
     input.assertSourceAccess,
-    { singlePassStructure: true, actorSymbols: Object.values(input.poses), onSample: sample },
+    { singlePassStructure: true, actorSymbols: Object.values(input.poses), optionalBasisOnly: input.optionalBasisOnly, onSample: sample },
   );
   if (!inspection.ok) throw Error(inspection.error.message);
   const session = flaImportService.getSession(inspection.sessionId);
@@ -141,6 +152,11 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
       return current;
     };
     let plan = await previewPlan(1);
+    if (input.optionalBasisOnly) {
+      const available = new Set(plan.units.map(unit => unit.sourceSymbolId));
+      input = { ...input, poses: Object.fromEntries(Object.entries(input.poses)
+        .filter(([, symbol]) => available.has(symbol)).slice(0, 4)) };
+    }
     const original = await projectService.create(projectRoot, { name: input.name });
     let project = original.project;
     const commit = new FlaGraphicInstanceCommitService({

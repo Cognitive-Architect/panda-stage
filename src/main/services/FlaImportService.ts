@@ -1,3 +1,4 @@
+import { libraryItemKey, makeSymbolAliasIndex, resolveSymbolAlias } from '../../shared/fla-xfl-symbol-aliases';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -150,7 +151,7 @@ export class FlaImportService {
 
   async inspectSource(sourcePath: string, requestId: string, expectedSourceVersion?: string,
     scope?: 'library', assertSourceAccess?: (source: string, lexicalOnly: boolean) => void,
-    inspectOptions?: { readonly singlePassStructure?: boolean; readonly actorSymbols?: readonly string[];
+    inspectOptions?: { readonly singlePassStructure?: boolean; readonly actorSymbols?: readonly string[]; readonly optionalBasisOnly?: boolean;
       readonly onSample?: (stage: 'read' | 'preflight' | 'parse', rssBytes: number) => void }): Promise<FlaInspectionResponse> {
     if (this.active) {
       return errorResponse('PARSER_CRASH', 'Another FLA inspection is already in progress');
@@ -195,7 +196,14 @@ export class FlaImportService {
       if (useSinglePass) {
         try {
           active.stage = 'parser';
-          const inspect = () => this.inspectActor(preflight, inspectOptions?.actorSymbols, abortController.signal);
+          let symbols = inspectOptions?.actorSymbols;
+          if (symbols && inspectOptions?.optionalBasisOnly && preflight.actorXml) {
+            const aliases = makeSymbolAliasIndex(preflight.entries.filter(entry => entry.isXml && /^LIBRARY\//iu.test(entry.name))
+              .map(({ name }) => ({ sourceLibraryItemName: libraryItemKey(name), userLabel: preflight.actorXml!.labels.get(name) ?? libraryItemKey(name) })));
+            symbols = symbols.filter(symbol => resolveSymbolAlias(aliases, symbol)).slice(0, 4);
+            if (!symbols.length) return errorResponse('UNSUPPORTED_FEATURE_PRESENT', '没有可用的装配姿势。', { trace });
+          }
+          const inspect = () => this.inspectActor(preflight, symbols, abortController.signal);
           const parsed = await (this.parserOwner ? inspect() : this.runParser(inspect));
           ir = parsed.ir;
           actorSource = parsed.actorSource;
