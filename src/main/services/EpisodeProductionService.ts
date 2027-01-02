@@ -15,6 +15,7 @@ import { EpisodeRequirementGapSchema, EpisodeShotGapSchema } from '../../shared/
 import type { EpisodeSheet, EpisodeProductionRequest, EpisodeCompileCreateRequest } from '../../shared/episode-production';
 import { declaredMimeTypeForAssetPath } from '../../shared/asset-import-api';
 import { planMixedEpisodeSheet, stageEpisodeVoices } from '../../domain/scene/mixedEpisodeCompile';
+import { missingGraphicUses } from '../../domain/export-preparation';
 import { stableReceiptJson } from '../../domain/scene/stable-receipt-json';
 import { collectProjectResourceClosure, projectShotAssetClosure } from '../../domain/services/ProjectResourceImportPlanner';
 import { prepareEpisodeCast } from './EpisodeCompileCast';
@@ -93,6 +94,7 @@ type Submission = Extract<EpisodeProductionRequest['action'], { kind: 'submit' }
 type CompileSubmission = Extract<EpisodeCompileCreateRequest['action'], { kind: 'submit' }>;
 type LegacyAdmission = {
   retainActors: (records: ActorDraft[]) => Promise<void>;
+  beforeDelivery: () => Promise<void>;
   partialEpisode?: PartialEpisode;
   actorDrafts?: ActorDraft[]; destination: string; replayOnly: boolean; observedExisting: boolean;
   operationId: string; projectId?: string; bindProject: (projectId: string) => Promise<void>;
@@ -610,13 +612,13 @@ export class EpisodeProductionService {
         const exists = destinationExists(destination);
         // An old accepted operation without a proved pre-publication failure
         // may only reconcile its exact original output, never build it anew.
-        const replayOnly = exists || !!checkpoint && !checkpoint.legacyRetryable;
+        const replayOnly = exists || !!checkpoint && (!!checkpoint.projectId || !checkpoint.legacyRetryable);
         if (replayOnly && !exists) return { status: 'unknown', operationId, message: '原制作单结果待核对，不会自动重新建工程。' };
         if (!checkpoint) {
           await recovery.reserve({ version: 1, operationId, hash, destination, kind: 'legacy' });
-        } else if (checkpoint.legacyRetryable) {
-          // Consume the safe retry before dispatch, so an interrupted retry
-          // is not mistaken for another proved pre-publication failure.
+        } else if (checkpoint.legacyRetryable && (replayOnly || !checkpoint.actorDrafts?.length)) {
+          // A recovered cast is still pre-publication even on repeated
+          // interruptions. Its retry is consumed by beforeDelivery instead.
           await recovery.setLegacyRetryable(operationId, hash, destination, false);
         }
         try {
@@ -629,7 +631,10 @@ export class EpisodeProductionService {
           throw error;
         }
         return this.runJob(request, access, undefined, recovery, {
-          retainActors: records => recovery.setLegacyRetryable(operationId, hash, destination, false, records),
+          // A durable cast is evidence of pre-publication progress only
+          // until the final output may be created. Revoke it before dispatch.
+          retainActors: records => recovery.setLegacyRetryable(operationId, hash, destination, true, records),
+          beforeDelivery: () => recovery.setLegacyRetryable(operationId, hash, destination, false),
           destination, replayOnly, partialEpisode: checkpoint?.partialEpisode, actorDrafts: checkpoint?.actorDrafts, observedExisting: exists, operationId, projectId: checkpoint?.projectId,
           bindProject: projectId => recovery.bindProject(operationId, hash, destination, projectId, 'legacy'),
         });
@@ -1308,6 +1313,17 @@ export class EpisodeProductionService {
         if (!line || !shot?.audioClips.some(c => c.id === line.audioClipId && c.assetId === row.voiceId))
           throw Error('原单的台词或录音已变更，保留现有工程。');
       }
+      const hints = [Array.isArray(prior.missingMouths) && prior.missingMouths.length ? '部分镜头待补口型' : '',
+        Array.isArray(prior.missingExpressions) && prior.missingExpressions.length ? '部分表情沿用角色默认外观' : ''].filter(Boolean);
+      const missing: string[] = [];
+      for (const item of saved.project.animations) {
+        if (!('missingStructureFile' in item) || !item.missingStructureFile) continue;
+        const impacts = missingGraphicUses(saved.project, item.id);
+        if (impacts.length) missing.push('缺少元件结构“' + item.name + '”：structures/' + item.missingStructureFile.sha256 +
+          '.json，影响' + impacts.join('、'));
+      }
+      if (missing.length) throw Error([...hints, ...missing].join('；') + '。补回后可重新核对原单。');
+      if (hints.length) progress.message = hints.join('；') + '，详见回执。';
       if (legacy && !legacy.projectId) await legacy.bindProject(saved.project.id);
       await receipt.assertCurrent();
       await projectFile.assertCurrent();
@@ -1402,7 +1418,7 @@ export class EpisodeProductionService {
       const guardDraft = (name: string) => {
         assertAccess(); assertOutput(parentDirectory, name); if (parent !== parentDirectory) assertOutput(parent, name);
       };
-      const { results, assertCurrent } = await prepareCast(sheet, this.services, owner, parent, staging, assertAccess,
+      const { results, assertCurrent, originals } = await prepareCast(sheet, this.services, owner, parent, staging, assertAccess,
         assertProductionSource, progress, guardDraft, legacy);
       const guardMerge = () => { assertAccess(); assertCurrent(); };
       guardMerge();
@@ -1491,7 +1507,9 @@ export class EpisodeProductionService {
 
           for (const definition of closure.animations) {
             const current = project.animations.find(row => row.id === definition.id);
-            if (!current || stableReceiptJson(current) !== stableReceiptJson(definition))
+            const original = originals.get(definition.id);
+            if (!current || stableReceiptJson(current) !== stableReceiptJson(definition) &&
+                (!original || stableReceiptJson(original) !== stableReceiptJson(definition)))
               throw Error('分镜草稿动作结构或共享覆写有变化，请核对原稿。');
           }
           const speakers = new Set([sheet.shots[index]!.speaker, ...sheet.shots[index]!.actors.map(actor => actor.role)]);
@@ -1499,8 +1517,9 @@ export class EpisodeProductionService {
             const actor = cast.get(role);
             // An actor that was replaced cannot silently inherit the old shot.
             if (actor && !previousProject.characters.some(character =>
-              character.id === actor.characterId && JSON.stringify(character) === JSON.stringify(
-                project.characters.find(current => current.id === actor.characterId))))
+              character.id === actor.characterId && (stableReceiptJson(character) === stableReceiptJson(
+                project.characters.find(current => current.id === actor.characterId)) ||
+                  stableReceiptJson(character) === stableReceiptJson(originals.get(actor.characterId)))))
               throw Error('分镜草稿演员身份变化，请核对原草稿。');
           }
           const dialogue = shot.dialogues[0];
@@ -1576,6 +1595,8 @@ export class EpisodeProductionService {
           requestCount, reusedLineCount: sheet.shots.length - requestCount }, shots };
       const document = JSON.stringify(receipt, null, 2);
       guardMerge(); for (const pin of partialPins) pin();
+      await legacy?.beforeDelivery();
+      guardMerge(); for (const pin of partialPins) pin();
       progress.phase = '交付';
       let assertPublished: (() => void) | undefined;
       const saved = await new ProjectService({ structureFiles: this.services.structureFiles }).publishEpisode(parent, project, projectRoot, document, () => { guardMerge(); for (const pin of partialPins) pin(); },
@@ -1606,6 +1627,15 @@ function withActorPublicationTiming(receipt: PreparedActor['receipt'], publicati
 const draftName = (id: string) => '演员草稿-' + id;
 const digestActor = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
+// A director can rename an action or its animation without changing any
+// drawing, binding, or shot. Recover the exact original to check BOTH sides
+// against the hash pinned by the operation, not just the current actor ID.
+function actorLabels(project: PreparedActor['project']) {
+  return { updatedAt: project.updatedAt,
+    animations: project.animations.map(row => row.name),
+    actions: project.characters.map(row => row.actions?.map(action => action.name) ?? []) };
+}
+
 /** The existing operation checkpoint, not a file found by scanning, vouches
  * for an exact actor receipt. A changed original is a fresh assembly; an
  * edited draft is never overwritten or silently substituted for the original. */
@@ -1615,6 +1645,7 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
   const results: (CastResult | undefined)[] = [];
   const witnesses: (() => void)[] = [];
   const failed: string[] = [];
+  const originals = new Map<string, PreparedActor['project']['animations'][number] | PreparedActor['project']['characters'][number]>();
   const retained = new Map(legacy?.actorDrafts?.map(draft => [draft.index, draft]));
   const restore = async (draft: ActorDraft): Promise<PreparedActor | undefined> => {
     const projectRoot = path.join(parent, draftName(draft.id) + '.pandastage');
@@ -1629,8 +1660,8 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
     };
     const bytes = await read('episode-receipt.json');
     if (digestActor(bytes) !== draft.digest) throw Error('演员草稿回执已变化');
-    const { actor, projectDigest } = JSON.parse(bytes.toString('utf8')) as {
-      actor: Omit<PreparedActor, 'delta' | 'project' | 'projectRoot' | 'assertPrepared'>; projectDigest: string;
+    const { actor, projectDigest, labels } = JSON.parse(bytes.toString('utf8')) as {
+      actor: Omit<PreparedActor, 'delta' | 'project' | 'projectRoot' | 'assertPrepared'>; projectDigest: string; labels?: ReturnType<typeof actorLabels>;
     };
     const row = sheet.cast[draft.index]!;
     const paths = [row.sourcePath, sheet.faceLibraryPath, row.extraFaceLibraryPath];
@@ -1642,7 +1673,16 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
     }
     const { project } = await new ProjectService().openReadOnly(projectRoot, await read('project.json'));
     check(); guard();
-    if (digestActor(stableReceiptJson(project)) !== projectDigest && digestActor(JSON.stringify(project)) !== projectDigest) throw Error('演员草稿有新编辑，请核对后再排镜。');
+    let original;
+    if (digestActor(stableReceiptJson(project)) !== projectDigest && digestActor(JSON.stringify(project)) !== projectDigest) {
+      if (!labels) throw Error('演员草稿有新编辑，请核对后再排镜。');
+      original = { ...project, updatedAt: labels.updatedAt,
+        animations: project.animations.map((row, i) => ({ ...row, name: labels.animations[i]! })),
+        characters: project.characters.map((row, i) => ({ ...row,
+          actions: row.actions?.map((action, j) => ({ ...action, name: labels.actions[i]![j]! })) })) };
+      if (digestActor(stableReceiptJson(original)) !== projectDigest)
+        throw new EpisodeCompileRejected('演员“' + row.name + '”的动作、绑定或草稿内容有变化，请先核对原演员草稿。');
+    }
     const { assets, animations, characters, voiceProfiles } = project;
     for (const asset of assets) {
       if (!asset.sha256) return;
@@ -1652,6 +1692,7 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
     }
     for (const pin of pins) pin();
     witnesses.push(...pins);
+    if (original) for (const item of [...original.animations, ...original.characters]) originals.set(item.id, item);
     if (draft.publicationMs !== undefined) {
       actor.receipt = withActorPublicationTiming(actor.receipt, draft.publicationMs);
     }
@@ -1670,7 +1711,7 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
     let payload = '';
     const started = performance.now();
     await new ProjectService({ structureFiles: services.structureFiles }).publishEpisode(parent, snapshot, projectRoot, normalized => {
-      payload = JSON.stringify({ actor, projectDigest: digestActor(stableReceiptJson(normalized)) });
+      payload = JSON.stringify({ actor, labels: actorLabels(normalized), projectDigest: digestActor(stableReceiptJson(normalized)) });
       return payload;
     }, () => { guardDraft(snapshot.name); result.assertPrepared?.(); });
     const publicationMs = Math.round(performance.now() - started);
@@ -1690,7 +1731,7 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
         const draft = retained.get(index);
         if (draft) {
           const prior = await restore(draft).catch(error => {
-            if (error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied) throw error;
+            if (error instanceof EpisodeCompileRejected || error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied) throw error;
             return undefined;
           });
           if (prior) { results[index] = { actor: prior, recovered: true }; updateProgress(); continue; }
@@ -1711,7 +1752,8 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
           results[index] = { actor, recovered: false };
         } finally { session?.close(); }
       } catch (error) {
-        if (error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied) throw error;
+        if (error instanceof EpisodeCompileRejected || error instanceof SelectedSourceAccessDenied || error instanceof EpisodeAccessDenied) throw error;
+        if (error instanceof OwnedDirectoryChangedError) throw error;
         if (error instanceof ActorPosePreviewRequired) {
           guard(); assertSource(row.sourcePath, false);
           (progress.actorPreviews ??= []).push({ role: row.role, ...error.preview });
@@ -1730,5 +1772,5 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
       if (result && !result.recovered) await retain(index, result.actor);
     }
   }
-  return { results, assertCurrent() { for (const witness of witnesses) witness(); } };
+  return { results, originals, assertCurrent() { for (const witness of witnesses) witness(); } };
 }

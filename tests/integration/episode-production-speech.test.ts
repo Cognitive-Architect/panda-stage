@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { IpcMain } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CharacterService } from '../../src/domain';
+import { buildSourceGraphicFixture, placeGraphicLayer } from '../helpers/nativeGraphicProject';
+import { CharacterService, isFlaGraphicDefinition } from '../../src/domain';
 import { createArsenalShelf } from '../../src/main/ipc/arsenal-shelf';
 import { startDesktopAutomation } from '../../src/main/ipc/desktop-automation';
 import { ActorPosePreviewRequired } from '../../src/main/services/FlaGraphicInstanceCommitService';
@@ -36,7 +37,7 @@ function wave(ordinal: number) {
   return bytes;
 }
 
-type Scenario = 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged';
+type Scenario = 'interrupted' | 'baseline' | 'partial' | 'media-conflict' | 'animation-conflict' | 'damaged';
 /** The durable fixture is established in the normal beforeEach hook; its
  * operation and continuation retain separate normal test/hook deadlines.
  * Returning the generator after the test waits through the actual owner
@@ -53,7 +54,9 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
   // uses real project creation, character service and locally owned bytes.
   let failSecond = false, parallel = false;
   let holdSecond: Promise<void> | undefined;
+  let onResume: (() => Promise<void>) | undefined;
   const cast = vi.spyOn(castService, 'assembleT01Actor').mockImplementation(async input => {
+    if (input.name === '角色b') await onResume?.();
     if (failSecond && input.name === '角色b') {
       await holdSecond;
       throw new ActorPosePreviewRequired({ kind: 'fla.inspect.preview', sourceSha256: 'a'.repeat(64), symbol: '站',
@@ -282,6 +285,8 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     });
     const submitRetry = () => retry({ kind: 'submit', parentDirectory: output, sheet: retrySheet });
     cast.mockClear(); failSecond = true;
+    const checkpoint = path.join(directory, 'production-recovery', 'episode-compile', retryId + '.json');
+    let early!: Buffer;
     let release!: () => void;
     holdSecond = new Promise(resolve => { release = resolve; });
     try {
@@ -289,6 +294,8 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
         status: 'running', actorDrafts: [{ role: 'a' }],
       }), { timeout: 6000 });
+      early = await readFile(checkpoint);
+      expect(JSON.parse(early.toString())).toMatchObject({ legacyRetryable: true, actorDrafts: [{ index: 0 }] });
     } finally { release(); }
     await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data,
       JSON.stringify((await retry({ kind: 'status' })).data)).toMatchObject({
@@ -296,6 +303,55 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
       actorPreviews: [{ role: 'b', kind: 'fla.inspect.preview', sourceSha256: 'a'.repeat(64), symbol: '站',
         candidateId: 'stand', frameIndex: 0, frameCount: 30 }],
     }), { timeout: 6000 });
+    if (mode === 'interrupted') {
+      // Replay exactly the checkpoint that was durable while B was blocked.
+      await connection.stop();
+      await writeFile(checkpoint, early);
+      failSecond = false;
+      connection = await start();
+      yield;
+      // A second interruption while B is being retried must retain the
+      // very same durable recovery record for A, not consume its marker.
+      let resumed: Buffer | undefined;
+      onResume = async () => { resumed = await readFile(checkpoint); };
+      await submitRetry();
+      await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+        status: 'completed',
+      }), { timeout: 6000 });
+      expect(cast.mock.calls.map(([input]) => input.name)).toEqual(['角色a', '角色b', '角色b']);
+      expect(resumed).toEqual(early);
+      expect(JSON.parse(await readFile(checkpoint, 'utf8'))).not.toHaveProperty('legacyRetryable');
+      const root = path.join(output, retrySheet.name + '.pandastage');
+      const service = new ProjectService({ structureFiles: true });
+      const { project } = await service.open(root);
+      const graphic = buildSourceGraphicFixture().project.animations[0]!;
+      if (!isFlaGraphicDefinition(graphic)) throw Error();
+      const frame = graphic.frames[0]!;
+      delete frame.assetId; delete frame.sha256; frame.drawMode = 'structure';
+      const nodes = graphic.structure!.frames[0]!.layers[0]!.nodes;
+      nodes.splice(2);
+      for (const node of nodes) if (node.type === 'opaque') {
+        node.authored = 'native'; delete node.fallbackAssetId;
+      }
+      const placed = placeGraphicLayer({ ...project, animations: [...project.animations, graphic] }, project.shots[0]!.id, graphic.id);
+      await service.save(root, placed.project, 1);
+      const manifest = JSON.parse(await readFile(path.join(root, 'project.json'), 'utf8'));
+      const dep = manifest.structureFiles.dependencies.find((item: {type: string}) => item.type === 'structure');
+      const file = path.join(root, 'structures', dep.sha256 + '.json');
+      await rename(file, file + '.away');
+      await connection.stop(); connection = await start();
+      await submitRetry();
+      await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+        status: 'failed', message: expect.stringContaining(dep.sha256),
+      }));
+      expect((await retry({ kind: 'status' })).data.message).toContain(project.shots[0]!.name);
+      await rename(file + '.away', file);
+      await submitRetry();
+      await vi.waitFor(async () => expect((await retry({ kind: 'status' })).data).toMatchObject({
+        status: 'completed', phase: '复用',
+      }));
+      return;
+    }
     const partialFolder = (await retry({ kind: 'status' })).data.partialDraft.folder;
     const ready = await new ProjectService().openReadOnly(path.join(output, partialFolder));
     expect(ready.project.shots).toHaveLength(1);
@@ -313,6 +369,13 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     const folder = (await retry({ kind: 'status' })).data.actorDrafts[0].folder;
     const draft = await new ProjectService().openReadOnly(path.join(output, folder));
     expect(draft.project.characters[0]!.name).toBe('角色a');
+    if (mode === 'partial') {
+      const edit = new ProjectService();
+      const { project } = await edit.open(draft.projectRoot);
+      project.animations[0]!.name = '导演改动画名';
+      project.characters[0]!.actions![0]!.name = '导演改动作名';
+      await edit.save(draft.projectRoot, project, 1);
+    }
     await connection.stop(); connection = await start(); failSecond = false;
     const priorPayloadCount = payloads.length;
     // The original file used only by the already completed shot is now absent.
@@ -363,6 +426,10 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
     await rename(movedOnlyA, onlyA);
     const final = await new ProjectService().openReadOnly(path.join(output, retrySheet.name + '.pandastage'));
     expect(final.project.characters.map(c => c.name)).toEqual(['角色a', '角色b']);
+    if (mode === 'partial') {
+      expect(final.project.animations[0]!.name).toBe('导演改动画名');
+      expect(final.project.characters[0]!.actions![0]!.name).toBe('导演改动作名');
+    }
     expect(final.project.characters[0]!.id).toBe(draft.project.characters[0]!.id);
     expect(final.project.shots[0]!.dialogues[0]!.characterId).toBe(final.project.characters[1]!.id);
     expect(final.project.shots[1]!.dialogues[0]!.characterId).toBe(final.project.characters[0]!.id);
@@ -408,6 +475,7 @@ async function* productionScenario(mode: Scenario): AsyncGenerator<void, void, v
   }
 }
 describe.each([
+  ['interrupted', 'resumes published actors after interruption, verifying missing visual dependencies before replay'],
   ['baseline', 'uses exact local speech requests once and maps their native recordings to each shot on reopened delivery'],
   ['partial', 'reuses only finished shots with duplicate labels, exact source versions and preserved director edits'],
   ['media-conflict', 'rejects a changed shared source and resumes only after its exact version returns'],
