@@ -127,6 +127,7 @@ export type DirectBatchWorkerOutMessage =
       readonly totalFrames: number;
       readonly uniqueFrames: number;
       readonly paintedFrames: number;
+      readonly carried?: true;
       readonly discardedPass?: ExportEncodedVideoBatchSegment['discardedPass'];
       readonly paintMs: number;
       readonly encodeMs: number;
@@ -177,6 +178,7 @@ interface ShotDerivedCache {
 
 interface EvaluatedUniqueRun {
   readonly signature?: string;
+  readonly occurrence: string;
   readonly model: StageRenderModel;
   readonly camera: CameraView | null;
   readonly captions: readonly ActiveSubtitleCaption[];
@@ -269,6 +271,7 @@ interface WorkerTrack {
   active?: VideoEncoderInit;
   description?: Uint8Array<ArrayBuffer>;
   submitted: number;
+  tail?: { occurrence: string; signature: string; frame: VideoFrame; segment: number };
   expiry?: ReturnType<typeof setTimeout>;
 }
 let track: WorkerTrack | undefined;
@@ -279,6 +282,7 @@ function retireTrack(): void {
   track = undefined;
   clearTimeout(old.expiry);
   old.active = undefined;
+  old.tail?.frame.close();
   try { if (old.encoder.state !== 'closed') old.encoder.close(); } catch { /* already reclaimed */ }
 }
 
@@ -307,6 +311,7 @@ async function runVideoEncoderPass(
   cfg: DirectBatchWorkerEncoderConfig,
   usePSkip: boolean,
   jobId: string,
+  segmentIndex: number,
 ): Promise<{
   avcC: Uint8Array<ArrayBuffer>;
   chunks: Uint8Array[];
@@ -416,6 +421,11 @@ async function runVideoEncoderPass(
   const cacheBackground = stationary && slots >= 4 && runs.length > 2 && repeated < slots &&
     first.model.layers.some(layer => layer.render.isBackground && layer.render.opacity === 1);
   if (!cacheBackground) painter.clearBackground();
+  if (!stationary || runs.some(run => run.occurrence !== first.occurrence) || repeated >= slots || current.tail?.segment === segmentIndex ||
+      current.tail?.occurrence !== first.occurrence || current.tail?.signature !== first.signature) {
+    current.tail?.frame.close();
+    current.tail = undefined;
+  }
 
   // Prefer complete snapshots over the optional moving-camera scratch space.
   // Enable direct motion raster on both software and hardware-hinted tracks (#2729).
@@ -440,6 +450,13 @@ async function runVideoEncoderPass(
       paintMs += performance.now() - prepareT0;
     }
     const maxRetained = Math.floor((freeBytes - (motionScene?.byteLength ?? 0)) / bytesPerFrame);
+    // Transfer at most one snapshot from the preceding pass within this
+    // worker's unchanged media/viewport. Keep the normal per-worker limit.
+    const prior = current.tail;
+    current.tail = undefined;
+    if (prior && maxRetained > 0) {
+      retained.set(prior.signature, prior.frame);
+    } else prior?.frame.close();
     const context = raster && canvas.getContext('2d');
     for (let i = 0; i < runs.length; i++) {
       if (cancelledJobId === jobId || encodeError) break;
@@ -512,6 +529,16 @@ async function runVideoEncoderPass(
         encodeMs += performance.now() - encT0;
         chunkRepeatCounts.push(usePSkip ? run.repeatCount : 1);
         encodedIndex++;
+      }
+      if (i === runs.length - 1 && signature !== undefined && maxRetained > 0 && stationary &&
+          track === current && cancelledJobId !== jobId) {
+        try {
+          const frame = retainedFrame ?? localFrame ?? new VideoFrame(canvas, { timestamp: 0 });
+          current.tail = { segment: segmentIndex, signature, occurrence: run.occurrence, frame };
+          if (retainedFrame) retained.delete(signature);
+          retainedFrame = undefined;
+          localFrame = undefined;
+        } catch { /* optional cross-GOP snapshot */ }
       }
       localFrame?.close();
       localFrame = undefined;
@@ -683,12 +710,13 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
         project.characters,
       );
       const sig = buildDirectFrameSignature(model, camera ?? null, captions, occlusionSplit ?? null);
-      if (sig !== undefined && sig === lastSig && runs.length > 0) {
+      const occurrence = JSON.stringify([shot.id, position.occurrenceId]);
+      if (sig !== undefined && sig === lastSig && runs.at(-1)?.occurrence === occurrence) {
         runs[runs.length - 1]!.repeatCount++;
       } else {
         lastSig = sig;
         runs.push({
-          signature: sig,
+          signature: sig, occurrence,
           model,
           camera: camera ?? null,
           captions,
@@ -704,7 +732,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     const knownPSkip = pskipCapabilityCache.get(capKey);
     const tryPSkip = hasRepeats && knownPSkip !== false;
 
-    let pass = await runVideoEncoderPass(runs, cfg, tryPSkip, jobId);
+    let pass = await runVideoEncoderPass(runs, cfg, tryPSkip, jobId, segment.segmentIndex);
     const avccSupportsPSkip = canExpandAvccWithPSkip(pass.avcC);
     pskipCapabilityCache.set(capKey, avccSupportsPSkip);
 
@@ -727,8 +755,8 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
     } : undefined;
     let discardedPass: ExportEncodedVideoBatchSegment['discardedPass'];
     if (tryPSkip && !expands) {
-      discardedPass = { paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
-      pass = await runVideoEncoderPass(runs, cfg, false, jobId);
+      discardedPass = { ...(!pass.paintedFrames && { carried: true }), paintedFrames: pass.paintedFrames, paintMs: pass.paintMs, encodeMs: pass.encodeMs };
+      pass = await runVideoEncoderPass(runs, cfg, false, jobId, segment.segmentIndex);
     }
 
     const packedChunks = packChunks(pass.chunks);
@@ -742,6 +770,7 @@ async function handleEncodeSegment(msg: DirectBatchWorkerEncodeSegmentMessage): 
       totalFrames: segment.frames.length,
       uniqueFrames: runs.length,
       paintedFrames: pass.paintedFrames,
+      ...(!pass.paintedFrames && { carried: true as const }),
       ...(discardedPass && { discardedPass }),
       paintMs: pass.paintMs + (discardedPass?.paintMs ?? 0),
       encodeMs: pass.encodeMs + (discardedPass?.encodeMs ?? 0),
