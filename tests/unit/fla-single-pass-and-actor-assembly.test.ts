@@ -23,7 +23,7 @@ import { parseFlaStructureSinglePass } from '../../src/main/services/fla-single-
 import { FlaImportService } from '../../src/main/services/FlaImportService';
 import { FlaPartPreviewService } from '../../src/main/services/FlaPartPreviewService';
 import { FlaStaticSnapshotRenderSession } from '../../src/main/services/fla-static-snapshot-render-session';
-import { assembleT01Actor } from '../../src/main/services/EpisodeCastService';
+import { assembleT01Actor, episodePosePlan } from '../../src/main/services/EpisodeCastService';
 import type { FlaParserWindowManager } from '../../src/main/windows/fla-parser-window-manager';
 import { SharedExpressionLibraryCache } from '../../src/main/services/shared-expression-library';
 import { createResvgFlaRasterizer } from '../../src/main/services/fla-resvg-rasterizer';
@@ -328,7 +328,7 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     const core = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer });
     expect(core.sourceSha256).toBe(createHash('sha256').update(bytes).digest('hex'));
     expect(core.missing).toEqual([]);
-    const [rest, opened, brows] = spy.mock.calls.map(([call]) => call.svg);
+    const [brows, rest, opened] = spy.mock.calls.map(([call]) => call.svg);
     expect(rest).toContain('#000000');
     expect(opened).toContain('#CC0000');
     for (const svg of [rest, opened]) expect(svg).not.toMatch(/#777777|#AAAAAA/u);
@@ -347,6 +347,19 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
     const multi = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer });
     expect(new Set(Object.values(multi.mouthPoses).map(entry => entry.sha256)).size).toBe(3);
+    const triple = await zip.file('LIBRARY/Smile.xml')!.async('string');
+    zip.file('DOMDocument.xml', '<DOMDocument><symbols><Include href="Smile.xml"/><Include href="Other.xml"/></symbols></DOMDocument>');
+    zip.file('LIBRARY/Smile.xml', xml);
+    zip.file('LIBRARY/Other.xml', triple.replaceAll('Smile', 'Other'));
+    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const later = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer, names: ['Smile'] });
+    expect(later.mouthPoses['大张口']?.sha256).toBe(multi.mouthPoses['大张口']!.sha256);
+    expect(Object.keys(later.images)).toEqual(['Smile']);
+    zip.remove('LIBRARY/Other.xml');
+    zip.file('DOMDocument.xml', '<DOMDocument><symbols><Include href="Smile.xml"/></symbols></DOMDocument>');
+    zip.file('LIBRARY/Smile.xml', xml.replace(open, closed).replace('#222222', '#991100'));
+    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    expect(Object.keys((await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer })).mouthPoses)).toEqual(['闭口']);
     zip.file('LIBRARY/Smile.xml', xml.replace(/<DOMFrame index="5">.*?<\/DOMFrame>/u, ''));
     await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
     const single = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer });
@@ -490,11 +503,16 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     extra.file('LIBRARY/张口.xml', (await extra.file('LIBRARY/开心.xml')!.async('string')).replaceAll('开心', '张口'));
     extra.file('LIBRARY/不屑.xml', (await extra.file('LIBRARY/开心.xml')!.async('string')).replaceAll('开心', '不屑'));
     await writeFile(extraFaceLibraryPath, await extra.generateAsync({ type: 'uint8array' }));
+    const bindings = new Set<string>(), expressionAssets = new Set<string>();
     for (const alias of ['sis_stand', 'unfamiliar', 'backFirst']) {
       const writes = vi.spyOn(ProjectFileSystemService.prototype, 'writeProjectFileAtomically');
       try {
       const actor = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer, flaImportService, partPreviewService,
-        name: '陌生演员', deferPublication: alias === 'unfamiliar', poses: alias === 'backFirst' ? { rear: 'turn', front: 'pose' } : { [alias]: 'pose', alternate: 'turn' },
+        name: '陌生演员', deferPublication: alias === 'unfamiliar', ...(alias === 'backFirst' ? { poses: { rear: 'turn', front: 'pose' } } :
+          episodePosePlan({ shots: [alias, 'alternate'].map(pose => ({ id: pose, title: pose, text: 'A', speaker: 'A',
+            voice: { rate: 0, pitch: 0 }, pauseMs: 0, background: 'day', camera: [],
+            actors: [{ role: 'A', pose, x: 0, floor: 100, height: 50 }] })) },
+          { name: '陌生演员', role: 'A', sourcePath, poses: { [alias]: 'pose', unused: 'missing', alternate: 'turn' } })),
         ...(alias === 'backFirst' && { poseViews: { rear: 'back' as const, front: 'front' as const },
           calibrationProfile: { version: 1 as const, poseOverrides: { front: { offsetX: 4, offsetY: 0, scaleMultiplier: 1 } } } }),
         projectRoot: path.join(dir, alias + '.pandastage'),
@@ -519,6 +537,8 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       if (character.mode !== 'adaptive-parts') throw Error('Expected layered actor');
       const open = character.mouthPoseSet!.poses.find(p => p.name === '张口')!;
       const eyes = character.expressions!.find(p => p.name === '张口')!;
+      bindings.add(eyes.id);
+      expressionAssets.add(eyes.assetId);
       expect(open.source).not.toMatchObject({ assetId: eyes.assetId });
       expect(character.parts.some(p => p.visualSource?.kind === 'fla-graphic' && p.visualSource.regionVector)).toBe(true);
       expect(actor.mouthPartId).toBeTruthy();
@@ -553,6 +573,13 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
       expect(actor.receipt.sampledPeakRssBytes).toBeGreaterThanOrEqual(actor.receipt.endRssBytes!);
       } finally { writes.mockRestore(); }
     }
+    expect(bindings.size).toBe(3);
+    expect(expressionAssets.size).toBe(1);
+    const fallback = await assembleT01Actor({ sourcePath, faceLibraryPath, rasterizer,
+      flaImportService, partPreviewService, name: '单件演员', poses: { rear: 'turn' },
+      basisCandidates: [['front', 'pose']], projectRoot: path.join(dir, 'basis.pandastage') });
+    expect(fallback.receipt.referencePose).toBe('front');
+    expect(fallback.actionIds.rear).toBeTruthy();
     // The alternate pose has one drawable leaf: it imports as an editable
     // Graphic, but cannot form an independently operable adaptive actor.
     const pendingRoot = path.join(dir, 'pending.pandastage');

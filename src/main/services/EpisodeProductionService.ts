@@ -31,7 +31,7 @@ import { isInsideDirectory } from './project-asset-path';
 import { z } from 'zod';
 import type { AudioMetadataProbe } from './AssetMetadataService';
 import { ActorPosePreviewRequired } from './FlaGraphicInstanceCommitService';
-import { assembleT01Actor, type EpisodeCastInput } from './EpisodeCastService';
+import { assembleT01Actor, episodePosePlan, expressionImageId, type EpisodeCastInput } from './EpisodeCastService';
 import { episodeTimeline, type EpisodeActor, type MissingEpisodeExpression } from './episode-timeline';
 
 type Services = Pick<EpisodeCastInput, 'flaImportService' | 'partPreviewService' | 'rasterizer'> & {
@@ -1407,12 +1407,23 @@ export class EpisodeProductionService {
       const guardMerge = () => { assertAccess(); assertCurrent(); };
       guardMerge();
       const castPreparedMs = Math.round(performance.now() - castStart);
+      const faceImages = new Map<string, typeof project.assets[number]>();
       for (const [index, result] of results.entries()) {
         if (!result) continue;
         const { actor, recovered } = result;
         const row = sheet.cast[index]!;
         assertAccess();
         for (const asset of actor.project.assets) {
+          if (asset.kind === 'image' && asset.mimeType === 'image/png' && asset.sha256 &&
+              asset.id === expressionImageId(asset.sha256)) {
+            const existing = faceImages.get(asset.id);
+            if (existing) {
+              if (existing.kind !== 'image' || existing.sha256 !== asset.sha256 ||
+                  existing.width !== asset.width || existing.height !== asset.height) throw Error('表情素材身份冲突');
+              continue;
+            }
+            faceImages.set(asset.id, asset);
+          }
           const relativePath = 'assets/' + asset.id + path.extname(asset.relativePath);
           const srcPath = path.join(actor.projectRoot, asset.relativePath);
           const dstPath = path.join(projectRoot, relativePath);
@@ -1692,7 +1703,7 @@ async function prepareCast(sheet: EpisodeSheet, services: Services, owner: strin
         }
         const session = services.createActorSession?.();
         try {
-          const actor = await assembleT01Actor({ ...services, ...session, ...row, cacheOwner: owner, deferPublication: Boolean(session && legacy),
+          const actor = await assembleT01Actor({ ...services, ...session, ...row, ...episodePosePlan(sheet, row), cacheOwner: owner, deferPublication: Boolean(session && legacy),
             faceLibraryPath: sheet.faceLibraryPath, expressionNames: [...new Set(sheet.shots.flatMap(shot => shot.actors.flatMap(
               placement => placement.role === row.role && placement.expression ? [placement.expression] : [])))],
             projectRoot: path.join(staging, randomUUID() + '.pandastage'), assertSourceAccess: assertSource });

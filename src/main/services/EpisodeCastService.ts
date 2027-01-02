@@ -44,6 +44,8 @@ export interface EpisodeCastInput {
   extraFaceLibraryPath?: string;
   expressionNames?: readonly string[];
   poses: Record<string, string>;
+  /** Only episode-owned transient staging can retry with an extra foundation. */
+  basisCandidates?: [string, string][];
   referencePose?: string;
   poseViews?: EpisodeSheet['cast'][number]['poseViews'];
   calibrationProfile?: ActorFaceCalibrationProfile;
@@ -55,6 +57,31 @@ export interface EpisodeCastInput {
   rasterizer: FlaStaticSnapshotRasterizer;
   assertSourceAccess?: (source: string, lexicalOnly: boolean) => void;
 }
+/** Keep the authored ordering of the used poses, including explicit
+ * calibration references. A voice-only role still needs an assembly basis. */
+export function episodePosePlan(sheet: Pick<EpisodeSheet, 'shots'>, row: EpisodeSheet['cast'][number]) {
+  const used = new Set(sheet.shots.flatMap(shot =>
+    shot.actors.flatMap(actor => actor.role === row.role ? [actor.pose] : [])));
+  if (row.referencePose) used.add(row.referencePose);
+  if (!used.size) return { poses: row.poses };
+  for (const alias of used) if (!Object.hasOwn(row.poses, alias)) throw Error('缺少姿势：' + alias);
+  const entries = Object.entries(row.poses);
+  const preferred = (alias: string) => row.poseViews?.[alias] === 'front' ||
+    Object.hasOwn(row.calibrationProfile?.poseOverrides ?? {}, alias);
+  return {
+    poses: Object.fromEntries(entries.filter(([alias]) => used.has(alias))),
+    basisCandidates: entries.filter(([alias]) => !used.has(alias))
+      .sort(([a], [b]) => Number(preferred(b)) - Number(preferred(a))).slice(0, 4),
+  };
+}
+
+// Derived PNGs have stable content identities even when parallel assembly
+// finishes in a different order after a restart. Binding IDs remain private.
+export function expressionImageId(hash: string) {
+  return [hash.slice(0, 8), hash.slice(8, 12), '8' + hash.slice(13, 16),
+    'a' + hash.slice(17, 20), hash.slice(20, 32)].join('-');
+}
+
 type Bounds = { x: number; y: number; width: number; height: number };
 type Pose = { animationId: string; actionId: string; width: number; height: number; bounds: Bounds;
   placement: { offsetX: number; offsetY: number; scale: number } };
@@ -87,6 +114,8 @@ async function inspectActorSourceSinglePass(input: EpisodeCastInput, sample: Sta
   };
   return { sessionId: inspection.sessionId, sourceSha256, inspectionInfo };
 }
+class UnsplittableEpisodeBasis extends ActorPosePreviewRequired {}
+
 async function importPoses(input: EpisodeCastInput, projectService: ProjectService, sample: StageSample) {
   const { projectRoot, flaImportService, partPreviewService } = input;
   const { sessionId, inspectionInfo, sourceSha256 } = await inspectActorSourceSinglePass(input, sample);
@@ -194,7 +223,7 @@ async function importPoses(input: EpisodeCastInput, projectService: ProjectServi
       const definition = preferred && project.animations.find(item => item.id === preferred.animationId);
       if (definition && isFlaGraphicDefinition(definition) && definition.source.renderTargetId &&
           definition.source.sha256 === sourceSha256 && definition.source.sourceLibraryItemName) {
-        throw new ActorPosePreviewRequired({ kind: 'fla.inspect.preview', sourceSha256,
+        throw new UnsplittableEpisodeBasis({ kind: 'fla.inspect.preview', sourceSha256,
           candidateId: definition.source.renderTargetId, symbol: definition.source.sourceLibraryItemName,
           frameIndex: definition.frames[0]!.sourceFrameIndex, frameCount: definition.frames.length });
       }
@@ -254,7 +283,27 @@ export async function assembleT01Actor(input: EpisodeCastInput) {
     sampledPeakRssBytes = Math.max(sampledPeakRssBytes, rssBytes);
     stages[stage] = performance.now();
   };
-  const { project, sourceSha256, sampled, inspectionInfo, drawing, basis, originalFaces } = await importPoses(input, service, sample);
+  // A shot may only use an unsplittable silhouette. Retry only when that
+  // selection cannot provide a basis, never in response to authorization or
+  // drawing failures. Each try is private to the existing staging owner.
+  const assembled = await importPoses(input, service, sample).catch(async error => {
+    if (!(error instanceof UnsplittableEpisodeBasis)) throw error;
+    for (const [alias, symbol] of input.basisCandidates ?? []) {
+      const attempt = { ...input, poses: { ...input.poses, [alias]: symbol },
+        projectRoot: path.join(path.dirname(input.projectRoot), randomUUID() + '.pandastage') };
+      try {
+        const result = await importPoses(attempt, service, sample);
+        if (result.sourceSha256 !== error.preview.sourceSha256) throw Error('装配原件已变化');
+        input = attempt;
+        return result;
+      } catch (failure) {
+        if (!(failure instanceof UnsplittableEpisodeBasis) &&
+            !(failure instanceof Error && failure.message === '缺少姿势：' + symbol)) throw failure;
+      }
+    }
+    throw error;
+  });
+  const { project, sourceSha256, sampled, inspectionInfo, drawing, basis, originalFaces } = assembled;
   sample('assembled');
   const posesDone = performance.now();
   const actor = project.characters[0];
@@ -374,7 +423,13 @@ async function installFace(input: EpisodeCastInput, project: Project, actor: Ada
   const exprCache = input.expressionLibraryCache ?? sharedExpressionLibraryCache;
   const images: Record<string, string> = Object.create(null);
   async function attachImage(entry: { key: string; width: number; height: number; pngBytes: Uint8Array; sha256: string }) {
-    const id = randomUUID();
+    const id = expressionImageId(entry.sha256);
+    const existing = project.assets.find(asset => asset.id === id);
+    if (existing) {
+      if (existing.kind !== 'image' || existing.sha256 !== entry.sha256 ||
+          existing.width !== entry.width || existing.height !== entry.height) throw Error('表情素材身份冲突');
+      return id;
+    }
     const relativePath = 'assets/' + id + '.png';
     await writeFile(path.join(input.projectRoot, relativePath), entry.pngBytes, { flag: 'wx' });
     project.assets.push({

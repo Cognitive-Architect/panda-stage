@@ -265,7 +265,7 @@ export class SharedExpressionLibraryCache {
     const images: Record<string, CachedExpressionImage> = Object.create(null);
     const mouthPoses: Record<string, CachedExpressionImage> = Object.create(null);
     const missing: string[] = [];
-    let single: Fragment | undefined;
+    let best: Fragment[] = [];
     const render = async (target: typeof images, key: string, fragment: Fragment, box: string, width: number, height: number) => {
       options.signal?.throwIfAborted();
       target[key] = await this.rasterizeFragment({
@@ -273,15 +273,22 @@ export class SharedExpressionLibraryCache {
         productionCache: options.productionCache, cacheOwner: options.cacheOwner,
       });
     };
-    for (const name of names) {
-      const symbols = library.displaySource.graphicSymbols;
+    // Probe other animated mouth sources too, without installing unrelated
+    // expressions. Bound extra work in an unfamiliar library.
+    const symbols = library.displaySource.graphicSymbols;
+    const probes = core ? symbols.filter(s => !names.includes(s.sourceLibraryItemName) &&
+      s.frameSpanIndex.layers.some(layer => layer.visible && layer.spans.length > 1))
+      .slice(0, 8).map(s => s.sourceLibraryItemName) : [];
+    for (const name of [...names, ...probes]) {
+      const requested = names.includes(name);
+      if (!requested && best.length >= 3) break;
       const symbol = symbols.find(s => s.sourceLibraryItemName === name) ??
         symbols.find(s => s.sourceLibraryItemName === expressionSymbols.get(name));
       if (!symbol) { missing.push(name); continue; }
       const { sourceLibraryItemName, userLabel, frameCount } = symbol;
       const keys = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans.map(span => span.index) : []);
       const frames: FaceFrame[] = [];
-      const needMouth = core && !mouthPoses['闭口'];
+      const needMouth = core && best.length < 3;
       const last = keys.reduce((highest, index) => Math.max(highest, index), 0);
       // Sample a bounded number of actual exposure changes, not held frames.
       const exposures = [...new Set(keys)].sort((a, b) => a - b);
@@ -298,18 +305,20 @@ export class SharedExpressionLibraryCache {
       }
       const mouths = [...new Map(frames.flatMap(({ mouth }) => mouth ? [[mouth.nodes, mouth] as const] : [])).values()]
         .sort((a, b) => a.bounds.height - b.bounds.height);
-      if (needMouth && mouths.length === 1 && exposures.length === 1) single ??= mouths[0];
-      if (needMouth && mouths.length > 1) {
-        const box = viewport(extent(mouths));
-        await render(mouthPoses, '闭口', mouths[0]!, box, 144, 76);
-        await render(mouthPoses, '张口', mouths[Math.floor(mouths.length / 2)]!, box, 144, 76);
-        if (mouths.length > 2) await render(mouthPoses, '大张口', mouths.at(-1)!, box, 144, 76);
+      // Eye-only changes do not disqualify a single stable mouth.
+      if (needMouth && mouths.length > best.length) best = mouths;
+      if (requested) {
+        const eyes = frames.at(-1)?.eyes;
+        if (eyes) await render(images, name, eyes, viewport(eyes.bounds), 264, 164);
+        else missing.push(name);
       }
-      const eyes = frames.at(-1)?.eyes;
-      if (eyes) await render(images, name, eyes, viewport(eyes.bounds), 264, 164);
-      else missing.push(name);
     }
-    if (core && !mouthPoses['闭口'] && single) await render(mouthPoses, '闭口', single, viewport(single.bounds), 144, 76);
+    if (best.length) {
+      const box = viewport(extent(best));
+      await render(mouthPoses, '闭口', best[0]!, box, 144, 76);
+      if (best.length > 1) await render(mouthPoses, '张口', best[Math.floor(best.length / 2)]!, box, 144, 76);
+      if (best.length > 2) await render(mouthPoses, '大张口', best.at(-1)!, box, 144, 76);
+    }
     if (core && !mouthPoses['闭口']) missing.push('口型');
     const result: SharedExpressionLoadResult = { sourceSha256: library.sourceSha256, images, mouthPoses, missing };
     this.putBundle(bundleKey, result);
