@@ -1,3 +1,4 @@
+import { acquirePreviewOriginal } from './liveOriginals';
 export interface StageImageLayerSource {
   id: string;
   assetId?: string;
@@ -92,6 +93,7 @@ export const EMPTY_STAGE_IMAGE_RESOURCE_STATE: StageImageResourceState = {
 };
 
 interface StageImageResource {
+  releaseOriginal?: () => void;
   image: HTMLImageElement;
   resourceKey: string;
   sourceUrl: string;
@@ -478,8 +480,10 @@ export class StageImageResourceSession {
 
   private startLoad(source: StageImageLayerSource & { resourceKey: string }): void {
     let image: HTMLImageElement;
+    let shared: ReturnType<typeof acquirePreviewOriginal>;
     try {
-      image = this.createImage();
+      shared = acquirePreviewOriginal(source.sourceUrl, this.createImage);
+      image = shared?.image ?? this.createImage();
     } catch (error) {
       this.failResource(
         source.resourceKey,
@@ -500,7 +504,9 @@ export class StageImageResourceSession {
       decodedBytes: Number.POSITIVE_INFINITY,
     };
     this.inFlight.set(source.resourceKey, resource);
-    this.imageCreations += 1;
+    resource.releaseOriginal = shared?.release;
+    if (shared?.reused) this.cacheHits += 1;
+    else this.imageCreations += 1;
     for (const [partId, desired] of this.desiredSources) {
       if (desired.resourceKey === source.resourceKey) {
         this.pending.set(partId, {
@@ -512,7 +518,7 @@ export class StageImageResourceSession {
       }
     }
 
-    image.onload = () => {
+    const loaded = () => {
       if (this.disposed || this.inFlight.get(source.resourceKey) !== resource) return;
       resource.loaded = true;
       resource.decodedBytes = estimateDecodedImageBytes(image);
@@ -530,7 +536,7 @@ export class StageImageResourceSession {
       this.pumpPrewarmQueue();
       this.emit();
     };
-    image.onerror = () => {
+    const failed = () => {
       if (
         this.disposed ||
         this.inFlight.get(source.resourceKey) !== resource
@@ -543,7 +549,12 @@ export class StageImageResourceSession {
     };
 
     try {
-      image.src = source.sourceUrl;
+      if (shared) shared.start(ok => ok ? loaded() : failed());
+      else {
+        image.onload = loaded;
+        image.onerror = () => { failed(); };
+        image.src = source.sourceUrl;
+      }
     } catch (error) {
       this.failResource(
         source.resourceKey,
@@ -793,6 +804,7 @@ export class StageImageResourceSession {
   private disposeResource(resource: StageImageResource): void {
     if (resource.disposed) return;
     resource.disposed = true;
+    if (resource.releaseOriginal) return resource.releaseOriginal();
     resource.image.onload = null;
     resource.image.onerror = null;
     if (!resource.loaded) resource.image.src = '';

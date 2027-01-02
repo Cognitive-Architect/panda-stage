@@ -361,6 +361,7 @@ function useCanvasImages(
     sessionRef.current?.reconcile(
       {
         contextKey: projectContextKey,
+        projectId: projectId ?? undefined,
         projectRoot,
         assets: shotId ? assets : [],
         retainedAssets: shotId ? retainedAssets : [],
@@ -370,6 +371,7 @@ function useCanvasImages(
   }, [
     assets,
     projectContextKey,
+    projectId,
     projectRoot,
     retainedAssets,
     retainedSourceKey,

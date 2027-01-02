@@ -1,3 +1,4 @@
+import { offerCanvasOriginal } from '../../stage/liveOriginals';
 import type { AssetCanvasImageReadResponse, AssetCanvasImageSourceChanges } from '../../../shared/asset-canvas-image-api';
 
 export interface CanvasImageAssetSource {
@@ -63,6 +64,7 @@ export const EMPTY_CANVAS_IMAGE_STATE: CanvasImageState = {
 };
 
 interface CanvasImageResource {
+  releaseOriginal?: () => void;
   assetId: string;
   image: HTMLImageElement;
   svgText?: string;
@@ -93,6 +95,7 @@ export interface CanvasImageResourceSessionOptions {
 }
 
 export interface CanvasImageReconcileInput {
+  projectId?: string;
   contextKey: string | null;
   projectRoot: string | null;
   assets: readonly CanvasImageAssetSource[];
@@ -136,6 +139,7 @@ export class CanvasImageResourceSession {
   private desiredSources = new Map<string, CanvasImageAssetSource>();
   private currentSources = new Map<string, string | null>();
   private contextKey: string | null = null;
+  private projectId?: string;
   private projectRoot: string | null = null;
   private listener: ((state: CanvasImageState) => void) | null = null;
   private nextToken = 0;
@@ -157,6 +161,7 @@ export class CanvasImageResourceSession {
     if (this.disposed) return;
     this.listener = listener;
     this.projectRoot = input.projectRoot;
+    this.projectId = input.projectId;
 
     let stateChanged = false;
     if (input.contextKey !== this.contextKey) {
@@ -435,6 +440,9 @@ export class CanvasImageResourceSession {
           image.onload = null;
           image.onerror = null;
           this.pending.delete(resourceKey);
+          if (this.projectId && this.readCanvasImage === defaultReadCanvasImage) {
+            resource.releaseOriginal = offerCanvasOriginal(projectRoot, this.projectId, assetId, sourceKey, image);
+          }
           this.resources.set(resourceKey, resource);
           this.releaseSupersededResources(assetId, sourceKey);
           if (this.currentSources.get(assetId) === sourceKey) {
@@ -545,6 +553,7 @@ export class CanvasImageResourceSession {
   private disposeResource(resource: CanvasImageResource): void {
     if (resource.disposed) return;
     resource.disposed = true;
+    resource.releaseOriginal?.();
     resource.image.onload = null;
     resource.image.onerror = null;
     if (!resource.loaded) resource.image.src = '';
