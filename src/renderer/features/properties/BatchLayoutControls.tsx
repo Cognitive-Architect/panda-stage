@@ -64,8 +64,8 @@ export function BatchLayoutControls({
   onApply: (label: string, edit: (project: Project) => Project) => void;
 }): React.JSX.Element {
   const timelineUi = useSyncExternalStore(
-    timelineUiStore.subscribe,
-    timelineUiStore.getSnapshot,
+    timelineUiStore.subscribeCommittedUi,
+    timelineUiStore.getCommittedSnapshot,
   );
   const [referenceLayerId, setReferenceLayerId] = useState<string>('');
   const [negativeGapStrategy, setNegativeGapStrategy] =

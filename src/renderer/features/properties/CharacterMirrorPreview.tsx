@@ -5,13 +5,13 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
-import { useTimelineUi, timelineUiStore } from '../timeline/timelineUiStore';
+import { useTimelineCommittedUi, timelineUiStore } from '../timeline/timelineUiStore';
 import { CanvasPropertyPreviewContext, SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from './CanvasPropertyPreview';
 
 export function CharacterMirrorPreview({ snapshot, shot, layer, character, disabled }: {
   snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; character: AdaptivePartsCharacter; disabled: boolean;
 }) {
-  const { currentTimeMs, characterMotionAutoKey } = useTimelineUi();
+  const { currentTimeMs, characterMotionAutoKey } = useTimelineCommittedUi();
   const selected = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   const scope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const selection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);

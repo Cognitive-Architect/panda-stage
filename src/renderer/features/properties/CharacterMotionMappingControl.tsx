@@ -13,7 +13,7 @@ import { shotStore } from '../../stores/shotStore';
 import { characterBoneDisplayName } from '../characters/characterView';
 import { Button } from '../../ui/Button';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 
 interface CharacterMotionMappingControlProps {
   snapshot: EditorProjectSnapshot;
@@ -113,7 +113,7 @@ function MappingForm({ snapshot, shot, layer, source, target, scopeChoice, onSco
   onScopeChoice(choice: string): void;
 }): React.JSX.Element {
   const dispatch = useContext(AnimationCurveDraftDispatch);
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const instance = editorProjectStore.getProjectInstanceId();
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const saved = target.motionMappings?.find(entry => entry.sourceCharacterId === source.character.id && entry.sourceActionId === source.action.id);

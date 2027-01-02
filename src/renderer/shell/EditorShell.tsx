@@ -4661,7 +4661,10 @@ export function EditorShell(): React.JSX.Element {
                           session={activeAssemblySession} />
                       ) : null}
                     </div>,
-                    props: <div className="workbench-properties" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
+                    props: <div className="workbench-properties"
+                      inert={assemblyActive || Boolean(characterFloatMode) || undefined}
+                      onPointerDownCapture={() => { if (editorPlaybackActive) editorPlayback.stop(false); }}
+                      onKeyDownCapture={() => { if (editorPlaybackActive) editorPlayback.stop(false); }}>
                       <RightWorkspace ref={rightWorkspace} autoCameraEnabled={autoCameraEnabled}
                         key={projectSnapshot.projectRoot}
                         projectInstanceId={editorProjectStore.getProjectInstanceId()}
@@ -4685,7 +4688,7 @@ export function EditorShell(): React.JSX.Element {
                                 }} />
                             : <RightInspector layerListDocked autoCameraEnabled={autoCameraEnabled} onPreviewDraft={openDraftPreview}
                               onPreviewShot={(draft, shotId) => openGenesisPreview.current(draft, shotId, 'shot')}
-                              editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />}
+                              editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || Boolean(characterFloatMode)} />}
                       </RightWorkspace>
                     </div>,
                     curve: <div className="workbench-scroll" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>

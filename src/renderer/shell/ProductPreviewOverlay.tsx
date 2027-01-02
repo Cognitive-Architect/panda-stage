@@ -1354,7 +1354,7 @@ export function ProductPreviewOverlay({
                       background: transitionWeights.fill ?? 'transparent', pointerEvents: 'none' }}>
                       <div style={{ position: 'absolute', inset: 0, opacity: transitionWeights.from }}>
                         <CanvasStage key={audition ? 'outgoing:' + auditionEpoch : undefined} assetUrls={assets.urls} evaluatedShot={outgoing.evaluated} camera={outgoing.camera} caption={null}
-                          captions={outgoingEditorialCaptions ?? outgoing.captions} preferDirectCanvas project={project} onError={handleInitialStageError} />
+                          captions={outgoingEditorialCaptions ?? outgoing.captions} preferDirectCanvas project={project} suppressDebugAttrs={playing} onError={handleInitialStageError} />
                       </div>
                     </div>}
                     <div className={transitionWeights ? 'product-preview-incoming' : undefined}
@@ -1389,6 +1389,7 @@ export function ProductPreviewOverlay({
                       }
                       preferDirectCanvas
                       project={project}
+                      suppressDebugAttrs={playing}
                       previewDirtyRectScope={incrementalPreview && previewSurfaceActive ? project.id + ':' + renderedShot.shotId : undefined}
                     />
                     </div>
@@ -1424,6 +1425,7 @@ export function ProductPreviewOverlay({
                       onImageResourceFailure={handleImageResourceFailure}
                       preferDirectCanvas
                       project={project}
+                      suppressDebugAttrs={playing}
                     />
                     <div
                       className="product-preview-message product-preview-warning"

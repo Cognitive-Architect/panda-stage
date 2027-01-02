@@ -4,7 +4,7 @@ import { type EvaluatedFlaGraphicNode, type Layer, evaluateFlaGraphicVisual } fr
 import { evaluateFlaGraphicProjectionVisual } from '../canvas/FlaGraphicStructureProjection';
 import { renderFlaGraphicCanvas } from '../canvas/flaGraphicCanvasRenderer';
 import { CanvasImageResourceSession, EMPTY_CANVAS_IMAGE_STATE } from '../canvas/canvasImageResources';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { useTimelineCommittedUi } from '../timeline/timelineUiStore';
 import { useStructuredGraphicSelection } from './useStructuredGraphicSelection';
 
 interface PreviewProps {
@@ -16,7 +16,7 @@ interface PreviewProps {
 
 export function FlaGraphicInspectorPreview({ previewLayer, frameOrdinal, label, onSample }: PreviewProps = {}): React.JSX.Element | null {
   const { snapshot, target, scope, path } = useStructuredGraphicSelection();
-  const time = useTimelineUi();
+  const time = useTimelineCommittedUi();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [images, setImages] = useState(EMPTY_CANVAS_IMAGE_STATE);
   const session = useRef<CanvasImageResourceSession | null>(null);

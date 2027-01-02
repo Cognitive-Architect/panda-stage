@@ -58,7 +58,7 @@ import {
   isMenuOrModalKeyboardTarget,
 } from '../../ui/keyboard';
 import { characterBoneDisplayName, resolveCharacterView } from '../characters/characterView';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 import { LayerBatchToolbar } from './LayerBatchToolbar';
 import {
   analyzeLayerDeleteImpact,
@@ -168,7 +168,7 @@ export function ShotLayerListPanel({
   );
   const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const instanceItems = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const { parentChainVisible } = useLayerListUi();
 
   const projectInstanceId = editorProjectStore.getProjectInstanceId();

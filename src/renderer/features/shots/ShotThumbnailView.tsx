@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Project, Shot } from '../../../domain';
 import {
+  areShotThumbnailInputRefsEqual,
+  collectShotThumbnailInputRefs,
   isShotThumbnailRequestCurrent,
   requestShotThumbnail,
   shotThumbnailFingerprint,
@@ -14,6 +16,8 @@ import {
 } from './ShotThumbnailPlaceholder';
 
 export interface ShotThumbnailProps {
+  /** When false (Shots tab/panel hidden), skip fingerprint recomputation & loading. */
+  active?: boolean;
   showIndex?: boolean;
   index: number;
   name: string;
@@ -59,16 +63,35 @@ export function useShotThumbnail(
   projectRoot: string | undefined,
   project: Project | null | undefined,
   shot: Shot,
+  active = true,
 ): ShotThumbnailState {
-  const fingerprint = useMemo(
-    () => project ? shotThumbnailFingerprint(project, shot) : null,
-    [project, shot],
-  );
+  const fingerprintCacheRef = useRef<{
+    inputs: readonly unknown[] | null;
+    fingerprint: string | null;
+  }>({ inputs: null, fingerprint: null });
+
+  let fingerprint: string | null;
+  if (!active) {
+    // Hidden Shots tab performs zero fingerprint recomputation.
+    fingerprint = fingerprintCacheRef.current.fingerprint;
+  } else if (!project) {
+    fingerprintCacheRef.current = { inputs: null, fingerprint: null };
+    fingerprint = null;
+  } else {
+    const inputs = collectShotThumbnailInputRefs(project, shot);
+    if (areShotThumbnailInputRefsEqual(fingerprintCacheRef.current.inputs, inputs)) {
+      fingerprint = fingerprintCacheRef.current.fingerprint;
+    } else {
+      fingerprint = shotThumbnailFingerprint(project, shot);
+      fingerprintCacheRef.current = { inputs, fingerprint };
+    }
+  }
+
   const requestRef = useRef<
     (ShotThumbnailRequestIdentity & { request: ShotThumbnailRequest }) | null
   >(null);
   requestRef.current =
-    project && projectRoot && shot.layers.length > 0 && fingerprint
+    active && project && projectRoot && shot.layers.length > 0 && fingerprint
       ? {
           projectRoot,
           fingerprint,
@@ -80,18 +103,23 @@ export function useShotThumbnail(
   );
 
   useEffect(() => {
+    if (!active) return undefined;
     const currentRequest = requestRef.current;
     if (!currentRequest) {
       setState(initialState(projectRoot, fingerprint, shot));
       return undefined;
     }
-    let active = true;
+    let mounted = true;
     const { request, fingerprint: requestFingerprint, projectRoot: requestRoot } =
       currentRequest;
-    setState({ status: 'loading', fingerprint: requestFingerprint });
+    setState((previous) =>
+      previous.status === 'ready' && previous.fingerprint === requestFingerprint
+        ? previous
+        : { status: 'loading', fingerprint: requestFingerprint },
+    );
     void requestShotThumbnail(request).then((result) => {
       if (
-        active &&
+        mounted &&
         isShotThumbnailRequestCurrent(requestRef.current, {
           projectRoot: requestRoot,
           fingerprint: result.fingerprint,
@@ -101,14 +129,15 @@ export function useShotThumbnail(
       }
     });
     return () => {
-      active = false;
+      mounted = false;
     };
-  }, [fingerprint, projectRoot]);
+  }, [active, fingerprint, projectRoot]);
 
   return state;
 }
 
 export function ShotThumbnail({
+  active = true,
   showIndex = true,
   index,
   name,
@@ -116,7 +145,7 @@ export function ShotThumbnail({
   projectRoot,
   shot,
 }: ShotThumbnailProps): React.JSX.Element {
-  const state = useShotThumbnail(projectRoot, project, shot);
+  const state = useShotThumbnail(projectRoot, project, shot, active);
   if (state.status !== 'ready') {
     const status: ShotThumbnailPlaceholderStatus =
       state.status === 'loading' ? 'loading' : state.status;

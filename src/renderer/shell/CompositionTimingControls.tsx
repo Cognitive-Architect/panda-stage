@@ -7,7 +7,7 @@ import type { Layer } from '../../domain/models/layer';
 import type { Project } from '../../domain/models/project';
 import type { Shot } from '../../domain/models/shot';
 import { setCompositionTiming, setCompositionVolume } from '../../domain/services/CompositionService';
-import { useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
+import { useTimelineCommittedTime } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { Button } from '../ui';
 
@@ -25,7 +25,7 @@ function describeAudioPath(project: Project, shot: Shot, path: CompositionAudioO
 export function CompositionTimingControls({ definition, layer, shotId, fps, disabled }: {
   definition: CompositionDefinition; layer: Layer; shotId: string; fps: number; disabled?: boolean;
 }) {
-  const time = useTimelineCurrentTime();
+  const time = useTimelineCommittedTime();
   const [error, setError] = useState('');
   const timing = layer.compositionTiming;
   const snapshot = editorProjectStore.getEditingSnapshot();

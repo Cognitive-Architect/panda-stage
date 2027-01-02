@@ -51,6 +51,117 @@ export function isShotThumbnailRequestCurrent(
   );
 }
 
+/**
+ * Collect only the project object references that can affect a single shot's
+ * thumbnail fingerprint. Unrelated shots, dialogues, audio clips, assets, or
+ * characters do not invalidate this shot's memoized fingerprint.
+ */
+export function collectShotThumbnailInputRefs(
+  project: Project,
+  shot: Shot,
+): readonly unknown[] {
+  const refs: unknown[] = [project.width, project.height, shot];
+  const assetsById = new Map(project.assets.map((asset) => [asset.id, asset] as const));
+  const charactersById = new Map(
+    project.characters.map((character) => [character.id, character] as const),
+  );
+  const animationsById = new Map(
+    project.animations.map((animation) => [animation.id, animation] as const),
+  );
+  const seenAssets = new Set<string>();
+  const seenCharacters = new Set<string>();
+  const seenAnimations = new Set<string>();
+
+  const pushAsset = (assetId: string | undefined): void => {
+    if (!assetId || seenAssets.has(assetId)) return;
+    seenAssets.add(assetId);
+    refs.push(assetsById.get(assetId) ?? `missing-asset:${assetId}`);
+  };
+  const pushAnimation = (animationId: string | undefined): void => {
+    if (!animationId || seenAnimations.has(animationId)) return;
+    seenAnimations.add(animationId);
+    const animation = animationsById.get(animationId);
+    refs.push(animation ?? `missing-animation:${animationId}`);
+    if (!animation) return;
+    for (const frame of animation.frames) {
+      pushAsset(frame.assetId);
+    }
+    if ('structure' in animation && animation.structure) {
+      // Structured FLA graphics can reference project bitmap assets inside nested
+      // symbol definitions; include the assets collection only for those shots.
+      refs.push(project.assets);
+    }
+  };
+  const pushCharacter = (characterId: string): void => {
+    if (seenCharacters.has(characterId)) return;
+    seenCharacters.add(characterId);
+    const character = charactersById.get(characterId);
+    refs.push(character ?? `missing-character:${characterId}`);
+    if (!character) return;
+    if (character.mode === 'adaptive-parts') {
+      for (const part of character.parts) {
+        const visualSource = resolveCharacterPartVisualSource(part);
+        if (visualSource.kind === 'image') pushAsset(visualSource.assetId);
+        else pushAnimation(visualSource.animationId);
+      }
+      for (const expression of character.expressions ?? []) {
+        pushAsset(expression.assetId);
+        if (expression.visualSource?.kind === 'fla-graphic') {
+          pushAnimation(expression.visualSource.animationId);
+        }
+      }
+    } else if (character.mode === 'composite') {
+      pushAsset(character.bodyAssetId);
+      for (const expression of character.expressions) {
+        pushAsset(expression.assetId);
+        if (expression.visualSource?.kind === 'fla-graphic') {
+          pushAnimation(expression.visualSource.animationId);
+        }
+      }
+    } else {
+      pushAsset(character.baseAssetId);
+      for (const expression of character.expressions) {
+        pushAsset(expression.assetId);
+        if (expression.visualSource?.kind === 'fla-graphic') {
+          pushAnimation(expression.visualSource.animationId);
+        }
+      }
+    }
+  };
+
+  for (const layer of shot.layers) {
+    if (layer.source.kind === 'asset' || layer.source.kind === 'video') {
+      pushAsset(layer.source.assetId);
+    } else if (layer.source.kind === 'animation') {
+      pushAnimation(layer.source.animationId);
+    } else if (layer.source.kind === 'character') {
+      pushCharacter(layer.source.characterId);
+      if (layer.characterPartOverrides) {
+        for (const override of Object.values(layer.characterPartOverrides)) {
+          const source = override?.visual?.source;
+          if (source?.kind === 'image') pushAsset(source.assetId);
+          else if (source?.kind === 'fla-graphic') pushAnimation(source.animationId);
+        }
+      }
+    } else if (layer.source.kind === 'composition') {
+      refs.push(project.compositions, project.assets, project.characters, project.animations);
+    }
+  }
+  return refs;
+}
+
+export function areShotThumbnailInputRefsEqual(
+  previous: readonly unknown[] | null,
+  next: readonly unknown[] | null,
+): boolean {
+  if (previous === next) return true;
+  if (!previous || !next || previous.length !== next.length) return false;
+  for (let i = 0; i < previous.length; i += 1) {
+    if (!Object.is(previous[i], next[i])) return false;
+  }
+  return true;
+}
+
 function assetContentFingerprint(project: Project, assetId: string) {
   const asset = resolveImageAsset(project, assetId);
   if (!asset) return { id: assetId, missing: true };

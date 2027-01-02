@@ -29,6 +29,7 @@ type CanvasStageProps = StageReadiness & {
   renderToken?: string | number;
   degraded?: boolean;
   showStageLabel?: boolean;
+  suppressDebugAttrs?: boolean;
   drawMode?: ExportDrawMode;
   solidClear?: boolean;
   stageSize?: { width: number; height: number };

@@ -57,6 +57,7 @@ import {
   shouldReuseStageCompositeCache,
 } from './compositeCacheSignature';
 import {
+  hasPreviewDiagnostics,
   previewDiagnosticNow,
   previewDiagnosticScenePixelRatio,
   recordPreviewDiagnostic,
@@ -128,6 +129,8 @@ type StageRendererProps = StageReadiness & {
   degraded?: boolean;
   /** The fixed stage label is Preview chrome and is omitted from formal MP4 frames. */
   showStageLabel?: boolean;
+  /** Suppress per-frame debug JSON serialization during active production playback. */
+  suppressDebugAttrs?: boolean;
   drawMode?: ExportDrawMode;
   /** Optional CSS viewport display scale from CanvasStage for 1:1 physical-pixel direct rendering. */
   displayScale?: number;
@@ -781,6 +784,7 @@ export function StageRenderer({
   renderToken,
   degraded = false,
   showStageLabel = true,
+  suppressDebugAttrs = false,
   drawMode = 'legacy-raf',
   preferDirectCanvas,
   displayScale,
@@ -1291,9 +1295,20 @@ export function StageRenderer({
     return () => window.cancelAnimationFrame(frame);
   }, [displayReady, onDisplayReady, renderToken]);
 
+  const emitStageDebug = !suppressDebugAttrs || hasPreviewDiagnostics();
+  const lastStageDebugAttrsRef = useRef<{
+    layerRenderJson: string;
+    coverageMaskLayerIds: string;
+    coverageMaskTargetJson: string;
+    coverageMaskUnresolvedLayerIds: string;
+    pinWarpLayerIds: string;
+    pinWarpInvalidLayerIds: string;
+    cameraView: string;
+  } | null>(null);
   const stageDebugAttrs = useMemo(() => {
     if (!displayModel) return null;
-    return {
+    if (!emitStageDebug) return lastStageDebugAttrsRef.current;
+    const next = {
       layerRenderJson: JSON.stringify(displayModel.layers.map((layer) => layer.render)),
       coverageMaskLayerIds: JSON.stringify(
         displayModel.layers.filter((layer) => !isDrawableStageLayer(layer)).map((layer) => layer.id),
@@ -1317,8 +1332,11 @@ export function StageRenderer({
           .filter((layer) => layer.pinWarp?.status === 'invalid')
           .map((layer) => layer.id),
       ),
+      cameraView: displayCamera ? JSON.stringify(displayCamera) : '',
     };
-  }, [coverageMaskClips, displayModel]);
+    lastStageDebugAttrsRef.current = next;
+    return next;
+  }, [coverageMaskClips, displayCamera, displayModel, emitStageDebug]);
 
   if (!modelResult.model || (error && !committedFrame)) {
     return (
@@ -1353,7 +1371,7 @@ export function StageRenderer({
       data-caption-text={displayCaption ?? ''}
       data-layer-render-json={stageDebugAttrs?.layerRenderJson ?? '[]'}
       data-layer-visual-state-json={
-        showStageLabel
+        showStageLabel && emitStageDebug
           ? JSON.stringify(
               displayModel!.layers.map(({ id, visual }) => ({
                 layerId: id,
@@ -1381,7 +1399,7 @@ export function StageRenderer({
       data-stage-draw-mode={drawMode}
       data-stage-shot-id={displayModel!.shotId}
       data-stage-time={displayModel!.timeMs}
-      data-camera-view={displayCamera ? JSON.stringify(displayCamera) : ''}
+      data-camera-view={stageDebugAttrs?.cameraView ?? ''}
       data-testid="stage-renderer"
     >
       {showStageLabel && outputCaptions && subtitleStackNeedsRoom(outputCaptions, displayModel!.height, captionArea, subtitleViewport?.subtitleAnchorY) && (

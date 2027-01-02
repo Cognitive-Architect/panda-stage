@@ -38,7 +38,7 @@ import { NumericField } from '../../ui/NumericField';
 import { InspectorPropertyMenu } from './InspectorPropertyMenu';
 import { imagePropertyAnimationStates, type ImagePropertyAnimationState, type ImageTransformProperty } from './imagePropertyAnimationStates';
 import { Button, DecorativeIcon } from '../../ui';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedUi } from '../timeline/timelineUiStore';
 import { FlaGraphicChildTransform } from './FlaGraphicChildTransform';
 import {
   isLayerMotionTransformEditableAtTime,
@@ -257,7 +257,7 @@ export function useLayerTransformController({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
-  const timelineUi = useTimelineUi();
+  const timelineUi = useTimelineCommittedUi();
   const positionAuthoringSnapshot = usePositionAuthoringSession();
   const positionEntry = positionAuthoringSessionStore.getEntryState();
   const temporalInspection = !isLayerTransformEditableAtTime(
@@ -790,7 +790,8 @@ export function useLayerTransformController({
     editorProjectStore.getProjectInstanceId() === projectInstanceId &&
     editorProjectStore.getSnapshot()?.revision === snapshot.revision &&
     shotStore.getCurrentShotId() === shotId && selectionStore.getSelectedLayerId() === layer.id &&
-    timelineUiStore.getSnapshot().currentTimeMs === timelineUi.currentTimeMs &&
+    (timelineUiStore.getSnapshot().currentTimeMs === timelineUi.currentTimeMs ||
+      timelineUiStore.getSnapshot().playbackActive) &&
     timelineUiStore.getSnapshot().layerMotionAutoKey === timelineUi.layerMotionAutoKey &&
     positionAuthoringSessionStore.getActiveSessionHandle()?.sessionId === positionAuthoringSnapshot?.sessionId);
   const numericDraft = (key: keyof LayerTransformDraft, value: number): LayerTransformDraft => ({
@@ -864,11 +865,12 @@ export function useLayerTransformController({
     if (!layer) return 'invalid';
     if (compact && !layer.locked && !currentNumericTarget()) return 'temporal-preview';
     const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
+    const liveTemporalInspection = !isLayerTransformEditableAtTime(currentTimeMs);
     const animationBaseEdit =
       reason !== 'opacity' &&
       motionEditableLayer &&
       canCommitAnimationBaseTransformAtTime(currentTimeMs);
-    if (temporalInspection && !animationBaseEdit) {
+    if (liveTemporalInspection && !animationBaseEdit) {
       if (positionAuthoringActive) {
         const result = commitPositionDraft(
           reason === 'blur' ? 'blur' : 'submit',
@@ -933,6 +935,9 @@ export function useLayerTransformController({
             : isLayerTransformEditableAtTime(timeMs),
       );
       if (!didMutate) return 'temporal-preview';
+      if (timelineUiStore.getSnapshot().playbackActive) {
+        timelineUiStore.commitVisibleTime();
+      }
       lastCommittedRef.current = commitIdentity;
       preserveCommitErrorRef.current = false;
       const result =

@@ -16,7 +16,7 @@ import {
 import { layerStore } from '../../stores/layerStore';
 import { Button, IconButton } from '../../ui/Button';
 import { InspectorNumericFields } from '../../ui/NumericField';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 import './inspector-layer-details.css';
 
 const DETACH_OPTION_VALUE = '__detach__';
@@ -31,7 +31,7 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
   const [handoffTargetId, setHandoffTargetId] = useState('');
   const [handoffAttachmentKey, setHandoffAttachmentKey] = useState('');
   const [handoffDepthMode, setHandoffDepthMode] = useState<LayerParentKeyDepthMode>('preserve');
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const snappedTimeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const parentKeys = layer.parentKeys ?? [];
 
@@ -111,15 +111,19 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
 
   const applyHandoff = () => {
     if (!handoffTargetId) return;
+    const liveSnappedTimeMs = resolveTimelineFrameTime(timelineUiStore.getCurrentTime(), shot.durationMs);
     const targetParentId = handoffTargetId === DETACH_OPTION_VALUE ? null : handoffTargetId;
     const attachment = targetParentId && handoffAttachmentKey
       ? handoffAttachments.find(({ target }) => layerAttachmentTargetKey(target) === handoffAttachmentKey)
       : undefined;
     try {
-      layerStore.setParentKey(layer.id, snappedTimeMs, targetParentId, {
+      layerStore.setParentKey(layer.id, liveSnappedTimeMs, targetParentId, {
         ...(attachment ? { target: attachment.target } : {}),
         ...(crossDepthHandoff ? { depthMode: handoffDepthMode } : {}),
       });
+      if (timelineUiStore.getSnapshot().playbackActive) {
+        timelineUiStore.commitVisibleTime();
+      }
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法在此帧切换父级图层。');

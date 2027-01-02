@@ -5,7 +5,7 @@ import { LayerEffectSettingsSchema, orderedEffectDefaults, type LayerEffectKey, 
 import { editLayerEffectStack, type LayerEffectStackEdit } from '../../../domain/services/LayerEffectStackService';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 
 const titles: Record<LayerEffectSettings['kind'], string> = {
@@ -21,7 +21,6 @@ const properties: Record<string, string> = {
 const modes = { normal: '正常', multiply: '正片叠底', screen: '滤色', overlay: '叠加', add: '相加' };
 
 export function LayerEffectStackControl({ shotId, layer }: { shotId: string; layer: Layer }) {
-  const currentTimeMs = useTimelineCurrentTime();
   const stack = layer.effectStack ?? [];
   const [kind, setKind] = useState<LayerEffectSettings['kind']>('glow');
   const [checked, setChecked] = useState<string[]>([]);
@@ -62,7 +61,7 @@ export function LayerEffectStackControl({ shotId, layer }: { shotId: string; lay
         onChange={event => run({ kind: 'enable', effectIds: [effect.id], enabled: event.target.checked })} />启用</label>
       <Button type="button" disabled={layer.locked} variant="secondary" onClick={() => run({
         kind: 'key.set', effectId: effect.id,
-        key: { property: 'enabled', timeMs: currentTimeMs, value: !effectEnabledAt(effect, currentTimeMs), interpolation: 'step' },
+        key: { property: 'enabled', timeMs: timelineUiStore.commitVisibleTime(), value: !effectEnabledAt(effect, timelineUiStore.getCurrentTime()), interpolation: 'step' },
       })}>在播放头切换启用</Button>
       <Button type="button" disabled={index === 0 || layer.locked} variant="secondary" onClick={() => reorder(effect.id, -1)}>上移</Button>
       <Button type="button" disabled={index === stack.length - 1 || layer.locked} variant="secondary" onClick={() => reorder(effect.id, 1)}>下移</Button>
@@ -84,7 +83,7 @@ export function LayerEffectStackControl({ shotId, layer }: { shotId: string; lay
             else setError('数值超出此效果参数的范围。');
           }}>应用基值</Button>
           <Button type="button" variant="secondary" disabled={layer.locked} onClick={() => run({
-            kind: 'key.set', effectId: effect.id, key: { property, timeMs: currentTimeMs,
+            kind: 'key.set', effectId: effect.id, key: { property, timeMs: timelineUiStore.commitVisibleTime(),
               value: current, interpolation: typeof current === 'number' && property !== 'seed' && property !== 'count' ? interpolation : 'step' },
           })}>在播放头设键</Button>
         </div>;

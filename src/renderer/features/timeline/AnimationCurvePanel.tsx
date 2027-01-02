@@ -24,7 +24,7 @@ import { AnimationCurveDraftOwnership, type AnimationCurveDraft } from './Animat
 import { commitDiscreteKeyEasing } from './dopeSheetEditing';
 import { GRAPH_BEZIER_PRESETS } from './graphEditorMath';
 import { formatTimecode } from './timeGeometry';
-import { useTimelineCurrentTime } from './timelineUiStore';
+import { useTimelineCommittedTime } from './timelineUiStore';
 
 const presets: Readonly<Record<AnimationInterpolation, string>> = {
   linear: '线性', 'ease-in': '缓入', 'ease-out': '缓出', 'ease-in-out': '缓入缓出', step: '保持',
@@ -192,7 +192,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   const [richDirection, setRichDirection] = useState<RichEasingDirection>('in-out');
   const [richSelection, setRichSelection] = useState<RichEasingSelection | null>(null);
   const [richDraft, setRichDraft] = useState<RichEasingDraftBinding | null>(null);
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const svg = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
   const instance = editorProjectStore.getProjectInstanceId();

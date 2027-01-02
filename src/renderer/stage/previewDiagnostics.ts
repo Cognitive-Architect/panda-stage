@@ -13,6 +13,10 @@ function sink(): PreviewDiagnosticSink | undefined {
     .__pandaPreviewDiagnostics;
 }
 
+export function hasPreviewDiagnostics(): boolean {
+  return sink() !== undefined;
+}
+
 export function previewDiagnosticNow(): number | null {
   return sink() ? performance.now() : null;
 }

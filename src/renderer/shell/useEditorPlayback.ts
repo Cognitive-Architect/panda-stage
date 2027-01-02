@@ -94,7 +94,7 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
   const publishTime = (timeMs: number, durationMs: number) => {
     const frameTime = timeMs >= durationMs ? durationMs : lastValidFrameTime(timeMs);
     publishing.current = true;
-    try { timelineUiStore.seek(frameTime, durationMs); }
+    try { timelineUiStore.publishPlaybackTime(timeMs, frameTime, durationMs); }
     finally { publishing.current = false; }
   };
 
@@ -110,14 +110,15 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
     clockGeneration.current++;
     window.cancelAnimationFrame(frame.current);
     frame.current = 0;
-    if (wasActive) {
-      audioRef.current.cancelPlaybackImmediately();
-      setStatus('idle');
-    }
     if (current && preservePosition && ownerIsCurrent() && live.current.shot) {
       const duration = live.current.shot.durationMs;
       const loop = resolveActivePlaybackLoop(timelineUiStore.getSnapshot().playbackLoopRange, duration);
       publishTime(resolveLoopClockStep(current, performance.now(), duration, loop).timeMs, duration);
+    }
+    if (wasActive) {
+      audioRef.current.cancelPlaybackImmediately();
+      timelineUiStore.setPlaybackActive(false);
+      setStatus('idle');
     }
   };
 
@@ -168,6 +169,7 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
     auditionStop.current?.();
     const generation = ++request.current;
     intent.current = 'preparing';
+    timelineUiStore.setPlaybackActive(true);
     setStatus('preparing');
     void audioRef.current.prepareForPlayback(next.timeMs).then(result => {
       if (request.current !== generation) return;

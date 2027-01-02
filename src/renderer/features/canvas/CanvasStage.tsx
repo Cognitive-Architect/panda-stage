@@ -154,8 +154,8 @@ import {
   structuredChildTransformerScales,
 } from './LayerTransformer';
 import { ParentLayerTransformer } from './ParentLayerTransformer';
-import { CanvasObjectToolbar } from './CanvasObjectToolbar';
-import { useCanvasSelectionGeometry } from './useCanvasSelectionGeometry';
+import { CanvasSelectionGeometryOverlay } from './CanvasSelectionGeometryOverlay';
+import { hasPreviewDiagnostics } from '../../stage/previewDiagnostics';
 import type { VisualLocalRect } from '../../../domain';
 import { characterInstancePartIdForHit, InteractiveSelectableLayer } from './SelectableLayer';
 import { applyCharacterInstanceBatchMove, projectCharacterInstanceBatchTargets, type CharacterInstanceBatchAddress } from '../characters/characterInstanceBatchEdit';
@@ -2616,8 +2616,7 @@ export function CanvasStage({
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
     ? selectedStageLayer.layer.id : null;
   const gestureContext = JSON.stringify([projectInstanceId, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedBoneId, pinWarpToolActive, snapshot?.revision, timelineUi.currentTimeMs, playbackActive, cameraTool, cameraViewActive, pickingParent, armAssembly !== null, Boolean(activeScenePreview), Boolean(activeLayoutPreview)]);
-  const selectionGeometry = useCanvasSelectionGeometry(selectionGeometryTarget,
-    selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null, toolbarTransform, gestureContext);
+  const [selectionManipulating, setSelectionManipulating] = useState(false);
   // #1490: direct Bone posing is an editor-only overlay; it never enters the
   // Stage render model, Preview/Export, effects caches or the output path.
   const scopedArmAdjustment = scopedArmChain?.chain.segments.some(({ partId }) =>
@@ -2903,17 +2902,30 @@ export function CanvasStage({
   const selectionLocationLabel = !selectionLocation ? undefined : selectionLocation.occurrenceStatus === 'ambiguous'
     ? '重复出场 · 仅源图层' : selectionSequence && selectionOccurrenceIndex >= 0
       ? `${selectionSequence.name} · 出场 ${selectionOccurrenceIndex + 1}` : '仅源图层';
-  const layerJson = useMemo(() => JSON.stringify(shot?.layers ?? []), [shot?.layers]);
-  const renderedAssetDebug = useMemo(() => ({
-    intrinsicSizes: JSON.stringify(
-      [...currentReadyImages.entries()].map(([assetId, image]) => ({
-        assetId,
-        width: image.naturalWidth,
-        height: image.naturalHeight,
-      })),
-    ),
-    assetIds: JSON.stringify([...currentReadyImages.keys()]),
-  }), [currentReadyImages]);
+  const suppressDebugSerialization = (playbackActive || timelineScrubbing) && !hasPreviewDiagnostics();
+  const lastLayerJsonRef = useRef('[]');
+  const layerJson = useMemo(() => {
+    if (suppressDebugSerialization) return lastLayerJsonRef.current;
+    const next = JSON.stringify(shot?.layers ?? []);
+    lastLayerJsonRef.current = next;
+    return next;
+  }, [shot?.layers, suppressDebugSerialization]);
+  const lastRenderedAssetDebugRef = useRef({ intrinsicSizes: '[]', assetIds: '[]' });
+  const renderedAssetDebug = useMemo(() => {
+    if (suppressDebugSerialization) return lastRenderedAssetDebugRef.current;
+    const next = {
+      intrinsicSizes: JSON.stringify(
+        [...currentReadyImages.entries()].map(([assetId, image]) => ({
+          assetId,
+          width: image.naturalWidth,
+          height: image.naturalHeight,
+        })),
+      ),
+      assetIds: JSON.stringify([...currentReadyImages.keys()]),
+    };
+    lastRenderedAssetDebugRef.current = next;
+    return next;
+  }, [currentReadyImages, suppressDebugSerialization]);
   const lastLiveStageDebugRef = useRef({
     coverageMaskLayerIds: '[]',
     coverageMaskTargetJson: '[]',
@@ -2928,7 +2940,7 @@ export function CanvasStage({
     cameraView: '',
   });
   const liveStageDebug = useMemo(() => {
-    if (playbackActive || timelineScrubbing) return lastLiveStageDebugRef.current;
+    if (suppressDebugSerialization) return lastLiveStageDebugRef.current;
     const next = {
       coverageMaskLayerIds: JSON.stringify(
         (stageModel?.layers ?? [])
@@ -2979,10 +2991,9 @@ export function CanvasStage({
     coverageMaskClips,
     displayCamera,
     incompleteVisualLayers,
-    playbackActive,
     stageModel,
+    suppressDebugSerialization,
     temporalCanvasModel,
-    timelineScrubbing,
   ]);
   const sortedStageLayers = useMemo(
     () =>
@@ -3124,7 +3135,7 @@ export function CanvasStage({
       ? Math.min(editorCanvasPixelRatio, Math.max(0.25, toolbarTransform.scale * editorCanvasPixelRatio))
       : editorCanvasPixelRatio;
   const activeMotion = playbackActive || timelineScrubbing;
-  const editing = panelVisible && !activeMotion && Boolean(selectionGeometry?.manipulating ||
+  const editing = panelVisible && !activeMotion && Boolean(selectionManipulating ||
     activePropertyPreview || activeOpacityPreview || activeDepthPreview || activeCharacterBonePreview);
   useLayoutEffect(() => {
     editorArtwork.current?.setEditing(editing);
@@ -3319,16 +3330,22 @@ export function CanvasStage({
         }
         onTransform={setToolbarTransform}
         onViewportChromePointerDown={clearCanvasSelection}
-        viewportOverlay={empty ? <CanvasEmptyState /> : selectionGeometry && !selectionGeometry.manipulating ? (
-          <>
-            <div hidden data-testid="canvas-selection-geometry" data-layer-id={selectionGeometry.target}
-              data-bounds={JSON.stringify(selectionGeometry.bounds)} data-rotation-handle={JSON.stringify(selectionGeometry.rotationHandle)} />
-            {!objectToolbarSuspended && !reviewOpen && snapshot && shot && selectedStageLayer && !dropPreview &&
-              <CanvasObjectToolbar key={JSON.stringify([projectInstanceId, shot.id, selectionGeometry.target])}
-                geometry={selectionGeometry} viewport={toolbarTransform.container} fixedControls={fixedControls} snapshot={snapshot}
-                instanceId={projectInstanceId} shot={shot} layer={selectedStageLayer.layer} currentTimeMs={timelineUi.currentTimeMs} />}
-          </>
-        ) : null}
+        viewportOverlay={empty ? <CanvasEmptyState /> : (
+          <CanvasSelectionGeometryOverlay
+            target={selectionGeometryTarget}
+            nodeRef={selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null}
+            transform={toolbarTransform}
+            context={gestureContext}
+            showObjectToolbar={!objectToolbarSuspended && !reviewOpen && !dropPreview}
+            fixedControls={fixedControls}
+            snapshot={snapshot}
+            projectInstanceId={projectInstanceId}
+            shot={shot ?? null}
+            layer={selectedStageLayer?.layer ?? null}
+            currentTimeMs={timelineUi.currentTimeMs}
+            onManipulatingChange={setSelectionManipulating}
+          />
+        )}
         viewportChrome={(
           <>
             {creativePick && <div className="canvas-stage-pick-hint" role="status">

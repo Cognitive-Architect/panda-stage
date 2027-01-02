@@ -138,6 +138,8 @@ export interface TimelineUiState {
   /** Transient reveal signal for focusing the current Part lane on Canvas re-click. */
   characterMotionRevealNonce: number;
   layerMotionAutoKey: boolean;
+  /** True while formal editor playback is preparing or playing. Session-only. */
+  playbackActive: boolean;
   /** True while the user is actively dragging the timeline ruler to scrub. Session-only. */
   scrubbing: boolean;
   /** Current playhead position in real milliseconds. UI-only, never persisted. */
@@ -178,6 +180,7 @@ const INITIAL_STATE: TimelineUiState = {
   characterMotionAutoKey: false,
   characterMotionRevealNonce: 0,
   layerMotionAutoKey: false,
+  playbackActive: false,
   scrubbing: false,
   currentTimeMs: 0,
   zoom: 1,
@@ -197,6 +200,13 @@ const INITIAL_STATE: TimelineUiState = {
   actionReferenceDraft: null,
 };
 
+const NON_COMMITTED_MOTION_KEYS = new Set<keyof TimelineUiState>([
+  'currentTimeMs',
+  'playbackActive',
+  'scrubbing',
+  'snapGuideTimeMs',
+]);
+
 /**
  * Holds all Timeline Shell UI/preview state. This store is deliberately
  * isolated from `EditorProjectStore`: seeking, zooming and scrolling never
@@ -212,14 +222,38 @@ export class TimelineUiStore {
     if (enabled === this.state.layerMotionAutoKey) return;
     this.patch({ layerMotionAutoKey: enabled });
   }
+  setPlaybackActive(active: boolean): void {
+    if (active === this.state.playbackActive) return;
+    this.patch({ playbackActive: active });
+  }
   setScrubbing(active: boolean): void {
     if (active === this.state.scrubbing) return;
     this.patch({ scrubbing: active });
   }
   private state: TimelineUiState = { ...INITIAL_STATE };
+  private committedTimeMs = INITIAL_STATE.currentTimeMs;
+  private committedSnapshot: TimelineUiState = this.state;
   private readonly listeners = new Set<Listener>();
+  private readonly cursorListeners = new Set<Listener>();
+  private cursorMs: number | undefined;
+  readonly getCursorTime = () => this.cursorMs ?? this.state.currentTimeMs;
+  readonly subscribeCursor = (fn: Listener) => {
+    this.cursorListeners.add(fn);
+    const stop = this.subscribeTime(fn);
+    return () => { this.cursorListeners.delete(fn); stop(); };
+  };
+  publishPlaybackTime(timeMs: number, frameTime: number, durationMs: number) {
+    const previous = this.state.currentTimeMs;
+    this.cursorMs = clampTime(timeMs, durationMs);
+    this.seek(frameTime, durationMs);
+    if (previous === this.state.currentTimeMs) for (const fn of this.cursorListeners) fn();
+  }
+
   private readonly timeListeners = new Set<Listener>();
+  private readonly committedTimeListeners = new Set<Listener>();
   private readonly settingsListeners = new Set<Listener>();
+  private readonly committedUiListeners = new Set<Listener>();
+  private readonly snapGuideListeners = new Set<Listener>();
   private settings: Omit<TimelineUiState, 'currentTimeMs'> = this.state;
   private readonly unsubscribeShot: () => void;
   private readonly unsubscribeEditingScope: () => void;
@@ -252,6 +286,9 @@ export class TimelineUiStore {
   };
 
   readonly getCurrentTime = (): number => this.state.currentTimeMs;
+  readonly getCommittedTime = (): number => this.committedTimeMs;
+  readonly getCommittedSnapshot = (): TimelineUiState => this.committedSnapshot;
+  readonly getSnapGuideTimeMs = (): number | null => this.state.snapGuideTimeMs;
   readonly getSettings = () => this.settings;
 
   readonly subscribeTime = (listener: Listener): (() => void) => {
@@ -259,22 +296,81 @@ export class TimelineUiStore {
     return () => { this.timeListeners.delete(listener); };
   };
 
+  readonly subscribeCommittedTime = (listener: Listener): (() => void) => {
+    this.committedTimeListeners.add(listener);
+    return () => { this.committedTimeListeners.delete(listener); };
+  };
+
   readonly subscribeSettings = (listener: Listener): (() => void) => {
     this.settingsListeners.add(listener);
     return () => { this.settingsListeners.delete(listener); };
   };
 
+  readonly subscribeCommittedUi = (listener: Listener): (() => void) => {
+    this.committedUiListeners.add(listener);
+    return () => { this.committedUiListeners.delete(listener); };
+  };
+
+  readonly subscribeSnapGuide = (listener: Listener): (() => void) => {
+    this.snapGuideListeners.add(listener);
+    return () => { this.snapGuideListeners.delete(listener); };
+  };
+
+  /**
+   * Synchronize committed time with the exact visible frame (e.g. when a direct
+   * edit commits during live playback) and return the live visible frame time.
+   */
+  commitVisibleTime(): number {
+    const liveTime = this.state.currentTimeMs;
+    if (this.committedTimeMs !== liveTime) {
+      this.committedTimeMs = liveTime;
+      this.committedSnapshot = { ...this.state, currentTimeMs: liveTime };
+      for (const listener of this.committedTimeListeners) listener();
+      for (const listener of this.committedUiListeners) listener();
+    }
+    return liveTime;
+  }
+
   private patch(next: Partial<TimelineUiState>): void {
     const before = this.state;
     this.state = { ...before, ...next };
-    const settingsChanged = (Object.keys(next) as (keyof TimelineUiState)[]).some(
-      key => key !== 'currentTimeMs' && !Object.is(next[key], before[key]),
+    if (!this.state.playbackActive && this.cursorMs !== undefined) {
+      this.cursorMs = undefined;
+      for (const fn of this.cursorListeners) fn();
+    }
+    const changedKeys = (Object.keys(next) as (keyof TimelineUiState)[]).filter(
+      key => !Object.is(next[key], before[key]),
     );
+    const settingsChanged = changedKeys.some(key => key !== 'currentTimeMs');
+    const committedSettingsChanged = changedKeys.some(
+      key => !NON_COMMITTED_MOTION_KEYS.has(key),
+    );
+    const snapGuideChanged = before.snapGuideTimeMs !== this.state.snapGuideTimeMs;
     if (settingsChanged) this.settings = this.state;
+
+    const liveMotion = this.state.playbackActive || this.state.scrubbing;
+    const nextCommittedTime = liveMotion ? this.committedTimeMs : this.state.currentTimeMs;
+    const committedTimeChanged = nextCommittedTime !== this.committedTimeMs;
+    if (committedTimeChanged) {
+      this.committedTimeMs = nextCommittedTime;
+    }
+    if (committedTimeChanged || committedSettingsChanged) {
+      this.committedSnapshot = { ...this.state, currentTimeMs: this.committedTimeMs };
+    }
+
     if (before.currentTimeMs !== this.state.currentTimeMs) {
       for (const listener of this.timeListeners) listener();
     }
+    if (committedTimeChanged) {
+      for (const listener of this.committedTimeListeners) listener();
+    }
+    if (snapGuideChanged) {
+      for (const listener of this.snapGuideListeners) listener();
+    }
     if (settingsChanged) for (const listener of this.settingsListeners) listener();
+    if (committedTimeChanged || committedSettingsChanged) {
+      for (const listener of this.committedUiListeners) listener();
+    }
     this.notify();
   }
 
@@ -673,6 +769,7 @@ export class TimelineUiStore {
   resetForShot(): void {
     if (
       this.state.currentTimeMs === 0 &&
+      !this.state.playbackActive &&
       !this.state.scrubbing &&
       this.state.scrollPx === 0 &&
       this.state.flaGraphicInternalContext === null &&
@@ -685,6 +782,7 @@ export class TimelineUiStore {
     }
     this.patch({
       currentTimeMs: 0,
+      playbackActive: false,
       scrubbing: false,
       scrollPx: 0,
       flaGraphicInternalContext: null,
@@ -700,7 +798,11 @@ export class TimelineUiStore {
     this.unsubscribeEditingScope();
     this.listeners.clear();
     this.timeListeners.clear();
+    this.cursorListeners.clear();
+    this.committedTimeListeners.clear();
     this.settingsListeners.clear();
+    this.committedUiListeners.clear();
+    this.snapGuideListeners.clear();
   }
 }
 
@@ -725,8 +827,41 @@ export function useTimelineCurrentTime(): number {
   return useSyncExternalStore(timelineUiStore.subscribeTime, timelineUiStore.getCurrentTime, timelineUiStore.getCurrentTime);
 }
 
+/**
+ * Committed playhead time for non-active inspector/layer panels. Suspends
+ * updates during BOTH playback and ruler scrubbing, catching up immediately
+ * on pause / pointerup.
+ */
+export function useTimelineCommittedTime(): number {
+  return useSyncExternalStore(
+    timelineUiStore.subscribeCommittedTime,
+    timelineUiStore.getCommittedTime,
+    timelineUiStore.getCommittedTime,
+  );
+}
+
 export function useTimelineSettings(): Omit<TimelineUiState, 'currentTimeMs'> {
   return useSyncExternalStore(timelineUiStore.subscribeSettings, timelineUiStore.getSettings, timelineUiStore.getSettings);
+}
+
+/**
+ * Committed timeline UI snapshot for panels that read both settings and time
+ * without re-rendering per frame during playback or ruler scrubbing.
+ */
+export function useTimelineCommittedUi(): TimelineUiState {
+  return useSyncExternalStore(
+    timelineUiStore.subscribeCommittedUi,
+    timelineUiStore.getCommittedSnapshot,
+    timelineUiStore.getCommittedSnapshot,
+  );
+}
+
+export function useTimelineSnapGuideTime(): number | null {
+  return useSyncExternalStore(
+    timelineUiStore.subscribeSnapGuide,
+    timelineUiStore.getSnapGuideTimeMs,
+    timelineUiStore.getSnapGuideTimeMs,
+  );
 }
 
 /** Mixed views need one consistent time + settings snapshot. */

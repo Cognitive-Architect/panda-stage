@@ -21,7 +21,7 @@ import { AnimationInterpolationSchema, AnimationPropertySchema } from '../../../
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../../../domain/models/animation';
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { formatTimecode } from '../timeline/timeGeometry';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -55,7 +55,7 @@ export function CharacterActionAtTimeControl({
   layer,
   docked = false, enableStageAudition = false, suspended = false,
 }: CharacterActionAtTimeControlProps): React.JSX.Element | null {
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
   const character = characterId ? project.characters.find((candidate) => candidate.id === characterId) : null;
   const allActions: readonly CharacterAction[] = character?.actions ?? [];
@@ -251,9 +251,27 @@ export function CharacterActionAtTimeControl({
   };
   const save = (): void => {
     stopAudition();
-    const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id, weight, blend);
-    if (result.ok) resetRange();
-    else setError(result.error ?? '无法设置角色动作段。');
+    const livePlayhead = resolveTimelineFrameTime(timelineUiStore.getCurrentTime(), shot.durationMs);
+    const commitRange = manualRange ?? {
+      startMs: livePlayhead,
+      endMs: defaultActionEnd(livePlayhead, shot.durationMs, animation, layeredDuration),
+    };
+    const result = characterActionAuthoringStore.upsert(
+      selectedAction.id,
+      commitRange.startMs,
+      commitRange.endMs,
+      editing?.id,
+      weight,
+      blend,
+    );
+    if (result.ok) {
+      if (timelineUiStore.getSnapshot().playbackActive) {
+        timelineUiStore.commitVisibleTime();
+      }
+      resetRange();
+    } else {
+      setError(result.error ?? '无法设置角色动作段。');
+    }
   };
   const remove = (eventId: string): void => {
     const result = characterActionAuthoringStore.delete(eventId);

@@ -9,7 +9,7 @@ import type { KneeAudition } from '../../../domain/models/kneeAudition';
 import { frameIndexForTimeMs, frameTimeMs } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
-import { timelineUiStore, useTimelineCurrentTime } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineCommittedTime } from '../timeline/timelineUiStore';
 import { Button } from '../../ui';
 import { NumericField } from '../../ui/NumericField';
 
@@ -17,7 +17,7 @@ export type KneePoseHandoff = { snapshot: EditorProjectSnapshot; instance: numbe
 type Props = { snapshot: EditorProjectSnapshot; shot: Shot; layer: Layer; suspended: boolean;
   onPreview?: (project: Project, startMs: number) => void; onOpenAlternatePose?: (target: KneePoseHandoff) => void };
 export function KneeAuditionControl({ snapshot, shot, layer, suspended, onPreview, onOpenAlternatePose }: Props) {
-  const currentTimeMs = useTimelineCurrentTime();
+  const currentTimeMs = useTimelineCommittedTime();
   const workbench = useActionWorkbench();
   const [side, setSide] = useState<'L' | 'R'>('L');
   const [angle, setAngle] = useState(32);

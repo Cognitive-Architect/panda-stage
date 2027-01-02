@@ -9,7 +9,7 @@ import { footContactPhaseLabel, setFootContactMarker } from '../../../domain/ser
 import { frameIndexForTimeMs, frameTimeMs, lastValidFrameTime } from '../../../domain/timeline/frame-grid';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
-import { useTimelineCurrentTime, timelineUiStore } from './timelineUiStore';
+import { useTimelineCommittedTime, timelineUiStore } from './timelineUiStore';
 
 const resultSchema = z.object({
   proposals: z.array(FootContactSchema.omit({ layerId: true })),
@@ -30,7 +30,7 @@ const isCurrent = (token: Token, shotId: string) => {
 };
 
 export function FootContactReference({ shot, layerId, suspended }: { shot: Shot; layerId: string; suspended: boolean }) {
-  const playheadTimeMs = useTimelineCurrentTime();
+  const playheadTimeMs = useTimelineCommittedTime();
   const videos = editorProjectStore.getEditingSnapshot()?.project.assets.filter(asset => asset.kind === 'video') ?? [];
   const [assetId, setAssetId] = useState('');
   const asset = videos.find(row => row.id === assetId) ?? videos[0];

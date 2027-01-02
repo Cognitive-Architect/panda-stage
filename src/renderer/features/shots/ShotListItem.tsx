@@ -41,6 +41,7 @@ export interface ShotInlineEditDraft {
 
 export interface ShotListItemProps {
   disabled?: boolean;
+  thumbnailActive?: boolean;
   index: number;
   project?: Project | null;
   projectRoot?: string;
@@ -277,6 +278,7 @@ function ShotInlineFieldEditor({
 
 export function ShotListItem({
   disabled = false,
+  thumbnailActive = true,
   index,
   project,
   projectRoot,
@@ -401,6 +403,7 @@ export function ShotListItem({
         </span>
         {inView || !shot.layers.length || !project || !projectRoot ? (
           <ShotThumbnail
+            active={thumbnailActive}
             showIndex={false}
             index={index}
             name={shot.name}

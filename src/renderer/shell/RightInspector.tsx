@@ -420,8 +420,8 @@ export function RightInspector({
   const selectedActionId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
   const partActionTarget = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterPartActionTarget);
   const motionUi = useSyncExternalStore(
-    editingSuspended ? timelineUiStore.subscribeSettings : timelineUiStore.subscribe,
-    timelineUiStore.getSnapshot,
+    editingSuspended ? timelineUiStore.subscribeSettings : timelineUiStore.subscribeCommittedUi,
+    timelineUiStore.getCommittedSnapshot,
   );
   const dialogueMode = Boolean(selectedDialogueId);
   const selection = getRightInspectorSelection(
