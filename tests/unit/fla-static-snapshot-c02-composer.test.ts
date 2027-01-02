@@ -174,7 +174,8 @@ function c02Fixture(withFrameBlur = false): {
 }
 
 describe('P0-C02 composed snapshot SVG', () => {
-  it.each(['LinearGradient', 'RadialGradient'])('keeps moving %s parts identical to independent renders (#2728)', async tag => {
+  // #2728: local geometry survives a change of frame and placement.
+  it.each(['LinearGradient', 'RadialGradient'])('keeps moving %s parts identical to independent renders', async tag => {
     const render = (frameIndex: number, color: string, maxPathCommandsPerShape?: number) => {
       const matrix = { ...FLA_DISPLAY_LIST_IDENTITY_MATRIX, tx: frameIndex * 2, a: frameIndex ? -1 : 1 };
       const shapeId = 'sleeve-' + frameIndex;
