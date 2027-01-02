@@ -174,7 +174,8 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
     expect(await readdir(sourceParent)).not.toContain('Different.pandastage');
     await click('接收 / 补件');
     await click('核验封存及清单');
-    await wait('缺件 2');
+    await wait('缺件 0');
+    expect(host.textContent).not.toContain('明确允许缺件接收');
     expect(host.textContent).toContain('原生产进度（只读证据，不是续作授权）');
     expect(host.textContent).toContain('封存场记 1 条 · 原样保留 1');
     expect(host.textContent).toContain('此工程包不包含选集');
@@ -197,6 +198,15 @@ it('uses actual Main portable job and receiver owners from the GUI, with exact t
       chunks.push(Buffer.from(String(result.data.chunkBase64), 'base64'));
     }
     expect(Buffer.concat(chunks)).toEqual(media[0]);
+    // The complete local seal is ready for strict receipt. Only the transferred
+    // manifest without its sibling media should require missing-file consent.
+    await type('独立工程存放目录', targetParent); await type('新工程名称', 'Strict');
+    await tick('我确认获准接收');
+    expect(button('接收独立工程').disabled).toBe(false);
+    const manifestOnly = path.join(targetParent, 'incoming.json');
+    await writeFile(manifestOnly, packageBytes);
+    await type('封存文件路径', manifestOnly);
+    await click('核验封存及清单'); await wait('缺件 2');
     await type('独立工程存放目录', targetParent); await type('新工程名称', 'Received');
     await tick('我确认获准接收'); expect(button('接收独立工程').disabled).toBe(true);
     await tick('明确允许缺件接收'); await tick('我确认获准接收');
