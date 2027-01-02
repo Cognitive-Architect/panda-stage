@@ -364,7 +364,7 @@ describe('recovery IPC handlers', () => {
     expect(services.recoveryService.detectLatest).toHaveBeenCalledWith(
       projectRoot,
       project,
-      { excludeFileNames: new Set([`${project.id}.4102444830000.recovery.json`]) },
+      { excludeFileNames: new Set([`${project.id}.4102444830000.recovery.json`]), onUnreadableOnly: expect.any(Function) },
     );
     expect(
       services.autosaveService.recordKnownPendingHistoricalFile,
@@ -557,6 +557,25 @@ it('skips bad snapshots and only opens a confirmed recent recovery as unsaved wh
     const broken = path.join(root, 'recovery', draft.id + '.' + (candidate.savedAtMs + 1) + '.recovery.json');
     await writeFile(broken, '{');
     expect(await detect(event(), { projectRoot: root })).toMatchObject({ ok: true, candidate: { skippedUnreadable: 1, project: draft } });
+    const { rename } = await import('node:fs/promises');
+    // Keep both originals and simulate unavailable older recovery.
+    await rename(candidate.recoveryFilePath, candidate.recoveryFilePath + '.hold');
+    expect(await detect(event(), { projectRoot: root })).toEqual({ ok: true, candidate: null, unreadableOnly: 1 });
+    const normalStore = new EditorProjectStore();
+    const normalSession = new ProjectSessionController({
+      open: async folder => ({ ok: true, value: projectService.offerOpened(await projectService.open(folder)) }),
+      trackOpened: async request => TrackResponseSchema.parse(await track(event(), request)),
+      stop: async folder => { await autosaveService.stop(folder); return { ok: true }; },
+      track: vi.fn(), confirmSwitch: vi.fn(), openRecent: vi.fn(),
+      detect: async folder => (await import('../../src/shared/recovery-api')).RecoveryDetectResponseSchema.parse(await detect(event(), { projectRoot: folder })),
+    }, normalStore);
+    expect(await normalSession.switchProject(root)).toMatchObject({ recoveryCandidate: null, unreadableOnly: 1 });
+    expect(normalStore.getSnapshot()).toMatchObject({ dirty: false, project: initial.project });
+
+    await rename(candidate.recoveryFilePath + '.hold', candidate.recoveryFilePath);
+    expect(await normalSession.redetectRecovery()).toMatchObject({ ok: true, candidate: { skippedUnreadable: 1 } });
+    expect(normalSession.getSnapshot().unreadableOnly).toBeUndefined();
+    await normalSession.closeProject();
     await writeFile(initial.projectFilePath, '{broken');
     await expect(session.switchProject(root)).rejects.toThrow('invalid');
     expect(confirmDamaged).not.toHaveBeenCalled();

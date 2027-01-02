@@ -48,6 +48,7 @@ export interface ProjectSessionSnapshot {
   upgradeSourceVersion?: string;
   upgradeDestination?: string;
   recoveryCandidate: RecoveryCandidate | null;
+  unreadableOnly?: number;
   recoveryOnly?: boolean;
   initialAck?: { openInstanceId: number; updateToken: string };
 }
@@ -167,6 +168,7 @@ export class ProjectSessionController {
       this.snapshot = {
         ...this.snapshot,
         trackedProjectRoot: currentEditor.projectRoot,
+        unreadableOnly: detected.unreadableOnly,
         recoveryCandidate: this.visibleRecoveryCandidate(
           detected.candidate,
         ),
@@ -229,6 +231,7 @@ export class ProjectSessionController {
         this.snapshot = {
           ...this.snapshot,
           trackedProjectRoot: currentEditor.projectRoot,
+          unreadableOnly: detected.unreadableOnly,
           recoveryCandidate: this.visibleRecoveryCandidate(
             detected.candidate,
           ),
@@ -245,6 +248,7 @@ export class ProjectSessionController {
       temporaryProjectRoot = opened.document.projectRoot;
       let initialAck: ProjectSessionSnapshot['initialAck'];
       let candidate: RecoveryCandidate | null;
+      let unreadableOnly: number | undefined;
       if (openToken && this.api.trackOpened) {
         const openInstanceId = this.store.nextOpenInstance();
         registration = { projectRoot: temporaryProjectRoot, projectId: preparedProject.id, openInstanceId, openToken };
@@ -256,6 +260,7 @@ export class ProjectSessionController {
         }
         initialAck = { openInstanceId, updateToken: result.opened.updateToken };
         candidate = result.opened.candidate;
+        unreadableOnly = result.opened.unreadableOnly;
       } else {
         temporaryTracked = true;
         const tracked = await this.api.track({
@@ -265,6 +270,7 @@ export class ProjectSessionController {
         const detected = await this.api.detect(temporaryProjectRoot);
         if (!detected.ok) throw new ProjectSessionSwitchError('DETECT_FAILED', detected.error.message);
         candidate = detected.candidate;
+        unreadableOnly = detected.unreadableOnly;
       }
 
       checkCurrent();
@@ -337,6 +343,7 @@ export class ProjectSessionController {
         ...(opened.document.upgradeDestination && { upgradeDestination: opened.document.upgradeDestination }),
         ...(opened.document.upgradeSourceVersion && { upgradeSourceVersion: opened.document.upgradeSourceVersion }),
         recoveryCandidate: this.visibleRecoveryCandidate(candidate),
+        ...(unreadableOnly && { unreadableOnly }),
         ...(initialAck && { initialAck }),
       };
       temporaryTracked = false;
@@ -495,6 +502,7 @@ export class ProjectSessionController {
     this.snapshot = {
       ...this.snapshot,
       recoveryCandidate: detected.candidate,
+      unreadableOnly: detected.unreadableOnly,
     };
     return detected;
   }

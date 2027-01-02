@@ -4254,7 +4254,7 @@ export function EditorShell(): React.JSX.Element {
       } else if (!response.candidate) {
         setRecoveryError(null);
         setRecoveryNotice(null);
-        setStatus('未检测到可恢复快照，已清除失效提示。');
+        setStatus(response.unreadableOnly ? '恢复快照仍无法读取，原件保留。' : '未检测到可恢复快照，已清除失效提示。');
       } else {
         setRecoveryError(null);
         setRecoveryNotice(
@@ -4601,6 +4601,12 @@ export function EditorShell(): React.JSX.Element {
       ))}
     </div>
   ) : null;
+  const unreadableRecoveryBanner = projectSnapshot && sessionSnapshot.trackedProjectRoot === projectSnapshot.projectRoot && sessionSnapshot.unreadableOnly ? (
+        <div className="recovery-prompt" role="status" data-testid="recovery-unreadable-only">
+          <span>{sessionSnapshot.unreadableOnly} 份恢复快照无法读取，未找到可恢复版本，原件保留。</span>
+          <Button disabled={busy} onClick={() => void redetectRecovery()} type="button" variant="secondary">重新检测</Button>
+        </div>
+      ) : null;
   const surface = (
     <main
       className="app-shell editor-shell"
@@ -4628,6 +4634,7 @@ export function EditorShell(): React.JSX.Element {
           recentRefreshToken={recentRefreshToken}
           recoveryBanner={
             <>
+              {unreadableRecoveryBanner}
               {recoveryCandidate && projectSnapshot ? (
                 <RecoveryCandidateBanner
                   busy={busy}
@@ -4685,6 +4692,7 @@ export function EditorShell(): React.JSX.Element {
             inert={productPreviewOpen || newProjectDialogOpen || closeConfirmOpen || undefined}
             data-testid="editor-top-region"
           >
+            {unreadableRecoveryBanner}
             {recoveryCandidate ? (
               <RecoveryCandidateBanner
                 busy={busy}

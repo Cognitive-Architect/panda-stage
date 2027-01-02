@@ -118,7 +118,10 @@ export function registerRecoveryIpcHandlers(
               } });
             }
             const { project, check } = dependencies.projectService.claimOpened(request);
-            const candidate = await dependencies.recoveryService.detectOpened(request.projectRoot, project);
+            let unreadableOnly = 0;
+            const candidate = await dependencies.recoveryService.detectOpened(request.projectRoot, project, {
+              onUnreadableOnly: count => { unreadableOnly = count; },
+            });
             check();
             dependencies.onProjectContextChanged?.();
             const updateToken = dependencies.autosaveService.trackOpened(request.projectRoot, project, request.openInstanceId, request.openToken);
@@ -126,7 +129,7 @@ export function registerRecoveryIpcHandlers(
               dependencies.autosaveService.recordKnownPendingHistoricalFile(request.projectRoot, candidate.recoveryFilePath);
             }
             return recoveryInvoke.autosaveTrack.response.parse({ ok: true, opened: {
-              candidate, updateToken, openInstanceId: request.openInstanceId,
+              candidate, updateToken, openInstanceId: request.openInstanceId, ...(unreadableOnly && { unreadableOnly }),
             } });
           });
         }
@@ -287,6 +290,7 @@ export function registerRecoveryIpcHandlers(
         });
         if ('recovery' in document)
           return recoveryInvoke.detect.response.parse({ ok: true, candidate: document.recovery });
+        let unreadableOnly = 0;
         const candidate = await runExclusive(request.projectRoot, async () => {
           const sessionWritten =
             dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(
@@ -296,26 +300,13 @@ export function registerRecoveryIpcHandlers(
             dependencies.autosaveService.getKnownPendingHistoricalFileNames?.(
               request.projectRoot,
             );
-          const hasOptions =
-            (sessionWritten && sessionWritten.size > 0) ||
-            (knownPending && knownPending.size > 0);
-          const found = hasOptions
-            ? await dependencies.recoveryService.detectLatest(
-                request.projectRoot,
-                document.project,
-                {
-                  ...(sessionWritten && sessionWritten.size > 0
-                    ? { excludeFileNames: sessionWritten }
-                    : {}),
-                  ...(knownPending && knownPending.size > 0
-                    ? { knownPendingFileNames: knownPending }
-                    : {}),
-                },
-              )
-            : await dependencies.recoveryService.detectLatest(
-                request.projectRoot,
-                document.project,
-              );
+          const found = await dependencies.recoveryService.detectLatest(
+            request.projectRoot, document.project, {
+              ...(sessionWritten?.size ? { excludeFileNames: sessionWritten } : {}),
+              ...(knownPending?.size ? { knownPendingFileNames: knownPending } : {}),
+              onUnreadableOnly: count => { unreadableOnly = count; },
+            },
+          );
           if (found && !found.staleAgainstFormal) {
             dependencies.autosaveService.recordKnownPendingHistoricalFile?.(
               request.projectRoot,
@@ -324,7 +315,7 @@ export function registerRecoveryIpcHandlers(
           }
           return found;
         });
-        return recoveryInvoke.detect.response.parse({ ok: true, candidate });
+        return recoveryInvoke.detect.response.parse({ ok: true, candidate, ...(unreadableOnly && { unreadableOnly }) });
       } catch (error) {
         return recoveryInvoke.detect.response.parse({
           ok: false,

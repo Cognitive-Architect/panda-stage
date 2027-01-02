@@ -97,6 +97,7 @@ export interface RecoveryRetentionOptions {
 export interface RecoveryDetectOptions {
   excludeFileNames?: ReadonlySet<string>;
   knownPendingFileNames?: ReadonlySet<string>;
+  onUnreadableOnly?: (count: number) => void;
 }
 
 export interface RecoveryAssertDiscardedOptions {
@@ -479,7 +480,10 @@ export class RecoveryService {
         }
       }
       const latest = latestFresh ?? latestStale;
-      if (!latest) return null;
+      if (!latest) {
+        if (skippedUnreadable) options?.onUnreadableOnly?.(skippedUnreadable);
+        return null;
+      }
       const artifactBytes = await this.fileSystem.recoveryArtifactBytes(projectRoot, latest.recoveryFilePath);
       return { ...latest, ...(skippedUnreadable && { skippedUnreadable }), ...(latest.project.arsenalNotes?.length ? { snapshotSha256: recoveryCheckpointDigest(JSON.stringify(latest.project)) } : {}), ...(artifactBytes === undefined ? {} : { artifactBytes }),
         ...(protectedVersions.some(row => row.recoveryFilePath === latest.recoveryFilePath) ? { protectedVersion: true } : {}),

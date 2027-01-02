@@ -201,6 +201,7 @@ export const RecoveryProtectedCopyResponseSchema = z.discriminatedUnion('ok', [
 export const TrackResponseSchema = z.discriminatedUnion('ok', [
   z.strictObject({ ok: z.literal(true), opened: z.strictObject({
     openInstanceId: z.int().positive(), updateToken: z.uuid(), candidate: RecoveryCandidateSchema.nullable(),
+    unreadableOnly: z.int().positive().optional(),
   }).optional() }),
   z.strictObject({ ok: z.literal(false), error: RecoveryErrorSchema }),
 ]);
@@ -221,6 +222,7 @@ export const RecoveryDetectResponseSchema = z.discriminatedUnion('ok', [
     .object({
       ok: z.literal(true),
       candidate: RecoveryCandidateSchema.nullable(),
+      unreadableOnly: z.int().positive().optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
