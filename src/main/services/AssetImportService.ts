@@ -856,7 +856,7 @@ export class AssetImportService {
     }
     const current = async () => {
       try {
-        return await realpath(candidate.sourcePath) === canonicalPath &&
+        return (candidate.sourcePath === canonicalPath || await realpath(candidate.sourcePath) === canonicalPath) &&
           await matchesSelectedSource(canonicalPath, version);
       } catch { return false; }
     };

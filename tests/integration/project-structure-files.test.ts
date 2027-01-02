@@ -9,10 +9,51 @@ import { evaluateExportPreparationSupport } from '../../src/domain/export-prepar
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import * as portable from '../../src/main/services/portable-project-seal';
+import * as volume from '../../src/main/services/windows-volume';
+import { ProjectSnapshotEncoder } from '../../src/main/services/project-snapshot-encoder';
+import { encodeProjectFile } from '../../src/main/services/project-structure-files';
+import { expect, it, vi } from 'vitest';
 import { LayerService, ProjectSchema, ShotService, isFlaGraphicDefinition } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { buildSourceGraphicFixture, placeGraphicLayer, SOURCE_CIRCLE_PATH } from '../helpers/nativeGraphicProject';
+
+it('only reuses structure bytes on a trusted reopen or tracked save while the volume confirms the file', async () => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'structure-proof-'));
+  const root = path.join(parent, 'proof.pandastage');
+  const journal = vi.spyOn(volume, 'localImageJournalVersion').mockResolvedValue('v1');
+  const reads = vi.spyOn(portable, 'readPortableFile');
+  try {
+    const service = new ProjectService({ structureFiles: true });
+    const created = await service.create(root, { name: 'Shape' });
+    const { project } = buildSourceGraphicFixture();
+    await service.save(root, { ...project, id: created.project.id }, 1);
+    const saved = (await service.open(root)).project;
+    reads.mockClear();
+    expect((await service.open(root)).project).toEqual(saved);
+    expect(reads).not.toHaveBeenCalled();
+    const encoder = new ProjectSnapshotEncoder();
+    await encodeProjectFile(root, saved, undefined, encoder);
+    reads.mockClear();
+    await encodeProjectFile(root, { ...saved, name: 'Next' }, undefined, encoder);
+    expect(reads).not.toHaveBeenCalled();
+    journal.mockResolvedValue('v2');
+    await encodeProjectFile(root, saved, undefined, encoder);
+    expect(reads).toHaveBeenCalled();
+    journal.mockResolvedValue(undefined);
+    reads.mockClear();
+    await service.open(root);
+    expect(reads).toHaveBeenCalled();
+    const dir = path.join(root, 'structures');
+    const file = path.join(dir, (await readdir(dir))[0]!);
+    await writeFile(file, Buffer.alloc((await readFile(file)).length));
+    await expect(encodeProjectFile(root, saved, undefined, encoder)).rejects.toThrow();
+  } finally {
+    journal.mockRestore();
+    reads.mockRestore();
+    await rm(parent, { force: true, recursive: true });
+  }
+});
 
 it('round trips a media-free imported vector frame and changes only one placed instance', async () => {
   const parent = await mkdtemp(path.join(os.tmpdir(), 'structure-save-'));

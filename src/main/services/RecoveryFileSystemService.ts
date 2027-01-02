@@ -460,8 +460,7 @@ export class RecoveryFileSystemService {
   }
 
   private async assertUnredirectedRecoveryDirectory(projectRoot: string): Promise<void> {
-    const root = await realpath(projectRoot);
-    const directory = await realpath(this.recoveryDirectory(projectRoot));
+    const [root, directory] = await Promise.all([realpath(projectRoot), realpath(this.recoveryDirectory(projectRoot))]);
     const trial = this.trialPath(projectRoot);
     const expected = trial ? path.join(await realpath(this.trialDirectory!), path.basename(trial))
       : path.join(root, RECOVERY_DIRECTORY_NAME);
@@ -489,13 +488,12 @@ export class RecoveryFileSystemService {
       readonly companionNonce?: string;
     },
   ): Promise<string> {
-    const projectRootStats = await stat(projectRoot);
+    const [projectRootStats] = await Promise.all([stat(projectRoot), stat(this.projectFilePath(projectRoot))]);
     if (!projectRootStats.isDirectory()) {
       throw Object.assign(new Error('Project root is not a directory.'), {
         code: 'ENOTDIR',
       });
     }
-    await stat(this.projectFilePath(projectRoot));
     const directory = this.recoveryDirectory(projectRoot);
     await mkdir(directory, { recursive: true });
     if (this.trialPath(projectRoot)) await this.assertUnredirectedRecoveryDirectory(projectRoot);

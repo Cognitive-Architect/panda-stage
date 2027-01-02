@@ -1,3 +1,4 @@
+import { localImageJournalVersion } from './windows-volume';
 import { createHash, randomUUID } from 'node:crypto';
 import { linkSync, lstatSync, unlinkSync } from 'node:fs';
 import { mkdir, open, realpath, readdir } from 'node:fs/promises';
@@ -104,12 +105,42 @@ async function recoveredStructures(root: string, projectId: unknown, wanted: Set
   return found;
 }
 
+// One generation per editor. The native helper only returns a journal identity
+// for an exclusive, single-link file on a fixed NTFS volume. No stamp-only hits.
+type VerifiedDrawing = { journal: string; version: string; bytes: Buffer };
+const verifiedDrawings = new WeakMap<ProjectSnapshotEncoder, Map<string, VerifiedDrawing>>();
+
+function structureReader(root: string, owner?: ProjectSnapshotEncoder) {
+  const prior = owner && verifiedDrawings.get(owner);
+  const next = new Map<string, VerifiedDrawing>();
+  if (owner) verifiedDrawings.set(owner, next);
+  let remaining = 16 * 1024 * 1024;
+  return async (dep: Dependency, file: string, version: string) => {
+    const cacheable = owner && dep.length <= remaining;
+    const journal = cacheable ? await localImageJournalVersion(file).catch(() => undefined) : undefined;
+    const previous = journal && prior?.get(file);
+    if (previous && previous.version === version && previous.journal === journal && previous.bytes.length === dep.length) {
+      next.set(file, previous);
+      remaining -= dep.length;
+      return previous.bytes;
+    }
+    const bytes = await readPortableFile(root, ['structures', leaf(dep)], dep.length);
+    if (bytes.length !== dep.length || hash(bytes) !== dep.sha256) throw fail();
+    if (journal) {
+      next.set(file, { journal, version, bytes });
+      remaining -= bytes.length;
+    }
+    return bytes;
+  };
+}
+
 export async function hydrateProjectFile(root: string, input: unknown, strict: boolean | Set<string> = false,
-  repair?: { sha256: string; bytes: Buffer }): Promise<unknown> {
+  repair?: { sha256: string; bytes: Buffer }, owner?: ProjectSnapshotEncoder): Promise<unknown> {
   if (!hasStructureFiles(input)) return input;
   const { structureFiles, ...project } = input;
   const { dependencies } = Index.parse(structureFiles);
   const physical = await realpath(root);
+  const read = structureReader(physical, owner);
   const values = new Map<string, unknown>();
   const checks: (() => void)[] = [];
   const directory = path.join(physical, 'structures');
@@ -136,8 +167,8 @@ export async function hydrateProjectFile(root: string, input: unknown, strict: b
     }
     if (!stat && !supplied) throw fail();
     const version = stat && selectedSourceVersion(stat);
-    const bytes = supplied ?? await readPortableFile(physical, ['structures', leaf(dep)], dep.length);
-    if (bytes.length !== dep.length || hash(bytes) !== dep.sha256) throw fail();
+    const bytes = supplied ?? await read(dep, file, version!);
+    if (supplied && (bytes.length !== dep.length || hash(bytes) !== dep.sha256)) throw fail();
     const data = JSON.parse(bytes.toString('utf8'));
     if (data?.type !== dep.type || data?.version !== dep.version || !data.value || typeof data.value !== 'object') throw fail();
     values.set(dep.sha256, data.value);
@@ -231,6 +262,7 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
   const checkDirectory = pinOwnedDirectory(directory);
   if (created) ledger?.trackDirectory(directory, checkDirectory);
   const check = () => { guard?.(); checkRoot(); checkDirectory(); };
+  const read = structureReader(physical, encoder);
   const versions = new Map<string, string>();
   const proofs = [];
   for (const dep of manifest.structureFiles.dependencies) {
@@ -239,9 +271,9 @@ export async function encodeProjectFile(root: string, project: Project, guard?: 
     check();
     const existing = lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (existing) {
-      const bytes = await readPortableFile(physical, ['structures', leaf(dep)], dep.length);
-      if (bytes.length !== dep.length || hash(bytes) !== dep.sha256) throw fail();
-      versions.set(file, selectedSourceVersion(existing));
+      const version = selectedSourceVersion(existing);
+      await read(dep, file, version);
+      versions.set(file, version);
       continue;
     }
     // Publish only fully flushed bytes, without ever replacing another writer's file.

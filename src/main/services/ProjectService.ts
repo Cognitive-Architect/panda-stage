@@ -1022,7 +1022,7 @@ export class ProjectService {
 
     try {
       const sourceVersion = detectSchemaVersion(input);
-      const project = migrateProject(await hydrateProjectFile(projectRoot, input));
+      const project = migrateProject(await hydrateProjectFile(projectRoot, input, false, undefined, capture && this.trackedSaveEncoder));
       if (hasStructureFiles(input)) this.separated.add(project);
       this.assertNoCompositionProjection(projectRoot, project);
       const document = this.document(projectRoot, project, sourceVersion);

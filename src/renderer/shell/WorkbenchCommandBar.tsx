@@ -29,6 +29,7 @@ interface WorkbenchCommandBarProps {
   onReopenDisk?(): void;
   saveFailureFeedbackDismissed?: boolean;
   status: string;
+  recoveryWriteFailed?: boolean;
   onDismissStatus?(): void;
   onShotChange(id: string): void;
   onNew(): void;
@@ -84,7 +85,7 @@ function WorkbenchPlayheadReadout(): React.JSX.Element {
 
 export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
-  exportBusy, exportOpen, saveState, savingRevision, saveConflict, onReopenDisk, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
+  exportBusy, exportOpen, saveState, savingRevision, saveConflict, recoveryWriteFailed, onReopenDisk, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onSaveCopy, onProjectHandoff, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
   onExportSettings, onExportQueue, onOpenPerformanceNotes, onCanvasView, onRehearsal, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
@@ -232,7 +233,7 @@ export function WorkbenchCommandBar({
       <output data-testid="editor-action-status" role="status">
         {feedback || '保存失败，请重试。'}
       </output>
-      {saveConflict && <Button variant="secondary" disabled={blocked} onClick={onSaveCopy}>另存当前副本</Button>}
+      {(saveConflict || (recoveryWriteFailed && !historyError)) && <Button variant="secondary" disabled={blocked} onClick={onSaveCopy}>另存当前副本</Button>}
       {saveConflict && onReopenDisk && <Button variant="secondary" disabled={navigationDisabled} onClick={onReopenDisk}>重开磁盘稿</Button>}
       {onDismissStatus || historyError ? <IconButton
         aria-label="关闭提示"

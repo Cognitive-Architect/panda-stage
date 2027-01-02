@@ -1269,7 +1269,8 @@ export function EditorShell(): React.JSX.Element {
   const [sessionSnapshot, setSessionSnapshot] = useState(() =>
     session.getSnapshot(),
   );
-  const [status, setStatus] = useState('');
+  const [feedback, setStatus] = useState<string | FormattedRecoveryError>('');
+  const status = typeof feedback === 'string' ? feedback : feedback.message;
   const [saveFailureFeedbackDismissed, setSaveFailureFeedbackDismissed] =
     useState(false);
   const [recoveryError, setRecoveryError] =
@@ -2204,7 +2205,7 @@ export function EditorShell(): React.JSX.Element {
 
   useEffect(() => {
     session.activateAutosaveErrors((error) =>
-      setStatus(formatRecoveryError(error).message),
+      setStatus(formatRecoveryError(error)),
     );
     return () => {
       session.deactivateAutosaveErrors();
@@ -4781,6 +4782,7 @@ export function EditorShell(): React.JSX.Element {
                     onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
                     savingRevision={saveActivity.revision}
+                    recoveryWriteFailed={typeof feedback !== 'string' && feedback.code === 'RECOVERY_WRITE_FAILED'}
                     saveConflict={conflictInstance !== null && conflictInstance === openInstanceId}
                     onReopenDisk={() => void reopenProtectedDisk()}
                     onSaveCopy={requestSaveCopy}
