@@ -130,6 +130,12 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
   const entry = catalog?.entries.find(item => item.id === selected);
   const installed = snapshot.project.characters.flatMap(character => character.importProvenance?.library
     ? [{ character, link: character.importProvenance.library }] : []);
+  function approvedUpdate(link: (typeof installed)[number]['link']) {
+    const source = catalog?.entries.find(item => item.id === link.entryId);
+    const index = source?.versions.findIndex(version => version.id === link.versionId) ?? -1;
+    return index < 0 || source?.retired || link.mode === 'independent' ? undefined : source?.versions.slice(index + 1)
+      .filter(version => version.review === 'approved').at(-1);
+  }
   const { project } = snapshot;
   const trialActor = project.characters.find(row => row.id === characterId && row.mode === 'adaptive-parts');
   const trials = trialActor?.mode === 'adaptive-parts' && !trialActor.borrowedRig ? project.shots.flatMap(shot => shot.sharedSceneLink ? [] :
@@ -493,6 +499,20 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
         </div>
       </header>
       {showSymbols && catalog ? <FlaSymbolBrowser key={catalog.libraryToken} libraryToken={catalog.libraryToken} directory={catalog.directoryName} initialShelf={catalog.offline || catalog.libraryToken === movedShelf}
+        approvedActorCheck={id => {
+          // A same-name FLA alone never proves an artwork successor. Only
+          // offer the existing approved-version flow for this installed actor.
+          const actor = installed.find(item => item.character.id === id);
+          const version = actor && approvedUpdate(actor.link);
+          if (!version) return;
+          return () => {
+            if (busy || !isCurrent() || editorProjectStore.getSnapshot()?.revision !== snapshot.revision) return;
+            setShowSymbols(false);
+            setOccurrenceReport(undefined);
+            void operate(() => ({ kind: 'sync', libraryToken: catalog.libraryToken, scope: scope(),
+              characterId: id, versionId: version.id, impactScope: { kind: 'episode' } }));
+          };
+        }}
         onOpenShelf={plan => void operate(() => ({ kind: 'shelf-open', plan, libraryToken: catalog.libraryToken }))}
         docked={docked} onExpand={() => setDocked(false)}
         snapshot={snapshot} lastSearch={lastSymbolSearch} onPlace={onPlaceFlaSymbol} onClose={onClose} setBusy={setBusy} /> :
@@ -668,9 +688,7 @@ export function LocalResourceLibraryDialog({ snapshot, onClose, onSelect, onPrev
             {installed.map(({ character, link }) => {
               const source = catalog?.entries.find(item => item.id === link.entryId);
               const update = defaultLibraryVersion(source);
-              const installedIndex = source?.versions.findIndex(version => version.id === link.versionId) ?? -1;
-              const reviewed = installedIndex < 0 || source?.retired ? undefined : source?.versions.slice(installedIndex + 1)
-                .filter(version => version.review === 'approved').at(-1);
+              const reviewed = approvedUpdate(link);
               return <li key={character.id}>
                 <span>{character.name}</span>
                 <label>版本关系<select value={link.mode} disabled={busy || link.mode === 'independent'}

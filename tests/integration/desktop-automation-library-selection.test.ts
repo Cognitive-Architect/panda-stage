@@ -2396,6 +2396,8 @@ it('binds one inspected actor explicitly to two distinct saved works, resolves n
         mimeType: 'image/svg+xml', width: 1, height: 1, usage: 'character', keywords: [] }] };
       project = new CharacterService().create(project, { name: role, expressions: [{ name: '本作造型', assetId }] });
       project = { ...project, voiceProfiles: project.voiceProfiles.map(profile => ({ ...profile, name: voice })) };
+      if (name === '甲作品') project = new CharacterService().create(project,
+        { name: '另一个演员', expressions: [{ name: '另一个造型', assetId }] });
       await service.save(projectRoot, project, 1);
       const saved = (await service.openReadOnly(projectRoot)).project;
       return { root: projectRoot, project: saved, revision: 1, openInstanceId: 1, dirty: false,
@@ -2414,7 +2416,7 @@ it('binds one inspected actor explicitly to two distinct saved works, resolves n
     const read = async () => FlaLibraryResultSchema.parse(await browser.read(dir, { kind: 'shelf', action: { type: 'actor-work', anchor, scope: scope() } }));
     const bind = async (characterId: string) => browser.read(dir, { kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope: scope(), characterId, ...selection } });
     active = a;
-    expect(await read()).toMatchObject({ kind: 'actor-work', projectName: '甲作品', roles: [{ name: '受伤角色', voices: [{ name: '甲剧声线' }] }] });
+    expect(await read()).toMatchObject({ kind: 'actor-work', projectName: '甲作品', roles: [{ name: '受伤角色', voices: [{ name: '甲剧声线' }] }, { name: '另一个演员' }] });
     await expect(bind(b.project.characters[0]!.id)).rejects.toThrow();
     active = { ...a, project: { ...a.project, name: 'same-ID unsaved substitute' } };
     await expect(bind(a.project.characters[0]!.id)).rejects.toThrow();
@@ -2484,6 +2486,17 @@ it('binds one inspected actor explicitly to two distinct saved works, resolves n
     expect(await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work-detach', anchor: changedAnchor,
       scope: scope(), id: changedUpdate.mapping.id, undoUpdate: changedUpdate.undoMapping } })).toMatchObject({
       relocatedMapping: true, mapping: { status: 'needs-recheck', id: changedReport.mapping.id } });
+    // The director can also choose a different actor without consuming the old link.
+    const separate = await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work-bind', anchor: changedAnchor,
+      scope: scope(), characterId: a.project.characters[1]!.id, jobId: changedPreview.jobId, previewId: changedPreview.previewId } });
+    if (separate?.kind !== 'actor-work' || !separate.mapping) throw Error('Missing separate mapping');
+    expect(separate.mapping.id).not.toBe(changedReport.mapping.id);
+    shelf.close();
+    expect(await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work', anchor: changedAnchor,
+      scope: scope() } })).toMatchObject({ mapping: { status: 'current', characterId: a.project.characters[1]!.id } });
+    expect(await read()).toMatchObject({ mapping: { id: changedReport.mapping.id, characterId: a.project.characters[0]!.id } });
+    await browser.read(changedFolder, { kind: 'shelf', action: { type: 'actor-work-detach', anchor: changedAnchor,
+      scope: scope(), id: separate.mapping.id } });
     await writeFile(path.join(dir, relativePath), await twoActors());
     expect(await read()).toMatchObject({ mapping: { status: 'needs-recheck' } });
     // A changed source needs a new, selected preview; preserve the exact

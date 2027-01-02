@@ -14,15 +14,18 @@ it('binds only an explicit saved role in the active work and detaches that exact
   const role = { id: id(4), name: '本作品角色', voiceCount: 1, voices: [{ id: id(5), name: '本作声线' }] };
   type Report = Extract<FlaLibraryResult, { kind: 'actor-work' }>;
   let mapping: Report['mapping'];
+  let relocated = false;
   const invoke = vi.fn(async (operation: FlaLibraryOperation): Promise<FlaLibraryResult> => {
     if (operation.kind === 'shelf' && operation.action.type === 'actor-work-bind') mapping = {
       id: id(6), characterId: role.id, role, sourceVersion: candidate.sourceVersion, sourceDigest: 'a'.repeat(64), status: 'current',
     };
     if (operation.kind === 'shelf' && operation.action.type === 'actor-work-detach') mapping = undefined;
-    return { kind: 'actor-work', projectId: scope.projectId, projectName: '当前作品', supportsBinding: true, roles: [role], next: null, mapping };
+    return { kind: 'actor-work', ...(relocated && { relocatedMapping: true as const }), projectId: scope.projectId, projectName: '当前作品', supportsBinding: true, roles: [role], next: null, mapping };
   });
   const host = document.body.appendChild(document.createElement('div')), root = createRoot(host);
-  const props = { candidate, scope, preview, invoke, busy: false };
+  const examine = vi.fn();
+  const props = { candidate, scope, preview, invoke, busy: false,
+    approvedActorCheck: (actor: string) => actor === id(8) ? examine : undefined };
   try {
     await act(async () => root.render(createElement(ArsenalActorWork, props)));
     const button = (label: string) => Array.from(host.querySelectorAll('button')).find(row => row.textContent === label)!;
@@ -43,5 +46,23 @@ it('binds only an explicit saved role in the active work and detaches that exact
     await act(async () => button('只撤掉本作品映射').click());
     expect(invoke).toHaveBeenCalledWith({ kind: 'shelf', action: { type: 'actor-work-detach', anchor, scope, id: id(6) } });
     expect(host.textContent).not.toContain('本作声线');
+    relocated = true;
+    mapping = { id: id(7), characterId: id(8), role: { ...role, id: id(8), name: '同名旧角色' },
+      sourceVersion: 'old', sourceDigest: 'b'.repeat(64), status: 'needs-recheck' };
+    await act(async () => button('刷新作品映射').click());
+    invoke.mockClear();
+    await act(async () => button('对照资源库认可版试换画稿').click());
+    expect(examine).toHaveBeenCalledOnce();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(button('确认更新本作品映射').disabled).toBe(false);
+    expect(button('单独建立映射').disabled).toBe(true);
+    await act(async () => {
+      const select = host.querySelector<HTMLSelectElement>('select')!;
+      select.value = role.id; select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    invoke.mockClear();
+    await act(async () => button('单独建立映射').click());
+    expect(invoke.mock.calls[0]![0]).toEqual({ kind: 'shelf', action: { type: 'actor-work-bind', anchor, scope,
+      characterId: role.id, jobId: preview.jobId, previewId: preview.previewId } });
   } finally { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); }
 });

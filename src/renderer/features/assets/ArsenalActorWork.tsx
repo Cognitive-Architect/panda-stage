@@ -6,7 +6,10 @@ import { Button } from '../../ui';
 type Report = Extract<FlaLibraryResult, { kind: 'actor-work' }>;
 type Preview = Extract<FlaLibraryResult, { kind: 'preview' }>;
 
-export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
+export type ApprovedActorCheck = (characterId: string) => (() => void) | undefined;
+
+export function ArsenalActorWork({ candidate, scope, preview, invoke, busy, approvedActorCheck }: {
+  approvedActorCheck?: ApprovedActorCheck;
   candidate: FlaLibraryCandidate; scope: ArsenalActorWorkScope; preview?: Preview; invoke: Invoke; busy: boolean;
 }) {
   const [report, setReport] = useState<Report>();
@@ -32,6 +35,7 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
     return () => { current = false; };
   }, [busy, invoke, relativePath, archiveEntry, sourceVersion, libraryItemName, projectRoot, projectId, openInstanceId, revision, offset, refresh]);
   const blocked = busy || pending;
+  const examine = report?.mapping?.role && approvedActorCheck?.(report.mapping.characterId);
   function write(detach?: string, update?: 'replace' | 'undo') {
     const role = update === 'replace' ? report?.mapping?.characterId : characterId;
     if (blocked || !report || report.projectId !== projectId || (!detach && (!report.supportsBinding || !preview || !role))) return;
@@ -55,7 +59,7 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
         {link.packet && <label>在表演笔记中复核交接清单<textarea readOnly value={JSON.stringify(link.packet)}/></label>}
       </details>)}
       {!report.supportsBinding && <p>此展开素材暂不能固定完整版本，请选用 FLA 原件；旧映射只供复查。</p>}
-      {report.mapping ? <>
+      {report.mapping && <>
         <p>{report.mapping.role?.name ?? '原已保存角色缺失'} · {report.mapping.status === 'current' ? '当前映射'
           : report.mapping.status === 'missing-role' ? '角色需核对' : '原素材版本映射 · 需复验'}</p>
         <details>
@@ -65,15 +69,19 @@ export function ArsenalActorWork({ candidate, scope, preview, invoke, busy }: {
         {report.mapping.role && <p>本作品的配音资料（非试听证明）：{report.mapping.role.voices.map(item => item.name).join('、') || '未登记'}
           {report.mapping.role.voiceCount > report.mapping.role.voices.length ? ' · 另有资料' : ''}</p>}
         {report.mapping.status === 'needs-recheck' && report.supportsBinding && <>
-          <p>{report.relocatedMapping ? '候选原映射来自同名 FLA，请确认确为同一演员素材。' : '确认采用预览中的同名元件为本作原件。'}已有动作、画面和校准不会重装。</p>
+          <p>{report.relocatedMapping ? '候选原映射来自同名 FLA，请确认确为同一演员素材。' : '确认采用预览中的同名元件为本作原件。'}仅更换映射，画面不变。</p>
           <Button variant="secondary" disabled={blocked || !preview} onClick={() => write(undefined, 'replace')}>确认更新本作品映射</Button>
         </>}
+        {examine && <Button variant="secondary" disabled={blocked} onClick={examine}>对照资源库认可版试换画稿</Button>}
         {report.undoMapping && <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id, 'undo')}>撤销本次映射更新</Button>}
         {!report.relocatedMapping && <Button variant="secondary" disabled={blocked} onClick={() => write(report.mapping!.id)}>只撤掉本作品映射</Button>}
-      </> : <><label>选择本作品已保存角色<select aria-label="本作品角色" value={characterId} disabled={blocked}
+      </>}
+      {(!report.mapping || report.relocatedMapping) && <>
+        {report.relocatedMapping && <p>不是同一演员？可单独绑定，保留原映射。</p>}
+        <label>选择本作品已保存角色<select aria-label="本作品角色" value={characterId} disabled={blocked}
         onChange={event => setCharacter(event.target.value)}><option value="">选择角色</option>
         {report.roles.map(role => <option key={role.id} value={role.id}>{role.name}</option>)}</select></label>
-        <Button variant="secondary" disabled={blocked || !report.supportsBinding || !characterId || !preview} onClick={() => write()}>明确建立映射</Button>
+        <Button variant="secondary" disabled={blocked || !report.supportsBinding || !characterId || !preview} onClick={() => write()}>{report.relocatedMapping ? '单独建立映射' : '明确建立映射'}</Button>
         {report.next !== null && <Button variant="secondary" disabled={blocked} onClick={() => setOffset(report.next!)}>更多角色</Button>}
         {offset > 0 && <Button variant="secondary" disabled={blocked} onClick={() => setOffset(0)}>首组角色</Button>}
       </>}
