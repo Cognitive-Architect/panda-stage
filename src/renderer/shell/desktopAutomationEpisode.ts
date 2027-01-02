@@ -21,14 +21,34 @@ import { editorProjectStore } from '../stores/EditorProjectStore';
 type Compile = Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.compile' }>;
 type LegacyCompile = Compile & { shotId: string; sheet: Extract<Compile['sheet'], { version: 1 }> };
 
+type Retake = Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.retake' }>;
+// Only the last successful, equal-length rehearsal can survive an unrelated edit.
+let rehearsal: { revision: number; inputs: string } | undefined;
+function rehearsalInputs(project: Project, command: Retake): string {
+  const ids = new Set(command.lines.map(l => l.shotId));
+  const recordings = new Set(command.lines.flatMap(l => [l.expectedAssetId, l.assetId]));
+  const shots = project.shots.filter(s => ids.has(s.id));
+  const actors = new Set(shots.flatMap(s => s.dialogues.map(d => d.characterId)));
+  return JSON.stringify([
+    command.session, command.lines, project.fps, project.shots.map(s => [s.id, s.durationMs]), shots,
+    project.assets.filter(a => recordings.has(a.id)),
+    project.partSourceEvidence?.filter(e => recordings.has(e.assetId)),
+    project.shotFinals?.filter(s => ids.has(s.shotId)), project.editorialSequences,
+    project.characters.filter(c => actors.has(c.id)),
+  ]);
+}
+
 /** Read one recording at a time through the same verified bridge used by voice auditions.
  * Decoder padding on MP3 files is not spoken time. Do not accept durations from the wire. */
 export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequest, command: Compile |
   Extract<DesktopAutomationRendererRequest['command'], { name: 'episode.retake' | 'dialogue.edit' | 'dialogue.schedule.plan' | 'dialogue.schedule.apply' }>,
-  canCommit: () => boolean, run: (lengths: ReadonlyMap<string, number>, steps: ReadonlyMap<string, RecordingSteps>) => DesktopAutomationResult): Promise<DesktopAutomationResult> {
+  canCommit: () => boolean, run: (lengths: ReadonlyMap<string, number>, steps: ReadonlyMap<string, RecordingSteps>, validatedRevision?: number) => DesktopAutomationResult): Promise<DesktopAutomationResult> {
   const snapshot = editorProjectStore.getSnapshot();
+  const revisionMatches = snapshot && (snapshot.revision === command.expectedRevision ||
+    (command.name === 'episode.retake' && command.mode === 'apply' && !command.selectedDialogueIds &&
+      rehearsal?.revision === command.expectedRevision && rehearsal.inputs === rehearsalInputs(snapshot.project, command)));
   const live = () => canCommit() && Date.now() < request.deadlineMs && editorProjectStore.getSnapshot() === snapshot &&
-    snapshot?.project.id === command.session.projectId && snapshot.revision === command.expectedRevision &&
+    snapshot?.project.id === command.session.projectId && revisionMatches &&
     command.session.instanceId === editorProjectStore.getProjectInstanceId() && command.session.sessionId === request.sessionId;
   const changed = (): DesktopAutomationResult => Date.now() >= request.deadlineMs
     ? { ok: false, code: 'TIMEOUT', message: '制作单已超时，未写入镜头。' }
@@ -37,6 +57,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
   const lengths = new Map<string, number>();
   const assets = window.pandaStage.assets;
   const steps = new Map<string, RecordingSteps>();
+  const energy = new Map<string, { timeMs: number; level: number }[]>();
   const inspecting = command.name === 'episode.retake' && command.mode === 'plan' && (command.lines.length > 1 || command.inspectBatch || command.auditionDialogueId);
   const retakes = command.name === 'episode.retake'
     ? command.lines.filter(row => !command.selectedDialogueIds || command.selectedDialogueIds.includes(row.dialogueId)) : [];
@@ -50,7 +71,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
         if (steps.has(assetId)) continue;
         const shot = snapshot.project.shots.find(s => s.id === shotId);
         if ('recordingFit' in command && shot?.dialogues.some(d => d.id === dialogueId && d.audioClipId)) continue;
-        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets);
+        const analysis = prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets, undefined, energy.get(assetId));
         if (!analysis) continue;
         steps.set(assetId, await analysis);
       } catch (error) {
@@ -77,9 +98,14 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
     }
     try {
       const query = { projectRoot: snapshot.projectRoot, assetId, sha256: asset.sha256 };
-      const info = await assets.getAudioInfo(query);
+      const info = await assets.getAudioInfo(command.name === 'episode.retake' ? { ...query, retakeAnalysis: true } : query);
       if (!live()) return changed();
       if (!info.ok) { if (inspecting) continue; return unavailable(); }
+      if (info.retakeAnalysis) {
+        lengths.set(assetId, info.retakeAnalysis.durationMs);
+        energy.set(assetId, info.retakeAnalysis.levels);
+        continue;
+      }
       const audio = await assets.readAudio({ ...query, expectedByteLength: info.byteLength });
       if (!live()) return changed();
       if (!audio.ok || audio.bytes.byteLength !== info.byteLength) { if (inspecting) continue; return unavailable(); }
@@ -105,7 +131,7 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
       if (analysis) steps.set(dialogueId, await analysis);
       if (!live()) return changed();
       if (manual.length && steps.get(dialogueId)?.mode !== 'energy') {
-        const stress = await prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets, 'energy');
+        const stress = await prepareRecordingSteps(snapshot, shot, dialogueId, assetId, assets, 'energy', energy.get(assetId));
         if (stress?.mode === 'energy') steps.set('stress:' + dialogueId, stress);
       }
     } catch (error) {
@@ -113,7 +139,13 @@ export async function prepareEpisodeAudio(request: DesktopAutomationRendererRequ
     }
     if (!live()) return changed();
   }
-  return live() ? run(lengths, steps) : changed();
+  if (!live()) return changed();
+  const result = run(lengths, steps, snapshot.revision);
+  if (command.name === 'episode.retake' && result.ok) {
+    rehearsal = command.mode === 'plan' && result.data.status === 'planned' && result.data.durationDeltaMs === 0
+      ? { revision: snapshot.revision, inputs: rehearsalInputs(snapshot.project, command) } : undefined;
+  }
+  return result;
 }
 
 /** One prepared shot. Both planning and applying use the same immutable candidate.

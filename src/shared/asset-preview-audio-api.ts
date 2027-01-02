@@ -72,6 +72,10 @@ const AssetPreviewAudioErrorResponseSchema = z
   })
   .strict();
 
+export const AssetPreviewAudioInfoRequestSchema = AssetPreviewAudioReadRequestSchema.extend({
+  retakeAnalysis: z.literal(true).optional(),
+});
+
 export const AssetPreviewAudioInfoResponseSchema = z.union([
   z
     .object({
@@ -80,6 +84,10 @@ export const AssetPreviewAudioInfoResponseSchema = z.union([
       assetId: z.uuid(),
       mimeType: PreviewAudioMimeTypeSchema,
       byteLength: z.number().int().positive().max(ASSET_PREVIEW_AUDIO_MAX_BYTES),
+      retakeAnalysis: z.strictObject({
+        durationMs: z.int().positive(),
+        levels: z.array(z.strictObject({ timeMs: z.number(), level: z.number() })).max(3000),
+      }).optional(),
     })
     .strict(),
   AssetPreviewAudioErrorResponseSchema,

@@ -10,6 +10,7 @@ import {
   ASSET_PREVIEW_AUDIO_MAX_BYTES,
   AssetDialogueSilenceRequestSchema,
   type AssetDialogueSilenceRequest,
+  AssetPreviewAudioInfoRequestSchema,
   AssetPreviewAudioReadRequestSchema,
   type AssetPreviewAudioErrorResponse,
   type AssetPreviewAudioInfoResponse,
@@ -21,7 +22,8 @@ import { filesystemPermissionErrorCode } from './filesystem-permission-error';
 import { resolveProjectAssetPath } from './project-asset-path';
 
 import { MOUTH_POSE_SAMPLE_RATE, MouthPoseAnalysisRequestSchema, type MouthPoseAnalysisResponse } from '../../shared/mouth-pose-analysis-api';
-import { analyzeMouthPosePcm } from './analyze-mouth-pose-pcm';
+import { verifyScopedSelectedSourceDigest } from './selected-source-version';
+import { analyzeMouthPosePcm, completeVerifiedMp3Levels } from './analyze-mouth-pose-pcm';
 import { locateDialogueRecording } from '../../shared/dialogue-alignment';
 import { LocalDialogueRequestSchema, type LocalDialogueResponse } from '../../shared/local-dialogue-timing';
 import type { LocalDialogueRecognition } from './LocalDialogueRecognition';
@@ -37,7 +39,7 @@ export interface AssetPreviewAudioServiceOptions {
   /** Reuse only a successful hash check for the same immutable project/file identity. */
   enableValidatedHashIndex?: boolean;
   audioTiming?: Pick<FFmpegAdapter, 'analyzeAudioTiming'> &
-    Partial<Pick<FFmpegAdapter, 'decodeMouthPosePcm' | 'decodeMouthPosePcmFromWavBytes' | 'supportsInMemoryWav'>>;
+    Partial<Pick<FFmpegAdapter, 'decodeMouthPosePcm' | 'decodeMouthPosePcmFromWavBytes' | 'supportsInMemoryWav' | 'prepareDialogueAudioBatch'>>;
 }
 
 export interface AssetPreviewAudioHashIndexSnapshot {
@@ -347,9 +349,9 @@ export class AssetPreviewAudioService {
   }
 
   async getInfo(rawRequest: unknown): Promise<AssetPreviewAudioInfoResponse> {
-    let request: AssetPreviewAudioReadRequest;
+    let request: AssetPreviewAudioReadRequest & { retakeAnalysis?: true };
     try {
-      request = AssetPreviewAudioReadRequestSchema.parse(rawRequest);
+      request = AssetPreviewAudioInfoRequestSchema.parse(rawRequest);
     } catch {
       return this.failure(
         'ASSET_PREVIEW_AUDIO_INVALID_REQUEST',
@@ -416,8 +418,30 @@ export class AssetPreviewAudioService {
         return this.failure('ASSET_PREVIEW_AUDIO_CAPACITY_EXCEEDED', request.assetId,
           'The audio source exceeds the 64 MiB audition capacity; the complete source has not been verified.');
       }
+      let retakeAnalysis;
+      if (request.retakeAnalysis && asset.durationMs && asset.durationMs <= 120_000 && this.audioTiming?.prepareDialogueAudioBatch) {
+        const version = await verifyScopedSelectedSourceDigest(sourcePath, () => {}, request.sha256);
+        if (!version.matches) return this.failure('ASSET_PREVIEW_AUDIO_HASH_MISMATCH', asset.id, 'Recording changed.');
+        // Measure the whole source without clipping it to the declared duration.
+        const batch = await this.audioTiming.prepareDialogueAudioBatch([{
+          id: asset.id, sha256: request.sha256, sourcePath, expectedDurationMs: asset.durationMs,
+          assertCurrent: version.assertCurrentSync,
+        }], AbortSignal.timeout(20_000));
+        version.assertCurrentSync();
+        const entry = batch.results.get(asset.id);
+        if (entry) {
+          if (entry.durationMs > asset.durationMs + 1 || (asset.mimeType === 'audio/wav' && entry.durationMs + 1 < asset.durationMs))
+            throw Error('Recording duration changed.');
+          retakeAnalysis = {
+            durationMs: Math.min(asset.durationMs, Math.ceil(entry.durationMs)),
+            levels: asset.mimeType === 'audio/mpeg'
+              ? completeVerifiedMp3Levels(entry.levels, entry.durationMs, asset.durationMs) : entry.levels,
+          };
+        }
+      }
       return {
         ok: true,
+        ...(retakeAnalysis && { retakeAnalysis }),
         status: 'ready',
         assetId: asset.id,
         mimeType: asset.mimeType,
