@@ -586,7 +586,7 @@ describe('#2751 unified initial vs retake mouth-pose rules', () => {
     const beforeFill = editorProjectStore.getSnapshot()!;
     const filled = applyDesktopSoundEdit(beforeFill.project, {
       name: 'dialogue.edit', expectedRevision: beforeFill.revision,
-      session: { sessionId: randomUUID(), instanceId: editorProjectStore.getProjectInstanceId(), projectId: created.id },
+      session: { sessionId: randomUUID(), instanceId: editorProjectStore.getProjectInstanceId()!, projectId: created.id },
       shotId: created.shots[0]!.id, dialogueId: created.shots[0]!.dialogues[0]!.id,
       edit: { kind: 'voice.bind', source: { assetId: audioId } },
     }, () => undefined, new Map([[audioId, filledSteps]])).project;
