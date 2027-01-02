@@ -39,6 +39,10 @@ export function bindWindowContracts(port: WindowPort) {
   return { invokeContract, subscribeValidated, subscribeStrict };
 }
 
+// This module is also type-checked through the store in the Electron graph,
+// where the renderer-only global declarations are not loaded.
+declare const window: { readonly pandaStage: import('../shared/ipc/panda-stage-bridge').PandaStageBridge };
+
 // Only the private responses from the validated browser bridge qualify. A
 // standalone Project passed to store.open() never grants itself this shortcut.
 const parsedOpens = new WeakMap<import('../domain').Project, string>();

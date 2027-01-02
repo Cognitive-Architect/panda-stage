@@ -359,21 +359,21 @@ function elapsedAnimationSourcePosition(timeMs: number, startTimeMs: number, sou
  * `internalTimeMs` so Animation layers and Graphic CharacterParts share one rule.
  */
 export function resolveAnimationPlaybackFrameState<
-  TFrame extends { readonly ordinal: number; readonly startMs?: number; readonly durationMs?: number },
->(
-  animation: {
-    readonly frames: readonly TFrame[];
+  TAnimation extends {
+    readonly frames: readonly { readonly ordinal: number; readonly startMs?: number; readonly durationMs?: number }[];
     readonly source: { readonly sourceFps: number; readonly targetKind?: string };
     readonly kind?: string;
     readonly structure?: {
       readonly timeline?: FlaGraphicInternalTimeline;
     };
   },
+>(
+  animation: TAnimation,
   startTimeMs: number,
   firstFrameIndex: number,
   playback: NonNullable<Layer['animationPlayback']>,
   timeMs: number,
-): AnimationPlaybackFrameState<TFrame> | null {
+): AnimationPlaybackFrameState<TAnimation['frames'][number]> | null {
   if (animation.frames.length === 0) {
     return null;
   }
