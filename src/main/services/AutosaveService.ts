@@ -4,6 +4,7 @@ import { mapShotOffsets } from '../../shared/export-types';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
+import { PathService } from './PathService';
 import {
   ProjectSchema,
   reconcileFlaGraphicLayerOverrides,
@@ -174,16 +175,18 @@ export class AutosaveService {
    * existing, pinned recovery owner after an interrupted close or switch. */
   resumeDamaged(request: import('../../shared/recovery-api').OpenedTrackRequest): void {
     const { projectRoot, projectId, openToken, openInstanceId, resume } = request;
-    const root = path.resolve(projectRoot);
-    const owner = this.sessions.get(root) ?? this.stoppedEditor;
+    const paths = new PathService();
+    const root = paths.resolve(projectRoot);
+    const owner = this.sessions.get(root) ??
+      [...this.sessions.values()].find(session => paths.same(session.projectRoot, root)) ?? this.stoppedEditor;
     if (!resume || request.cancel || !owner?.saved.recoveryOnly || !owner.saved.directory ||
-        owner.projectRoot !== root || owner.openInstanceId !== openInstanceId || owner.openToken !== openToken ||
+        !paths.same(owner.projectRoot, root) || owner.openInstanceId !== openInstanceId || owner.openToken !== openToken ||
         owner.saved.project.id !== projectId || resume.project.id !== projectId ||
         resume.project.createdAt !== owner.saved.project.createdAt || resume.revision < owner.revision ||
         resume.revision < owner.saved.revision) throw Error('恢复会话已变化，无法继续自动保存。');
     owner.saved.directory.check();
-    this.trackValidated({ ...resume, projectRoot, openInstanceId });
-    this.sessions.get(root)!.openToken = openToken;
+    this.trackValidated({ ...resume, projectRoot: owner.projectRoot, openInstanceId });
+    this.sessions.get(owner.projectRoot)!.openToken = openToken;
   }
 
   /** A lost opening reply can only retract that untouched provisional registration. */

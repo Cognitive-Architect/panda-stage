@@ -551,6 +551,7 @@ it('skips bad snapshots and only opens a confirmed recent recovery as unsaved wh
       if (request.resume) {
         expect(await track(event(), { ...request, openToken: crypto.randomUUID() })).toMatchObject({ ok: false });
         expect(autosaveService.getProjectSnapshotIdentity(root)).toBeNull();
+        if (process.platform === 'win32') request = { ...request, projectRoot: request.projectRoot.toUpperCase() };
       }
       return TrackResponseSchema.parse(await track(event(), request));
     },
