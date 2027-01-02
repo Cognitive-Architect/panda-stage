@@ -45,7 +45,7 @@ import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
-import { frozenMixFileStamp, type DecodedMp4Segments, type FFmpegAdapter, type PreparedMixProbe } from './FFmpegAdapter';
+import { validPictureRows, frozenMixFileStamp, type DecodedMp4Segments, type FFmpegAdapter, type PreparedMixProbe } from './FFmpegAdapter';
 import {
   prepareExportVideoFrameSupply,
   type ExportVideoFrameSupply,
@@ -382,6 +382,19 @@ export class ExportJobError extends Error {
 }
 
 type JobListener = (update: ExportJobUpdate) => void;
+
+/** Reuse only the revision reader's table for this exact staged movie.
+ * Wait for both readers before the export owner can remove the staging file. */
+export async function probeLongDelivery(signal: AbortSignal, frames: number, full: () => Promise<VideoProbeResult>,
+  readTable: () => Promise<string[] | undefined>, candidate: string[] | undefined, current: () => Promise<boolean>) {
+  const rows = candidate && validPictureRows(candidate, frames);
+  const reuse = rows && await current();
+  const [checked, table] = await Promise.allSettled([full(), reuse ? rows : readTable()]);
+  signal.throwIfAborted();
+  if (checked.status === 'rejected') throw checked.reason;
+  if (reuse && !await current()) throw Error('发布检查期间成片或检查工具发生变化，请重新导出。');
+  return { result: checked.value, packets: table.status === 'fulfilled' ? table.value : undefined };
+}
 
 async function deliveryIdentity(file: string) {
   const entry = await lstat(file, { bigint: true }).catch(() => undefined);
@@ -2366,13 +2379,9 @@ export class ExportService {
         let result: VideoProbeResult;
         if (!usesPersistedProof && !copied && !revision?.decoded && !revision?.probe &&
             (uncached || preparingProof) && audioMixPlan && before && adapter.mp4PictureTable && record.totalFrames >= settings.fps * 30) {
-          const [checked, table] = await Promise.allSettled([
-            full(), adapter.mp4PictureTable(file, record.totalFrames, signal),
-          ]);
-          signal.throwIfAborted();
-          if (checked.status === 'rejected') throw checked.reason;
-          result = checked.value;
-          if (table.status === 'fulfilled') packets = table.value;
+          ({ result, packets } = await probeLongDelivery(signal, record.totalFrames, full,
+            () => adapter.mp4PictureTable!(file, record.totalFrames, signal), revision?.candidate?.rows,
+            async () => Boolean(before[0] && before[1] && before[0] === await probeIdentity() && before[1] === await deliveryIdentity(file))));
         } else {
           result = revision?.probe ?? (copied || revision?.decoded
             ? await adapter.probeVideo(file, signal, record.totalFrames) : await full());

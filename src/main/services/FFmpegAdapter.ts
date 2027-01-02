@@ -487,6 +487,12 @@ async function isDecodedClipTruncated(decodedMs: number, work: {
   return decodedMs + tolerance < Math.min(expected, audibleMs);
 }
 
+export function validPictureRows(rows: string[], frames: number) {
+  if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(rows[frames]!) ||
+    !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return;
+  return rows;
+}
+
 export class FFmpegAdapter {
   processDelivery(work: ReviewWork, output: string, signal: AbortSignal) {
     return processDelivery(args => this.runProcess(this.ffmpegPath, args, { signal }), work, output);
@@ -2249,7 +2255,7 @@ export class FFmpegAdapter {
           signal.throwIfAborted();
           const inProcess = buildInProcessMp4PictureTable(bytes, frames);
           if (inProcess) {
-            const valid = this.validPictureRows(inProcess, frames);
+            const valid = validPictureRows(inProcess, frames);
             if (valid) return valid;
           }
         }
@@ -2263,13 +2269,7 @@ export class FFmpegAdapter {
       '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
     signal.throwIfAborted();
     if (result.code !== 0 || result.stderr.trim() || frames < 1) return;
-    return this.validPictureRows(result.stdout.trim().split(/\r?\n/u), frames);
-  }
-
-  private validPictureRows(rows: string[], frames: number) {
-    if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(rows[frames]!) ||
-      !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return;
-    return rows;
+    return validPictureRows(result.stdout.trim().split(/\r?\n/u), frames);
   }
 
   /** Only complete, contradictory tables prove a mismatch. Missing data
@@ -2277,7 +2277,7 @@ export class FFmpegAdapter {
   async matchesMp4Picture(source: string | string[], delivery: string, frames: number, signal: AbortSignal): Promise<boolean | undefined> {
     try {
       const [original, copy] = await Promise.allSettled([
-        typeof source === 'string' ? this.mp4PictureTable(source, frames, signal) : this.validPictureRows(source, frames),
+        typeof source === 'string' ? this.mp4PictureTable(source, frames, signal) : validPictureRows(source, frames),
         this.mp4PictureTable(delivery, frames, signal),
       ]);
       signal.throwIfAborted();
@@ -2397,7 +2397,7 @@ export class FFmpegAdapter {
       .map(p => ['packet', p.pts, p.dts, p.duration, p.size, p.flags, p.data_hash].join('|'));
     rows.push(['stream', video.codec_name, video.codec_tag_string, video.time_base, video.extradata_hash].join('|'));
     delete raw.packets;
-    return this.validPictureRows(rows, frames);
+    return validPictureRows(rows, frames);
   }
 
   async probeVideo(
