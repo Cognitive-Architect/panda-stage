@@ -36,6 +36,13 @@ export function buildAutosaveShotUpdate(
     if (shot.id !== old.id) return null;
     if (shot !== old) {
       if (replacements.length >= AUTOSAVE_MAX_SHOT_REPLACEMENTS) return null;
+      if (old.dialogues !== shot.dialogues &&
+          Object.keys(old).length === Object.keys(shot).length &&
+          Object.keys(old).every(key => key === 'dialogues' ||
+            (Object.hasOwn(shot, key) && old[key as keyof typeof old] === shot[key as keyof typeof shot]))) {
+        replacements.push({ index, shotId: shot.id, dialogues: shot.dialogues });
+        continue;
+      }
       const offsets: number[] = [];
       if (sameShotExceptOffsets(old, shot, offsets) && offsets.length && offsets.length <= 4096) {
         replacements.push({ index, shotId: shot.id, offsets });

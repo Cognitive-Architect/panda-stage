@@ -401,6 +401,7 @@ export class AutosaveService {
       if (!previous || replaced.has(index) || previous.id !== ('shot' in edit ? edit.shot.id : edit.shotId)) throw stale();
       replaced.add(index);
       if ('shot' in edit) shots[index] = edit.shot;
+      else if ('dialogues' in edit) shots[index] = { ...previous, dialogues: edit.dialogues };
       else {
         let count = 0;
         shots[index] = mapShotOffsets(previous, value => edit.offsets[count++] ?? value);

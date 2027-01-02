@@ -3,6 +3,7 @@ import { ProjectDocumentSchema } from './project-api';
 import { ProjectSchema } from '../domain/models/project';
 import { RecoveryMetadataSchema } from './recovery-metadata';
 import { ArsenalNoteSchema } from '../domain/models/arsenalNote';
+import { DialogueSchema } from '../domain/models/dialogue';
 import { ShotSchema } from '../domain/models/shot';
 import { IsoDateTimeSchema } from '../domain/models/common';
 import { AnimationPropertySchema, AnimationTargetRefSchema } from '../domain/models/animationCore';
@@ -132,6 +133,10 @@ export const AutosaveShotUpdateRequestSchema = z.strictObject({
   editingContext: RecoveryEditingContextSchema.optional(),
   metadata: RecoveryMetadataSchema.optional(),
   replacements: z.array(z.union([z.strictObject({
+    index: z.number().int().nonnegative(),
+    shotId: z.uuid(),
+    dialogues: z.array(DialogueSchema),
+  }), z.strictObject({
     index: z.number().int().nonnegative(),
     shotId: z.uuid(),
     offsets: z.array(z.number().finite()).min(1).max(4096),
