@@ -276,25 +276,47 @@ export class SharedExpressionLibraryCache {
     // Probe other animated mouth sources too, without installing unrelated
     // expressions. Bound extra work in an unfamiliar library.
     const symbols = library.displaySource.graphicSymbols;
-    const probes = core ? symbols.filter(s => !names.includes(s.sourceLibraryItemName) &&
-      s.frameSpanIndex.layers.some(layer => layer.visible && layer.spans.length > 1))
-      .slice(0, 8).map(s => s.sourceLibraryItemName) : [];
+    // Prefer candidates with several visible keys before spending any SVG
+    // work. Charge actual draws, not symbol position, to the old 8×8 budget.
+    const probes = core ? symbols.filter(s => !names.includes(s.sourceLibraryItemName))
+      .map(s => ({ name: s.sourceLibraryItemName, changes: s.frameSpanIndex.layers.reduce(
+        (n, layer) => layer.visible ? Math.max(n, layer.spans.length) : n, 0) }))
+      .filter(p => p.changes > 1).sort((a, b) => Math.min(3, b.changes) - Math.min(3, a.changes))
+      .map(p => p.name) : [];
+    let remaining = 64;
     for (const name of [...names, ...probes]) {
       const requested = names.includes(name);
-      if (!requested && best.length >= 3) break;
+      if (!requested && (best.length >= 3 || remaining < 2)) break;
       const symbol = symbols.find(s => s.sourceLibraryItemName === name) ??
         symbols.find(s => s.sourceLibraryItemName === expressionSymbols.get(name));
       if (!symbol) { missing.push(name); continue; }
       const { sourceLibraryItemName, userLabel, frameCount } = symbol;
-      const keys = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans.map(span => span.index) : []);
+      const spans = symbol.frameSpanIndex.layers.flatMap(layer => layer.visible ? layer.spans : []);
       const frames: FaceFrame[] = [];
       const needMouth = core && best.length < 3;
-      const last = keys.reduce((highest, index) => Math.max(highest, index), 0);
-      // Sample a bounded number of actual exposure changes, not held frames.
-      const exposures = [...new Set(keys)].sort((a, b) => a - b);
-      const sample = exposures.length <= 8 ? exposures :
-        Array.from({ length: 8 }, (_, i) => exposures[Math.floor((exposures.length - 1) * i / 7)]!);
-      for (const selectedFrameIndex of new Set(needMouth ? [0, ...sample, last] : [last])) {
+      const last = spans.reduce((highest, span) => Math.max(highest, span.index), 0);
+      const sample = new Set([last]);
+      if (needMouth) {
+        sample.add(0);
+        const limit = requested ? 8 : Math.min(remaining, 8);
+        // A single brief mouth change can sit between many identical keys.
+        // Distinguish authored contents (not DOMFrame index/duration) first.
+        const seen = new Set<string>();
+        for (const span of spans.sort((a, b) => a.duration - b.duration)) {
+          if (sample.size >= limit) break;
+          const xml = span.sourceFrame.xml;
+          const content = xml.slice(xml.indexOf('>') + 1);
+          if (!seen.has(content)) sample.add(span.index);
+          seen.add(content);
+        }
+        if (sample.size < limit) {
+          const exposures = [...new Set(spans.map(s => s.index))].sort((a, b) => a - b);
+          for (let i = 0; i < exposures.length && i < limit && sample.size < limit; i++)
+            sample.add(exposures[Math.floor((exposures.length - 1) * i / (Math.min(limit, exposures.length) - 1 || 1))]!);
+        }
+      }
+      for (const selectedFrameIndex of [...sample].sort((a, b) => a - b)) {
+        if (!requested) remaining--;
         options.signal?.throwIfAborted();
         const item = await buildSvgForRenderTarget(library.bytes, {
           kind: 'graphic-symbol', sourceLibraryItemName, userLabel, selectedFrameIndex, frameCount,

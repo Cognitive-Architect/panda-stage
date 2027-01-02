@@ -356,8 +356,23 @@ describe('#2728: single-pass FLA parsing, compact FlaShapeIR, pose layering & sh
     const later = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer, names: ['Smile'] });
     expect(later.mouthPoses['大张口']?.sha256).toBe(multi.mouthPoses['大张口']!.sha256);
     expect(Object.keys(later.images)).toEqual(['Smile']);
+    const twins = Array.from({ length: 8 }, (_, i) => 'Twin' + i);
+    for (const name of twins) zip.file('LIBRARY/' + name + '.xml', xml.replaceAll('Smile', name));
+    zip.file('DOMDocument.xml', '<DOMDocument><symbols>' + ['Smile', ...twins, 'Other'].map(
+      name => '<Include href="' + name + '.xml"/>').join('') + '</symbols></DOMDocument>');
+    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const ninth = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer, names: ['Smile'] });
+    expect(ninth.mouthPoses['大张口']?.sha256).toBe(multi.mouthPoses['大张口']!.sha256);
+    expect(Object.keys(ninth.images)).toEqual(['Smile']);
+    for (const name of twins) zip.remove('LIBRARY/' + name + '.xml');
     zip.remove('LIBRARY/Other.xml');
     zip.file('DOMDocument.xml', '<DOMDocument><symbols><Include href="Smile.xml"/></symbols></DOMDocument>');
+    zip.file('LIBRARY/Smile.xml', xml.replace(/<frames>.*?<\/frames>/u, '<frames>' +
+      Array.from({ length: 20 }, (_, i) => '<DOMFrame index="' + i + '"><elements>' + eyes + nose +
+        (i === 11 ? open : closed) + jaw + '</elements></DOMFrame>').join('') + '</frames>'));
+    await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    const fleeting = await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer });
+    expect(fleeting.mouthPoses['张口']?.sha256).toBe(core.mouthPoses['张口']!.sha256);
     zip.file('LIBRARY/Smile.xml', xml.replace(open, closed).replace('#222222', '#991100'));
     await writeFile(file, await zip.generateAsync({ type: 'nodebuffer' }));
     expect(Object.keys((await cache.loadCoreExpressions({ faceLibraryPath: file, rasterizer })).mouthPoses)).toEqual(['闭口']);
