@@ -347,6 +347,14 @@ export async function queryWindowsFileAvailability(file: string, signal?: AbortS
   }
 }
 
+/** No guessing from path, size or timestamp when a fixed-volume proof is unavailable. */
+export async function localImageJournalVersion(file: string): Promise<string | undefined> {
+  if (process.platform !== 'win32' || !/^[a-z]:[\\/]/iu.test(file) ||
+      await queryWindowsFileAvailability(file) !== 'local') return;
+  const value = await nativeHelper.request('IMGVER ' + Buffer.from(file).toString('base64'), process.resourcesPath);
+  return /^\d+:\d+:\d+:\d+:\d+$/u.test(value) ? value : undefined;
+}
+
 /** Inspect the current mount on every call, including immediately before committing the file. */
 export async function inspectWindowsVolume(
   directory: string,

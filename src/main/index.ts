@@ -76,6 +76,7 @@ import {
   promptRendererSyncFailureAction,
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
+import { OwnedImageProofs } from './services/owned-image-proofs';
 import { AssetImportService } from './services/AssetImportService';
 import { createFlaSymbolBrowser } from './ipc/fla-symbol-browser';
 import { createDesktopFlaInspectionJobs } from './ipc/desktop-automation-fla';
@@ -984,6 +985,8 @@ async function initialize(): Promise<void> {
   });
   const assetProjectService = projectService;
   const assetImportService = new AssetImportService({
+    trustedSnapshots: true,
+    imageProofs: productionCache && new OwnedImageProofs(productionCache, safeStorage),
     projectService,
     audioProbe: ffmpegAdapter,
     videoProbe: ffmpegAdapter,
