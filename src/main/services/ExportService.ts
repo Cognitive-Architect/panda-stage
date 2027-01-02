@@ -17,7 +17,7 @@ import { readFrozenMediaBytes } from './ExportPreparationService';
 import { readCanonicalPcm16 } from '../../shared/wave-audio-metadata';
 import type { ExportVisualIntermediate } from './export-visual-intermediate';
 import type { ExportCacheAction } from '../../shared/export-cache';
-import { inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
+import { segmentReceipt, inspectEditionPictureMarker, matchesEditionPictureKey, openEditionCheckpoint, soundtrackKey } from './export-edition-checkpoint';
 import { cacheOwner, ExportCacheBudget } from './export-cache-budget';
 import {
   IndependentMp4Error, matchSegmentSlots, planIndependentMp4Segments, planEditorialMp4Segments, planIndependentWebmSegments, planMixedMp4Segments, planShotSegments,
@@ -45,7 +45,7 @@ import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, rmdir
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { projectDurationMs } from '../../domain/selectors/projectDuration';
-import { validPictureRows, frozenMixFileStamp, type DecodedMp4Segments, type FFmpegAdapter, type PreparedMixProbe } from './FFmpegAdapter';
+import { segmentDecodeKeys, validPictureRows, frozenMixFileStamp, type DecodedMp4Segments, type FFmpegAdapter, type PreparedMixProbe } from './FFmpegAdapter';
 import {
   prepareExportVideoFrameSupply,
   type ExportVideoFrameSupply,
@@ -437,7 +437,7 @@ export class ExportService {
   private readonly directDrawingKeysByOwner = new Map<string, Map<string, string>>();
   private readonly loadedDrawingKeyOwners = new Set<string>();
   private previousSegmentReceipt?: { owner: string; evidence: ExportSegmentEvidence };
-  private lastDecodedSegments?: { tool: string; segments: DecodedMp4Segments };
+  private lastDecodedSegments?: { owner: string; tool: string; keys: string[] };
   private cacheChange?: Promise<unknown>;
 
 
@@ -2366,9 +2366,16 @@ export class ExportService {
         const preparingProof = Boolean(protection && (retainingPicture || currentEdition()));
         const before = (closedStarts || ((uncached || preparingProof) && currentEdition())) && adapter.getProbeIdentity
           ? await Promise.all([probeIdentity(), deliveryIdentity(file)]) : undefined;
+        const tool = before?.[0];
+        const prior = closedStarts && tool && before?.[1]
+          ? this.lastDecodedSegments?.owner === owner && this.lastDecodedSegments.tool === tool
+            ? this.lastDecodedSegments.keys
+            : this.productionCache && this.pictureProtection && this.visualIntermediate?.active
+              ? await segmentReceipt(owner, tool, this.pictureProtection, this.productionCache).load().catch(() => undefined)
+              : undefined
+          : undefined;
         const revision = closedStarts && await adapter.checkMp4Revision?.(file, record.totalFrames, settings.fps,
-          closedStarts, before?.[0] && this.lastDecodedSegments?.tool === before[0]
-            ? this.lastDecodedSegments.segments : undefined, signal,
+          closedStarts, prior, signal,
           !idle && record.drawing?.mode !== 'quiet' && !this.foregroundRequest && !this.foregroundOwnsRenderer &&
           !this.foregroundWork?.() && availableParallelism() >= 6);
         const usesPersistedProof = Boolean(
@@ -2394,6 +2401,15 @@ export class ExportService {
           packets = sourcePackets ?? revision?.candidate?.rows;
         }
         if (copied && publishedTool && publishedTool !== await probeIdentity()) result = await full();
+        if (revision?.candidate && before?.[1]) {
+          if (file === finalOutputStagingPath) checkedDeliveryVersion = before[1];
+          if (tool !== await probeIdentity() || before[1] !== await deliveryIdentity(file)) throw pictureMismatch;
+          const checked = revision.checkedFrames ?? decodedFrames;
+          if (checked !== undefined) {
+            intervals.segmentDecodedFrames = checked;
+            intervals.segmentVerifiedReuseFrames = record.totalFrames - checked;
+          }
+        }
         if (webmAlpha) await adapter.verifyWebmAlphaDecode!(file, signal);
         this.assertFormalProbeMatches(result, settings, record.totalFrames, audioMixPlan);
         inspectedSegments = revision?.candidate?.rows === packets ? revision?.candidate : undefined;
@@ -3506,9 +3522,15 @@ export class ExportService {
       const verified = record.publishedFileIdentity && stagedIdentity === inspectedEdition?.file ? decoded : undefined;
       if ((!restoredEdition || verified) && probe.codecName === 'h264' && probe.frameCount === record.totalFrames) {
         if (inspectedSegments) {
-          this.lastDecodedSegments = inspectedEdition && stagedIdentity === inspectedEdition.file &&
-            (verified || await probeIdentity() === inspectedEdition.tool)
-            ? { tool: inspectedEdition.tool, segments: inspectedSegments } : undefined;
+          const keys = segmentDecodeKeys(inspectedSegments);
+          if (keys && record.publishedFileIdentity && inspectedEdition && stagedIdentity === inspectedEdition.file &&
+              (verified || await probeIdentity() === inspectedEdition.tool)) {
+            const tool = inspectedEdition.tool;
+            this.lastDecodedSegments = { owner, tool, keys };
+            if (cachePlan?.writable && this.productionCache && this.pictureProtection && this.visualIntermediate?.active) {
+              await segmentReceipt(owner, tool, this.pictureProtection, this.productionCache).save(keys).catch(() => undefined);
+            }
+          }
         }
         this.lastMp4 = { frames: probe.frameCount, edition: edition?.verifiedDigest, verified, shortKey: edition ? shortKey : undefined,
           picture: (restoredVideo ? retainedTrack : encodedToRetain)?.verifiedDigest };

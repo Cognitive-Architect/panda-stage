@@ -489,9 +489,32 @@ async function isDecodedClipTruncated(decodedMs: number, work: {
 }
 
 export function validPictureRows(rows: string[], frames: number) {
-  if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|CRC32:[\da-f]{8}$/iu.test(rows[frames]!) ||
-    !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|CRC32:[\da-f]{8}$/iu.test(row))) return;
+  if (rows.length !== frames + 1 || !/^stream\|h264\|avc1\|1\/\d+\|SHA256:[\da-f]{64}$/iu.test(rows[frames]!) ||
+    !rows.slice(0, frames).every(row => /^packet\|-?\d+\|-?\d+\|\d+\|\d+\|[^|]+\|SHA256:[\da-f]{64}$/iu.test(row))) return;
   return rows;
+}
+
+/** Only closed, independently inspected GOPs qualify. Verify the global
+ * clock before removing absolute positions from the proof of each GOP. */
+export function segmentDecodeKeys({ starts, rows }: DecodedMp4Segments): string[] | undefined {
+  const frames = rows.length - 1;
+  if (frames < 1 || !validPictureRows(rows, frames) || starts[0] !== 0 ||
+      starts.some((start, i) => !Number.isSafeInteger(start) || start >= frames || start <= (starts[i - 1] ?? -1))) return;
+  const delay = Number(rows[0]!.split('|')[2]);
+  if (!Number.isSafeInteger(delay) || delay > 0 || delay < -16_000) return;
+  const keys: string[] = [];
+  for (const [index, from] of starts.entries()) {
+    const end = starts[index + 1] ?? frames;
+    const hash = createHash('sha256').update(JSON.stringify([rows[frames], end - from, delay]));
+    for (let i = from; i < end; i++) {
+      const [, pts, dts, duration, size, flags, digest] = rows[i]!.split('|');
+      if (Number(pts) !== i * 1000 || Number(dts) !== i * 1000 + delay || duration !== '1000' ||
+          !(Number(size) > 0) || (i === from && !flags?.startsWith('K'))) return;
+      hash.update(JSON.stringify([i - from, size, flags, digest]));
+    }
+    keys.push(hash.digest('hex'));
+  }
+  return keys;
 }
 
 export class FFmpegAdapter {
@@ -2273,7 +2296,7 @@ export class FFmpegAdapter {
     const result = await this.runProcess(this.ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
       '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0', '-show_entries',
       'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',
-      '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
+      '-show_data_hash', 'sha256', '-of', 'compact=p=1:nk=1', file], { signal, packetTable: true });
     signal.throwIfAborted();
     if (result.code !== 0 || result.stderr.trim() || frames < 1) return;
     return validPictureRows(result.stdout.trim().split(/\r?\n/u), frames);
@@ -2301,15 +2324,13 @@ export class FFmpegAdapter {
    * clock passed inspection. Decode every changed group from the actual
    * delivery. Require the exact seek position and all presentation slots. */
   async checkMp4Revision(file: string, frames: number, fps: number, starts: number[],
-    previous: DecodedMp4Segments | undefined, signal: AbortSignal, parallelColdDecode = false):
-    Promise<{ decoded: boolean; candidate?: DecodedMp4Segments; probe?: VideoProbeResult }> {
+    previous: DecodedMp4Segments | string[] | undefined, signal: AbortSignal, parallelColdDecode = false):
+    Promise<{ decoded: boolean; checkedFrames?: number; candidate?: DecodedMp4Segments; probe?: VideoProbeResult }> {
     try {
       // With no prior table we must decode anyway. Keep JSON packet output
       // bounded to short deliveries. Long clips and edits use compact rows.
-      // Moved cuts cannot reuse the previous packet table. Decode and read
-      // the new table together, just like the first short delivery.
-      const comparable = previous && previous.rows.length === frames + 1 &&
-        previous.starts.length === starts.length && starts.every((s, i) => previous.starts[i] === s);
+      const proven = Array.isArray(previous) ? previous : previous && segmentDecodeKeys(previous);
+      const comparable = !!proven?.length;
       let probe: VideoProbeResult | undefined;
       let rows: string[] | undefined;
       if (!comparable && frames > 0 && frames <= Math.min(150, fps * 5)) {
@@ -2334,13 +2355,26 @@ export class FFmpegAdapter {
         return { decoded: false };
       }
       const candidate = { starts, rows };
-      if (probe) return { decoded: true, candidate, probe };
-      if (!comparable || previous.rows.length !== rows.length || previous.rows[frames] !== rows[frames]) {
-        return { decoded: false, candidate };
+      if (probe) return { decoded: true, candidate, probe, checkedFrames: frames };
+      const keys = comparable && segmentDecodeKeys(candidate);
+      if (!keys) return { decoded: false, candidate };
+      // Preserve multiplicity and relative order even when a cut moves.
+      // An inserted duplicate or swapped GOP cannot spend a receipt twice.
+      const positions = new Map<string, number[]>();
+      for (let i = proven.length - 1; i >= 0; i--) {
+        const key = proven[i]!;
+        const indices = positions.get(key) ?? [];
+        indices.push(i);
+        positions.set(key, indices);
       }
+      let cursor = -1;
       const changed = starts.flatMap((from, i) => {
-        const to = starts[i + 1] ?? frames;
-        return rows.slice(from, to).some((row, j) => row !== previous.rows[from + j]) ? [{ from, count: to - from }] : [];
+        const indices = positions.get(keys[i]!);
+        while (indices?.length && indices.at(-1)! <= cursor) indices.pop();
+        const match = indices?.pop();
+        if (match === undefined) return [{ from, count: (starts[i + 1] ?? frames) - from }];
+        cursor = match;
+        return [];
       });
       const ranges = coalesceChangedSegmentRanges(changed);
       // For broad edits a single sequential pass is cheaper than many seeks.
@@ -2387,7 +2421,7 @@ export class FFmpegAdapter {
       }
       signal.throwIfAborted();
       if (!rangeValid) return { decoded: false, candidate };
-      return { decoded: true, candidate };
+      return { decoded: true, candidate, checkedFrames: ranges.reduce((n, range) => n + range.count, 0) };
     } catch {
       signal.throwIfAborted();
       return { decoded: false };
@@ -2421,7 +2455,7 @@ export class FFmpegAdapter {
       'error',
       ...(includeMp4Packets ? ['-protocol_whitelist', 'file', '-enable_drefs', '0', '-f', 'mov',
         '-count_packets', '-show_entries', 'packet=stream_index,pts,dts,duration,size,flags,data_hash:stream:format',
-        '-show_data_hash', 'crc32'] : []),
+        '-show_data_hash', 'sha256'] : []),
       // Only a verified restore or a checked video stream copy can supply a previous count.
       // Still read this file's streams, packet clock and container metadata.
       '-threads:v',

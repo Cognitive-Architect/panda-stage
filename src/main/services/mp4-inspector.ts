@@ -1,6 +1,5 @@
 import { readH264Sequence } from '../../shared/h264-pskip';
 import { createHash } from 'node:crypto';
-import { crc32 } from 'node:zlib';
 
 export interface Mp4Box {
   readonly type: string;
@@ -589,13 +588,13 @@ export function inspectIndependentMp4Bytes(
   ]);
 }
 
-function crc32HexLower(bytes: Uint8Array): string {
-  return (crc32(bytes) >>> 0).toString(16).padStart(8, '0');
+function packetDigest(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
 }
 
 /**
- * In-process equivalent of `ffprobe -select_streams v:0 -show_entries ... -show_data_hash crc32`
- * (#2722 Q17): builds the exact packet/stream CRC32 table in RAM (~5 ms vs ~500 ms spawning ffprobe).
+ * In-process equivalent of `ffprobe -select_streams v:0 -show_entries ... -show_data_hash sha256`
+ * (#2722 Q17): builds the exact packet/stream SHA256 table in RAM.
  * Returns undefined on any non-standard structure so callers cleanly fall back to ffprobe.
  */
 export function buildInProcessMp4PictureTable(
@@ -618,9 +617,9 @@ export function buildInProcessMp4PictureTable(
       const s = track.samples[i]!;
       const sampleBytes = bytes.subarray(s.offset, s.offset + s.size);
       const flags = s.isSync ? 'K__' : '___';
-      rows[i] = `packet|${s.pts}|${s.dts}|${s.duration}|${s.size}|${flags}|CRC32:${crc32HexLower(sampleBytes)}`;
+      rows[i] = `packet|${s.pts}|${s.dts}|${s.duration}|${s.size}|${flags}|SHA256:${packetDigest(sampleBytes)}`;
     }
-    rows[expectedFrames] = `stream|h264|avc1|1/${track.timescale}|CRC32:${crc32HexLower(track.avcC)}`;
+    rows[expectedFrames] = `stream|h264|avc1|1/${track.timescale}|SHA256:${packetDigest(track.avcC)}`;
     return rows;
   } catch {
     return undefined;

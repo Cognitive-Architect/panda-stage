@@ -38,7 +38,7 @@ it('checks a 31s staged movie with audio once and still decodes all 744 frames',
     }
     expect(reads).toHaveBeenCalledTimes(4);
     expect(decoded).toBe(frames * 4);
-    const replaced = first.packets!.map((row, i) => i ? row : row.replace(/CRC32:.+$/u, 'CRC32:12345678'));
+    const replaced = first.packets!.map((row, i) => i ? row : row.replace(/SHA256:.+$/u, 'SHA256:12345678'));
     await expect(probeLongDelivery(signal, frames, full, async () => replaced, first.packets, async () => false))
       .rejects.toThrow('画面样本');
     const changing = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);

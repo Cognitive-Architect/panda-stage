@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EncodedExportCheckpoint, type PictureProtection } from '../../src/main/services/export-encoded-checkpoint';
-import { openEditionCheckpoint } from '../../src/main/services/export-edition-checkpoint';
+import { openEditionCheckpoint, segmentReceipt } from '../../src/main/services/export-edition-checkpoint';
 import { buildInProcessMp4PictureTable } from '../../src/main/services/mp4-inspector';
 import { DEFAULT_PRODUCTION_CACHE_BYTES, ProductionCacheManager } from '../../src/main/services/ProductionCacheManager';
 import { createProductionAudioStores } from '../../src/main/services/production-audio-stores';
@@ -202,7 +202,7 @@ describe('#2722: unified production cache, persisted decode proofs & auto-idle s
       '-v', 'error', '-protocol_whitelist', 'file',
       '-enable_drefs', '0', '-f', 'mov', '-select_streams', 'v:0',
       '-show_entries', 'stream=codec_name,codec_tag_string,time_base,extradata_hash:packet=pts,dts,duration,size,flags,data_hash',
-      '-show_data_hash', 'crc32', '-of', 'compact=p=1:nk=1', mp4Path,
+      '-show_data_hash', 'sha256', '-of', 'compact=p=1:nk=1', mp4Path,
     ], { timeout: 15_000 });
     const ffprobeRows = stdout.trim().split(/\r?\n/u);
     const bytes = Uint8Array.from(await readFile(mp4Path));
@@ -247,10 +247,24 @@ describe('#2722: unified production cache, persisted decode proofs & auto-idle s
     ).toBe(false);
     expect(
       await ed1Reopen!.matchesPublishedPicture(protection, 'ffprobe-v1', async () => [
-        inProcessRows![0]!.replace('CRC32:', 'CRC32:00000000'),
+        inProcessRows![0]!.replace('SHA256:', 'SHA256:00000000'),
         ...inProcessRows!.slice(1),
       ]),
     ).toBe(false);
+  });
+
+  it('seals individual verified GOP keys across cache restart and refuses tool or owner drift', async () => {
+    const rootDir = await mkdtemp(path.join(tmpdir(), 'panda-gop-'));
+    tempDirs.push(rootDir);
+    const open = () => new ProductionCacheManager({ rootDir, allowTempDirForTests: true });
+    const protection = createFakeProtection();
+    const keys = ['a'.repeat(64), 'b'.repeat(64), 'a'.repeat(64)];
+    await segmentReceipt('ep', 'probe', protection, open()).save(keys);
+    expect(await segmentReceipt('ep', 'probe', protection, open()).load()).toEqual(keys);
+    expect(await segmentReceipt('ep', 'changed', protection, open()).load()).toBeUndefined();
+    expect(await segmentReceipt('other', 'probe', protection, open()).load()).toBeUndefined();
+    const forged = { ...protection, decryptStringAsync: async () => ({ result: keys[0]!, shouldReEncrypt: false }) };
+    expect(await segmentReceipt('ep', 'probe', forged, open()).load()).toBeUndefined();
   });
 
   it('auto-schedules idle pre-render on project open, honors Q20 manual pause/cancel/persisted-disable, and reports foreground impact', async () => {

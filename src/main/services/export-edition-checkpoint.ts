@@ -161,3 +161,32 @@ export async function openEditionCheckpoint(cacheRoot: string, pictureKey: strin
     },
   };
 }
+
+/** One small, bounded receipt per project in the existing production cache.
+ * Only the protected digest conveys authority, not the mutable index. */
+export function segmentReceipt(owner: string, tool: string, protection: PictureProtection,
+  cache: import('./ProductionCacheManager').ProductionCacheManager) {
+  const descriptor = {
+    key: 'decoded-gops:' + owner, category: 'video-segment' as const, projectId: owner,
+    authorizationScope: owner, dependencyHash: digest(tool), deliverySpecHash: 'avc1-closed',
+    pipelineVersion: 'decoded-gops-v1', allowCrossEpisodeReuse: false, extension: 'json',
+  };
+  const seal = (keys: string[]) => digest([descriptor, keys]);
+  return {
+    async save(keys: string[]) {
+      if (!keys.length || keys.length > 4096 || !protection.isEncryptionAvailable()) return;
+      const proof = (await protection.encryptStringAsync(seal(keys))).toString('base64');
+      await cache.put(descriptor, Buffer.from(JSON.stringify({ keys, proof })));
+    },
+    async load() {
+      if (!protection.isEncryptionAvailable()) return;
+      const entry = await cache.get(descriptor);
+      if (!entry.hit || entry.bytes.length > 300_000) return;
+      const { keys, proof } = JSON.parse(entry.bytes.toString()) as { keys: string[]; proof: string };
+      if (!Array.isArray(keys) || keys.length > 4096 || typeof proof !== 'string' ||
+          !keys.every(key => typeof key === 'string' && VALID_SHA256.test(key))) return;
+      const verified = await protection.decryptStringAsync(Buffer.from(proof, 'base64'));
+      if (!verified.shouldReEncrypt && verified.result === seal(keys)) return keys;
+    },
+  };
+}
