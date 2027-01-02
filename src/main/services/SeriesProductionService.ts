@@ -1236,7 +1236,7 @@ export class SeriesProductionService {
     if (row.canonicalRootSignature && row.canonicalRootSignature !== digest(canonicalRoot))
       throw new Error('原分集目录已变化。');
     const file = path.join(root, PROJECT_FILE_NAME), originalBytes = readFileSync(file);
-    if (digest((await this.projects.openReadOnly(root)).project) !== action.expectedSavedDigest) throw new Error('原保存版本已变化。');
+    if (digest((await this.projects.openReadOnly(root, originalBytes)).project) !== action.expectedSavedDigest) throw new Error('原保存版本已变化。');
     const project = base.project;
     if (action.kind === 'adopt-template-scene' && target.resourceKind) {
       const proof = journal.sceneComparisons?.find(p => p.candidateProjectId === action.candidateProjectId &&
@@ -1294,7 +1294,7 @@ export class SeriesProductionService {
     const templateRoot = await productionRoot(action.templateRoot);
     const templateFile = path.join(templateRoot, PROJECT_FILE_NAME);
     const templateBytes = readFileSync(templateFile);
-    const template = await this.projects.readSeriesTemplate(action.templateRoot);
+    const template = await this.projects.readSeriesTemplate(templateRoot, templateBytes);
     if (digest(template) !== action.expectedTargetSignature)
       throw new Error('新版模板内容已变化，请重新预览。');
     const kind = target.resourceKind === 'actor' ? 'character' : target.resourceKind === 'voice' ? 'audio' : 'image';

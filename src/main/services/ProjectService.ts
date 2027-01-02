@@ -420,11 +420,12 @@ export class ProjectService {
     });
   }
 
-  async readSeriesTemplate(rawTemplateRoot: string): Promise<Project> {
+  async readSeriesTemplate(rawTemplateRoot: string, pinnedBytes?: Buffer): Promise<Project> {
     const source = this.pathService.resolve(rawTemplateRoot);
     if (!this.pathService.basename(source).toLowerCase().endsWith(PROJECT_TEMPLATE_EXTENSION))
       throw new ProjectServiceError('INVALID_TEMPLATE', source, '请指定已有 Panda Stage 系列模板。');
-    const project = migrateProject(await hydrateProjectFile(source, JSON.parse(await this.fileSystem.readProjectFile(source))));
+    const serialized = pinnedBytes ? pinnedBytes.toString('utf8') : await this.fileSystem.readProjectFile(source);
+    const project = migrateProject(await hydrateProjectFile(source, JSON.parse(serialized)));
     if (project.seriesTemplate?.kind !== 'template') throw new ProjectServiceError('INVALID_TEMPLATE', source, '此目录不是版本化系列模板。');
     return project;
   }
