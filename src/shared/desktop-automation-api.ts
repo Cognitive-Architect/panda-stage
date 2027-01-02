@@ -2499,7 +2499,7 @@ export const DesktopProductionFeedbackDraftSchema = z.strictObject({
 
 // Shared local portable-copy actions; the GUI below narrows the same native contract.
 const PortableReceiveSchema = z.strictObject({ kind: z.literal('receive'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),
-  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, allowMissing: z.literal(true).optional() });
+  parentDirectory: ProjectPathSchema, projectName: ProjectNameSchema, allowMissing: z.boolean().optional() });
 export const PortableProjectHandoffActionSchema = z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('inspect'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'), assetOffset: TimeMsSchema.optional() }),
     z.strictObject({ kind: z.literal('read'), packagePath: ProjectPathSchema, sha256: z.hash('sha256'),

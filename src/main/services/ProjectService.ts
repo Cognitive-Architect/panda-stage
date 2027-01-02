@@ -743,11 +743,11 @@ export class ProjectService {
     const seal = await readPortableProjectSeal(packagePath, sha256);
     const { entries, managed, splitManifest, project, progress, originProjectId, sealedProjectId, revision } = seal;
     const identity = { originProjectId, sealedProjectId, revision, sha256 };
+    const missingManagedFiles = managed.size - entries.size;
     return { ...identity, purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
       assetFiles: managed.size, shotCount: project.shots.length,
       creativeKnowledge: portableCreativeKnowledge(project, project),
-      ...(splitManifest ? { missingManagedFiles: managed.size - entries.size, dependencyState: 'missing-until-explicitly-restored' }
-        : { missingManagedFiles: 0, dependencyState: 'sealed-assets-present' }),
+      missingManagedFiles, dependencyState: missingManagedFiles ? 'missing-until-explicitly-restored' : 'sealed-assets-present',
       ...(splitManifest && { format: 'split-manifest', embeddedAssetFiles: entries.size, mediaEvidence: 'sealed-manifest-digest-only',
         managedManifest: portableManagedManifestPage(seal, assetOffset) }),
       productionState: progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false,
@@ -764,7 +764,8 @@ export class ProjectService {
 
   async receivePortableCopy(request: ReceiveRequest, receiveId?: string) {
     const sealed = await readPortableProjectSeal(request.packagePath, request.sha256);
-    if (sealed.splitManifest && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
+    const missingManagedFiles = sealed.managed.size - sealed.entries.size;
+    if (missingManagedFiles && !request.allowMissing) throw Error('A split manifest requires explicit missing-asset receipt authorization.');
     const parent = await realpath(request.parentDirectory);
     const destination = this.resolveNewProjectRoot(parent, request.projectName);
     // An imported copy is deliberately not registered as the former series episode:
@@ -773,7 +774,7 @@ export class ProjectService {
     delete detached.seriesTemplate;
     const document = await this.coordinator.runExclusive(destination, () =>
       this.writeNewProject(destination, () => this.createCopySnapshot(detached, request.projectName), undefined, {
-        structureFiles: true, requireAllAssets: !sealed.splitManifest, commitGuard: () => undefined,
+        structureFiles: true, requireAllAssets: !missingManagedFiles, commitGuard: () => undefined,
         verifyCopy: async snapshot => {
           for (const [relative, bytes] of sealed.entries) {
             const file = path.join(destination, ...relative.split('/'));
@@ -789,7 +790,8 @@ export class ProjectService {
     return { projectRoot: document.projectRoot, projectId: document.project.id, originProjectId: sealed.originProjectId,
       sealedProjectId: sealed.sealedProjectId, sourceRevision: sealed.revision, sha256: sealed.sha256,
       purpose: 'editable-handoff' as const, authorization: 'not-established' as const,
-      ...(sealed.splitManifest && { format: 'split-manifest', missingManagedFiles: sealed.managed.size, dependencyState: 'missing-until-explicitly-restored' }),
+      ...(sealed.splitManifest && { format: 'split-manifest', missingManagedFiles,
+        dependencyState: missingManagedFiles ? 'missing-until-explicitly-restored' : 'sealed-assets-present' }),
       productionState: sealed.progress ? 'source-progress-only' : 'not-transferred', operationState: 'unknown', resumeAvailable: false };
   }
 

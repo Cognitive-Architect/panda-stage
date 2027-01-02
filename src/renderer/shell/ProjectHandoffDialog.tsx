@@ -308,10 +308,10 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
   }); }
   async function receive() {
     await perform(async () => {
-      if (!inspect || !receiveAuthorized || receiveUnknown || (inspect.format === 'split-manifest' && !allowMissing)) return;
+      if (!inspect || !receiveAuthorized || receiveUnknown || (inspect.missingManagedFiles > 0 && !allowMissing)) return;
       setReceiveAuthorized(false);
       const command = { kind: 'receive' as const, ...packageIdentity, parentDirectory: directory.trim(), projectName: name.trim(),
-        ...(inspect.format === 'split-manifest' && allowMissing && { allowMissing: true as const }) };
+        ...(inspect.missingManagedFiles > 0 && allowMissing && { allowMissing: true as const }) };
       const pending = { command, receiveId: crypto.randomUUID(), source: { originProjectId: inspect.originProjectId, sealedProjectId: inspect.sealedProjectId,
         sha256: inspect.sha256, revision: inspect.revision } };
       setReceivePending(pending);
@@ -415,9 +415,9 @@ export function ProjectHandoffDialog({ source, opener, onClose, recovery }: {
               {range.nextOffset !== null && <Button type="button" variant="secondary" onClick={() => void readRange(range.nextOffset!)}>读取下一段</Button>}</p>}
           </details>
           {destination}
-          {inspect.format === 'split-manifest' && <label><input type="checkbox" checked={allowMissing} onChange={e => { setAllowMissing(e.target.checked); setReceiveAuthorized(false); }} />明确允许缺件接收，缺失素材相关范围待补证</label>}
+          {inspect.missingManagedFiles > 0 && <label><input type="checkbox" checked={allowMissing} onChange={e => { setAllowMissing(e.target.checked); setReceiveAuthorized(false); }} />明确允许缺件接收，缺失素材相关范围待补证</label>}
           <label><input type="checkbox" checked={receiveAuthorized} onChange={e => setReceiveAuthorized(e.target.checked)} />我确认获准接收到所选独立目录。</label>
-          <Button type="button" disabled={receiveUnknown || !receiveAuthorized || !directory.trim() || !name.trim() || (inspect.format === 'split-manifest' && !allowMissing)}
+          <Button type="button" disabled={receiveUnknown || !receiveAuthorized || !directory.trim() || !name.trim() || (inspect.missingManagedFiles > 0 && !allowMissing)}
             onClick={() => void receive()}>接收独立工程</Button>
         </>}
         {receiveUnknown && <p role="alert">接收结果尚未核实。原目标：{receivePending.command.parentDirectory} / {receivePending.command.projectName} · 原摘要 {receivePending.command.sha256}。{receivePending.target ? "请核验原目标工程及 ID，不要重复接收。" : "没有可信目标 ID，结果仍未知；不要重复接收。"}</p>}

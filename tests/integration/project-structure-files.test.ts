@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { characterActionGraphicFixture } from '../helpers/characterActionGraphicFixture';
+import { PortableProjectHandoffActionSchema } from '../../src/shared/desktop-automation-api';
 import { resolveExportScope } from '../../src/shared/export-types';
 import { separateProject } from '../../src/main/services/project-structure-files';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
@@ -107,7 +108,8 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     await writeFile(transferred, Buffer.concat(chunks));
     expect(await readdir(remote)).toEqual(['seal.json']);
     const requestCopy = { packagePath: transferred, sha256: seal.sha256,
-      parentDirectory: parent, projectName: 'Arrived', allowMissing: true as const };
+      parentDirectory: parent, projectName: 'Arrived', allowMissing: false };
+    expect(PortableProjectHandoffActionSchema.parse({ kind: 'receive', ...requestCopy })).toMatchObject({ allowMissing: false });
     await expect(projects.receivePortableCopy(requestCopy)).rejects.toThrow();
     const page = (await projects.inspectPortableCopy(packagePath, seal.sha256)).managedManifest!;
     expect(page.assets).toHaveLength(0);
@@ -131,7 +133,11 @@ it('seals an independent graphic copy, isolates a missing dependency and finds a
     await writeFile(firstMember, Buffer.alloc(original.length));
     await expect(projects.receivePortableCopy(requestCopy)).rejects.toThrow();
     await writeFile(firstMember, original);
+    await expect(projects.receivePortableCopy({ ...requestCopy, sha256: '0'.repeat(64) })).rejects.toThrow();
+    const complete = { missingManagedFiles: 0, dependencyState: 'sealed-assets-present' };
+    expect(await projects.inspectPortableCopy(transferred, seal.sha256)).toMatchObject(complete);
     const received = await projects.receivePortableCopy(requestCopy);
+    expect(received).toMatchObject(complete);
     const target = received.projectRoot;
     const arrived = (await new ProjectService().open(target)).project;
     expect(arrived.id).not.toBe(copy.project.id);
