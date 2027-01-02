@@ -29,6 +29,7 @@ export interface CanvasDropPreview {
   point: Point;
   trial?: true;
   trialLabel?: string;
+  replacementLabel?: string;
 }
 
 export interface CanvasDropHandlers {
@@ -46,9 +47,11 @@ export interface CanvasDropOptions {
   interactionDisabled: boolean;
   animationDropTarget: AnimationDropTarget | null;
   onPreview: (preview: CanvasDropPreview | null) => void;
+  replacementSession?: object | null;
   onDropAsset: (
     payload: AssetDropPayload,
     point: Point,
+    partId?: string,
   ) => void;
   onError: (message: string) => void;
   onCharacterDrop?: (characterId: string, point: Point) => void;
@@ -106,6 +109,7 @@ export function useCanvasDrop({
   animationDropTarget,
   onPreview,
   onDropAsset,
+  replacementSession = null,
   onActionDrop,
   onCharacterDrop,
   resolveTrialDestination = point => ({ kind: 'canvas', point }),
@@ -132,6 +136,30 @@ export function useCanvasDrop({
     };
   }, [projectId, projectInstanceId, projectRevision, shotId, disabled, onPreview]);
 
+  // An explicit part drag must not turn into a layer drop when the user
+  // exits the tool, even if dragover fires again in the same shot.
+  const origin = useRef<object | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    const start = () => { origin.current = replacementSession; };
+    const clear = () => {
+      if (origin.current !== undefined) {
+        setDragOver(false);
+        onPreview(null);
+      }
+    };
+    const end = () => { clear(); origin.current = undefined; };
+    const cancel = () => { if (origin.current !== undefined) { clear(); origin.current = {}; } };
+    if (origin.current !== replacementSession) clear();
+    window.addEventListener('dragstart', start, true);
+    window.addEventListener('dragend', end);
+    window.addEventListener('blur', cancel);
+    return () => {
+      window.removeEventListener('dragstart', start, true);
+      window.removeEventListener('dragend', end);
+      window.removeEventListener('blur', cancel);
+    };
+  }, [replacementSession, onPreview]);
+
   const pointFor = (
     event: DragEvent<HTMLDivElement>,
   ): Point | null => {
@@ -152,6 +180,19 @@ export function useCanvasDrop({
   const preview = (event: DragEvent<HTMLDivElement>): void => {
     const point = pointFor(event);
     const payload = readPayload(event);
+    if (hasAssetType(event)) {
+      if (origin.current === undefined) origin.current = replacementSession;
+      if (replacementSession || origin.current !== replacementSession) {
+        const part = point && !interactionDisabled && origin.current === replacementSession &&
+          (!payload || payload.type === 'asset-image' || payload.type === 'animation')
+          ? resolveTrialDestination(point) : null;
+        const valid = part?.kind === 'part';
+        event.dataTransfer.dropEffect = valid ? 'copy' : 'none';
+        setDragOver(valid);
+        onPreview(valid ? { payload, point: part.point, replacementLabel: '换件 · ' + part.label } : null);
+        return;
+      }
+    }
     if (!point || (interactionDisabled && payload && payload.type !== 'animation')) {
       onPreview(null);
       return;
@@ -257,6 +298,9 @@ export function useCanvasDrop({
       const point = pointFor(event);
       setDragOver(false);
       onPreview(null);
+      const session = origin.current;
+      origin.current = undefined;
+      if (session !== undefined && session !== replacementSession) return;
       if (!payload) {
         onError('拖放载荷无效；未创建图层。');
         return;
@@ -286,6 +330,12 @@ export function useCanvasDrop({
       }
       if (!point) {
         onError('无法把落点转换为画布坐标。');
+        return;
+      }
+      if (replacementSession) {
+        if (interactionDisabled || (payload.type !== 'asset-image' && payload.type !== 'animation')) return;
+        const part = resolveTrialDestination(point);
+        if (part?.kind === 'part') onDropAsset(payload, point, part.partId);
         return;
       }
       onDropAsset(payload, point);

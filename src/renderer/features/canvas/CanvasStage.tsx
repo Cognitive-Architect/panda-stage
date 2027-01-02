@@ -181,12 +181,14 @@ import {
 } from '../../stage/konva-pixel-ratio';
 import {
   CanvasImageResourceSession,
+  canvasImageForSource,
   canvasImageResourceKey,
   EMPTY_CANVAS_IMAGE_STATE,
   getCachedFlaSvgAssetText,
   type CanvasImageAssetSource,
   type CanvasImageState,
 } from './canvasImageResources';
+import { visiblePixel, visibleStageHits } from './visibleStagePick';
 import {
   buildEditorTemporalCanvasModel,
   evaluateEditorCanvasShot,
@@ -2834,7 +2836,15 @@ export function CanvasStage({
   useLayoutEffect(() => {
     stagePickCycleRef.current = null;
   }, [stagePickContextKey]);
-  const stageHitLayerStack = (point: { x: number; y: number }): string[] => {
+  const visibleHits = (point: { x: number; y: number }) => {
+    if (!stageModel || hasOcclusionSplits || hasVisiblePlaceholderCharacter ||
+        activeScenePreview || activeLayoutPreview || pinWarpToolActive || activeDirectPropertyPreview) return null;
+    return visibleStageHits(sortedStageLayers, point, { camera: displayCamera, width: stageWidth, height: stageHeight }, (part, uv) => visiblePixel(
+      canvasImageForSource(part.assetId!, temporalCanvasModel?.visualSourceKeysByLayer.get(part.ownerLayerId)?.get(part.assetId!),
+        currentReadyImages, imageState.imagesByResourceKey), uv));
+  };
+  const stageHitLayerStack = (point: { x: number; y: number }, hits = visibleHits(point)): string[] => {
+    if (hits) return hits.map(hit => hit.layerId);
     const rawHits = konvaStageRef.current?.getAllIntersections(point) ?? [];
     const seen = new Set<string>();
     const foreground: string[] = [];
@@ -3231,15 +3241,18 @@ export function CanvasStage({
             setInteractionStatus('请把动作拖到一个适用的舞台对象上。');
           }
         } : undefined}
+        replacementSession={characterInstanceScope ? instanceDropSession : null}
         resolveTrialDestination={point => {
+          if (characterInstanceScope && !activeCharacterInstanceScope) return null;
           if (!snapshot || !shot || playbackActive || assemblingArm || cameraTool || pickingParent) return null;
           // Konva already projects character parts through the active
           // camera. Their IDs and hit bounds remain in the displayed shot.
-          if (konvaStageRef.current) {
-            const hit = konvaStageRef.current.getIntersection(point);
+          const direct = activeCharacterInstanceScope ? visibleHits(point) : null;
+          if (direct || konvaStageRef.current) {
+            const hit = direct ? null : konvaStageRef.current?.getIntersection(point) ?? null;
             const layerNode = hit?.findAncestor('.selectable-canvas-layer', true);
-            const partId = characterInstancePartIdForHit(hit);
-            const layer = shot.layers.find(row => layerNode?.id() === `canvas-layer-${row.id}`);
+            const partId = direct ? direct[0]?.partId : characterInstancePartIdForHit(hit);
+            const layer = shot.layers.find(row => direct ? row.id === direct[0]?.layerId : layerNode?.id() === `canvas-layer-${row.id}`);
             const bounds = (partId ? hit : layerNode)?.getClientRect({ relativeTo: konvaStageRef.current ?? undefined });
             const box = bounds && bounds.width > 0 && bounds.height > 0 ? {
               point: { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
@@ -3267,7 +3280,7 @@ export function CanvasStage({
                 selection: captureTrialPartSelection() };
             }
           }
-          return { kind: 'canvas', point };
+          return activeCharacterInstanceScope ? null : { kind: 'canvas', point };
         }}
         dropDisabled={!snapshot || !shot}
         dropInteractionDisabled={(temporalInspection && !activeCharacterInstanceScope) ||
@@ -3288,16 +3301,11 @@ export function CanvasStage({
           placeCharacterInCurrentShot({ characterId, dropPoint, getCurrentCharacterId: () => characterId,
             defaultTransformPending: false, leaveAssembly: () => true, reportStatus: setInteractionStatus });
         } : undefined}
-        onAssetDrop={(payload, point) => {
+        onAssetDrop={(payload, point, partId) => {
           if (playbackActive) return;
-          if (activeCharacterInstanceScope) {
-            const hit = konvaStageRef.current?.getIntersection(point) ?? null;
-            const layerNode = hit?.findAncestor('.selectable-canvas-layer', true);
-            const partId = characterInstancePartIdForHit(hit);
-            if (partId && layerNode?.id() === `canvas-layer-${activeCharacterInstanceScope.layerId}`) {
-              void replaceCanvasPart(payload, partId);
-              return;
-            }
+          if (characterInstanceScope || partId) {
+            if (partId && activeCharacterInstanceScope) void replaceCanvasPart(payload, partId);
+            return;
           }
           if (
             payload.type !== 'animation' &&
@@ -4119,9 +4127,10 @@ export function CanvasStage({
                                   const previous = stagePickCycleRef.current;
                                   const sameSpot = previous?.key === stagePickContextKey &&
                                     Math.hypot(pointer.x - previous.point.x, pointer.y - previous.point.y) <= 6;
+                                  const directHits = visibleHits(pointer);
                                   const stackIds = sameSpot && previous.stackIds.length > 0
                                     ? previous.stackIds
-                                    : stageHitLayerStack(pointer);
+                                    : stageHitLayerStack(pointer, directHits);
                                   const currentInStack = sameSpot && selectedLayerId !== null && stackIds.includes(selectedLayerId);
                                   if ((currentInStack || modifiers?.altKey) && stackIds.length > 1) {
                                     const nextLayerId = pickNextLayerInStack(
@@ -4135,6 +4144,15 @@ export function CanvasStage({
                                     return;
                                   }
                                   stagePickCycleRef.current = { key: stagePickContextKey, point: pointer, stackIds };
+                                  if (stackIds[0] !== layerId && directHits !== null) {
+                                    if (!stackIds[0]) clearCanvasSelection();
+                                    else {
+                                      selectionStore.select(stackIds[0]);
+                                      selectionStore.selectCharacterNode(null);
+                                      setInteractionStatus(describePickedStatus(stackIds[0], stackIds, '已选择'));
+                                    }
+                                    return;
+                                  }
                                 }
                               }
                               if (render.isBackground) {
@@ -4449,7 +4467,7 @@ export function CanvasStage({
                   top: dropPreview.point.y,
                 }}
               >
-                <strong>{dropPreview.trial ? (dropPreview.trialLabel ?? '镜头试摆') + '（不写入）' : '放置图层'}</strong>
+                <strong>{dropPreview.trial ? (dropPreview.trialLabel ?? '镜头试摆') + '（不写入）' : dropPreview.replacementLabel ?? '放置图层'}</strong>
                 <span>
                   x {dropPreview.point.x.toFixed(1)} · y{' '}
                   {dropPreview.point.y.toFixed(1)}
