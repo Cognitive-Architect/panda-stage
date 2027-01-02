@@ -203,6 +203,46 @@ describe('#2710 machine-wide 5GB production cache, reopen/cross-episode reuse, a
     }
   });
 
+  it('publishes 100 completed object writes once, serializes overlapping jobs and protects live segments', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-task-index-'));
+    tempDirs.push(dir);
+    const open = () => new ProductionCacheManager({ rootDir: dir, allowTempDirForTests: true });
+    const manager = open();
+    manager.shareExportBudget(async () => ({ policy: { profile: 'balanced' }, reservedBytes: DEFAULT_PRODUCTION_CACHE_BYTES - 101 }));
+    const persist = vi.spyOn(manager as unknown as { persistIndex(): Promise<void> }, 'persistIndex');
+    const item = (key: string) => ({ descriptor: { key, category: 'video-segment' as const, projectId: 'episode',
+      authorizationScope: 'local', deliverySpecHash: 'mp4', dependencyHash: key, pipelineVersion: '1' }, payload: Buffer.alloc(1) });
+    const a = manager.beginSegmentTask();
+    const b = manager.beginSegmentTask();
+    for (let i = 0; i < 100; i++) await a.putMany([item('part' + i)]);
+    await b.putMany([item('other')]);
+    expect(persist).not.toHaveBeenCalled();
+    await a.finish();
+    expect(persist).toHaveBeenCalledTimes(1);
+    await manager.putMany([item('replacement')]);
+    expect(manager.getMetrics()).toMatchObject({ totalBytes: 101, evictedCount: 1 });
+    await b.finish();
+    const reopened = open();
+    for (const key of ['other', 'replacement']) expect((await reopened.get(item(key).descriptor)).hit).toBe(true);
+    expect(reopened.getMetrics().entryCount).toBe(101);
+  });
+
+  it('retries a failed task index publication without rewriting the video payload', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'panda-index-retry-'));
+    tempDirs.push(dir);
+    const options = { rootDir: dir, allowTempDirForTests: true };
+    const manager = new ProductionCacheManager(options);
+    const task = manager.beginSegmentTask();
+    const descriptor = { key: 'valid', category: 'video-segment' as const, projectId: 'episode',
+      authorizationScope: 'local', deliverySpecHash: 'mp4', dependencyHash: 'one', pipelineVersion: '1' };
+    await task.putMany([{ descriptor, payload: Buffer.from('segment') }]);
+    const persist = vi.spyOn(manager as unknown as { persistIndex(): Promise<void> }, 'persistIndex')
+      .mockRejectedValueOnce(Error('disk busy'));
+    await task.finish();
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect((await new ProductionCacheManager(options).get(descriptor)).hit).toBe(true);
+  });
+
   it('keeps failed evictions accounted for and retries when space can be reclaimed', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'panda-prod-occupied-'));
     tempDirs.push(dir);

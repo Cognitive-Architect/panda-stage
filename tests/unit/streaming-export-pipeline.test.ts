@@ -318,7 +318,17 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
         const streamedDir = path.join(root, 'streamed');
         await mkdir(streamedDir);
         const dispatched: number[][] = [];
+        const pausedCache = { rootDir: path.join(root, 'pause-cache'), allowTempDirForTests: true };
+        let checkedPause = false;
         const streamed = await runDirectWebCodecsBatch({
+          productionCache: new ProductionCacheManager(pausedCache),
+          beforeBatch: async () => {
+            if (dispatched.length !== 1) return;
+            const duringPause = new ProductionCacheManager(pausedCache);
+            await duringPause.open();
+            expect(duringPause.getMetrics().entryCount).toBe(2);
+            checkedPause = true;
+          },
           ...tightOptions, directory: streamedDir, cacheRoot: undefined,
           outputPath: path.join(root, 'out-streamed.mp4'), streamSegments: true,
           drawingMode: () => 'balanced', shouldYield: () => dispatched.length === 1,
@@ -332,6 +342,7 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
             return { ...encoded, segments: [], streamedCount: sent.length };
           },
         });
+        expect(checkedPause).toBe(true);
         expect(dispatched).toHaveLength(2);
         expect(dispatched.flat().sort()).toEqual([0, 1, 2, 3, 4]);
         expect(streamed).toMatchObject({ status: 'completed', totalFrames: 120, closedStarts: [0, 12, 24, 48, 96] });
@@ -344,7 +355,9 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
           directory: jobDir, outputPath: path.join(root, 'shared-1.mp4'),
           productionCache: new ProductionCacheManager({ rootDir: sharedDir, allowTempDirForTests: true }),
         };
+        const commits = vi.spyOn(sharedOptions.productionCache as unknown as { persistIndex(): Promise<void> }, 'persistIndex');
         await runDirectWebCodecsBatch(sharedOptions);
+        expect(commits).toHaveBeenCalledOnce();
         const reopened = await runDirectWebCodecsBatch({
           ...sharedOptions, outputPath: path.join(root, 'shared-2.mp4'),
           productionCache: new ProductionCacheManager({ rootDir: sharedDir, allowTempDirForTests: true }),
@@ -377,10 +390,18 @@ describe('#2720: streaming export pipeline, LPT scheduling & in-memory segment r
           rootDir: path.join(root, 'cancelled-cache'), allowTempDirForTests: true,
         });
         await expect(runDirectWebCodecsBatch({
-          ...sharedOptions, productionCache: cancelCache, signal: controller.signal,
+          ...sharedOptions, outputPath: path.join(root, 'cancelled.mp4'), productionCache: cancelCache, signal: controller.signal,
           onProgress: completed => { if (completed > 0) controller.abort(new Error('cancelled by editor')); },
         })).rejects.toThrow('cancelled by editor');
-        expect(cancelCache.getMetrics().entryCount).toBe(0);
+        expect(cancelCache.getMetrics().entryCount).toBe(1);
+        await expect(readFile(path.join(root, 'cancelled.mp4'))).rejects.toMatchObject({ code: 'ENOENT' });
+        const resumed = await runDirectWebCodecsBatch({
+          ...sharedOptions, outputPath: path.join(root, 'resumed.mp4'),
+          productionCache: new ProductionCacheManager({ rootDir: path.join(root, 'cancelled-cache'), allowTempDirForTests: true }),
+        });
+        expect(resumed.status).toBe('completed');
+        if (resumed.status === 'completed') expect(resumed.encodedFramesReused).toBeGreaterThan(0);
+        expect(await readFile(path.join(root, 'resumed.mp4'))).toEqual(Buffer.from(outBytes));
 
         // Fail the first staging write with other segments already queued.
         const broken = path.join(root, 'write-error');

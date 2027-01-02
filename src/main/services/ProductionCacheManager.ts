@@ -155,6 +155,7 @@ export class ProductionCacheManager {
   private entries = new Map<string, ProductionCacheRecord>();
   private loaded = false;
   private openPromise: Promise<void> | null = null;
+  private readonly activeSegments = new Set<Set<string>>();
   private mutationQueue: Promise<void> = Promise.resolve();
   private evictedCount = 0;
   private evictedBytes = 0;
@@ -371,10 +372,43 @@ export class ProductionCacheManager {
     });
   }
 
+  /** Keep only keys while a direct export streams payloads to disk. The
+   * serialized commit snapshots the live index, never a task-local copy. */
+  beginSegmentTask() {
+    const keys = new Set<string>();
+    this.activeSegments.add(keys);
+    let dirty = false;
+    const changed = () => { dirty = true; };
+    const checkpoint = async () => {
+      if (!dirty) return;
+      await this.enforceBudget();
+      await this.persistIndex().catch(() => this.persistIndex());
+      dirty = false;
+    };
+    return {
+      get: (query: Parameters<ProductionCacheManager['get']>[0]) => {
+        keys.add(query.key);
+        return this.get(query, changed);
+      },
+      putMany: (items: Parameters<ProductionCacheManager['putMany']>[0]) => {
+        for (const item of items) keys.add(item.descriptor.key);
+        return this.writeMany(items, changed);
+      },
+      checkpoint: () => this.serializeMutation(checkpoint),
+      finish: () => this.serializeMutation(async () => {
+        if (this.activeSegments.delete(keys)) await checkpoint();
+      }),
+    };
+  }
+
   /** Write a batch of cache entries and persist the index once (#2722). */
   async putMany(
     items: ReadonlyArray<{ readonly descriptor: ProductionCacheDescriptor; readonly payload: Uint8Array }>,
   ): Promise<ProductionCacheRecord[]> {
+    return this.writeMany(items);
+  }
+
+  private async writeMany(items: Parameters<ProductionCacheManager['putMany']>[0], defer?: () => void) {
     if (items.length === 0) return [];
     return this.serializeMutation(async () => {
       await this.open();
@@ -387,7 +421,8 @@ export class ProductionCacheManager {
         }
         return records;
       } finally {
-        if (dirty) await this.persistIndex();
+        if (dirty && defer) defer();
+        else if (dirty) await this.persistIndex();
       }
     });
   }
@@ -406,7 +441,7 @@ export class ProductionCacheManager {
     readonly deliverySpecHash: string;
     readonly dependencyHash: string;
     readonly pipelineVersion: string;
-  }): Promise<ProductionCacheLookupResult> {
+  }, deferPromotion?: () => void): Promise<ProductionCacheLookupResult> {
     await this.open();
     const record = this.entries.get(query.key);
     if (!record) {
@@ -468,7 +503,8 @@ export class ProductionCacheManager {
         hitCount: current.hitCount + 1,
       };
       this.entries.set(query.key, updated);
-      if (promote) await this.serializeMutation(() => this.persistIndex()).catch(() => undefined);
+      if (promote && deferPromotion) deferPromotion();
+      else if (promote) await this.serializeMutation(() => this.persistIndex()).catch(() => undefined);
       this.hits += 1;
       const crossEpisode = record.projectId !== query.projectId;
       if (crossEpisode) this.crossEpisodeHits += 1;
@@ -506,8 +542,9 @@ export class ProductionCacheManager {
     const now = Date.now();
     // Weighted LRU + category value + recompute-cost eviction (#2722 Q18):
     // Disposable short previews always evict before high-value formal production outputs.
+    const active = [...this.activeSegments];
     const candidates = [...this.entries.values()]
-      .filter((rec) => rec.key !== protectedKey && (!previewOnly || rec.isPreview))
+      .filter((rec) => !active.some(keys => keys.has(rec.key)) && rec.key !== protectedKey && (!previewOnly || rec.isPreview))
       .sort((a, b) => {
         if (Boolean(a.isPreview) !== Boolean(b.isPreview)) {
           return a.isPreview ? -1 : 1;

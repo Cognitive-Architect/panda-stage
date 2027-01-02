@@ -413,6 +413,16 @@ export async function runDirectWebCodecsBatch(options: {
   readonly verifyRoute: () => boolean;
   readonly onProgress?: (completedFrames: number, painted?: number, workers?: number) => void;
 }): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
+  const task = options.productionCache?.beginSegmentTask();
+  try {
+    return await runSegmentTask(options, task);
+  } finally {
+    await task?.finish().catch(() => undefined);
+  }
+}
+
+async function runSegmentTask(options: Parameters<typeof runDirectWebCodecsBatch>[0],
+  task: ReturnType<ProductionCacheManager['beginSegmentTask']> | undefined): Promise<DirectBatchRunResult | DirectBatchFallbackResult> {
   const {
     jobId,
     idle = false,
@@ -593,7 +603,7 @@ export async function runDirectWebCodecsBatch(options: {
           restoredBytes = bytes;
         };
         if (item.sharedHit && shared) {
-          const hit = await shared.get(descriptor(item.plan)).catch(() => undefined);
+          const hit = await task!.get(descriptor(item.plan)).catch(() => undefined);
           if (!hit?.hit || signal.aborted) return;
           try { inspect(hit.bytes); } catch { return; }
           digest = hit.record.contentSha256;
@@ -746,10 +756,14 @@ export async function runDirectWebCodecsBatch(options: {
       if (!shared || !buffered.length) return;
       const group = buffered.splice(0);
       enqueueSaveTask(bufferedBytes, async () => {
-        for (const item of group) await item.stage();
-        signal.throwIfAborted();
-        const written = await shared.putMany(group).catch(() => []);
+        // These independent MP4s already passed inspection. Cancellation
+        // stops staging the movie but must not discard completed segments.
+        const written = await task!.putMany(group).catch(() => []);
         for (const [i, item] of group.entries()) item.complete(written[i]?.contentSha256);
+        for (const item of group) {
+          if (signal.aborted) break;
+          await item.stage();
+        }
       });
       bufferedBytes = 0;
     };
@@ -839,8 +853,6 @@ export async function runDirectWebCodecsBatch(options: {
       uniqueFrames += seg.uniqueFrames;
       pskipFrames += seg.totalFrames - seg.chunkSizes.length;
       completedFrames += item.plan.count;
-      onProgress?.(completedFrames, paintedFrames, workers);
-
       renderedByShot.set(item.plan.shotId, (renderedByShot.get(item.plan.shotId) ?? 0) + seg.paintedFrames);
       const row = rows[item.plan.segmentIndex]!;
       row.bytes = segMp4.byteLength;
@@ -892,10 +904,19 @@ export async function runDirectWebCodecsBatch(options: {
           });
         }
       }
+      onProgress?.(completedFrames, paintedFrames, workers);
+    };
+
+    const checkpointBeforePause = async () => {
+      if (shared && options.shouldYield?.()) {
+        await drainPendingSaves();
+        await task!.checkpoint().catch(() => undefined);
+      }
     };
 
     const encodeNext = async (batchStart: number, end: number) => {
       signal.throwIfAborted();
+      if (shared && beforeBatch) await checkpointBeforePause();
       const yieldPromise = beforeBatch?.();
       if (yieldPromise) await yieldPromise;
       signal.throwIfAborted();
@@ -1073,6 +1094,7 @@ export async function runDirectWebCodecsBatch(options: {
               await cleanupWrittenSegments();
               return { status: 'fallback', reason: unsupportedReason };
             }
+            if (shared && beforeBatch) await checkpointBeforePause();
             await beforeBatch?.();
             signal.throwIfAborted();
             if (!verifyRoute()) {
