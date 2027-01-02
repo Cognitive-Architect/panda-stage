@@ -62,5 +62,6 @@ export function useHistoryCommands(disabled = false) {
   const clearError = useCallback(() => setError(null), []);
   useHistoryShortcuts(undo, redo, repeatLast);
 
-  return { history, undo, redo, repeatLast, lastRepeatable, status, error, clearError };
+  return { history, undo, redo, repeatLast, lastRepeatable, status, error, clearError,
+    undoOrigin: historyStore.origin('undo'), redoOrigin: historyStore.origin('redo') };
 }

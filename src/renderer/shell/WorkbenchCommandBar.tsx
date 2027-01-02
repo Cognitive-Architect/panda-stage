@@ -7,7 +7,7 @@ import { useHistoryCommands } from '../features/editor/HistoryControls';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../ui/keyboard';
 import { formatTimecode } from '../features/timeline/timeGeometry';
 import { useTimelineCurrentTime } from '../features/timeline/timelineUiStore';
-import { historyStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { Button, DecorativeIcon, IconButton } from '../ui';
 
 export type ProjectSaveState = 'saved' | 'dirty' | 'saving' | 'failed';
@@ -102,7 +102,7 @@ export function WorkbenchCommandBar({
   const playbackLabel = preparing ? '取消播放' : playing ? '暂停' : '播放';
   const settingsDisabled = blocked || exportBusy;
   const {
-    history, undo, redo, repeatLast, lastRepeatable, status: historyStatus, error: historyError, clearError: clearHistoryError,
+    history, undoOrigin, redoOrigin, undo, redo, repeatLast, lastRepeatable, status: historyStatus, error: historyError, clearError: clearHistoryError,
   } = useHistoryCommands(blocked);
   const saveTitle = saveState === 'saving' ? (saveDisabled ? '保存中' : '保存当前修订') : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
   const exportLabel = exportBusy || exportOpen ? '显示导出任务' : ({
@@ -202,9 +202,9 @@ export function WorkbenchCommandBar({
     </div>
     <div className="workbench-command-row">
       <div className="workbench-command-history" data-testid="history-controls" data-undo-count={history.undoCount} data-redo-count={history.redoCount}>
-        <IconButton variant="secondary" aria-label="撤销" title={history.nextUndoLabel ? '撤销 · ' + history.nextUndoLabel + '（' + historyStore.origin('undo') + '）' : '撤销'}
+        <IconButton variant="secondary" aria-label="撤销" title={history.nextUndoLabel ? '撤销 · ' + history.nextUndoLabel + '（' + undoOrigin + '）' : '撤销'}
           icon={<DecorativeIcon icon={Undo2} />} disabled={blocked || history.undoCount === 0} onClick={undo} />
-        <IconButton variant="secondary" aria-label="重做" title={history.nextRedoLabel ? '重做 · ' + history.nextRedoLabel + '（' + historyStore.origin('redo') + '）' : '重做'}
+        <IconButton variant="secondary" aria-label="重做" title={history.nextRedoLabel ? '重做 · ' + history.nextRedoLabel + '（' + redoOrigin + '）' : '重做'}
           icon={<DecorativeIcon icon={Redo2} />} disabled={blocked || history.redoCount === 0} onClick={redo} />
         <output className="workbench-history-status" aria-live="polite" data-testid="history-status">{historyStatus}</output>
       </div>
